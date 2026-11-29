@@ -379,6 +379,10 @@ jobs:
           PJDFSTEST_ROOT: ${{ github.workspace }}/external/pjdfstest
         run: ${{ matrix.command }}
 
+      - name: Kernel writeback cache regressions
+        if: matrix.suite == 'mounted-permissions'
+        run: sudo python3 tests/fuse_kernel_writeback.py --binary "$PWD/target/release/argosfs"
+
       - name: Upload compatibility artifacts
         if: always()
         uses: actions/upload-artifact@v7

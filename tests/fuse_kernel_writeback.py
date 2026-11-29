@@ -87,6 +87,9 @@ try:
     else:
         raise AssertionError("write-only descriptor allowed user read")
     os.fsync(fd)
+    # A writable nonowner can set both timestamps to now. The kernel may
+    # encode mtime as a concrete value in writeback mode.
+    os.utime(path, None)
     # Exercise precisely the mtime-only, handle-bearing request shape.
     class Timespec(ctypes.Structure):
         _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
@@ -121,6 +124,21 @@ else:
                 finally:
                     os.close(fd)
             expected[4091:4108] = b"B" * 17
+            # Do not fsync before seeking: dirty kernel pages may not yet
+            # be represented by userspace extents.
+            sparse = mount / "dirty-sparse"
+            fd = os.open(sparse, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            try:
+                assert os.pwrite(fd, b"data", 4096) == 4
+                assert os.lseek(fd, 4096, os.SEEK_DATA) == 4096
+                os.posix_fallocate(fd, 0, 32768)
+                data = os.lseek(fd, 0, os.SEEK_DATA)
+                assert data <= 4096
+                assert os.lseek(fd, data, os.SEEK_HOLE) >= 4100
+                assert os.pread(fd, 4, 4096) == b"data"
+            finally:
+                os.close(fd)
+                sparse.unlink()
             file.chmod(0o600)
             assert file.read_bytes() == expected
             with file.open("r+b") as handle:

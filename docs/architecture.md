@@ -262,7 +262,12 @@ existing ACL semantics and userspace writeback; ArgosFS does not silently add
 perform partial-page reads on writable-only handles, so the VFS permission
 check is mandatory. Kernel writeback retains the existing bounded ArgosFS
 write staging and fsync durability barrier; repeated FLUSH requests report
-errors without releasing handles.
+errors without releasing handles. Linux does not drain dirty pages before
+FUSE_LSEEK, so kernel-writeback mounts use the kernel's conservative
+SEEK_DATA/SEEK_HOLE fallback (data through EOF). Precise sparse extent seeking
+remains available with `no_kernel_writeback`. For regular files the kernel's
+`default_permissions` setattr validation also authorizes timestamp requests;
+writeback can encode UTIME_NOW as a concrete mtime.
 Run `python3 tests/fuse_kernel_writeback.py --binary target/release/argosfs`
 on a Linux FUSE-capable host for mounted cache and permission regressions.
 

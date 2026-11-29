@@ -697,30 +697,21 @@ impl Filesystem for ArgosFuse {
                 }
                 if atime.is_some() || mtime.is_some() {
                     let owner_or_root = req.uid() == 0 || req.uid() == current.uid;
-                    // Linux sends an explicit mtime with the writable file
-                    // handle during writeback fsync, including for a writer
-                    // who is not the inode owner. This mode is only
-                    // negotiated with default_permissions, so the VFS has
-                    // already authorized any application-initiated setattr.
-                    let kernel_mtime = shared.kernel_writeback.load(Ordering::Acquire)
-                        && mode.is_none()
-                        && uid.is_none()
-                        && gid.is_none()
-                        && size.is_none()
-                        && atime.is_none()
-                        && is_specific_time(&mtime)
-                        && fh.is_some_and(|handle| {
-                            shared.require_writable_handle(ino, handle).is_ok()
-                        });
-                    if !owner_or_root
-                        && !kernel_mtime
-                        && (is_specific_time(&atime) || is_specific_time(&mtime))
-                    {
-                        return Err(ArgosError::PermissionDenied(
-                            "setting explicit timestamps requires ownership or root".to_string(),
-                        ));
-                    }
-                    if !owner_or_root && !kernel_mtime {
+                    // With kernel writeback, Linux represents even UTIME_NOW
+                    // mtime as a concrete timestamp (trust_local_cmtime). It
+                    // also sends timestamps during truncate and writeback.
+                    // This mode requires default_permissions: setattr_prepare
+                    // in the kernel already authorizes application requests.
+                    // Retain daemon checks for other inode types and modes.
+                    let kernel_times = current.kind == NodeKind::File
+                        && shared.kernel_writeback.load(Ordering::Acquire);
+                    if !owner_or_root && !kernel_times {
+                        if is_specific_time(&atime) || is_specific_time(&mtime) {
+                            return Err(ArgosError::PermissionDenied(
+                                "setting explicit timestamps requires ownership or root"
+                                    .to_string(),
+                            ));
+                        }
                         shared.require_access(req, ino, libc::W_OK)?;
                     }
                 }
@@ -1206,6 +1197,15 @@ impl Filesystem for ArgosFuse {
         whence: i32,
         reply: ReplyLseek,
     ) {
+        // Linux FUSE_LSEEK does not flush dirty kernel pages before asking
+        // the daemon for extents. ENOSYS selects the kernel's conservative
+        // generic SEEK_DATA/SEEK_HOLE implementation, which uses its own
+        // authoritative file size and cannot falsely classify dirty data as
+        // a hole. Userspace-only writeback retains precise extent seeking.
+        if self.kernel_writeback.load(Ordering::Acquire) {
+            reply.error(Errno::ENOSYS);
+            return;
+        }
         self.submit_io(ino.0, move |shared| {
             if offset < 0 {
                 reply.error(Errno::EINVAL);
