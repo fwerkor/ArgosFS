@@ -214,6 +214,56 @@ pub(super) fn mkfs(
     Ok(())
 }
 
+/// Format a host-directory volume. The volume stays a single movable tree:
+/// all member images live under `<root>/.argosfs/host/` and the metadata is
+/// the same segmented format a loop or raw pool uses.
+pub(super) fn mkfs_host(
+    root: &Path,
+    count: usize,
+    k: u32,
+    m: u32,
+    member_bytes: Option<u64>,
+    compression: Compression,
+    compression_level: i32,
+    force: bool,
+) -> Result<()> {
+    if !(-7..=22).contains(&compression_level) {
+        bail!("compression level out of range");
+    }
+    if k == 0 || k.checked_add(m) != Some(count as u32) {
+        bail!("layout must use every member");
+    }
+    if force {
+        eprintln!("--force does not erase existing pools; use an empty root");
+    }
+    // Never overwrite a populated volume, and never mix a host volume with
+    // the retired directory-based metadata.
+    if root.join(".argosfs/metadata.json") .exists() || root.join(".argosfs/devices").exists() {
+        bail!(
+            "{} already holds the retired host-format metadata; use a fresh root",
+            root.display()
+        );
+    }
+    let bytes = member_bytes.unwrap_or(8 * 1024 * 1024 * 1024);
+    let paths = crate::storage::raw::managed_pool::host_member_paths(root, count, bytes)?;
+    let mut pool = ManagedPool::format(BackendKind::Host, &paths, k, m, "host")?;
+    pool.fs
+        .set_compression_policy(compression, compression_level)?;
+    pool.fs.sync()?;
+    println!(
+        "{}",
+        json!({
+            "pool_uuid": pool.pool_uuid,
+            "pool_name": pool.label(),
+            "format": "segmented",
+            "backend": "host",
+            "members": paths,
+            "capacity": pool.fs.capacity_usage()?
+        })
+    );
+    Ok(())
+}
+
 pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> Result<()> {
     if !source.is_dir() {
         bail!("source must be a directory");
@@ -577,7 +627,32 @@ pub(super) fn open_location(location: &Path, degraded: bool) -> Result<Option<Ma
         };
         return open(selector.resolve(BackendKind::LoopBlock)?, degraded).map(Some);
     }
+    // A host volume is a directory whose members live under `.argosfs/host`.
+    if let Some(paths) = host_pool_members(location)? {
+        return ManagedPool::open(BackendKind::Host, &paths, degraded)
+            .map(Some)
+            .map_err(Into::into);
+    }
     Ok(None)
+}
+
+/// Member images of a host volume, or `None` when the directory is not one.
+pub(super) fn host_pool_members(root: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let dir = crate::storage::backend::HostMemberBackend::directory(root);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("disk-") && name.ends_with(".img") {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    Ok((!paths.is_empty()).then_some(paths))
 }
 pub(super) fn put(pool: &mut ManagedPool, local: &Path, path: &str) -> Result<()> {
     let mut file = fs::File::open(local)?;

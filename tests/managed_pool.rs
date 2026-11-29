@@ -992,3 +992,60 @@ fn autopilot_applies_tier_policy_and_reports_telemetry() {
     });
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn host_volume_formats_and_round_trips_through_the_certified_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    std::fs::create_dir(&root).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let root_arg = root.to_str().unwrap();
+    // A host volume is formatted by the same segmented engine as a block pool.
+    let formatted = run(&["mkfs", root_arg, "--disks", "2", "--k", "2", "--m", "0"]);
+    let parsed: serde_json::Value = serde_json::from_slice(&formatted).unwrap();
+    assert_eq!(parsed["backend"], "host");
+    assert_eq!(parsed["format"], "segmented");
+    // Members live inside the volume so the whole tree stays movable.
+    for index in 0..2 {
+        assert!(root
+            .join(format!(".argosfs/host/disk-{index:04}.img"))
+            .is_file());
+    }
+    // The retired directory metadata must never appear.
+    assert!(!root.join(".argosfs/meta.json").exists());
+
+    let local = dir.path().join("payload.txt");
+    std::fs::write(&local, b"host volume payload").unwrap();
+    run(&["put", root_arg, local.to_str().unwrap(), "/doc"]);
+    let listed = run(&["ls", root_arg, "/"]);
+    assert!(String::from_utf8_lossy(&listed).contains("doc"));
+    let read = run(&["cat", root_arg, "/doc"]);
+    assert_eq!(read, b"host volume payload");
+
+    // Directory, quota and snapshot operations go through the same engine.
+    run(&["mkdir", root_arg, "/dir"]);
+    run(&["set-quota", root_arg, "/dir", "1048576"]);
+    let quota = run(&["quota", root_arg, "/dir"]);
+    let quota: serde_json::Value = serde_json::from_slice(&quota).unwrap();
+    assert_eq!(quota["limit_bytes"], 1048576);
+    run(&["snapshot", root_arg, "saved"]);
+    assert_eq!(run(&["cat", root_arg, "/doc"]), b"host volume payload");
+
+    // A second format attempt must refuse to overwrite the populated volume.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+        .args(["mkfs", root_arg, "--disks", "2", "--k", "2", "--m", "0"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "populated host volume was overwritten");
+}

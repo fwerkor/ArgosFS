@@ -105,6 +105,178 @@ impl HostFsBackend {
     }
 }
 
+/// Give the host-directory backend a real byte-address space.
+///
+/// A host volume is a directory, but the certified metadata engine needs
+/// positioned reads and writes against named members with a stable capacity.
+/// Each member becomes one preallocated sparse file under `.argosfs/host/`,
+/// which keeps the durability guarantees, the exclusive local lease and the
+/// crash-consistency tests identical to a loop pool without requiring the
+/// operator to supply images.
+#[derive(Clone)]
+pub struct HostMemberBackend {
+    root: PathBuf,
+    members: Arc<BTreeMap<DeviceId, HostMember>>,
+}
+
+#[derive(Debug, Clone)]
+struct HostMember {
+    path: PathBuf,
+    file: Arc<File>,
+    capacity: u64,
+}
+
+impl HostMemberBackend {
+    pub fn directory(root: impl AsRef<Path>) -> PathBuf {
+        root.as_ref().join(".argosfs/host")
+    }
+
+    /// Create (or reopen) `count` member files under the host member
+    /// directory. Existing members are never resized or truncated.
+    pub fn ensure(
+        root: impl AsRef<Path>,
+        count: usize,
+        member_bytes: u64,
+    ) -> Result<Self> {
+        if count == 0 || member_bytes < 16 * 1024 * 1024 {
+            return Err(ArgosError::Invalid(
+                "host members need at least 16 MiB each".into(),
+            ));
+        }
+        let dir = Self::directory(&root);
+        std::fs::create_dir_all(&dir)?;
+        let mut members = BTreeMap::new();
+        for index in 0..count {
+            let id = format!("disk-{index:04}");
+            let path = dir.join(format!("{id}.img"));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)?;
+            let length = file.metadata()?.len();
+            if length == 0 {
+                file.set_len(member_bytes)?;
+            } else if length < 16 * 1024 * 1024 {
+                return Err(ArgosError::IncompatibleFormat(format!(
+                    "host member {} is too small",
+                    path.display()
+                )));
+            }
+            // A host volume is local: take the same exclusive advisory lease
+            // the loop backend uses, so a second process cannot open it.
+            let lock = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if lock != 0 {
+                return Err(ArgosError::UnsafeMount(format!(
+                    "host member {} is already in use",
+                    path.display()
+                )));
+            }
+            members.insert(
+                id,
+                HostMember {
+                    path,
+                    capacity: file.metadata()?.len(),
+                    file: Arc::new(file),
+                },
+            );
+        }
+        Ok(Self {
+            root: root.as_ref().to_path_buf(),
+            members: Arc::new(members),
+        })
+    }
+
+    fn member(&self, device_id: &DeviceId) -> Result<&HostMember> {
+        self.members
+            .get(device_id)
+            .ok_or_else(|| ArgosError::MissingDevice(device_id.clone()))
+    }
+}
+
+impl StorageBackend for HostMemberBackend {
+    fn backend_kind(&self) -> BackendKind {
+        BackendKind::Host
+    }
+
+    fn list_devices(&self) -> Result<Vec<BackendDeviceInfo>> {
+        Ok(self
+            .members
+            .iter()
+            .map(|(id, member)| BackendDeviceInfo {
+                device_id: id.clone(),
+                path: member.path.clone(),
+                capacity: member.capacity,
+                status: DiskStatus::Online,
+            })
+            .collect())
+    }
+
+    fn read_at(&self, device_id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let member = self.member(device_id)?;
+        if offset.checked_add(buf.len() as u64).is_none_or(|end| end > member.capacity) {
+            return Err(ArgosError::Invalid("host read outside member".into()));
+        }
+        member.file.read_exact_at(buf, offset)?;
+        Ok(())
+    }
+
+    fn write_at(&self, device_id: &DeviceId, offset: u64, data: &[u8]) -> Result<()> {
+        let member = self.member(device_id)?;
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > member.capacity)
+        {
+            return Err(ArgosError::Invalid("host write outside member".into()));
+        }
+        member.file.write_all_at(data, offset)?;
+        Ok(())
+    }
+
+    fn flush_device(&self, device_id: &DeviceId) -> Result<()> {
+        self.member(device_id)?.file.sync_data()?;
+        Ok(())
+    }
+
+    fn flush_all(&self) -> Result<()> {
+        for member in self.members.values() {
+            member.file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn capacity(&self, device_id: &DeviceId) -> Result<u64> {
+        Ok(self.member(device_id)?.capacity)
+    }
+
+    fn device_status(&self, _device_id: &DeviceId) -> Result<DiskStatus> {
+        Ok(DiskStatus::Online)
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            direct_io: false,
+            fallocate: true,
+            discard: true,
+        }
+    }
+
+    fn metadata_page_limit(&self, _device_id: &DeviceId, _allocator_offset: u64) -> Option<u64> {
+        None
+    }
+}
+
+impl std::fmt::Debug for HostMemberBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostMemberBackend")
+            .field("root", &self.root)
+            .field("members", &self.members.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 impl StorageBackend for HostFsBackend {
     fn backend_kind(&self) -> BackendKind {
         BackendKind::Host

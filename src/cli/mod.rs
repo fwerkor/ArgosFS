@@ -7,7 +7,7 @@ use crate::rootfs::{self, RootMountMode};
 use crate::scan;
 use crate::types::{
     BackendKind, Compression, DiskStatus, FsckReport, HealthReport, IoMode, NodeKind, StorageTier,
-    TransactionReport, VolumeConfig, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
+    TransactionReport, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
     DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
 };
 use crate::util::clean_path;
@@ -35,7 +35,6 @@ mod production;
 mod tree;
 
 use commands::{BackendArgs, CacheCommand, Command};
-use tree::{export_tree, import_tree};
 
 #[derive(Parser)]
 #[command(name = "argosfs", version, arg_required_else_help = true)]
@@ -143,19 +142,7 @@ pub fn run() -> Result<()> {
                 defer_metadata_commit,
                 defer_data_flush,
             );
-            let config = VolumeConfig {
-                k,
-                m,
-                chunk_size,
-                compression,
-                compression_level,
-                defer_journal_flush,
-                defer_metadata_commit,
-                defer_data_flush,
-                deferred_commit_interval_ms,
-                deferred_commit_max_transactions,
-                ..VolumeConfig::default()
-            };
+            let _ = (defer_journal_flush, defer_metadata_commit, defer_data_flush);
             reject_option(paged_metadata, "--paged-metadata", BackendKind::Host)?;
             reject_option(legacy_metadata, "--legacy-metadata", BackendKind::Host)?;
             reject_option(image_size.is_some(), "--image-size", BackendKind::Host)?;
@@ -164,13 +151,29 @@ pub fn run() -> Result<()> {
                 "--pool-name/pool config identity",
                 BackendKind::Host,
             )?;
-            let fs = ArgosFs::create(
-                root.context("host mkfs requires ROOT")?,
-                config,
-                disks.unwrap_or(6),
+            if deferred_commit_interval_ms != DEFAULT_DEFERRED_COMMIT_INTERVAL_MS
+                || deferred_commit_max_transactions != DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS
+            {
+                bail!("the segmented engine commits certified transactions synchronously");
+            }
+            let root = root.context("host mkfs requires ROOT")?;
+            let count = disks.unwrap_or(6);
+            if k == 0 || k as usize + m as usize != count {
+                bail!("--disks must equal --k + --m for a host volume");
+            }
+            if chunk_size != 65536 {
+                bail!("the segmented engine uses fixed 64 KiB data blocks");
+            }
+            production::mkfs_host(
+                &root,
+                count,
+                k as u32,
+                m as u32,
+                None,
+                compression,
+                compression_level,
                 force,
             )?;
-            print_health_report(&fs.health_report(), json, true)?;
         }
         Command::UpgradeIntegrity { .. } | Command::UpgradePagedMetadata { .. } => {
             bail!("old-format upgrades have been removed; format a fresh segmented pool");
@@ -710,9 +713,11 @@ pub fn run() -> Result<()> {
                 let mut pool = production::open(storage, false)?;
                 production::import_tree(&mut pool, &source, &dest)?;
             } else {
-                let fs = open_backend(root, backend, storage.images, storage.devices, true)?;
-                import_tree(&fs, &source, &dest)?;
-                fs.sync()?;
+                let root = root.context("host import-tree requires ROOT")?;
+                let mut pool = production::open_location(&root, false)?
+                    .context("ROOT is not a segmented host volume; run `argosfs mkfs` first")?;
+                production::import_tree(&mut pool, &source, &dest)?;
+                pool.fs.sync()?;
             }
         }
         Command::ExportTree { storage, args } => {
@@ -724,8 +729,10 @@ pub fn run() -> Result<()> {
                 let pool = production::open(storage, true)?;
                 production::export_tree(&pool, &dest)?;
             } else {
-                let fs = open_backend(root, backend, storage.images, storage.devices, false)?;
-                export_tree(&fs, &dest)?;
+                let root = root.context("host export-tree requires ROOT")?;
+                let pool = production::open_location(&root, true)?
+                    .context("ROOT is not a segmented host volume")?;
+                production::export_tree(&pool, &dest)?;
             }
         }
         Command::AddDisk {

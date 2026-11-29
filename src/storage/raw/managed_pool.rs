@@ -117,10 +117,29 @@ fn lease(kind: BackendKind, paths: &[PathBuf]) -> Result<FileBlockBackend> {
         .map(|(i, path)| (format!("disk-{i:04}"), path.clone()))
         .collect();
     match kind {
+        // Host members are ordinary local files created under the volume
+        // directory, so they take the same exclusive advisory lease as loop
+        // images. Nothing about the metadata format depends on which it is.
+        BackendKind::Host => FileBlockBackend::open_loop_exclusive(ids),
         BackendKind::LoopBlock => FileBlockBackend::open_loop_exclusive(ids),
         BackendKind::RawBlock => FileBlockBackend::open_raw_exclusive(ids),
-        _ => Err(bad("managed metadata requires block or loop devices")),
     }
+}
+
+/// Resolve the member image paths for a host volume, creating them on first
+/// use. A host volume keeps its members inside its own `.argosfs/host`
+/// directory so the whole volume stays a single movable tree.
+pub fn host_member_paths(
+    root: &std::path::Path,
+    count: usize,
+    member_bytes: u64,
+) -> Result<Vec<PathBuf>> {
+    let backend = crate::storage::backend::HostMemberBackend::ensure(root, count, member_bytes)?;
+    Ok(backend
+        .list_devices()?
+        .into_iter()
+        .map(|device| device.path)
+        .collect())
 }
 fn geometry(headers: &[RawSuperblock]) -> Vec<DataRegion> {
     headers

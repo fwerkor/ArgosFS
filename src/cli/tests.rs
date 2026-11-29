@@ -1,5 +1,7 @@
 use super::*;
 use crate::autopilot::AutopilotMode;
+#[allow(unused_imports)]
+use crate::types::VolumeConfig;
 use clap::error::ErrorKind;
 use tempfile::TempDir;
 
