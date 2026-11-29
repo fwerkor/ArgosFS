@@ -590,11 +590,18 @@ impl ArgosFs {
             {
                 None
             } else {
-                let base = self.deferred_commit.lock().durable_metadata.clone();
+                let base = {
+                    let state = self.deferred_commit.lock();
+                    (!state.raw_checkpoint_required && !state.raw_uncommitted_metadata_dirty)
+                        .then(|| state.durable_metadata.clone())
+                        .flatten()
+                };
                 match base {
                     Some(base)
                         if base.txid == previous_txid
                             && base.integrity.meta_hash == previous_meta_hash
+                            && base.integrity.hash_scheme.is_none()
+                            && previous_meta_hash.len() == 64
                             && journal::canonical_metadata_hash(&base)? == previous_meta_hash =>
                     {
                         Some(base)
