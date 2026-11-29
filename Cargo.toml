@@ -17,6 +17,10 @@ path = "src/lib.rs"
 name = "argosfs"
 path = "src/bin/argosfs.rs"
 
+[features]
+# Explicit opt-in for the standalone crash-sweep harness only.
+ztest-clock = []
+
 [dependencies]
 anyhow = "1.0"
 argon2 = "0.6"

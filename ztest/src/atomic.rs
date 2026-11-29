@@ -67,11 +67,16 @@ pub struct MutationConfig {
     cut: u64,
     #[serde(default)]
     eio: bool,
+    #[serde(default)]
+    clock_seconds: Option<u64>,
     events: PathBuf,
     synced: PathBuf,
 }
 
 pub fn worker(config: MutationConfig) -> Result<()> {
+    if let Some(seconds) = config.clock_seconds {
+        argosfs::util::set_ztest_clock(seconds);
+    }
     let backend = Arc::new(
         FaultBackend::new(
             FaultConfig::default(),
@@ -184,7 +189,7 @@ pub(crate) fn run_interrupted(
     cut: u64,
     eio: bool,
 ) -> Result<(bool, Option<u64>)> {
-    let (injected, ack) = run_observed(images, dir, prefix, operation, cut, eio)?;
+    let (injected, ack) = run_observed(images, dir, prefix, operation, cut, eio, None)?;
     Ok((injected, ack.map(|a| a.txid)))
 }
 
@@ -195,12 +200,14 @@ fn run_observed(
     operation: WorkerAction,
     cut: u64,
     eio: bool,
+    clock_seconds: Option<u64>,
 ) -> Result<(bool, Option<SyncAck>)> {
     let config = MutationConfig {
         images: images.to_vec(),
         operation: operation.clone(),
         cut,
         eio,
+        clock_seconds,
         events: dir.join(format!("{prefix}.events")),
         synced: dir.join(format!("{prefix}.synced")),
     };
@@ -280,6 +287,19 @@ fn exercise_observed(
     operation: Mutation,
     cut: u64,
 ) -> Result<Observation> {
+    let prepared = prepare(fs, operation)?;
+    exercise_prepared(images, dir, index, operation, cut, &prepared, None)
+}
+
+struct Prepared {
+    initial: Vec<u8>,
+    source: u64,
+    target: u64,
+    before_txid: u64,
+    clock_seconds: u64,
+}
+
+fn prepare(fs: ArgosFs, operation: Mutation) -> Result<Prepared> {
     let initial = if matches!(operation, Mutation::Range | Mutation::Truncate) {
         payload()
     } else {
@@ -297,9 +317,36 @@ fn exercise_observed(
         OsStr::new("atomic-anchor"),
     )?;
     fs.sync()?;
-    let before_txid = fs.metadata_snapshot().txid;
+    let meta = fs.metadata_snapshot();
+    let before_txid = meta.txid;
+    let clock_seconds = (meta.updated_at as u64).saturating_add(1);
     drop(fs);
+    Ok(Prepared {
+        initial,
+        source,
+        target,
+        before_txid,
+        clock_seconds,
+    })
+}
 
+fn exercise_prepared(
+    images: &[PathBuf],
+    dir: &Path,
+    index: usize,
+    operation: Mutation,
+    cut: u64,
+    prepared: &Prepared,
+    clock_seconds: Option<u64>,
+) -> Result<Observation> {
+    let Prepared {
+        initial,
+        source,
+        target,
+        before_txid,
+        ..
+    } = prepared;
+    let (source, target, before_txid) = (*source, *target, *before_txid);
     let (cut_observed, ack) = run_observed(
         images,
         dir,
@@ -307,6 +354,7 @@ fn exercise_observed(
         WorkerAction::Namespace(operation),
         cut,
         false,
+        clock_seconds,
     )?;
     let synced = ack.map(|a| a.txid);
     let boundaries = ack.map(|a| a.boundaries);
@@ -408,7 +456,8 @@ fn exercise_observed(
     })
 }
 
-/// Each trial uses a newly formatted pool, avoiding state left by earlier cuts.
+/// Each trial restores the same synchronized image fixture, avoiding state
+/// left by earlier cuts and irrelevant changes in serialized metadata layout.
 pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutation]) -> Result<()> {
     use argosfs::types::{Compression, VolumeConfig};
     fs::create_dir(dir)?;
@@ -417,31 +466,55 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
     for &operation in operations {
         let phase = dir.join(format!("{operation:?}"));
         fs::create_dir(&phase)?;
+        // Keep both image bytes and their absolute paths identical across
+        // trials. A newly formatted pool changes UUID, timestamps, paths and
+        // compressed record lengths, which can alter the paged tree's shape.
+        let active = phase.join("active");
+        let template = phase.join("template");
+        fs::create_dir(&active)?;
+        let images: Vec<_> = (0..3)
+            .map(|i| active.join(format!("disk{i}.img")))
+            .collect();
+        let originals: Vec<_> = (0..3)
+            .map(|i| template.join(format!("disk{i}.img")))
+            .collect();
+        let config = VolumeConfig {
+            k: 2,
+            m: 1,
+            chunk_size: 32768,
+            compression: Compression::None,
+            l2_cache_bytes: 0,
+            ..VolumeConfig::default()
+        };
+        let create = if paged {
+            ArgosFs::create_loop_paged
+        } else {
+            ArgosFs::create_loop_legacy
+        };
+        let fs = create(&images, config, 64 * 1024 * 1024, "ztest-sweep", false)?;
+        let prepared = prepare(fs, operation)?;
+        fs::rename(&active, &template)?;
         let trial = |cut: u64, name: &str| -> Result<(bool, Option<u64>)> {
             let root = phase.join(name);
             fs::create_dir(&root)?;
-            let images: Vec<_> = (0..3).map(|i| root.join(format!("disk{i}.img"))).collect();
-            let config = VolumeConfig {
-                k: 2,
-                m: 1,
-                chunk_size: 32768,
-                compression: Compression::None,
-                l2_cache_bytes: 0,
-                ..VolumeConfig::default()
-            };
-            let create = if paged {
-                ArgosFs::create_loop_paged
-            } else {
-                ArgosFs::create_loop_legacy
-            };
-            let fs = create(&images, config, 64 * 1024 * 1024, "ztest-sweep", false)?;
-            let outcome = exercise_observed(fs, &images, &root, 0, operation, cut)
-                .with_context(|| format!("sweep {operation:?} cut={cut}"))?;
+            fs::create_dir(&active)?;
+            for (image, original) in images.iter().zip(&originals) {
+                fs::copy(original, image)?;
+            }
+            let outcome = exercise_prepared(
+                &images,
+                &root,
+                0,
+                operation,
+                cut,
+                &prepared,
+                Some(prepared.clock_seconds),
+            )
+            .with_context(|| format!("sweep {operation:?} cut={cut}, images={active:?}"))?;
             verify_clean(&outcome.fs)?;
             drop(outcome.fs);
-            for image in images {
-                std::fs::remove_file(image)?;
-            }
+            // Reset the entire trial directory, including backend caches.
+            fs::remove_dir_all(&active)?;
             Ok((outcome.interrupted, outcome.boundaries))
         };
         // Paged checkpoints may take a different number of writes depending
@@ -497,6 +570,7 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
                 break;
             }
         }
+        fs::remove_dir_all(&template)?;
         eprintln!("ztest sweep: {operation:?}: {count} cut points passed");
     }
     println!("ztest sweep: {total} observed cuts, paged={paged}");
