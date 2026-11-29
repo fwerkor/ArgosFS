@@ -1095,10 +1095,23 @@ pub fn run() -> Result<()> {
             passphrase_stdin,
             reencrypt,
         } => {
-            let passphrase = load_passphrase(passphrase, key_file, passphrase_stdin)?;
+            let passphrase =
+                zeroize::Zeroizing::new(load_passphrase(passphrase, key_file, passphrase_stdin)?);
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                if pool.fs.active_key_epoch()?.is_some() {
+                    bail!("encryption is already enabled; use managed add-key-epoch for explicit rotation");
+                }
+                pool.ensure_metadata_headroom(512)?;
+                let epoch = pool.fs.add_key_epoch(&passphrase)?;
+                println!(
+                    "{}",
+                    json!({"encryption_enabled":true,"active_key_epoch":epoch,"rewritten_objects":0})
+                );
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             fs.enable_encryption(&passphrase)?;
-            std::env::set_var("ARGOSFS_KEY", &passphrase);
+            std::env::set_var("ARGOSFS_KEY", passphrase.as_str());
             let rewritten = if reencrypt { fs.rebalance()? } else { 0 };
             println!(
                 "{}",
@@ -1108,6 +1121,16 @@ pub fn run() -> Result<()> {
             );
         }
         Command::EncryptionStatus { root } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                let active = pool.fs.active_key_epoch()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"enabled":active.is_some(),"active_key_epoch":active,"registered_key_epochs":pool.fs.registered_key_epochs()?,"locked_key_epochs":pool.fs.locked_key_epochs()?})
+                    )?
+                );
+                return Ok(());
+            }
             let meta = ArgosFs::open(root)?.metadata_snapshot();
             println!(
                 "{}",

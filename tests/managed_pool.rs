@@ -740,3 +740,91 @@ fn standard_path_commands_use_certified_pool_selector_and_symlinks() {
     );
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn production_key_provisioning_and_preflight() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("disk.img");
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(96 * 1024 * 1024)
+        .unwrap();
+    let key = dir.path().join("key");
+    std::fs::write(&key, "test key file\n").unwrap();
+    let selector = dir.path().join("pool.json");
+    std::fs::write(&selector, r#"{"backend":"loop","images":["disk.img"]}"#).unwrap();
+    drop(
+        ManagedPool::format(
+            BackendKind::LoopBlock,
+            std::slice::from_ref(&image),
+            1,
+            0,
+            "keys",
+        )
+        .unwrap(),
+    );
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&[
+        "enable-encryption",
+        selector.to_str().unwrap(),
+        "--key-file",
+        key.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!run(&[
+        "preflight-root",
+        "--pool-config",
+        selector.to_str().unwrap()
+    ])
+    .status
+    .success());
+    std::fs::write(
+        &selector,
+        r#"{"backend":"loop","images":["disk.img"],"key_files":{"1":"key"}}"#,
+    )
+    .unwrap();
+    assert!(run(&[
+        "preflight-root",
+        "--pool-config",
+        selector.to_str().unwrap()
+    ])
+    .status
+    .success());
+    let source = dir.path().join("payload");
+    std::fs::write(&source, b"encrypted data").unwrap();
+    let output = run(&[
+        "put",
+        selector.to_str().unwrap(),
+        source.to_str().unwrap(),
+        "/payload",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run(&["cat", selector.to_str().unwrap(), "/payload"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"encrypted data");
+    std::fs::write(&key, "wrong key").unwrap();
+    assert!(!run(&[
+        "preflight-root",
+        "--pool-config",
+        selector.to_str().unwrap()
+    ])
+    .status
+    .success());
+}

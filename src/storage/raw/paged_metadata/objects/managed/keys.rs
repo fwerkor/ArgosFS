@@ -101,6 +101,18 @@ impl ManagedObjectGraph {
     pub fn active_key_epoch(&self) -> Result<Option<u64>> {
         Ok(self.key_registry()?.map(|r| r.active))
     }
+    pub fn registered_key_epochs(&self) -> Result<Vec<u64>> {
+        Ok(self
+            .key_registry()?
+            .map_or_else(Vec::new, |r| r.slots.into_keys().collect()))
+    }
+    pub fn locked_key_epochs(&self) -> Result<Vec<u64>> {
+        Ok(self
+            .registered_key_epochs()?
+            .into_iter()
+            .filter(|id| !self.keys.contains_key(id))
+            .collect())
+    }
     pub fn unlock_epoch(&mut self, epoch: u64, passphrase: &str) -> Result<()> {
         let registry = self
             .key_registry()?

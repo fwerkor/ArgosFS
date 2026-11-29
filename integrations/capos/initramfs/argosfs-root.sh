@@ -545,6 +545,14 @@ main() {
 	discover_argosfs_devices
 	args="$(backend_args)"
 	pool_filter="$(pool_args)"
+	# Preserve the optional selector path as one argument. It can contain
+	# key-file references but never contains passphrases on the command line.
+	# shellcheck disable=SC2086
+	set -- $args $pool_filter
+	if [ -n "${ARGOSFS_ROOT_POOL_CONFIG:-}" ]; then
+		[ -r "$ARGOSFS_ROOT_POOL_CONFIG" ] || emergency "configured root pool selector is unreadable"
+		set -- "$@" --pool-config "$ARGOSFS_ROOT_POOL_CONFIG"
+	fi
 	log "scan $args pool=${pool:-auto} mode=$mode replay=$replay fsck=$fsck_mode"
 	scan_report="$run_dir/argosfs-scan.json"
 	# shellcheck disable=SC2086
@@ -564,7 +572,7 @@ main() {
 	esac
 	if [ "$run_replay" = "1" ]; then
 		# shellcheck disable=SC2086
-		"$argosfs_bin" replay-journal $args $pool_filter >"$run_dir/argosfs-replay.json" || {
+		"$argosfs_bin" replay-journal "$@" >"$run_dir/argosfs-replay.json" || {
 			[ "$mode" = "recovery" ] || emergency "journal replay failed"
 		}
 	else
@@ -581,12 +589,12 @@ main() {
 	esac
 	if [ "$run_fsck" = "1" ]; then
 		# shellcheck disable=SC2086
-		"$argosfs_bin" fsck $args $pool_filter $fsck_flags >"$run_dir/argosfs-fsck.json" || emergency "fsck failed"
+		"$argosfs_bin" fsck "$@" $fsck_flags >"$run_dir/argosfs-fsck.json" || emergency "fsck failed"
 	else
 		log "fsck skipped policy=$fsck_mode clean=$scan_clean"
 	fi
 	# shellcheck disable=SC2086
-	"$argosfs_bin" preflight-root $args $pool_filter --mode "$mode" >"$run_dir/argosfs-preflight.json"
+	"$argosfs_bin" preflight-root "$@" --mode "$mode" >"$run_dir/argosfs-preflight.json"
 	if [ "$dry_run" = "1" ]; then
 		log "dry-run complete"
 		return 0
@@ -603,10 +611,10 @@ main() {
 	rm -f "$mount_log"
 	if command -v setsid >/dev/null 2>&1; then
 		# shellcheck disable=SC2086
-		setsid "$argosfs_bin" mount-root $args $pool_filter --target "$sysroot" --mode "$mount_mode" --foreground --control-socket "$control_socket" -o allow_other >"$mount_log" 2>&1 &
+		setsid "$argosfs_bin" mount-root "$@" --target "$sysroot" --mode "$mount_mode" --foreground --control-socket "$control_socket" -o allow_other >"$mount_log" 2>&1 &
 	else
 		# shellcheck disable=SC2086
-		"$argosfs_bin" mount-root $args $pool_filter --target "$sysroot" --mode "$mount_mode" --foreground --control-socket "$control_socket" -o allow_other >"$mount_log" 2>&1 &
+		"$argosfs_bin" mount-root "$@" --target "$sysroot" --mode "$mount_mode" --foreground --control-socket "$control_socket" -o allow_other >"$mount_log" 2>&1 &
 	fi
 	mount_pid="$!"
 	tries=0

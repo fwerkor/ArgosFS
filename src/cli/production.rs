@@ -9,11 +9,19 @@ pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Re
         BackendKind::RawBlock => storage.devices,
         BackendKind::Host => bail!("block operation requires images or devices"),
     };
-    let pool = ManagedPool::open(storage.backend, &paths, degraded)?;
+    let mut pool = ManagedPool::open(storage.backend, &paths, degraded)?;
     if let Some(requested) = storage.pool {
         if pool.pool_uuid.to_string() != requested && pool.label() != requested {
             bail!("pool identity mismatch: expected {requested}");
         }
+    }
+    for (epoch, path) in storage.key_files {
+        let pass = zeroize::Zeroizing::new(
+            fs::read_to_string(&path)
+                .with_context(|| format!("read key file {}", path.display()))?,
+        );
+        pool.fs
+            .unlock_epoch(epoch, pass.trim_end_matches(['\r', '\n']))?;
     }
     Ok(pool)
 }
@@ -30,11 +38,21 @@ pub(super) fn report(
         mode,
         RootMountMode::ReadWrite | RootMountMode::DegradedReadWrite
     );
-    let can_mount_readonly = available >= pool.layout.data_shards;
+    let keys = pool.fs.locked_key_epochs();
+    let keys_ready = keys.as_ref().is_ok_and(Vec::is_empty);
+    let can_mount_readonly = available >= pool.layout.data_shards && keys_ready;
     // A degraded writable root must have an explicitly selected viable
     // encoding layout; the normal root entry point never drops parity silently.
-    let can_mount_readwrite = !degraded && pool.fs.view_writable("live").unwrap_or(false);
+    let can_mount_readwrite =
+        !degraded && keys_ready && pool.fs.view_writable("live").unwrap_or(false);
     let mut errors = Vec::new();
+    match keys {
+        Ok(locked) if !locked.is_empty() => {
+            errors.push(format!("missing payload keys for epochs {locked:?}"))
+        }
+        Err(e) => errors.push(format!("cannot validate payload key registry: {e}")),
+        _ => {}
+    }
     if !can_mount_readonly || (!readonly && !can_mount_readwrite) {
         errors.push(
             "requested root mode lacks a complete writable layout or sufficient members".into(),
@@ -153,6 +171,9 @@ pub(super) fn mkfs(
     compression_level: i32,
 ) -> Result<()> {
     let kind = storage.backend;
+    if !storage.key_files.is_empty() {
+        bail!("existing key epochs cannot be supplied to mkfs; use enable-encryption after formatting");
+    }
     let paths = match kind {
         BackendKind::LoopBlock => storage.images,
         BackendKind::RawBlock => storage.devices,

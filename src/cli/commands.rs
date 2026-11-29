@@ -28,6 +28,9 @@ pub(super) struct BackendArgs {
     /// Load backend, device paths, and optional pool identity from a JSON file.
     #[arg(long, value_name = "FILE")]
     pub(super) pool_config: Option<PathBuf>,
+    /// Unlock a registered payload key from an EPOCH=PATH file (repeatable).
+    #[arg(long = "epoch-key-file", value_name = "EPOCH=PATH")]
+    pub(super) epoch_key_files: Vec<String>,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -46,6 +49,7 @@ pub(super) struct ResolvedBackendArgs {
     pub(super) images: Vec<PathBuf>,
     pub(super) devices: Vec<PathBuf>,
     pub(super) pool: Option<String>,
+    pub(super) key_files: BTreeMap<u64, PathBuf>,
 }
 
 #[derive(Subcommand, Clone, Debug)]
@@ -99,6 +103,8 @@ struct PoolConfigFile {
     devices: Vec<PathBuf>,
     #[serde(default)]
     pool: Option<String>,
+    #[serde(default)]
+    key_files: BTreeMap<u64, PathBuf>,
 }
 
 impl BackendArgs {
@@ -111,6 +117,29 @@ impl BackendArgs {
         if let Some(path) = config_path.as_deref() {
             resolve_config_paths(path, &mut config.images);
             resolve_config_paths(path, &mut config.devices);
+            for key in config.key_files.values_mut() {
+                resolve_config_paths(path, std::slice::from_mut(key));
+            }
+        }
+        for entry in self.epoch_key_files {
+            let (epoch, path) = entry
+                .split_once('=')
+                .context("epoch key file must be EPOCH=PATH")?;
+            let epoch: u64 = epoch.parse().context("invalid key epoch")?;
+            if epoch == 0
+                || path.is_empty()
+                || config
+                    .key_files
+                    .insert(epoch, PathBuf::from(path))
+                    .is_some()
+            {
+                bail!("invalid or duplicate key epoch {epoch}");
+            }
+        }
+        if config.key_files.contains_key(&0)
+            || config.key_files.values().any(|p| p.as_os_str().is_empty())
+        {
+            bail!("invalid key epoch or key file path");
         }
 
         if !self.images.is_empty() && !self.devices.is_empty() {
@@ -168,11 +197,15 @@ impl BackendArgs {
             .unwrap_or(default_backend);
 
         validate_backend_selector(backend, &images, &devices)?;
+        if backend == BackendKind::Host && !config.key_files.is_empty() {
+            bail!("epoch key files require the certified block backend");
+        }
         Ok(ResolvedBackendArgs {
             backend,
             images,
             devices,
             pool: config.pool,
+            key_files: config.key_files,
         })
     }
 }

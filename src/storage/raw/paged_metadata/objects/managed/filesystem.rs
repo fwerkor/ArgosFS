@@ -195,6 +195,12 @@ impl ManagedFilesystem {
     pub fn active_key_epoch(&self) -> Result<Option<u64>> {
         self.inner.active_key_epoch()
     }
+    pub fn registered_key_epochs(&self) -> Result<Vec<u64>> {
+        self.inner.registered_key_epochs()
+    }
+    pub fn locked_key_epochs(&self) -> Result<Vec<u64>> {
+        self.inner.locked_key_epochs()
+    }
     pub fn add_key_epoch(&mut self, passphrase: &str) -> Result<u64> {
         self.inner.add_key_epoch(passphrase)
     }

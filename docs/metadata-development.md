@@ -38,6 +38,22 @@ The post-switch systemd verification, health and watchdog units query the
 mount owner instead of attempting a conflicting exclusive open. A complete
 QEMU boot and power-loss qualification remains a release gate.
 
+## Production key provisioning
+
+Block selectors accept `--epoch-key-file EPOCH=PATH`, or a `key_files`
+object in the selector JSON, e.g. `{"key_files":{"1":"key-file"}}`.
+Config-relative paths resolve alongside image paths, duplicates fail, and
+key material is read into zeroizing buffers. The metadata-only status query
+reports registered and locked epoch IDs. Ordinary root preflight and mount
+refuse encrypted pools until all registered epochs are unlocked; no historical
+object can silently become unreadable due to missing key provisioning.
+`enable-encryption ROOT --key-file PATH` supports a certified pool selector
+and initializes encryption on an empty object graph; explicit rotation uses
+`managed add-key-epoch`. Enabling encryption on a populated plaintext pool
+is deliberately unsupported, rather than an insecure partial conversion.
+CapOS can specify `ARGOSFS_ROOT_POOL_CONFIG` in the trusted initramfs
+configuration; operators must provision the referenced key files separately.
+
 ## Direct administration of the certified namespace
 
 Standard file-oriented commands accept a pool selector JSON file in place of
