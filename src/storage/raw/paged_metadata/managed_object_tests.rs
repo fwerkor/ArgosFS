@@ -976,10 +976,17 @@ fn managed_acl_grants_rights_that_posix_mode_bits_deny() {
     )
     .unwrap();
     let path = mountpoint.join("acl");
-    // Reads succeed because the ACL allows them even though the mode agrees.
+    // Reads succeed and the mode is reported unchanged.
     assert_eq!(std::fs::read(&path).unwrap(), b"payload");
     assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o444);
-    // Writes must be refused by the explicit DENY, not silently tolerated.
+    // This test normally runs under sudo, so the interesting half is the
+    // DENY: root bypasses DAC but must still be stopped by an explicit ACE.
+    // The "grant overrides a denying mode" half needs a non-root caller and is
+    // covered directly by the `managed_permissions` unit tests.
+    assert!(
+        unsafe { libc::geteuid() } == 0,
+        "expected a privileged FUSE run"
+    );
     assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
     assert!(std::fs::write(&path, b"nope").is_err());
 }
