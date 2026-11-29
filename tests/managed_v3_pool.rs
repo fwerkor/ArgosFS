@@ -354,3 +354,102 @@ fn managed_topology_refuses_member_with_owned_data() {
         b"still owned"
     );
 }
+
+#[test]
+fn managed_missing_member_replacement_preserves_encrypted_history_and_fences_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 4);
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "replace").unwrap();
+    assert_eq!(pool.fs.add_key_epoch("replacement test key").unwrap(), 1);
+    let file = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o640, 0, 0)
+        .unwrap();
+    let history = vec![19u8; 65539];
+    let current = (0..90000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    pool.fs
+        .write_at("live", file, 0, &history, &pool.layout)
+        .unwrap();
+    pool.fs.fork_view("live", "saved", false).unwrap();
+    pool.fs
+        .write_at("live", file, 0, &current, &pool.layout)
+        .unwrap();
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..3], true).unwrap();
+    // Exact ciphertext reconstruction needs no unlocked plaintext key.
+    let (mut pool, report) = pool.replace_missing("disk-0000", paths[3].clone()).unwrap();
+    assert!(report.objects >= 2);
+    assert!(report.bytes > 0);
+    assert_eq!(pool.metadata_epoch(), 1);
+    assert_eq!(pool.available.len(), 3);
+    pool.fs.unlock_epoch(1, "replacement test key").unwrap();
+    assert_eq!(
+        pool.fs.read_at("live", file, 0, current.len()).unwrap(),
+        current
+    );
+    assert_eq!(
+        pool.fs.read_at("saved", file, 0, history.len()).unwrap(),
+        history
+    );
+    pool.fs.audit().unwrap();
+    drop(pool);
+    let active = vec![paths[3].clone(), paths[1].clone(), paths[2].clone()];
+    let mut pool = ManagedPool::open(BackendKind::LoopBlock, &active, false).unwrap();
+    pool.fs.unlock_epoch(1, "replacement test key").unwrap();
+    pool.fs
+        .write_at("live", file, 0, b"after replacement", &pool.layout)
+        .unwrap();
+    pool.fs.audit().unwrap();
+    drop(pool);
+    // The old disk at the same logical ID is not a valid current voter.
+    assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[..3], false).is_err());
+    assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[..1], true).is_err());
+    assert!(ManagedPool::open(BackendKind::LoopBlock, &paths, false).is_err());
+    let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths[..3], true).unwrap();
+    assert_eq!(pool.available, vec!["disk-0001", "disk-0002"]);
+    pool.fs.unlock_epoch(1, "replacement test key").unwrap();
+    assert_eq!(
+        pool.fs.read_at("live", file, 0, 17).unwrap(),
+        b"after replacement"
+    );
+    drop(pool);
+    let mut pool = ManagedPool::open(BackendKind::LoopBlock, &active, false)
+        .unwrap()
+        .grow_metadata(8 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(pool.metadata_epoch(), 2);
+    pool.fs.unlock_epoch(1, "replacement test key").unwrap();
+    assert_eq!(
+        pool.fs.read_at("saved", file, 0, history.len()).unwrap(),
+        history
+    );
+    pool.fs.audit().unwrap();
+}
+
+#[test]
+fn managed_missing_member_replacement_refuses_unrecoverable_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 4);
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 3, 0, "no-parity").unwrap();
+    let file = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    pool.fs
+        .write_at("live", file, 0, b"unrecoverable", &pool.layout)
+        .unwrap();
+    let txid = pool.fs.txid();
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..3], true).unwrap();
+    assert!(pool.replace_missing("disk-0000", paths[3].clone()).is_err());
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[..3], false).unwrap();
+    assert_eq!(pool.metadata_epoch(), 0);
+    assert_eq!(pool.fs.txid(), txid);
+    assert_eq!(
+        pool.fs.read_at("live", file, 0, 100).unwrap(),
+        b"unrecoverable"
+    );
+    pool.fs.audit().unwrap();
+}

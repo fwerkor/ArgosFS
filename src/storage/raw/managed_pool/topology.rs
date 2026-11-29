@@ -51,6 +51,8 @@ impl ManagedPool {
             .checked_add(1)
             .ok_or_else(|| bad("topology epoch exhausted"))?;
         next.previous = self.epoch.members.clone();
+        next.replacement = None;
+        next.source = Some(self.fs.metadata_identity());
         next.members.retain(|sb| !removed.contains(&sb.disk_id));
         next.k = k;
         next.m = m;

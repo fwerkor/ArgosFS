@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 mod epochs;
 mod migrate;
+mod replacement;
 mod topology;
 pub use migrate::MigrationReport;
 
@@ -239,7 +240,25 @@ impl ManagedPool {
         let headers = catalog.ok_or_else(|| bad("missing managed catalog"))?;
         let pool = headers[0].pool_uuid;
         let union = backend.relabel(ids)?;
-        let (epoch, votes, needs_audit) = epochs::select(&union, &headers, &supplied)?;
+        let (epoch, votes, needs_audit, verify_prior) =
+            epochs::select(&union, &headers, &supplied)?;
+        if let Some(prior) = verify_prior {
+            let ids = supplied
+                .iter()
+                .filter(|s| prior.members.contains(s))
+                .map(|s| s.disk_id.clone())
+                .collect::<BTreeSet<_>>();
+            let old = TypedMetadata::open(
+                Arc::new(union.subset_claimed(&ids)?),
+                *pool.as_bytes(),
+                prior.active,
+            )?;
+            if Some((old.txid(), old.root_hash())) != epoch.source {
+                return Err(bad(
+                    "staged topology predecessor advanced; refusing publication",
+                ));
+            }
+        }
         let current = supplied
             .iter()
             .filter(|s| epoch.members.contains(s))

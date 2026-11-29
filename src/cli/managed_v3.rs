@@ -155,6 +155,17 @@ pub(super) enum ManagedCommand {
         #[arg(long)]
         offline_confirmed: bool,
     },
+    /// Reconstruct a missing member onto a blank device, preserving its logical slot.
+    ReplaceMissing {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long)]
+        disk: String,
+        #[arg(long)]
+        replacement: PathBuf,
+        #[arg(long)]
+        offline_confirmed: bool,
+    },
     /// Read the pool identity and authenticated capacity counters.
     Info {
         #[command(flatten)]
@@ -377,6 +388,21 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"arenas":pool.metadata_arenas()})
+            );
+        }
+        ManagedCommand::ReplaceMissing {
+            storage,
+            disk,
+            replacement,
+            offline_confirmed,
+        } => {
+            if !offline_confirmed || !storage.degraded {
+                bail!("replacement requires --offline-confirmed and --degraded");
+            }
+            let (pool, report) = storage.open()?.replace_missing(&disk, replacement)?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"available":pool.available,"rebuild":report})
             );
         }
         ManagedCommand::Info { storage } => {

@@ -223,7 +223,37 @@ impl ManagedFilesystem {
         regions: &[DataRegion],
         union: Option<Arc<dyn StorageBackend>>,
     ) -> Result<Self> {
-        if !self.leased || self.inner.degraded {
+        self.stage_configuration_inner(arenas, regions, union, false)
+    }
+    pub(in crate::storage::raw) fn rebuild_missing_member(
+        &self,
+        disk: &str,
+        destination: &dyn StorageBackend,
+    ) -> Result<ReplacementReport> {
+        self.inner.rebuild_missing_member(disk, destination)
+    }
+    pub(in crate::storage::raw) fn stage_replacement(
+        &mut self,
+        arenas: Vec<super::super::super::Arena>,
+        regions: &[DataRegion],
+        union: Arc<dyn StorageBackend>,
+    ) -> Result<Self> {
+        self.stage_configuration_inner(arenas, regions, Some(union), true)
+    }
+    pub(in crate::storage::raw) fn metadata_identity(&self) -> (u64, [u8; 32]) {
+        (
+            self.inner.graph.tree.txid(),
+            self.inner.graph.tree.root_hash(),
+        )
+    }
+    fn stage_configuration_inner(
+        &mut self,
+        arenas: Vec<super::super::super::Arena>,
+        regions: &[DataRegion],
+        union: Option<Arc<dyn StorageBackend>>,
+        replacing: bool,
+    ) -> Result<Self> {
+        if !self.leased || self.inner.degraded != replacing {
             return Err(invalid("arena switch requires a complete exclusive pool"));
         }
         self.sync()?;

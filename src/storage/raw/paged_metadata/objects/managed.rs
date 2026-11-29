@@ -15,10 +15,12 @@ mod free;
 mod keys;
 pub(super) use keys::{encoding_epoch, registry_key, KeyRegistry};
 mod maintenance;
+mod replacement;
 pub use codec::ObjectLayout;
 pub(super) use free::audit_free;
 pub(super) use maintenance::{evacuation_key, scrub_key};
 pub use maintenance::{EvacuationProgress, ScrubFailure, ScrubPage, ScrubProgress};
+pub use replacement::ReplacementReport;
 
 const REGION: u16 = 8;
 const FREE: u16 = 9;

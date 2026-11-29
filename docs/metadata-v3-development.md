@@ -173,7 +173,7 @@ managed prototypes are not a supported on-disk upgrade source.
 
 ## Managed metadata arena growth and compaction
 
-New managed pools require managed V3, arena-epoch, and joint-topology feature bits.
+New managed pools require managed V3, arena-epoch, joint-topology and replacement feature bits.
 Older development binaries reject the additional required bit. No released
 format or default mkfs is changed. The immutable genesis catalog binds
 two alternating epoch vote slots and independent per-member certificate
@@ -233,11 +233,43 @@ placements, then waits for retirement GC. Removing a still-owned device
 is rejected. A healthy replacement can be implemented by adding the
 replacement, evacuating the old member and removing it. The CLI supports
 single or combined changes, but requires all old members accessible.
-Missing-member replacement, mounted online transitions, automatic
+Mounted online transitions, automatic
 recovery of torn configuration slots, retrying a partially initialized
 blank-device addition, and dynamic metadata segment allocation remain
 release gates. These are unreleased experimental format bits; previous
 prototype builds cannot open this topology envelope.
+
+## Missing-member replacement
+
+`managed-v3 replace-missing --degraded --offline-confirmed --disk ID
+--replacement PATH` replaces exactly one missing member with a blank
+device of the same aligned capacity while all surviving members are
+exclusively leased. The old configuration must still have a majority.
+The physical ownership index finds each current placement, including
+historical-only objects. Native RS reconstructs exact encoded shard bytes,
+checks every recovered shard against its authenticated checksum, writes
+the missing slot and reads it back after flush. Encrypted objects do
+not require plaintext keys for this operation. Retired extents remain
+owned but are not reconstructed: no named view reads their data, and
+they are released only after the ordinary retained-root GC barrier.
+
+A new device UUID replaces the missing physical identity while retaining
+the logical disk ID and geometry. Surviving old voters and all new
+voters certify a staged disjoint metadata tree. The failed identity
+does not count as a vote. A returned old disk is not a current member;
+supplying both physical devices for the same logical ID is rejected
+explicitly. The predecessor transaction ID and root hash are stored
+in every new epoch. Recovery of an incomplete joint vote must verify
+that the old authoritative tree has not advanced before finishing
+publication. No current data is overwritten on surviving devices.
+
+The operation needs enough redundancy to reconstruct every live or
+historical current placement, and sufficient contiguous free metadata
+reserve (or an existing alternate arena). A failed reconstruction
+never publishes the new configuration. A partially written replacement
+device is not automatically reused after failure; the operator must
+provide a fresh blank device. Multiple simultaneous missing-member
+replacement and mounted control-plane integration remain separate gates.
 
 ## Stable object payload encryption and key epochs
 
@@ -443,7 +475,7 @@ noatime; creation time, NFSv4 ACLs, exact allocated block accounting,
 full POSIX conformance, and concurrent metadata commits remain release
 gates. Local loop and raw-device leases are not distributed fencing.
 Automatic degraded layout selection, mounted online topology
-reconfiguration, missing-member replacement, dynamic metadata
+reconfiguration, dynamic metadata
 segmentation and production activation remain open.
 The prototype format remains unfrozen.
 

@@ -9,13 +9,16 @@ const CERT_MAGIC: &[u8; 8] = b"ARGMGC01";
 const CERT_BYTES: usize = 4096;
 pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_V3
     | REQUIRED_FEATURE_MANAGED_EPOCHS
-    | REQUIRED_FEATURE_MANAGED_TOPOLOGY;
+    | REQUIRED_FEATURE_MANAGED_TOPOLOGY
+    | REQUIRED_FEATURE_MANAGED_REPLACEMENT;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Epoch {
     pub number: u64,
     pub members: Vec<RawSuperblock>,
     pub previous: Vec<RawSuperblock>,
+    pub replacement: Option<String>,
+    pub source: Option<(u64, [u8; 32])>,
     pub next_disk_index: u32,
     pub k: u32,
     pub m: u32,
@@ -30,6 +33,8 @@ impl Epoch {
             number: 0,
             members: headers.to_vec(),
             previous: Vec::new(),
+            replacement: None,
+            source: None,
             next_disk_index: headers.len() as u32,
             k: headers[0].k,
             m: headers[0].m,
@@ -49,6 +54,7 @@ impl Epoch {
         if self.members.is_empty()
             || self.members.len() > LIMIT
             || self.previous.is_empty()
+            || self.source.is_none()
             || self.previous.len() > LIMIT
             || self.k == 0
             || self.k.checked_add(self.m).map(|n| n as usize) != Some(self.members.len())
@@ -81,12 +87,40 @@ impl Epoch {
                 return Err(bad("unsorted epoch members"));
             }
         }
+        let mut changed = 0;
         for sb in &self.members {
-            if self.previous.iter().any(|old| {
-                (old.disk_id == sb.disk_id || old.device_uuid == sb.device_uuid) && old != sb
-            }) {
-                return Err(bad("disk identity reuse in topology"));
+            for old in self
+                .previous
+                .iter()
+                .filter(|old| old.disk_id == sb.disk_id || old.device_uuid == sb.device_uuid)
+            {
+                if old == sb {
+                    continue;
+                }
+                let mut expected = old.clone();
+                expected.device_uuid = sb.device_uuid;
+                if self.replacement.as_deref() != Some(sb.disk_id.as_str())
+                    || old.device_uuid == sb.device_uuid
+                    || expected != *sb
+                {
+                    return Err(bad("disk identity reuse in topology"));
+                }
+                changed += 1;
             }
+        }
+        if self.replacement.is_some() {
+            if changed != 1
+                || self.members.len() != self.previous.len()
+                || self
+                    .members
+                    .iter()
+                    .zip(&self.previous)
+                    .any(|(a, b)| a.disk_id != b.disk_id)
+            {
+                return Err(bad("invalid replacement membership"));
+            }
+        } else if changed != 0 {
+            return Err(bad("unexpected replacement identity"));
         }
         if self.active.len() != self.members.len()
             || self.alternate.len() != self.members.len()
@@ -291,6 +325,17 @@ fn member_union(epoch: &Epoch) -> Vec<RawSuperblock> {
     result.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
     result
 }
+fn required_voters(epoch: &Epoch) -> Vec<RawSuperblock> {
+    member_union(epoch)
+        .into_iter()
+        .filter(|sb| {
+            // The failed predecessor cannot vote on its own replacement. The
+            // remaining old voters must still constitute an old majority.
+            epoch.replacement.as_deref() != Some(sb.disk_id.as_str())
+                || contains(&epoch.members, sb)
+        })
+        .collect()
+}
 type Vote = (RawSuperblock, Option<Epoch>);
 fn quorum(epoch: &Epoch, members: &[RawSuperblock], votes: &[Vote]) -> bool {
     votes
@@ -306,7 +351,7 @@ pub(super) fn select(
     backend: &dyn StorageBackend,
     genesis: &[RawSuperblock],
     supplied: &[RawSuperblock],
-) -> Result<(Epoch, Vec<Vote>, bool)> {
+) -> Result<(Epoch, Vec<Vote>, bool, Option<Epoch>)> {
     let initial = Epoch::initial(genesis);
     let mut votes = Vec::new();
     let mut certificates = Vec::new();
@@ -361,6 +406,7 @@ pub(super) fn select(
     // may be completed only with the whole union exclusively present.
     // Every voter must still be at the adjacent predecessor or this
     // staged epoch (new devices have no predecessor vote).
+    let mut verify_prior = None;
     let chosen = if let Some(chosen) = chosen {
         chosen
     } else {
@@ -369,7 +415,11 @@ pub(super) fn select(
             .filter_map(|(_, v)| v.as_ref())
             .max_by_key(|e| e.number)
             .ok_or_else(|| bad("no managed arena configuration"))?;
-        if newer.number == 0 || !member_union(newer).iter().all(|sb| contains(supplied, sb)) {
+        if newer.number == 0
+            || !required_voters(newer)
+                .iter()
+                .all(|sb| contains(supplied, sb))
+        {
             return Err(bad(
                 "no joint configuration quorum; reopen complete old/new member union",
             ));
@@ -378,7 +428,7 @@ pub(super) fn select(
         if prior.is_none_or(|p| p.members != newer.previous)
             || votes
                 .iter()
-                .filter(|(sb, _)| contains(&member_union(newer), sb))
+                .filter(|(sb, _)| contains(&required_voters(newer), sb))
                 .any(|(sb, v)| match v {
                     Some(e) => e != newer && Some(e) != prior,
                     None => contains(&newer.previous, sb),
@@ -386,6 +436,7 @@ pub(super) fn select(
         {
             return Err(bad("no recoverable adjacent managed topology"));
         }
+        verify_prior = prior.cloned();
         newer.clone()
     };
     let digest = if chosen.number == 0 {
@@ -431,7 +482,7 @@ pub(super) fn select(
                 && Some(*hash) == digest
                 && (contains(&chosen.members, sb) || contains(&chosen.previous, sb))
         });
-    Ok((chosen, votes, needs_audit))
+    Ok((chosen, votes, needs_audit, verify_prior))
 }
 pub(super) fn reconcile(
     backend: &dyn StorageBackend,
@@ -480,7 +531,16 @@ pub(super) fn publish(
     epoch: &Epoch,
 ) -> Result<()> {
     let bytes = encode(epoch, genesis)?;
-    let union = member_union(epoch);
+    let union = required_voters(epoch);
+    if union
+        .iter()
+        .filter(|s| contains(&epoch.previous, s))
+        .count()
+        <= epoch.previous.len() / 2
+        || union.iter().filter(|s| contains(&epoch.members, s)).count() <= epoch.members.len() / 2
+    {
+        return Err(bad("replacement lacks joint quorum"));
+    }
     // All old and new devices are exclusively available for a topology
     // change. Prepare the union before issuing any configuration certificate.
     for sb in &union {
@@ -502,7 +562,10 @@ impl ManagedPool {
         Ok(self)
     }
     fn plan_growth(&self, bytes: u64) -> Result<Epoch> {
-        if self.available.len() != self.epoch.members.len()
+        self.plan_growth_mode(bytes, false)
+    }
+    pub(super) fn plan_growth_mode(&self, bytes: u64, replacing: bool) -> Result<Epoch> {
+        if (!replacing && self.available.len() != self.epoch.members.len())
             || bytes == 0
             || !bytes.is_multiple_of(4096)
         {
@@ -510,6 +573,8 @@ impl ManagedPool {
         }
         let mut next = self.epoch.clone();
         next.previous = self.epoch.members.clone();
+        next.replacement = None;
+        next.source = Some(self.fs.metadata_identity());
         next.number = next
             .number
             .checked_add(1)
@@ -841,5 +906,129 @@ mod joint_proof_tests {
         pool.fs.audit().unwrap();
         drop(pool);
         assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[3..], false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+    #[test]
+    fn interrupted_replacement_recovers_joint_vote_without_failed_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..4)
+            .map(|i| {
+                let p = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&p)
+                    .unwrap()
+                    .set_len(64 * 1024 * 1024)
+                    .unwrap();
+                p
+            })
+            .collect::<Vec<_>>();
+        let mut pool =
+            ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "replace").unwrap();
+        let id = pool
+            .fs
+            .create(
+                "live",
+                1,
+                b"file",
+                crate::storage::raw::paged_metadata::objects::NamespaceKind::File,
+                0o600,
+                0,
+                0,
+            )
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"before", &pool.layout)
+            .unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..3], true).unwrap();
+        let (pool, _) = pool.replace_missing("disk-0000", paths[3].clone()).unwrap();
+        let backend = pool.fs.metadata_backend();
+        // Only the new replacement and one survivor prepared. No certificate
+        // exists yet. New quorum alone cannot finish without old source proof.
+        for sb in &pool.epoch.members {
+            backend
+                .write_at(&sb.disk_id, cert_offset(sb, 1).unwrap(), &[0; CERT_BYTES])
+                .unwrap();
+            if sb.disk_id == "disk-0002" {
+                write_slot(&*backend, sb, 1, &vec![0; SLOT_BYTES]).unwrap();
+            }
+            backend.flush_device(&sb.disk_id).unwrap();
+        }
+        drop(backend);
+        drop(pool);
+        let active = vec![paths[3].clone(), paths[1].clone(), paths[2].clone()];
+        assert!(ManagedPool::open(BackendKind::LoopBlock, &active[..2], true).is_err());
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &active, false).unwrap();
+        assert_eq!(pool.metadata_epoch(), 1);
+        assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"before");
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
+    fn stale_staged_predecessor_cannot_be_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..4)
+            .map(|i| {
+                let p = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&p)
+                    .unwrap()
+                    .set_len(64 * 1024 * 1024)
+                    .unwrap();
+                p
+            })
+            .collect::<Vec<_>>();
+        let mut pool =
+            ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "replace").unwrap();
+        let id = pool
+            .fs
+            .create(
+                "live",
+                1,
+                b"file",
+                crate::storage::raw::paged_metadata::objects::NamespaceKind::File,
+                0o600,
+                0,
+                0,
+            )
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"before", &pool.layout)
+            .unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..3], true).unwrap();
+        let (pool, _) = pool.replace_missing("disk-0000", paths[3].clone()).unwrap();
+        let descriptor = encode(&pool.epoch, &pool.headers).unwrap();
+        let epoch = pool.epoch.clone();
+        let backend = pool.fs.metadata_backend();
+        for sb in &epoch.members {
+            backend
+                .write_at(&sb.disk_id, cert_offset(sb, 1).unwrap(), &[0; CERT_BYTES])
+                .unwrap();
+            if sb.disk_id != "disk-0000" {
+                write_slot(&*backend, sb, 1, &vec![0; SLOT_BYTES]).unwrap();
+            }
+            backend.flush_device(&sb.disk_id).unwrap();
+        }
+        drop(backend);
+        drop(pool);
+        // Original full pool was reopened and written before a later attempt
+        // to finish the abandoned replacement.
+        let mut old = ManagedPool::open(BackendKind::LoopBlock, &paths[..3], false).unwrap();
+        old.fs
+            .write_at("live", id, 0, b"after!", &old.layout)
+            .unwrap();
+        let sb = epoch
+            .members
+            .iter()
+            .find(|s| s.disk_id == "disk-0001")
+            .unwrap();
+        write_slot(&*old.fs.metadata_backend(), sb, 1, &descriptor).unwrap();
+        drop(old);
+        let active = vec![paths[3].clone(), paths[1].clone(), paths[2].clone()];
+        let result = ManagedPool::open(BackendKind::LoopBlock, &active, false);
+        assert!(matches!(result,Err(e) if e.to_string().contains("predecessor advanced")));
     }
 }
