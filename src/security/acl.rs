@@ -1,3 +1,5 @@
+#[path = "nfs4.rs"]
+pub mod nfs4;
 use crate::error::{ArgosError, Result};
 use crate::types::{
     Inode, Nfs4Ace, Nfs4AceType, Nfs4Acl, NodeKind, PosixAcl, PosixAclEntry, PosixAclTag,

@@ -24,6 +24,10 @@ pub enum ControlRequest {
         #[arg(long)]
         bytes: u64,
     },
+    ExtendMetadata {
+        #[arg(long)]
+        bytes: u64,
+    },
     ReclaimMetadata,
     Reconfigure {
         #[arg(long, value_delimiter = ',')]
@@ -91,6 +95,10 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
         ControlRequest::GrowMetadata { bytes } => {
             pool.grow_metadata_mounted(bytes)?;
             json!({"epoch":pool.metadata_epoch(),"arenas":pool.metadata_arenas()})
+        }
+        ControlRequest::ExtendMetadata { bytes } => {
+            pool.extend_metadata_mounted(bytes)?;
+            json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
         }
         ControlRequest::ReclaimMetadata => {
             pool.reclaim_metadata_mounted()?;

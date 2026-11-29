@@ -1,0 +1,803 @@
+//! Append-only metadata segments. The logical address space and radix-map
+//! geometry are fixed at genesis; only the backed prefix of logical pages
+//! grows. Extensions do not move existing page numbers, roots, hashes or
+//! allocator slots. Topology staging uses a separate virtual bank.
+use super::*;
+use crate::backend::{BackendCapabilities, BackendDeviceInfo, DeviceId};
+use crate::storage::raw::paged_metadata::physical::AllocationMap;
+use crate::types::DiskStatus;
+
+const PAGE: u64 = 4096;
+const MAX_SEGMENTS: usize = 128;
+pub(super) const FLAG: u64 = REQUIRED_FEATURE_MANAGED_SEGMENTS;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct SegmentLayout {
+    pub disk_id: String,
+    pub arena: Arena,
+    pub map: RawRegion,
+    pub max_pages: u64,
+    pub segments: Vec<RawRegion>,
+}
+impl SegmentLayout {
+    fn initial(sb: &RawSuperblock) -> Result<Self> {
+        // Limit the allocator reservation to a bounded fraction of genesis
+        // metadata capacity. A larger pool may have a larger initial arena.
+        let primary = sb.metadata.length / PAGE;
+        let max_pages = primary
+            .checked_mul(16)
+            .ok_or_else(|| bad("segment capacity overflow"))?
+            .min((sb.metadata.length + sb.data.length) / PAGE);
+        let map_len = AllocationMap::required_bytes(max_pages)?;
+        let initial = sb
+            .metadata
+            .length
+            .checked_sub(map_len)
+            .filter(|n| *n >= 8 * PAGE)
+            .ok_or_else(|| bad("initial metadata segment too small"))?;
+        let base = sb
+            .backup_superblock_offset
+            .checked_add(BACKUP_REGION_SIZE)
+            .ok_or_else(|| bad("virtual base overflow"))?;
+        let length = max_pages
+            .checked_mul(PAGE)
+            .and_then(|n| n.checked_add(map_len))
+            .ok_or_else(|| bad("virtual arena overflow"))?;
+        base.checked_add(length)
+            .ok_or_else(|| bad("virtual address overflow"))?;
+        Ok(Self {
+            disk_id: sb.disk_id.clone(),
+            arena: Arena {
+                disk_id: sb.disk_id.clone(),
+                offset: base,
+                length,
+            },
+            map: RawRegion {
+                offset: sb.metadata.offset + initial,
+                length: map_len,
+            },
+            max_pages,
+            segments: vec![RawRegion {
+                offset: sb.metadata.offset,
+                length: initial,
+            }],
+        })
+    }
+    pub(super) fn backed_bytes(&self) -> u64 {
+        self.segments.iter().map(|s| s.length).sum()
+    }
+    fn bank(&self, base: &Self) -> Result<u8> {
+        if self.arena == base.arena {
+            Ok(0)
+        } else if self.arena.disk_id == base.arena.disk_id
+            && self.arena.length == base.arena.length
+            && base.arena.offset.checked_add(base.arena.length) == Some(self.arena.offset)
+        {
+            Ok(1)
+        } else {
+            Err(bad("invalid segmented virtual bank"))
+        }
+    }
+
+    fn validate(&self, base: &Self) -> Result<u8> {
+        let bank = self.bank(base)?;
+        if self.disk_id != base.disk_id
+            || self.max_pages != base.max_pages
+            || self.map.length != base.map.length
+            || self.segments.is_empty()
+            || self.segments.len() > MAX_SEGMENTS
+            || bank == 0 && (self.map != base.map || self.segments[0] != base.segments[0])
+            || self.arena.offset.checked_add(self.arena.length).is_none()
+        {
+            return Err(bad("invalid segment genesis geometry"));
+        }
+        let mut total = 0u64;
+        for s in &self.segments {
+            if s.length == 0
+                || !s.length.is_multiple_of(PAGE)
+                || !s.offset.is_multiple_of(PAGE)
+                || s.offset.checked_add(s.length).is_none()
+            {
+                return Err(bad("invalid metadata segment geometry"));
+            }
+            total = total
+                .checked_add(s.length)
+                .ok_or_else(|| bad("segment size overflow"))?;
+        }
+        if total < 8 * PAGE
+            || total > self.max_pages * PAGE
+            || !self.map.offset.is_multiple_of(PAGE)
+            || self.map.offset.checked_add(self.map.length).is_none()
+        {
+            return Err(bad("invalid segment capacity"));
+        }
+        Ok(bank)
+    }
+
+    fn reserve(region: &mut DataRegion, bytes: u64) -> Result<RawRegion> {
+        let start = region
+            .end
+            .checked_sub(bytes)
+            .filter(|s| *s > region.start)
+            .ok_or_else(|| bad("insufficient contiguous data tail for metadata bank"))?;
+        region.end = start;
+        Ok(RawRegion {
+            offset: start,
+            length: bytes,
+        })
+    }
+
+    fn extend_to(&mut self, region: &mut DataRegion, bytes: u64) -> Result<()> {
+        if bytes > self.max_pages * PAGE || !bytes.is_multiple_of(PAGE) {
+            return Err(bad("segment address capacity exhausted"));
+        }
+        if let Some(extra) = bytes.checked_sub(self.backed_bytes()).filter(|n| *n > 0) {
+            if self.segments.len() >= MAX_SEGMENTS {
+                return Err(bad("segment count exhausted"));
+            }
+            self.segments.push(Self::reserve(region, extra)?);
+        }
+        Ok(())
+    }
+
+    fn second_bank(base: &Self, region: &mut DataRegion, bytes: u64) -> Result<Self> {
+        if bytes < 8 * PAGE || bytes > base.max_pages * PAGE || !bytes.is_multiple_of(PAGE) {
+            return Err(bad("invalid staging bank capacity"));
+        }
+        let mut arena = base.arena.clone();
+        arena.offset = arena
+            .offset
+            .checked_add(arena.length)
+            .ok_or_else(|| bad("virtual bank overflow"))?;
+        arena
+            .offset
+            .checked_add(arena.length)
+            .ok_or_else(|| bad("virtual bank overflow"))?;
+        let map = Self::reserve(region, base.map.length)?;
+        let segment = Self::reserve(region, bytes)?;
+        Ok(Self {
+            disk_id: base.disk_id.clone(),
+            arena,
+            map,
+            max_pages: base.max_pages,
+            segments: vec![segment],
+        })
+    }
+}
+
+pub(super) fn initial(headers: &[RawSuperblock]) -> Result<Vec<SegmentLayout>> {
+    if headers[0].required_feature_flags & FLAG == 0 {
+        return Ok(Vec::new());
+    }
+    headers.iter().map(SegmentLayout::initial).collect()
+}
+pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Result<()> {
+    let headers = &epoch.members;
+    if !epoch.alternate.is_empty()
+        || epoch.segments.len() != headers.len()
+        || epoch.active.len() != headers.len()
+        || epoch.regions.len() != headers.len()
+        || epoch.spare_segments.len() > headers.len()
+        || epoch
+            .spare_segments
+            .windows(2)
+            .any(|w| w[0].disk_id >= w[1].disk_id)
+        || epoch
+            .spare_segments
+            .iter()
+            .any(|s| !headers.iter().any(|h| h.disk_id == s.disk_id))
+    {
+        return Err(bad("segmented membership geometry mismatch"));
+    }
+    for (((sb, layout), arena), region) in headers
+        .iter()
+        .zip(&epoch.segments)
+        .zip(&epoch.active)
+        .zip(&epoch.regions)
+    {
+        let base = SegmentLayout::initial(sb)?;
+        let active_bank = layout.validate(&base)?;
+        if &layout.arena != arena {
+            return Err(bad("segmented logical arena changed"));
+        }
+        let spare = epoch
+            .spare_segments
+            .iter()
+            .find(|s| s.disk_id == sb.disk_id);
+        if let Some(spare) = spare {
+            if spare.validate(&base)? == active_bank {
+                return Err(bad("duplicate segmented bank"));
+            }
+        } else if active_bank != 0 {
+            return Err(bad("missing genesis metadata bank"));
+        }
+        let data_end = sb
+            .data
+            .offset
+            .checked_add(sb.data.length)
+            .ok_or_else(|| bad("data end overflow"))?;
+        if region.disk_id != sb.disk_id
+            || region.start != sb.data.offset
+            || region.end <= region.start
+            || region.end > data_end
+            || !region.end.is_multiple_of(PAGE)
+            || region.block_size != PAGE
+        {
+            return Err(bad("invalid segment/data boundary"));
+        }
+        // The original metadata region and the reserved data tail must form
+        // an exact partition of the two banks. Neither gaps (leaks) nor
+        // overlapping maps, data allocations or superblock space are valid.
+        let mut extents = Vec::new();
+        for bank in std::iter::once(layout).chain(spare) {
+            extents.extend(bank.segments.iter().copied());
+            extents.push(bank.map);
+        }
+        extents.sort_by_key(|r| r.offset);
+        let mut cursor = sb.metadata.offset;
+        let metadata_end = sb
+            .metadata
+            .offset
+            .checked_add(sb.metadata.length)
+            .ok_or_else(|| bad("metadata end overflow"))?;
+        for extent in extents {
+            if cursor == metadata_end {
+                cursor = region.end;
+            }
+            let end = extent
+                .offset
+                .checked_add(extent.length)
+                .ok_or_else(|| bad("segment overflow"))?;
+            if extent.offset != cursor
+                || cursor < metadata_end && end > metadata_end
+                || cursor >= region.end && end > data_end
+            {
+                return Err(bad("segmented physical partition mismatch"));
+            }
+            cursor = end;
+        }
+        if cursor == metadata_end {
+            cursor = region.end;
+        }
+        if cursor != data_end {
+            return Err(bad("unaccounted metadata reserve"));
+        }
+    }
+    Ok(())
+}
+
+/// Stage a new membership in disjoint virtual and physical banks. Keep
+/// the predecessor bank reserved for the next configuration transition.
+/// Foreground extensions never copy the active graph.
+pub(super) fn plan_stage(
+    old: &epochs::Epoch,
+    next: &mut epochs::Epoch,
+    bytes: Option<u64>,
+) -> Result<()> {
+    let minimum = bytes.unwrap_or(0).max(
+        old.segments
+            .iter()
+            .map(SegmentLayout::backed_bytes)
+            .max()
+            .unwrap_or(0),
+    );
+    if minimum < 8 * PAGE || !minimum.is_multiple_of(PAGE) {
+        return Err(bad("invalid segmented staging size"));
+    }
+    next.segments.clear();
+    next.spare_segments.clear();
+    next.active.clear();
+    next.alternate.clear();
+    next.regions.clear();
+    for sb in &next.members {
+        let base = SegmentLayout::initial(sb)?;
+        let mut region = old
+            .regions
+            .iter()
+            .find(|r| r.disk_id == sb.disk_id)
+            .cloned()
+            .unwrap_or(DataRegion {
+                disk_id: sb.disk_id.clone(),
+                start: sb.data.offset,
+                end: sb.data.offset + sb.data.length,
+                block_size: PAGE,
+            });
+        let mut target = if let Some(active) = old.segments.iter().find(|s| s.disk_id == sb.disk_id)
+        {
+            next.spare_segments.push(active.clone());
+            if let Some(spare) = old.spare_segments.iter().find(|s| s.disk_id == sb.disk_id) {
+                spare.clone()
+            } else {
+                SegmentLayout::second_bank(&base, &mut region, minimum)?
+            }
+        } else {
+            base
+        };
+        target.extend_to(&mut region, minimum)?;
+        next.active.push(target.arena.clone());
+        next.segments.push(target);
+        next.regions.push(region);
+    }
+    Ok(())
+}
+
+struct Backend {
+    inner: Arc<dyn StorageBackend>,
+    layouts: BTreeMap<String, Vec<SegmentLayout>>,
+}
+impl Backend {
+    // Translate only the virtual metadata range; ordinary data/header I/O
+    // retains its exact physical offset. Split at segment boundaries.
+    fn ranges(&self, id: &DeviceId, offset: u64, length: u64) -> Result<Vec<(u64, u64)>> {
+        let layouts = self
+            .layouts
+            .get(id)
+            .ok_or_else(|| bad("unknown segmented member"))?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| bad("I/O overflow"))?;
+        let Some(l) = layouts
+            .iter()
+            .find(|l| offset >= l.arena.offset && end <= l.arena.offset + l.arena.length)
+        else {
+            // Never classify a partial virtual access as physical I/O.
+            // Check virtual mappings first even when a device was enlarged.
+            if layouts
+                .iter()
+                .any(|l| offset < l.arena.offset + l.arena.length && end > l.arena.offset)
+                || end > self.inner.capacity(id)?
+            {
+                return Err(bad("I/O outside segmented address space"));
+            }
+            return Ok(vec![(offset, length)]);
+        };
+        let mut logical = offset - l.arena.offset;
+        let mut remain = length;
+        let mut result = Vec::new();
+        let limit = l.max_pages * PAGE;
+        for s in &l.segments {
+            if logical >= limit {
+                break;
+            }
+            if logical >= s.length {
+                logical -= s.length;
+                continue;
+            }
+            let n = remain.min(s.length - logical);
+            result.push((s.offset + logical, n));
+            remain -= n;
+            logical = 0;
+            if remain == 0 {
+                return Ok(result);
+            }
+        }
+        // The map is not adjacent to the backed prefix unless every
+        // virtual page is backed. Reject the unbacked gap before I/O.
+        let map_start = l.arena.offset + limit;
+        let at = end - remain;
+        if at < map_start {
+            return Err(bad("unbacked metadata page"));
+        }
+        result.push((l.map.offset + at - map_start, remain));
+        Ok(result)
+    }
+}
+impl StorageBackend for Backend {
+    fn backend_kind(&self) -> BackendKind {
+        self.inner.backend_kind()
+    }
+    fn list_devices(&self) -> Result<Vec<BackendDeviceInfo>> {
+        self.inner.list_devices()
+    }
+    fn read_at(&self, id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let mut done = 0;
+        for (at, n) in self.ranges(id, offset, buf.len() as u64)? {
+            let n = n as usize;
+            self.inner.read_at(id, at, &mut buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+    fn write_at(&self, id: &DeviceId, offset: u64, bytes: &[u8]) -> Result<()> {
+        let mut done = 0;
+        for (at, n) in self.ranges(id, offset, bytes.len() as u64)? {
+            let n = n as usize;
+            self.inner.write_at(id, at, &bytes[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+    fn write_batch(&self, id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
+        let mut mapped = Vec::new();
+        for (offset, bytes) in writes {
+            let mut done = 0;
+            for (at, n) in self.ranges(id, *offset, bytes.len() as u64)? {
+                let n = n as usize;
+                mapped.push((at, &bytes[done..done + n]));
+                done += n;
+            }
+        }
+        self.inner.write_batch(id, &mapped)
+    }
+    fn read_shard_at(&self, id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.inner.read_shard_at(id, offset, buf)
+    }
+    fn flush_device(&self, id: &DeviceId) -> Result<()> {
+        self.inner.flush_device(id)
+    }
+    fn flush_all(&self) -> Result<()> {
+        self.inner.flush_all()
+    }
+    fn capacity(&self, id: &DeviceId) -> Result<u64> {
+        let physical = self.inner.capacity(id)?;
+        Ok(self
+            .layouts
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|l| l.arena.offset + l.arena.length)
+            .max()
+            .unwrap_or(physical))
+    }
+    fn device_status(&self, id: &DeviceId) -> Result<DiskStatus> {
+        self.inner.device_status(id)
+    }
+    fn capabilities(&self) -> BackendCapabilities {
+        self.inner.capabilities()
+    }
+    fn metadata_page_limit(&self, id: &DeviceId, allocator_offset: u64) -> Option<u64> {
+        self.layouts
+            .get(id)?
+            .iter()
+            .find(|l| l.arena.offset + l.max_pages * PAGE == allocator_offset)
+            .map(|l| l.backed_bytes() / PAGE)
+    }
+    fn drop_cache(&self, id: &DeviceId, offset: u64, length: u64) -> Result<()> {
+        for (at, n) in self.ranges(id, offset, length)? {
+            self.inner.drop_cache(id, at, n)?;
+        }
+        Ok(())
+    }
+}
+pub(super) fn wrap(
+    inner: Arc<dyn StorageBackend>,
+    layouts: &[SegmentLayout],
+) -> Arc<dyn StorageBackend> {
+    if layouts.is_empty() {
+        return inner;
+    }
+    let mut by_member = BTreeMap::<String, Vec<SegmentLayout>>::new();
+    for layout in layouts {
+        by_member
+            .entry(layout.disk_id.clone())
+            .or_default()
+            .push(layout.clone());
+    }
+    Arc::new(Backend {
+        inner,
+        layouts: by_member,
+    })
+}
+
+impl ManagedPool {
+    pub fn metadata_backed_bytes(&self) -> Vec<u64> {
+        if self.epoch.segments.is_empty() {
+            self.epoch.active.iter().map(|a| a.length).collect()
+        } else {
+            self.epoch
+                .segments
+                .iter()
+                .map(SegmentLayout::backed_bytes)
+                .collect()
+        }
+    }
+    pub fn extend_metadata(mut self, bytes: u64) -> Result<Self> {
+        self.extend_metadata_mounted(bytes)?;
+        Ok(self)
+    }
+    pub(crate) fn extend_metadata_mounted(&mut self, bytes: u64) -> Result<()> {
+        let result = self.extend_inner(bytes);
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+    fn extend_inner(&mut self, bytes: u64) -> Result<()> {
+        if self.epoch.segments.is_empty()
+            || self.available.len() != self.epoch.members.len()
+            || bytes == 0
+            || !bytes.is_multiple_of(PAGE)
+        {
+            return Err(bad(
+                "segment extension requires complete segmented pool and aligned size",
+            ));
+        }
+        let current = self.fs.data_regions();
+        let mut next = self.epoch.clone();
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("segment epoch exhausted"))?;
+        next.previous = next.members.clone();
+        next.replacements.clear();
+        // An earlier interrupted reservation can be reused, never allocated
+        // as data again until an explicit safe rollback is implemented.
+        for ((region, actual), layout) in next
+            .regions
+            .iter_mut()
+            .zip(&current)
+            .zip(&mut next.segments)
+        {
+            let start = region
+                .end
+                .checked_sub(bytes)
+                .ok_or_else(|| bad("insufficient metadata reserve"))?;
+            if actual.end != region.end && actual.end != start {
+                return Err(bad("retry requires the same pending extension size"));
+            }
+            if start <= region.start
+                || layout
+                    .backed_bytes()
+                    .checked_add(bytes)
+                    .is_none_or(|n| n > layout.max_pages * PAGE)
+                || layout.segments.len() >= MAX_SEGMENTS
+            {
+                return Err(bad("segment address capacity exhausted"));
+            }
+            layout.segments.push(RawRegion {
+                offset: start,
+                length: bytes,
+            });
+            region.end = start;
+        }
+        // Bound serialized vote size before committing a data-tail reservation.
+        next.source = Some((u64::MAX, [u8::MAX; 32]));
+        epochs::encode(&next, &self.headers)?;
+        // Reserve space in the old geometry, certify on every member.
+        // No new segment is mapped yet, so even an interrupted reservation
+        // cannot overwrite data or alter any existing metadata pointer.
+        self.fs.reserve_segment_tail(&next.regions)?;
+        self.fs.sync()?;
+        next.source = Some(self.fs.metadata_identity());
+        epochs::publish(&self.backend, &self.headers, &next)?;
+        self.fs
+            .replace_claimed_backend(wrap(Arc::new(self.backend.clone()), &next.segments));
+        self.epoch = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::raw::paged_metadata::objects::NamespaceKind;
+    fn fixture() -> (tempfile::TempDir, Vec<PathBuf>, ManagedPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..3)
+            .map(|i| {
+                let p = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&p)
+                    .unwrap()
+                    .set_len(96 * 1024 * 1024)
+                    .unwrap();
+                p
+            })
+            .collect::<Vec<_>>();
+        let pool = ManagedPool::format_segmented(BackendKind::LoopBlock, &paths, 2, 1, "segments")
+            .unwrap();
+        (dir, paths, pool)
+    }
+    #[test]
+    fn allocation_uses_appended_segment_without_moving_old_pages() {
+        use crate::storage::raw::paged_metadata::{TypedChanges, TypedKey};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.img");
+        let capacity = 96 * 1024 * 1024;
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(capacity)
+            .unwrap();
+        let uuid = Uuid::new_v4();
+        let sb = RawSuperblock::new(
+            uuid,
+            Uuid::new_v4(),
+            "disk-0000".into(),
+            0,
+            1,
+            0,
+            65536,
+            capacity,
+            "segments".into(),
+        )
+        .unwrap();
+        let backend = Arc::new(
+            FileBlockBackend::open_loop_exclusive(vec![(sb.disk_id.clone(), path)]).unwrap(),
+        );
+        let initial = SegmentLayout::initial(&sb).unwrap();
+        let arena = initial.arena.clone();
+        let mut tree = TypedMetadata::format(
+            wrap(backend.clone(), std::slice::from_ref(&initial)),
+            *uuid.as_bytes(),
+            vec![arena.clone()],
+        )
+        .unwrap();
+        let old = TypedKey::new(1, b"old").unwrap();
+        tree.commit(&TypedChanges::from([(
+            old.clone(),
+            Some(b"old value".to_vec()),
+        )]))
+        .unwrap();
+        drop(tree);
+        let mut extended = initial.clone();
+        let mut region = DataRegion {
+            disk_id: sb.disk_id.clone(),
+            start: sb.data.offset,
+            end: sb.data.offset + sb.data.length,
+            block_size: PAGE,
+        };
+        extended
+            .extend_to(&mut region, initial.backed_bytes() + 4 * 1024 * 1024)
+            .unwrap();
+        let mapping = wrap(backend.clone(), std::slice::from_ref(&extended));
+        let mut tree =
+            TypedMetadata::open(mapping.clone(), *uuid.as_bytes(), vec![arena.clone()]).unwrap();
+        let key = TypedKey::new(1, b"large").unwrap();
+        // The payload alone exceeds the entire initial backed prefix, so
+        // successful publication must allocate from the appended segment.
+        let value = vec![0xa5; initial.backed_bytes() as usize];
+        tree.commit(&TypedChanges::from([(key.clone(), Some(value.clone()))]))
+            .unwrap();
+        let segment = extended.segments[1];
+        let mut bytes = vec![0; segment.length as usize];
+        backend
+            .read_at(&sb.disk_id, segment.offset, &mut bytes)
+            .unwrap();
+        assert!(bytes.iter().any(|b| *b != 0), "new segment never used");
+        assert_eq!(extended.segments[0], initial.segments[0]);
+        assert!(tree.audit_allocators().values().all(Result::is_ok));
+        drop(tree);
+        let tree = TypedMetadata::open(mapping, *uuid.as_bytes(), vec![arena]).unwrap();
+        assert_eq!(tree.get(old).unwrap().unwrap(), b"old value");
+        assert_eq!(tree.get(key).unwrap().unwrap(), value);
+        assert!(tree.audit_allocators().values().all(Result::is_ok));
+    }
+    #[test]
+    fn segmented_topology_reuses_disjoint_banks_and_preserves_history() {
+        let (dir, mut paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"historic", &pool.layout)
+            .unwrap();
+        pool.fs.fork_view("live", "saved", false).unwrap();
+        let bytes = 2 * 1024 * 1024;
+        let pool = pool.extend_metadata(bytes).unwrap();
+        let original = pool.epoch.segments.clone();
+        let extra = dir.path().join("extra.img");
+        std::fs::File::create(&extra)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+        let mut pool = pool
+            .reconfigure(std::slice::from_ref(&extra), &[], 3, 1, None)
+            .unwrap();
+        paths.push(extra);
+        assert_eq!(pool.epoch.spare_segments, original);
+        assert_ne!(pool.epoch.segments[0].arena, original[0].arena);
+        pool.fs
+            .write_at("live", id, 0, b"modified", &pool.layout)
+            .unwrap();
+        let pool = pool.extend_metadata(bytes).unwrap();
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
+        assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"modified");
+        // Remove an added member after evacuating all live and retired
+        // placements; the next epoch must reuse the original virtual bank.
+        let disk = "disk-0003".to_string();
+        let mut layout = pool.layout.clone();
+        layout.devices.retain(|d| d != &disk);
+        layout.data_shards = 2;
+        pool.fs.start_evacuation(&disk, layout).unwrap();
+        for _ in 0..32 {
+            pool.fs.evacuation_step(64).unwrap();
+            pool.fs.rotate().unwrap();
+            pool.fs.collect_nodes(128).unwrap();
+            pool.fs.collect_placements(32).unwrap();
+            if pool.fs.evacuation_progress().unwrap().unwrap().complete {
+                break;
+            }
+        }
+        assert!(pool.fs.evacuation_progress().unwrap().unwrap().complete);
+        let pool = pool.reconfigure(&[], &[disk], 2, 1, None).unwrap();
+        assert_eq!(pool.epoch.segments[0].arena, original[0].arena);
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
+        assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"modified");
+        pool.fs.audit().unwrap();
+    }
+    #[test]
+    fn segmented_replacement_and_extension_preserve_history() {
+        let (dir, paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"historic", &pool.layout)
+            .unwrap();
+        pool.fs.fork_view("live", "saved", false).unwrap();
+        let pool = pool.extend_metadata(2 * 1024 * 1024).unwrap();
+        drop(pool);
+        let replacement = dir.path().join("replacement.img");
+        std::fs::File::create(&replacement)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+        let (pool, report) = pool
+            .replace_missing_members(vec![("disk-0000".into(), replacement.clone())])
+            .unwrap();
+        assert!(report.objects > 0);
+        let mut pool = pool.extend_metadata(2 * 1024 * 1024).unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"modified", &pool.layout)
+            .unwrap();
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let mut active = paths[1..].to_vec();
+        active.push(replacement);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &active, false).unwrap();
+        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
+        assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"modified");
+        pool.fs.audit().unwrap();
+    }
+    #[test]
+    fn append_preserves_arena_identity_and_recovers_reserved_tail() {
+        let (_dir, paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"before", &pool.layout)
+            .unwrap();
+        pool.fs.fork_view("live", "saved", false).unwrap();
+        let before = pool.metadata_backed_bytes();
+        let arenas = pool.metadata_arenas().to_vec();
+        let bytes = 2 * 1024 * 1024;
+        let mut reserved = pool.fs.data_regions();
+        for r in &mut reserved {
+            r.end -= bytes;
+        }
+        pool.fs.reserve_segment_tail(&reserved).unwrap();
+        pool.fs.sync().unwrap();
+        let reserved_identity = pool.fs.metadata_identity();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.metadata_identity(), reserved_identity);
+        assert_eq!(pool.metadata_backed_bytes(), before);
+        let mut pool = pool.extend_metadata(bytes).unwrap();
+        assert_eq!(pool.metadata_epoch(), 1);
+        assert_eq!(pool.metadata_arenas(), arenas);
+        assert_eq!(pool.fs.metadata_identity(), reserved_identity);
+        assert_eq!(
+            pool.metadata_backed_bytes(),
+            before.iter().map(|n| n + bytes).collect::<Vec<_>>()
+        );
+        pool.fs
+            .write_at("live", id, 0, b"after!", &pool.layout)
+            .unwrap();
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"after!");
+        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"before");
+        pool.fs.audit().unwrap();
+    }
+}

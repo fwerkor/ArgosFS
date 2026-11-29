@@ -27,11 +27,19 @@ pub(super) struct Epoch {
     pub active: Vec<Arena>,
     pub alternate: Vec<Arena>,
     pub regions: Vec<DataRegion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<super::segmented::SegmentLayout>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spare_segments: Vec<super::segmented::SegmentLayout>,
 }
 impl Epoch {
-    pub fn initial(headers: &[RawSuperblock]) -> Self {
-        let (active, regions) = geometry(headers);
-        Self {
+    pub fn initial(headers: &[RawSuperblock]) -> Result<Self> {
+        let (mut active, regions) = geometry(headers);
+        let segments = super::segmented::initial(headers)?;
+        if !segments.is_empty() {
+            active = segments.iter().map(|s| s.arena.clone()).collect();
+        }
+        Ok(Self {
             number: 0,
             members: headers.to_vec(),
             previous: Vec::new(),
@@ -43,11 +51,13 @@ impl Epoch {
             active,
             alternate: Vec::new(),
             regions,
-        }
+            segments,
+            spare_segments: Vec::new(),
+        })
     }
     pub(super) fn validate(&self, headers: &[RawSuperblock]) -> Result<()> {
         if self.number == 0 {
-            return if *self == Self::initial(headers) {
+            return if *self == Self::initial(headers)? {
                 Ok(())
             } else {
                 Err(bad("invalid initial arena epoch"))
@@ -69,7 +79,7 @@ impl Epoch {
             let mut uuids = BTreeSet::new();
             for sb in members {
                 if sb.pool_uuid != headers[0].pool_uuid
-                    || sb.required_feature_flags != FLAGS
+                    || sb.required_feature_flags != headers[0].required_feature_flags
                     || sb.generation != 1
                     || sb.disk_id != format!("disk-{:04}", sb.disk_index)
                     || sb.disk_index >= self.next_disk_index
@@ -123,6 +133,12 @@ impl Epoch {
             }
         } else if changed != 0 {
             return Err(bad("unexpected replacement identity"));
+        }
+        if headers[0].required_feature_flags & super::segmented::FLAG != 0 {
+            return super::segmented::validate(self, headers);
+        }
+        if !self.segments.is_empty() || !self.spare_segments.is_empty() {
+            return Err(bad("unexpected segmented geometry"));
         }
         if self.active.len() != self.members.len()
             || self.alternate.len() != self.members.len()
@@ -182,7 +198,7 @@ fn offset(sb: &RawSuperblock, slot: usize) -> Result<u64> {
     }
     Ok(sb.allocator.offset + CATALOG_BYTES as u64 + slot as u64 * SLOT_BYTES as u64)
 }
-fn encode(epoch: &Epoch, headers: &[RawSuperblock]) -> Result<Vec<u8>> {
+pub(super) fn encode(epoch: &Epoch, headers: &[RawSuperblock]) -> Result<Vec<u8>> {
     epoch.validate(headers)?;
     if epoch.number == 0 {
         return Err(bad("initial epoch has no serialized vote"));
@@ -377,7 +393,7 @@ pub(super) fn select(
     genesis: &[RawSuperblock],
     supplied: &[RawSuperblock],
 ) -> Result<Selection> {
-    let initial = Epoch::initial(genesis);
+    let initial = Epoch::initial(genesis)?;
     let mut votes = Vec::new();
     let mut certificates = Vec::new();
     let mut damaged = Vec::new();
@@ -695,6 +711,9 @@ impl ManagedPool {
         result
     }
     fn grow_metadata_inner(&mut self, bytes: u64) -> Result<()> {
+        if !self.epoch.segments.is_empty() {
+            return Err(bad("use extend-metadata for segmented pools"));
+        }
         let next = self.plan_growth(bytes)?;
         let staged = self
             .fs
@@ -778,6 +797,9 @@ impl ManagedPool {
         Ok(())
     }
     fn plan_reclaim(&self) -> Result<Epoch> {
+        if !self.epoch.segments.is_empty() {
+            return Err(bad("segmented compaction not supported"));
+        }
         if self.available.len() != self.epoch.members.len() || self.epoch.alternate.is_empty() {
             return Err(bad(
                 "reclaim requires complete pool and reserved arena pair",
@@ -844,6 +866,11 @@ mod tests {
     use crate::storage::raw::paged_metadata::objects::NamespaceKind;
     const MIB: u64 = 1024 * 1024;
     fn fixture() -> (tempfile::TempDir, Vec<PathBuf>, ManagedPool, u64) {
+        fixture_with_segments(false)
+    }
+    fn fixture_with_segments(
+        segmented: bool,
+    ) -> (tempfile::TempDir, Vec<PathBuf>, ManagedPool, u64) {
         let dir = tempfile::tempdir().unwrap();
         let paths = (0..3)
             .map(|i| {
@@ -855,8 +882,12 @@ mod tests {
                 path
             })
             .collect::<Vec<_>>();
-        let mut pool =
-            ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "epoch-test").unwrap();
+        let mut pool = if segmented {
+            ManagedPool::format_segmented(BackendKind::LoopBlock, &paths, 2, 1, "epoch-test")
+        } else {
+            ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "epoch-test")
+        }
+        .unwrap();
         let id = pool
             .fs
             .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
@@ -946,6 +977,38 @@ mod tests {
         }
     }
     #[test]
+    fn segmented_interrupted_extension_votes_recover_by_majority() {
+        for (written, expected) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            let (_dir, paths, pool, id) = fixture_with_segments(true);
+            let pool = pool.extend_metadata(2 * MIB).unwrap();
+            let backend = pool.fs.metadata_backend();
+            for (i, sb) in pool.epoch.members.iter().enumerate() {
+                backend
+                    .write_at(&sb.disk_id, cert_offset(sb, 1).unwrap(), &[0; CERT_BYTES])
+                    .unwrap();
+                if i >= written {
+                    write_slot(&*backend, sb, 1, &vec![0; SLOT_BYTES]).unwrap();
+                }
+                backend.flush_device(&sb.disk_id).unwrap();
+            }
+            drop(backend);
+            drop(pool);
+            let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+            assert_eq!(pool.metadata_epoch(), expected);
+            verify(&pool, id);
+            let pool = if expected == 0 {
+                pool.extend_metadata(2 * MIB).unwrap()
+            } else {
+                pool
+            };
+            assert_eq!(pool.metadata_epoch(), 1);
+            verify(&pool, id);
+            let pool = pool.extend_metadata(2 * MIB).unwrap();
+            assert_eq!(pool.metadata_epoch(), 2);
+            verify(&pool, id);
+        }
+    }
+    #[test]
     fn certificate_prevents_rollback_when_new_votes_disappear() {
         let (_dir, paths, pool, _) = fixture();
         let pool = pool.grow_metadata(12 * MIB).unwrap();
@@ -1018,6 +1081,11 @@ mod topology_interrupt_tests {
     use super::*;
     #[test]
     fn interrupted_add_from_single_member_recovers_only_with_complete_union() {
+        for segmented in [false, true] {
+            interrupted_add(segmented);
+        }
+    }
+    fn interrupted_add(segmented: bool) {
         let dir = tempfile::tempdir().unwrap();
         let paths = (0..3)
             .map(|i| {
@@ -1029,9 +1097,18 @@ mod topology_interrupt_tests {
                 path
             })
             .collect::<Vec<_>>();
-        let mut pool =
+        let mut pool = if segmented {
+            ManagedPool::format_segmented(
+                BackendKind::LoopBlock,
+                &paths[..1],
+                1,
+                0,
+                "add-interrupt",
+            )
+        } else {
             ManagedPool::format(BackendKind::LoopBlock, &paths[..1], 1, 0, "add-interrupt")
-                .unwrap();
+        }
+        .unwrap();
         let file = pool
             .fs
             .create(

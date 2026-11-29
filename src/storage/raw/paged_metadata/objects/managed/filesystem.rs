@@ -226,6 +226,47 @@ impl ManagedFilesystem {
     pub(in crate::storage::raw) fn data_regions(&self) -> Vec<DataRegion> {
         self.inner.regions.values().cloned().collect()
     }
+    fn segment_reservation_key() -> TypedKey {
+        key(LIFECYCLE, b"segment-reservation/v1")
+    }
+    pub(in crate::storage::raw) fn valid_pending_segment_reservation(
+        &self,
+        previous: &[DataRegion],
+    ) -> Result<bool> {
+        let pending: Option<(Vec<DataRegion>, Vec<DataRegion>)> =
+            read(&self.inner.graph.tree, Self::segment_reservation_key())?;
+        Ok(pending.is_some_and(|(old, new)| old == previous && new == self.data_regions()))
+    }
+    pub(in crate::storage::raw) fn reserve_segment_tail(
+        &mut self,
+        regions: &[DataRegion],
+    ) -> Result<()> {
+        if !self.leased || self.inner.degraded {
+            return Err(invalid("segment reservation requires complete pool"));
+        }
+        let old = self.data_regions();
+        if old == regions {
+            return Ok(());
+        }
+        if old.len() != regions.len() {
+            return Err(invalid("segment region count mismatch"));
+        }
+        let mut tx = self.edit()?;
+        for (a, b) in old.iter().zip(regions) {
+            if a.disk_id != b.disk_id || a.start != b.start || a.block_size != b.block_size {
+                return Err(invalid("invalid segment region"));
+            }
+            free::shrink_tail(&mut tx, a, b.end)?;
+        }
+        tx.put(Self::segment_reservation_key(), &(old, regions))?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        self.inner.regions = regions
+            .iter()
+            .map(|r| (r.disk_id.clone(), r.clone()))
+            .collect();
+        Ok(())
+    }
     pub(in crate::storage::raw) fn stage_arena_switch(
         &mut self,
         arenas: Vec<super::super::super::Arena>,
@@ -306,6 +347,9 @@ impl ManagedFilesystem {
                 } else {
                     free::add_region(tx, region)?;
                 }
+            }
+            if topology {
+                tx.remove(Self::segment_reservation_key());
             }
             if topology
                 && tx

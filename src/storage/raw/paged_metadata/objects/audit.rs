@@ -212,6 +212,25 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 decode_record::<managed::EvacuationProgress>(&value)?.validate()?;
                 None
             }
+            LIFECYCLE
+                if state.managed && key == super::key(LIFECYCLE, b"segment-reservation/v1") =>
+            {
+                let (old, new): (Vec<managed::DataRegion>, Vec<managed::DataRegion>) =
+                    decode_record(&value)?;
+                if old.is_empty()
+                    || old.len() != new.len()
+                    || old.iter().zip(&new).any(|(a, b)| {
+                        a.disk_id != b.disk_id
+                            || a.start != b.start
+                            || a.block_size != b.block_size
+                            || b.end <= b.start
+                            || b.end >= a.end
+                    })
+                {
+                    return Err(corrupt("invalid segment reservation record"));
+                }
+                None
+            }
             LIFECYCLE if state.managed && key == managed::scrub_key() => {
                 decode_record::<managed::ScrubProgress>(&value)?.validate(state.next_id)?;
                 None

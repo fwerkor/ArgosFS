@@ -434,9 +434,14 @@ impl AllocationMap {
         limit: usize,
     ) -> Result<Vec<u64>> {
         let mut result = Vec::new();
-        if from < self.pages && limit > 0 {
+        let backed = backend
+            .metadata_page_limit(&self.arena.disk_id, self.arena.offset)
+            .unwrap_or(self.pages)
+            .min(self.pages);
+        if from < backed && limit > 0 {
             self.collect_free(backend, self.top(), 0, root.0, from, limit, &mut result)?;
         }
+        result.retain(|page| *page < backed);
         Ok(result)
     }
 

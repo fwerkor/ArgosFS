@@ -1,0 +1,5 @@
+[env]
+# Clap's large command tree is constructed recursively in unoptimized
+# builds. Rust's default 2 MiB test-thread stack is insufficient for it.
+# Keep debug tests on the same stack budget as a normal CLI main thread.
+RUST_MIN_STACK = { value = "8388608", force = false }

@@ -86,6 +86,10 @@ pub trait StorageBackend: Send + Sync {
     fn capacity(&self, device_id: &DeviceId) -> Result<u64>;
     fn device_status(&self, device_id: &DeviceId) -> Result<DiskStatus>;
     fn capabilities(&self) -> BackendCapabilities;
+    /// Optional backed prefix of a stable logical metadata arena.
+    fn metadata_page_limit(&self, _device_id: &DeviceId, _allocator_offset: u64) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone)]

@@ -25,6 +25,7 @@ use uuid::Uuid;
 mod epochs;
 mod migrate;
 mod replacement;
+mod segmented;
 mod topology;
 pub use migrate::MigrationReport;
 
@@ -32,6 +33,9 @@ const MAGIC: &[u8; 8] = b"ARGMGT01";
 const LIMIT: usize = 32;
 const CATALOG_BYTES: usize = 4096 * (LIMIT + 1);
 
+fn valid_flags(flags: u64) -> bool {
+    flags == epochs::FLAGS || flags == epochs::FLAGS | segmented::FLAG
+}
 fn bad(message: &str) -> ArgosError {
     ArgosError::IncompatibleFormat(message.into())
 }
@@ -92,7 +96,8 @@ fn validate_catalog(headers: &[RawSuperblock]) -> Result<()> {
             || sb.k != first.k
             || sb.m != first.m
             || sb.chunk_size != first.chunk_size
-            || sb.required_feature_flags != epochs::FLAGS
+            || sb.required_feature_flags != first.required_feature_flags
+            || !valid_flags(sb.required_feature_flags)
             || sb.generation != 1
             || sb.disk_index as usize != index
             || sb.disk_id != format!("disk-{index:04}")
@@ -160,6 +165,25 @@ impl ManagedPool {
         m: u32,
         label: &str,
     ) -> Result<Self> {
+        Self::format_mode(kind, paths, k, m, label, false)
+    }
+    pub fn format_segmented(
+        kind: BackendKind,
+        paths: &[PathBuf],
+        k: u32,
+        m: u32,
+        label: &str,
+    ) -> Result<Self> {
+        Self::format_mode(kind, paths, k, m, label, true)
+    }
+    fn format_mode(
+        kind: BackendKind,
+        paths: &[PathBuf],
+        k: u32,
+        m: u32,
+        label: &str,
+        segmented: bool,
+    ) -> Result<Self> {
         if k == 0 || k.checked_add(m).map(|n| n as usize) != Some(paths.len()) {
             return Err(bad("layout must use every member"));
         }
@@ -178,9 +202,10 @@ impl ManagedPool {
                 d.capacity,
                 label.into(),
             )?;
-            sb.required_feature_flags = epochs::FLAGS;
+            sb.required_feature_flags = epochs::FLAGS | if segmented { segmented::FLAG } else { 0 };
             headers.push(sb);
         }
+        let epoch = epochs::Epoch::initial(&headers)?;
         let catalog = encode_catalog(&headers)?;
         store::preflight_devices_empty(&backend, &headers, false)?;
         // Fence legacy open before touching any object arena. Partial
@@ -191,14 +216,17 @@ impl ManagedPool {
             backend.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
             backend.flush_device(&sb.disk_id)?;
         }
-        let (arenas, regions) = geometry(&headers);
-        let tree = TypedMetadata::format(Arc::new(backend.clone()), *pool.as_bytes(), arenas)?;
-        let fs = ManagedFilesystem::initialize_leased(tree, regions)?;
+        let tree = TypedMetadata::format(
+            segmented::wrap(Arc::new(backend.clone()), &epoch.segments),
+            *pool.as_bytes(),
+            epoch.active.clone(),
+        )?;
+        let fs = ManagedFilesystem::initialize_leased(tree, epoch.regions.clone())?;
         Ok(Self::finish(
             fs,
             &headers,
             headers.iter().map(|s| s.disk_id.clone()).collect(),
-            epochs::Epoch::initial(&headers),
+            epoch,
             backend,
         ))
     }
@@ -213,8 +241,7 @@ impl ManagedPool {
         for device in backend.list_devices()? {
             let (sb, _) =
                 store::read_managed_superblock(&backend, &device.device_id, device.capacity)?;
-            if sb.required_feature_flags != epochs::FLAGS
-                || sb.allocator.length < CATALOG_BYTES as u64
+            if !valid_flags(sb.required_feature_flags) || sb.allocator.length < CATALOG_BYTES as u64
             {
                 return Err(bad("not a managed V3 member"));
             }
@@ -254,7 +281,7 @@ impl ManagedPool {
                 .map(|s| s.disk_id.clone())
                 .collect::<BTreeSet<_>>();
             let old = TypedMetadata::open(
-                Arc::new(union.subset_claimed(&ids)?),
+                segmented::wrap(Arc::new(union.subset_claimed(&ids)?), &prior.segments),
                 *pool.as_bytes(),
                 prior.active,
             )?;
@@ -280,12 +307,15 @@ impl ManagedPool {
         }
         let backend = union.subset_claimed(&present)?;
         let tree = TypedMetadata::open(
-            Arc::new(backend.clone()),
+            segmented::wrap(Arc::new(backend.clone()), &epoch.segments),
             *pool.as_bytes(),
             epoch.active.clone(),
         )?;
         let fs = ManagedFilesystem::open_leased(tree, present.len() != epoch.members.len())?;
-        if fs.data_regions() != epoch.regions {
+        if fs.data_regions() != epoch.regions
+            && (epoch.segments.is_empty()
+                || !fs.valid_pending_segment_reservation(&epoch.regions)?)
+        {
             return Err(bad(
                 "managed data geometry differs from authenticated epoch",
             ));

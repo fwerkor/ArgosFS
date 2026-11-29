@@ -95,6 +95,9 @@ pub(super) enum ManagedCommand {
         label: String,
         #[arg(long)]
         encrypt_key_file: Option<PathBuf>,
+        /// Use the experimental append-only segmented metadata layout.
+        #[arg(long)]
+        segmented: bool,
     },
     /// Offline, verified copy from an existing legacy pool to a fresh managed pool.
     Migrate {
@@ -143,6 +146,13 @@ pub(super) enum ManagedCommand {
     },
     /// Offline metadata arena growth/compaction, preserving every view.
     GrowMetadata {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long)]
+        bytes: u64,
+    },
+    /// Append physical metadata capacity without relocating existing pages.
+    ExtendMetadata {
         #[command(flatten)]
         storage: Selector,
         #[arg(long)]
@@ -325,6 +335,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             parity_shards,
             label,
             encrypt_key_file,
+            segmented,
         } => {
             if storage.degraded || !storage.key_files.is_empty() {
                 bail!("mkfs does not accept degraded or existing key epochs");
@@ -340,7 +351,11 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 bail!("empty encryption passphrase");
             }
             let (kind, paths) = storage.paths();
-            let mut pool = ManagedPool::format(kind, paths, data_shards, parity_shards, &label)?;
+            let mut pool = if segmented {
+                ManagedPool::format_segmented(kind, paths, data_shards, parity_shards, &label)?
+            } else {
+                ManagedPool::format(kind, paths, data_shards, parity_shards, &label)?
+            };
             if let Some(pass) = passphrase {
                 pool.fs.add_key_epoch(pass.trim_end_matches(['\r', '\n']))?;
             }
@@ -400,6 +415,13 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"arenas":pool.metadata_arenas()})
+            );
+        }
+        ManagedCommand::ExtendMetadata { storage, bytes } => {
+            let pool = storage.open()?.extend_metadata(bytes)?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
             );
         }
         ManagedCommand::ReclaimMetadata { storage } => {

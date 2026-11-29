@@ -205,6 +205,42 @@ member set does not change. Fault tests cover 0/1/2/3 votes on three
 members, two of four votes, certified vote loss, repeated arena reuse,
 snapshot contents and insufficient capacity.
 
+## Append-only segmented metadata (opt-in)
+
+Fresh `managed-v3 mkfs --segmented` pools use a stable virtual metadata
+address space. The member-local radix allocator has a fixed geometry
+reserved at genesis, sized for up to sixteen times the original metadata
+region (also bounded by device capacity). Only the backed prefix of
+logical pages is eligible for allocation. Appended segments are taken
+from contiguous free data tails and are translated to physical ranges,
+including I/O spanning segment boundaries. Existing roots, page IDs,
+allocator addresses and logical checksums are unchanged.
+
+`managed-v3 extend-metadata --bytes N` and the corresponding mounted
+control command first commit a bounded data-tail reservation in the
+current tree, certify it on all members, and then publish a configuration
+epoch with the appended segments. If publication is interrupted before
+the configuration becomes authoritative, reopen recognizes the durable
+reservation; retry with the same extension size. The reservation remains
+unavailable to data allocation. No full-tree copy is performed. The
+mounted control command briefly excludes foreground transactions while
+reserving and publishing; no claim of lock-free growth is made.
+
+This is a separate required feature bit. Ordinary managed pools retain
+their existing arena-pair layout. Segmented pools currently require all
+members for extension, enough existing metadata headroom to commit the
+reservation, and a contiguous free data tail. Joint-quorum member
+addition, removal after evacuation, and replacement use a second,
+disjoint virtual bank per retained member. Staging copies the logical
+tree into the inactive bank; publication changes the active bank, and
+the prior active bank remains reserved for reuse on the next topology
+change. An ordinary extension never copies the tree. The epoch validates
+the exact physical partition of both banks and their allocator maps,
+including the reserved data tail. Pending extensions must be completed
+before changing membership. Segmented reclaim/compaction remains
+unsupported. Segment limits are 128 per member, the genesis allocator
+maximum and the encoded epoch slot size.
+
 ## Managed joint-quorum topology changes
 
 `managed-v3 reconfigure --offline-confirmed` adds blank devices and/or
