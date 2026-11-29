@@ -255,7 +255,7 @@ pub(super) fn node_id(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(bytes[1..].try_into().unwrap()))
 }
 
-fn name_valid(name: &[u8]) -> bool {
+pub(super) fn name_valid(name: &[u8]) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && name != b"."
@@ -379,6 +379,12 @@ impl Edit<'_> {
         self.put(node_key(ptr.id), &node)
     }
     pub(super) fn ns_retire(&mut self, root: NsRef) -> Result<()> {
+        // An intermediate COW root has never been visible to any
+        // certified reader; there is no recovery generation to pin.
+        if self.is_new_id(root.id) {
+            return self.ns_release(&root);
+        }
+
         let id = self.id()?;
         let eligible_after = self
             .tree
@@ -402,10 +408,21 @@ impl Edit<'_> {
         if node.refs > 0 {
             return self.put(node_key(ptr.id), &node);
         }
-        self.remove(node_key(ptr.id));
+        let transient = self.is_new_id(ptr.id);
+        if transient {
+            self.discard_new(node_key(ptr.id))?;
+        } else {
+            self.remove(node_key(ptr.id));
+        }
         if let NsBody::Branch(children) = node.body {
             for child in children {
-                self.ns_retire(child)?;
+                if transient {
+                    // This outgoing reference existed only in the
+                    // unpublished overlay, even when the child is old.
+                    self.ns_release(&child)?;
+                } else {
+                    self.ns_retire(child)?;
+                }
             }
         }
         Ok(())
@@ -494,6 +511,89 @@ impl Edit<'_> {
                 self.ns_parts(NsBody::Branch(children))
             }
         }
+    }
+    // Merge a sorted update set into touched leaves only. Unlike
+    // repeated single-key COW, each affected branch is rebuilt once.
+    fn ns_batch_update(
+        &mut self,
+        root: &NsRef,
+        updates: &[(NsKey, NsValue)],
+    ) -> Result<Vec<NsRef>> {
+        if updates.is_empty() {
+            return Ok(vec![root.clone()]);
+        }
+        let node = self.ns_node(root)?;
+        if node.refs == 0 {
+            return Err(corrupt("unowned batch namespace node"));
+        }
+        match node.body {
+            NsBody::Leaf(entries) => {
+                let mut merged = entries.into_iter().collect::<BTreeMap<_, _>>();
+                for (key, value) in updates {
+                    if matches!(key, NsKey::Entry(..)) && merged.contains_key(key) {
+                        return Err(ArgosError::AlreadyExists("directory entry".into()));
+                    }
+                    merged.insert(key.clone(), value.clone());
+                }
+                let merged = merged.into_iter().collect::<Vec<_>>();
+                merged
+                    .chunks(NS_FANOUT)
+                    .map(|part| self.ns_create(NsBody::Leaf(part.to_vec())))
+                    .collect()
+            }
+            NsBody::Branch(children) => {
+                let mut output = Vec::new();
+                let mut remaining = updates;
+                let count = children.len();
+                for (i, child) in children.iter().enumerate() {
+                    let n = if i + 1 == count {
+                        remaining.len()
+                    } else {
+                        remaining.partition_point(|(key, _)| key <= &child.max)
+                    };
+                    output.extend(self.ns_batch_update(child, &remaining[..n])?);
+                    remaining = &remaining[n..];
+                }
+                output
+                    .chunks(NS_FANOUT)
+                    .map(|part| self.ns_create(NsBody::Branch(part.to_vec())))
+                    .collect()
+            }
+        }
+    }
+    pub(super) fn ns_insert_batch(
+        &mut self,
+        view: &str,
+        updates: BTreeMap<NsKey, NsValue>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut record = self.view(view)?;
+        if !record.writable {
+            return Err(ArgosError::PermissionDenied(
+                "immutable namespace view".into(),
+            ));
+        }
+        let old = record
+            .namespace
+            .take()
+            .ok_or_else(|| corrupt("missing namespace root"))?;
+        let updates = updates.into_iter().collect::<Vec<_>>();
+        let mut roots = self.ns_batch_update(&old, &updates)?;
+        while roots.len() > 1 {
+            roots = roots
+                .chunks(NS_FANOUT)
+                .map(|part| self.ns_create(NsBody::Branch(part.to_vec())))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        let root = roots
+            .pop()
+            .ok_or_else(|| corrupt("empty batch namespace root"))?;
+        self.ns_add_ref(&root)?;
+        self.ns_retire(old)?;
+        record.namespace = Some(root);
+        self.put(view_key(view)?, &record)
     }
     pub(super) fn ns_set(&mut self, view: &str, key: NsKey, value: Option<NsValue>) -> Result<()> {
         let mut view_record = self.view(view)?;

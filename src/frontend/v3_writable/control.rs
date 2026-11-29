@@ -24,6 +24,7 @@ pub enum ControlRequest {
         #[arg(long)]
         bytes: u64,
     },
+    ReclaimMetadata,
     Reconfigure {
         #[arg(long, value_delimiter = ',')]
         add: Vec<PathBuf>,
@@ -41,6 +42,11 @@ pub enum ControlRequest {
         disk: String,
         #[arg(long)]
         replacement: PathBuf,
+    },
+    ReplaceMembers {
+        /// Repeat ID=PATH for each missing member.
+        #[arg(long = "member", required = true)]
+        members: Vec<String>,
     },
     StartEvacuation {
         #[arg(long)]
@@ -86,6 +92,10 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
             pool.grow_metadata_mounted(bytes)?;
             json!({"epoch":pool.metadata_epoch(),"arenas":pool.metadata_arenas()})
         }
+        ControlRequest::ReclaimMetadata => {
+            pool.reclaim_metadata_mounted()?;
+            json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
+        }
         ControlRequest::Reconfigure {
             add,
             remove,
@@ -99,6 +109,15 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
         }
         ControlRequest::ReplaceMissing { disk, replacement } => {
             let report = pool.replace_missing_mounted(&disk, replacement)?;
+            state.layout = pool.layout.clone();
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"rebuild":report})
+        }
+        ControlRequest::ReplaceMembers { members } => {
+            let replacements = members
+                .iter()
+                .map(|entry| parse_member(entry))
+                .collect::<Result<Vec<_>>>()?;
+            let report = pool.replace_missing_members_mounted(replacements)?;
             state.layout = pool.layout.clone();
             json!({"epoch":pool.metadata_epoch(),"available":pool.available,"rebuild":report})
         }
@@ -189,7 +208,32 @@ fn same_uid(stream: &UnixStream) -> bool {
 fn same_uid(_stream: &UnixStream) -> bool {
     true
 } // private directory + socket permissions
+fn parse_member(entry: &str) -> Result<(String, PathBuf)> {
+    let (id, path) = entry
+        .split_once('=')
+        .ok_or_else(|| ArgosError::Invalid("member must be ID=PATH".into()))?;
+    if id.is_empty() || path.is_empty() {
+        return Err(ArgosError::Invalid("member must be ID=PATH".into()));
+    }
+    Ok((id.to_owned(), PathBuf::from(path)))
+}
 fn validate_device_paths(request: &mut ControlRequest, mountpoint: Option<&Path>) -> Result<()> {
+    if let ControlRequest::ReplaceMembers { members } = request {
+        for entry in members {
+            let (disk, replacement) = parse_member(entry)?;
+            let mut single = ControlRequest::ReplaceMissing { disk, replacement };
+            validate_device_paths(&mut single, mountpoint)?;
+            if let ControlRequest::ReplaceMissing { disk, replacement } = single {
+                *entry = format!(
+                    "{disk}={}",
+                    replacement.to_str().ok_or_else(|| ArgosError::Invalid(
+                        "replacement path must be UTF-8".into()
+                    ))?
+                );
+            }
+        }
+        return Ok(());
+    }
     let paths: &mut [PathBuf] = match request {
         ControlRequest::Reconfigure { add, .. } => add,
         ControlRequest::ReplaceMissing { replacement, .. } => std::slice::from_mut(replacement),
@@ -326,6 +370,23 @@ pub fn control_request(path: &Path, request: &ControlRequest) -> Result<Value> {
             .as_str()
             .ok_or_else(|| ArgosError::Invalid("invalid replacement path".into()))?;
         *path = json!(std::fs::canonicalize(input)?);
+    }
+    let replacing = request.get("command").and_then(Value::as_str) == Some("replace-members");
+    if let Some(members) = replacing
+        .then_some(())
+        .and_then(|_| request.get_mut("members"))
+        .and_then(Value::as_array_mut)
+    {
+        for entry in members {
+            let (id, path) = parse_member(entry.as_str().unwrap())?;
+            let canonical = std::fs::canonicalize(path)?;
+            *entry = json!(format!(
+                "{id}={}",
+                canonical
+                    .to_str()
+                    .ok_or_else(|| ArgosError::Invalid("replacement path must be UTF-8".into()))?
+            ));
+        }
     }
     let mut stream = UnixStream::connect(path)?;
     write_frame(&mut stream, &serde_json::to_vec(&request)?)?;

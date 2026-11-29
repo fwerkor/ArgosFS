@@ -288,7 +288,11 @@ impl ManagedFilesystem {
                     if old.start != region.start || old.block_size != region.block_size {
                         return Err(invalid("invalid reserve geometry"));
                     }
-                    free::shrink_tail(tx, old, region.end)?;
+                    if region.end > old.end {
+                        free::grow_tail(tx, old, region.end)?;
+                    } else {
+                        free::shrink_tail(tx, old, region.end)?;
+                    }
                 } else {
                     free::add_region(tx, region)?;
                 }
@@ -327,6 +331,13 @@ impl ManagedFilesystem {
         }
         let backend = source.backend.clone();
         for arena in &arenas {
+            let region = regions
+                .iter()
+                .find(|r| r.disk_id == arena.disk_id)
+                .ok_or_else(|| invalid("missing staged data region"))?;
+            if arena.offset < region.end {
+                return Err(invalid("staged metadata overlaps new data geometry"));
+            }
             if source.members.iter().any(|m| {
                 m.arena.disk_id == arena.disk_id
                     && arena.offset < m.arena.offset.saturating_add(m.arena.length)
@@ -530,10 +541,111 @@ impl ManagedFilesystem {
         rdev: u32,
     ) -> Result<u64> {
         let mut tx = self.edit()?;
-        if ns::child(&tx, view, parent, name)?.is_some() {
+        let id = Self::stage_create_node(
+            &mut tx, view, parent, name, kind, mode, umask, owner, target, rdev,
+        )?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(id)
+    }
+    /// Atomic batch of regular empty files under a single parent. Uses
+    /// ordinary inode, ACL, quota and directory-entry validation.
+    pub fn create_empty_files(
+        &mut self,
+        view: &str,
+        parent: u64,
+        names: &[Vec<u8>],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Vec<u64>> {
+        if names.is_empty() || names.len() > 128 {
+            return Err(invalid("empty file batch must contain 1..128 names"));
+        }
+        let mut tx = self.edit()?;
+        let mut directory = ns::inode(&tx, view, parent)?;
+        if directory.kind != NamespaceKind::Directory || directory.links == 0 {
+            return Err(ArgosError::NotDirectory(parent.to_string()));
+        }
+        let quotas = ns::quota::ancestors(&tx, view, parent)?;
+        let (mode, access, default) = ns::inherited_acl(&directory, NamespaceKind::File, mode, 0);
+        let gid = if directory.mode & 0o2000 != 0 {
+            directory.gid
+        } else {
+            gid
+        };
+        let now = ns::now_ns();
+        let mut updates = BTreeMap::new();
+        let mut ids = Vec::with_capacity(names.len());
+        for name in names {
+            let entry = ns::NsKey::Entry(parent, name.clone());
+            if !ns::name_valid(name) {
+                return Err(invalid("invalid directory entry name"));
+            }
+            if updates.contains_key(&entry) {
+                return Err(ArgosError::AlreadyExists("directory entry".into()));
+            }
+            let id = tx.id()?;
+            ids.push(id);
+            let inode = NamespaceInode {
+                id,
+                kind: NamespaceKind::File,
+                mode,
+                uid,
+                gid,
+                size: 0,
+                links: 1,
+                parent,
+                subdirs: 0,
+                atime_ns: now,
+                mtime_ns: now,
+                ctime_ns: now,
+                symlink: None,
+                xattrs: BTreeMap::new(),
+                rdev: 0,
+                quota_limit: None,
+                quota_used: 0,
+                posix_acl_access: access.clone(),
+                posix_acl_default: default.clone(),
+                boot_critical: false,
+                storage_class: crate::types::StorageTier::Warm,
+            };
+            updates.insert(ns::NsKey::Inode(id), ns::NsValue::Inode(inode));
+            updates.insert(entry, ns::NsValue::Entry(id));
+            for &root in &quotas {
+                // Empty files are charged zero bytes but already have
+                // one reachable link in every ancestor quota.
+                updates.insert(
+                    ns::NsKey::QuotaMember(id, root),
+                    ns::NsValue::QuotaMember(1),
+                );
+            }
+        }
+        directory.mtime_ns = now;
+        directory.ctime_ns = now;
+        updates.insert(ns::NsKey::Inode(parent), ns::NsValue::Inode(directory));
+        tx.ns_insert_batch(view, updates)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(ids)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn stage_create_node(
+        tx: &mut edit::Edit<'_>,
+        view: &str,
+        parent: u64,
+        name: &[u8],
+        kind: NamespaceKind,
+        mode: u32,
+        umask: u32,
+        owner: (u32, u32),
+        target: Option<Vec<u8>>,
+        rdev: u32,
+    ) -> Result<u64> {
+        if ns::child(tx, view, parent, name)?.is_some() {
             return Err(ArgosError::AlreadyExists("directory entry".into()));
         }
-        let parent_node = ns::inode(&tx, view, parent)?;
+        let parent_node = ns::inode(tx, view, parent)?;
         let (mut mode, posix_acl_access, posix_acl_default) =
             ns::inherited_acl(&parent_node, kind, mode, umask);
         let owner = if parent_node.mode & 0o2000 != 0 {
@@ -547,7 +659,7 @@ impl ManagedFilesystem {
         let id = tx.id()?;
         let now = ns::now_ns();
         ns::set_inode(
-            &mut tx,
+            tx,
             view,
             NamespaceInode {
                 id,
@@ -573,10 +685,10 @@ impl ManagedFilesystem {
                 storage_class: crate::types::StorageTier::Warm,
             },
         )?;
-        ns::quota::edge_change(&mut tx, view, parent, id, true)?;
-        ns::set_child(&mut tx, view, parent, name, Some(id))?;
+        ns::quota::edge_change(tx, view, parent, id, true)?;
+        ns::set_child(tx, view, parent, name, Some(id))?;
         Self::touch_dir(
-            &mut tx,
+            tx,
             view,
             parent,
             if kind == NamespaceKind::Directory {
@@ -585,8 +697,6 @@ impl ManagedFilesystem {
                 0
             },
         )?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
         Ok(id)
     }
     fn touch_dir(tx: &mut edit::Edit<'_>, view: &str, id: u64, delta: i64) -> Result<()> {

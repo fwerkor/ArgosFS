@@ -453,3 +453,141 @@ fn managed_missing_member_replacement_refuses_unrecoverable_object() {
     );
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn managed_multi_member_replacement_preserves_history_and_rejects_incomplete_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 7);
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths[..5], 3, 2, "multi-replace").unwrap();
+    pool.fs.add_key_epoch("multi key").unwrap();
+    let file = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let historical = vec![31; 65539];
+    let current = (0..80000).map(|i| (i % 233) as u8).collect::<Vec<_>>();
+    pool.fs
+        .write_at("live", file, 0, &historical, &pool.layout)
+        .unwrap();
+    pool.fs.fork_view("live", "saved", false).unwrap();
+    pool.fs
+        .write_at("live", file, 0, &current, &pool.layout)
+        .unwrap();
+    let txid = pool.fs.txid();
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[2..5], true).unwrap();
+    assert!(pool.replace_missing("disk-0000", paths[5].clone()).is_err());
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[2..5], true).unwrap();
+    assert_eq!(pool.fs.txid(), txid);
+    let (mut pool, report) = pool
+        .replace_missing_members(vec![
+            ("disk-0000".into(), paths[5].clone()),
+            ("disk-0001".into(), paths[6].clone()),
+        ])
+        .unwrap();
+    assert!(report.objects >= 4);
+    assert_eq!(pool.metadata_epoch(), 1);
+    pool.fs.unlock_epoch(1, "multi key").unwrap();
+    assert_eq!(
+        pool.fs.read_at("live", file, 0, current.len()).unwrap(),
+        current
+    );
+    assert_eq!(
+        pool.fs.read_at("saved", file, 0, historical.len()).unwrap(),
+        historical
+    );
+    pool.fs.audit().unwrap();
+    drop(pool);
+    assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[..5], false).is_err());
+    let active = paths[2..].to_vec();
+    let mut pool = ManagedPool::open(BackendKind::LoopBlock, &active, false).unwrap();
+    pool.fs.unlock_epoch(1, "multi key").unwrap();
+    pool.fs
+        .write_at("live", file, 0, b"after", &pool.layout)
+        .unwrap();
+    assert_eq!(pool.fs.read_at("live", file, 0, 5).unwrap(), b"after");
+    pool.fs.audit().unwrap();
+}
+
+#[test]
+#[ignore = "large actual inode and directory-entry workload"]
+fn managed_large_actual_namespace_cold_open_and_snapshot() {
+    use std::time::Instant;
+    let count = std::env::var("ARGOSFS_MANAGED_NAMESPACE_FILES")
+        .ok()
+        .map(|s| s.parse::<usize>().unwrap())
+        .unwrap_or(10_000);
+    assert!((128..=1_000_000).contains(&count));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("namespace.img");
+    // Sparse image; arena sizing follows the actual managed geometry.
+    let capacity = (count as u64 * 65536).max(256 * 1024 * 1024);
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(capacity)
+        .unwrap();
+    let paths = vec![path];
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths, 1, 0, "namespace-scale").unwrap();
+    let start = Instant::now();
+    let dir = pool
+        .fs
+        .create("live", 1, b"files", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    for first in (0..count).step_by(128) {
+        let names = (first..(first + 128).min(count))
+            .map(|i| format!("file-{i:08}").into_bytes())
+            .collect::<Vec<_>>();
+        pool.fs
+            .create_empty_files("live", dir, &names, 0o600, 0, 0)
+            .unwrap();
+        pool.fs.rotate().unwrap();
+        pool.fs.collect_nodes(128).unwrap();
+        if first % 1024 == 0 {
+            eprintln!(
+                "actual namespace: {} / {count} files",
+                (first + names.len()).min(count)
+            );
+        }
+    }
+    let build = start.elapsed();
+    let start = Instant::now();
+    pool.fs.fork_view("live", "saved", false).unwrap();
+    let snapshot = start.elapsed();
+    drop(pool);
+    let start = Instant::now();
+    let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    let cold = start.elapsed();
+    let start = Instant::now();
+    let name = format!("file-{:08}", count / 2);
+    let id = pool
+        .fs
+        .lookup("live", dir, name.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(pool.fs.stat("live", id).unwrap().kind, NamespaceKind::File);
+    let lookup = start.elapsed();
+    let start = Instant::now();
+    let (entries, more) = pool
+        .fs
+        .readdir_at("live", dir, (count - 16) as u64, 16)
+        .unwrap();
+    assert_eq!(entries.len(), 16);
+    assert!(!more);
+    assert_eq!(
+        entries.last().unwrap().0,
+        format!("file-{:08}", count - 1).into_bytes()
+    );
+    let seek = start.elapsed();
+    pool.fs
+        .rename("live", dir, name.as_bytes(), dir, b"renamed")
+        .unwrap();
+    assert_eq!(
+        pool.fs.lookup("saved", dir, name.as_bytes()).unwrap(),
+        Some(id)
+    );
+    assert_eq!(pool.fs.lookup("live", dir, b"renamed").unwrap(), Some(id));
+    let report = pool.fs.audit().unwrap();
+    eprintln!("actual namespace {count} files: build={build:?}, snapshot={snapshot:?}, cold_open={cold:?}, lookup={lookup:?}, tail_seek={seek:?}, namespace_nodes={}, retired_edges={}",report.namespace_nodes,report.retired_edges);
+}

@@ -1954,3 +1954,57 @@ fn managed_grouped_independent_writes_are_one_transaction_and_quota_atomic() {
     assert_eq!(fs.read_at("live", b, 0, 100).unwrap(), b"xyz1");
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_batch_create_discards_unpublished_roots_and_is_atomic() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let dir = fs
+        .create("live", 1, b"dir", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    fs.set_directory_quota("live", dir, Some(1024)).unwrap();
+    fs.fork_view("live", "before", false).unwrap();
+    let before = fs.audit().unwrap().retired_edges;
+    let txid = fs.txid();
+    let names = (0..128)
+        .map(|i| format!("file-{i:04}").into_bytes())
+        .collect::<Vec<_>>();
+    let ids = fs
+        .create_empty_files("live", dir, &names, 0o600, 1000, 1000)
+        .unwrap();
+    assert_eq!(fs.txid(), txid + 1);
+    assert_eq!(ids.len(), names.len());
+    let after = fs.audit().unwrap();
+    assert_eq!(
+        after.retired_edges,
+        before + 1,
+        "only the base namespace root was ever published"
+    );
+    assert_eq!(fs.directory_quota("live", dir).unwrap(), (Some(1024), 0));
+    assert_eq!(fs.lookup("before", dir, &names[0]).unwrap(), None);
+    let txid = fs.txid();
+    assert!(fs
+        .create_empty_files(
+            "live",
+            dir,
+            &[b"new".to_vec(), names[0].clone()],
+            0o600,
+            0,
+            0
+        )
+        .is_err());
+    assert_eq!(fs.txid(), txid);
+    assert_eq!(fs.lookup("live", dir, b"new").unwrap(), None);
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    for (name, id) in names.iter().zip(ids) {
+        assert_eq!(fs.lookup("live", dir, name).unwrap(), Some(id));
+        assert_eq!(fs.stat("live", id).unwrap().uid, 1000);
+    }
+    fs.audit().unwrap();
+}

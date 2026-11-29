@@ -425,3 +425,33 @@ pub(super) fn remove_region(tx: &mut edit::Edit<'_>, region: &DataRegion) -> Res
     tx.remove(usage_key(&region.disk_id)?);
     Ok(())
 }
+
+/// Extend the data region into a retired metadata reservation. The caller
+/// must stage this edit in a disjoint tree and publish a new configuration
+/// before any allocation in the extension can reach the data plane.
+pub(super) fn grow_tail(tx: &mut edit::Edit<'_>, region: &DataRegion, new_end: u64) -> Result<()> {
+    if new_end <= region.end || !new_end.is_multiple_of(region.block_size) {
+        return Err(invalid("invalid reclaimed metadata boundary"));
+    }
+    let mut next = region.clone();
+    next.end = new_end;
+    let delta = new_end - region.end;
+    let mut usage: DataUsage = tx.require(usage_key(&region.disk_id)?)?;
+    usage.capacity = usage
+        .capacity
+        .checked_add(delta)
+        .ok_or_else(|| corrupt("reclaimed capacity overflow"))?;
+    tx.put(usage_key(&region.disk_id)?, &usage)?;
+    tx.put(region_key(&region.disk_id)?, &next)?;
+    release(
+        tx,
+        &next,
+        &PhysicalExtent {
+            disk_id: region.disk_id.clone(),
+            offset: region.end,
+            length: delta,
+            generation: 0,
+            flags: 0,
+        },
+    )
+}

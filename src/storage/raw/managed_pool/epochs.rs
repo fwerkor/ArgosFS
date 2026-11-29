@@ -10,14 +10,15 @@ const CERT_BYTES: usize = 4096;
 pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_V3
     | REQUIRED_FEATURE_MANAGED_EPOCHS
     | REQUIRED_FEATURE_MANAGED_TOPOLOGY
-    | REQUIRED_FEATURE_MANAGED_REPLACEMENT;
+    | REQUIRED_FEATURE_MANAGED_REPLACEMENT
+    | REQUIRED_FEATURE_MANAGED_MULTI_REPLACEMENT;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Epoch {
     pub number: u64,
     pub members: Vec<RawSuperblock>,
     pub previous: Vec<RawSuperblock>,
-    pub replacement: Option<String>,
+    pub replacements: BTreeSet<String>,
     pub source: Option<(u64, [u8; 32])>,
     pub next_disk_index: u32,
     pub k: u32,
@@ -33,7 +34,7 @@ impl Epoch {
             number: 0,
             members: headers.to_vec(),
             previous: Vec::new(),
-            replacement: None,
+            replacements: BTreeSet::new(),
             source: None,
             next_disk_index: headers.len() as u32,
             k: headers[0].k,
@@ -99,7 +100,7 @@ impl Epoch {
                 }
                 let mut expected = old.clone();
                 expected.device_uuid = sb.device_uuid;
-                if self.replacement.as_deref() != Some(sb.disk_id.as_str())
+                if !self.replacements.contains(&sb.disk_id)
                     || old.device_uuid == sb.device_uuid
                     || expected != *sb
                 {
@@ -108,8 +109,8 @@ impl Epoch {
                 changed += 1;
             }
         }
-        if self.replacement.is_some() {
-            if changed != 1
+        if !self.replacements.is_empty() {
+            if changed != self.replacements.len()
                 || self.members.len() != self.previous.len()
                 || self
                     .members
@@ -341,8 +342,7 @@ fn required_voters(epoch: &Epoch) -> Vec<RawSuperblock> {
         .filter(|sb| {
             // The failed predecessor cannot vote on its own replacement. The
             // remaining old voters must still constitute an old majority.
-            epoch.replacement.as_deref() != Some(sb.disk_id.as_str())
-                || contains(&epoch.members, sb)
+            !epoch.replacements.contains(&sb.disk_id) || contains(&epoch.members, sb)
         })
         .collect()
 }
@@ -715,7 +715,7 @@ impl ManagedPool {
         }
         let mut next = self.epoch.clone();
         next.previous = self.epoch.members.clone();
-        next.replacement = None;
+        next.replacements.clear();
         next.source = Some(self.fs.metadata_identity());
         next.number = next
             .number
@@ -748,6 +748,83 @@ impl ManagedPool {
                 });
                 region.end = start;
             }
+        }
+        next.validate(&self.headers)?;
+        Ok(next)
+    }
+    /// Return abandoned arena reserves to the data allocator. Repack the
+    /// current-sized pair at the high end of each member. Only the new
+    /// active arena is written before the old configuration is fenced.
+    pub fn reclaim_metadata(mut self) -> Result<Self> {
+        self.reclaim_metadata_inner()?;
+        Ok(self)
+    }
+    pub(crate) fn reclaim_metadata_mounted(&mut self) -> Result<()> {
+        let result = self.reclaim_metadata_inner();
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+    fn reclaim_metadata_inner(&mut self) -> Result<()> {
+        let next = self.plan_reclaim()?;
+        let staged = self
+            .fs
+            .stage_arena_switch(next.active.clone(), &next.regions)?;
+        publish(&*staged.metadata_backend(), &self.headers, &next)?;
+        self.fs = staged;
+        self.epoch = next;
+        Ok(())
+    }
+    fn plan_reclaim(&self) -> Result<Epoch> {
+        if self.available.len() != self.epoch.members.len() || self.epoch.alternate.is_empty() {
+            return Err(bad(
+                "reclaim requires complete pool and reserved arena pair",
+            ));
+        }
+        let mut next = self.epoch.clone();
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("arena epoch exhausted"))?;
+        next.previous = self.epoch.members.clone();
+        next.replacements.clear();
+        next.source = Some(self.fs.metadata_identity());
+        for (((sb, active), alternate), region) in next
+            .members
+            .iter()
+            .zip(&mut next.active)
+            .zip(&mut next.alternate)
+            .zip(&mut next.regions)
+        {
+            let size = active.length;
+            let end = sb
+                .data
+                .offset
+                .checked_add(sb.data.length)
+                .ok_or_else(|| bad("data geometry overflow"))?;
+            let start = end
+                .checked_sub(size.checked_mul(2).ok_or_else(|| bad("reserve overflow"))?)
+                .ok_or_else(|| bad("reserve overflow"))?;
+            if start < region.end {
+                return Err(bad("reclaim would consume existing data space"));
+            }
+            let old = active.clone();
+            let overlaps =
+                |offset: u64| offset < old.offset + old.length && old.offset < offset + size;
+            let (target, other) = if !overlaps(start) {
+                (start, start + size)
+            } else if !overlaps(start + size) {
+                (start + size, start)
+            } else {
+                return Err(bad(
+                    "reclaim needs disjoint staging arena; rotate current pair and retry",
+                ));
+            };
+            active.offset = target;
+            alternate.offset = other;
+            alternate.length = size;
+            region.end = start;
         }
         next.validate(&self.headers)?;
         Ok(next)
@@ -1243,5 +1320,90 @@ mod torn_slot_tests {
         drop(backend);
         drop(pool);
         assert!(ManagedPool::open(BackendKind::LoopBlock, &paths, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::*;
+    use crate::storage::raw::paged_metadata::objects::NamespaceKind;
+    const MIB: u64 = 1024 * 1024;
+    #[test]
+    fn reclaimed_reserve_is_published_only_by_new_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(112 * MIB)
+                    .unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let mut pool =
+            ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "reclaim").unwrap();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"historic", &pool.layout)
+            .unwrap();
+        pool.fs.fork_view("live", "saved", false).unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"current!", &pool.layout)
+            .unwrap();
+        let initial = pool.fs.capacity_usage().unwrap();
+        let pool = pool
+            .grow_metadata(8 * MIB)
+            .unwrap()
+            .grow_metadata(12 * MIB)
+            .unwrap();
+        let before = pool.fs.capacity_usage().unwrap();
+        for (a, b) in initial.iter().zip(&before) {
+            assert_eq!(a.capacity - b.capacity, 40 * MIB);
+        }
+        let mut pool = pool;
+        let next = pool.plan_reclaim().unwrap();
+        let staged = pool
+            .fs
+            .stage_arena_switch(next.active.clone(), &next.regions)
+            .unwrap();
+        // One uncommitted vote: original allocator geometry remains
+        // authoritative even though the staged tree has larger data regions.
+        write_slot(
+            &*staged.metadata_backend(),
+            &pool.headers[0],
+            1,
+            &encode(&next, &pool.headers).unwrap(),
+        )
+        .unwrap();
+        drop(staged);
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.metadata_epoch(), 2);
+        assert_eq!(pool.fs.capacity_usage().unwrap(), before);
+        let pool = pool.reclaim_metadata().unwrap();
+        assert_eq!(pool.metadata_epoch(), 3);
+        let reclaimed = pool.fs.capacity_usage().unwrap();
+        for (a, b) in before.iter().zip(&reclaimed) {
+            assert_eq!(b.capacity - a.capacity, 16 * MIB);
+            assert_eq!(b.free - a.free, 16 * MIB);
+        }
+        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
+        assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"current!");
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false)
+            .unwrap()
+            .grow_metadata(12 * MIB)
+            .unwrap();
+        assert_eq!(pool.fs.capacity_usage().unwrap(), reclaimed);
+        pool.fs
+            .write_at("live", id, 0, b"after", &pool.layout)
+            .unwrap();
+        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
+        pool.fs.audit().unwrap();
     }
 }

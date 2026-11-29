@@ -8,7 +8,11 @@ const MAX_ANCESTORS: usize = 1024;
 // Refuse before publication instead of exhausting memory or partially moving.
 const MAX_SUBTREE_FILES: usize = 32768;
 
-fn ancestors(tx: &Edit<'_>, view: &str, mut dir: u64) -> Result<BTreeSet<u64>> {
+pub(in crate::storage::raw::paged_metadata::objects) fn ancestors(
+    tx: &Edit<'_>,
+    view: &str,
+    mut dir: u64,
+) -> Result<BTreeSet<u64>> {
     let mut result = BTreeSet::new();
     for _ in 0..MAX_ANCESTORS {
         let n = inode(tx, view, dir)?;

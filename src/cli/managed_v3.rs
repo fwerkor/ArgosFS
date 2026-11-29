@@ -148,6 +148,11 @@ pub(super) enum ManagedCommand {
         #[arg(long)]
         bytes: u64,
     },
+    /// Reclaim abandoned metadata reserve into usable data capacity.
+    ReclaimMetadata {
+        #[command(flatten)]
+        storage: Selector,
+    },
     /// Offline joint-quorum add/remove. Removed members must be evacuated.
     Reconfigure {
         #[command(flatten)]
@@ -173,6 +178,16 @@ pub(super) enum ManagedCommand {
         disk: String,
         #[arg(long)]
         replacement: PathBuf,
+        #[arg(long)]
+        offline_confirmed: bool,
+    },
+    /// Replace all missing members together, preserving logical slots.
+    ReplaceMembers {
+        #[command(flatten)]
+        storage: Selector,
+        /// Repeat ID=PATH for each missing member.
+        #[arg(long = "member", required = true)]
+        members: Vec<String>,
         #[arg(long)]
         offline_confirmed: bool,
     },
@@ -387,6 +402,13 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 json!({"epoch":pool.metadata_epoch(),"arenas":pool.metadata_arenas()})
             );
         }
+        ManagedCommand::ReclaimMetadata { storage } => {
+            let pool = storage.open()?.reclaim_metadata()?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
+            );
+        }
         ManagedCommand::Reconfigure {
             storage,
             add,
@@ -421,6 +443,27 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 bail!("replacement requires --offline-confirmed and --degraded");
             }
             let (pool, report) = storage.open()?.replace_missing(&disk, replacement)?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"available":pool.available,"rebuild":report})
+            );
+        }
+        ManagedCommand::ReplaceMembers {
+            storage,
+            members,
+            offline_confirmed,
+        } => {
+            if !offline_confirmed || !storage.degraded {
+                bail!("replacement requires --offline-confirmed and --degraded");
+            }
+            let replacements = members
+                .into_iter()
+                .map(|entry| {
+                    let (id, path) = entry.split_once('=').context("member must be ID=PATH")?;
+                    Ok((id.to_owned(), PathBuf::from(path)))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (pool, report) = storage.open()?.replace_missing_members(replacements)?;
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"available":pool.available,"rebuild":report})

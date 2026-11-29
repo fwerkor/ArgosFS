@@ -173,7 +173,7 @@ managed prototypes are not a supported on-disk upgrade source.
 
 ## Managed metadata arena growth and compaction
 
-New managed pools require managed V3, arena-epoch, joint-topology and replacement feature bits.
+New managed pools require managed V3, arena-epoch, joint-topology, replacement and multi-replacement feature bits.
 Older development binaries reject the additional required bit. No released
 format or default mkfs is changed. The immutable genesis catalog binds
 two alternating epoch vote slots and independent per-member certificate
@@ -190,7 +190,7 @@ records only in the staged tree, and audits/certifies the result before
 publishing any epoch vote. The old configuration is untouched during
 staging. Subsequent compaction alternates the reserved arenas without
 consuming further data space. Growing beyond the existing pair reserves
-a larger new pair; reclaiming older metadata reservations remains open.
+a larger new pair. `reclaim-metadata` relocates the current-sized pair to the high end of the device and returns abandoned contiguous metadata reserves to the data allocator in the newly certified configuration. A disjoint target is required; the operation may require rotating the current pair first. Before publication the original data region remains authoritative.
 
 Each member votes only its latest valid epoch. A majority of identical
 votes selects authority. With all members available, an exact adjacent
@@ -274,8 +274,7 @@ historical current placement, and sufficient contiguous free metadata
 reserve (or an existing alternate arena). A failed reconstruction
 never publishes the new configuration. A partially written replacement
 device is not automatically reused after failure; the operator must
-provide a fresh blank device. Multiple simultaneous missing-member
-replacement remains a separate gate.
+provide fresh blank devices. `replace-members --member ID=PATH --member ID=PATH` replaces all missing slots in a single joint epoch, using only the surviving original devices as data sources. Every missing slot must have a new blank same-capacity device, the survivors must retain an old metadata majority, and every referenced object must be reconstructable. The rebuild count counts recovered shard placements (a multi-member object can be counted more than once).
 
 ## Mounted configuration administration
 
@@ -308,6 +307,26 @@ This is mounted, quiesced reconfiguration, not nonblocking incremental
 metadata segmentation. Large pool transfers can stall foreground I/O.
 A real FUSE test holds an open handle across growth, member addition,
 evacuation and removal, then writes and audits a reopened pool.
+
+## Real namespace scale workload
+
+`create_empty_files` accepts up to 128 empty regular files per certified
+transaction. Sorted updates merge into touched namespace leaves and
+branches once; parent timestamps, inherited POSIX ACLs and zero-byte
+quota membership records are published together. Duplicate names fail
+the complete batch. Intermediate namespace nodes allocated and discarded
+within a transaction are released directly, without pinning a nonexistent
+historical root. Only previously published roots require deferred GC.
+
+```sh
+ARGOSFS_MANAGED_NAMESPACE_FILES=10000 cargo test --locked --test managed_v3_pool managed_large_actual_namespace_cold_open_and_snapshot -- --ignored --nocapture
+```
+
+This creates actual inode and directory records in a managed loop-image
+pool, then checks snapshot creation, reopen, directory rank seek,
+rename isolation and the complete allocator audit. The count can be
+configured up to one million; the upper bound is a workload parameter,
+not an assertion that million-file qualification has passed.
 
 ## Managed randomized reliability workload
 

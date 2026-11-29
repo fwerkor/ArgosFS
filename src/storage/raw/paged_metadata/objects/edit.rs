@@ -6,14 +6,17 @@ pub(super) struct Edit<'a> {
     pub(super) tree: &'a TypedMetadata,
     changes: TypedChanges,
     state: Lifecycle,
+    first_id: u64,
 }
 
 impl<'a> Edit<'a> {
     pub(super) fn new(tree: &'a TypedMetadata) -> Result<Self> {
+        let state: Lifecycle = required(tree, lifecycle_key())?;
         Ok(Self {
             tree,
             changes: TypedChanges::new(),
-            state: required(tree, lifecycle_key())?,
+            first_id: state.next_id,
+            state,
         })
     }
     pub(super) fn get<T: DeserializeOwned>(&self, key: TypedKey) -> Result<Option<T>> {
@@ -96,6 +99,15 @@ impl<'a> Edit<'a> {
     }
     pub(super) fn remove(&mut self, key: TypedKey) {
         self.changes.insert(key, None);
+    }
+    pub(super) fn is_new_id(&self, id: u64) -> bool {
+        id >= self.first_id && id < self.state.next_id
+    }
+    pub(super) fn discard_new(&mut self, key: TypedKey) -> Result<()> {
+        if !matches!(self.changes.remove(&key), Some(Some(_))) {
+            return Err(corrupt("unpublished node is absent from edit overlay"));
+        }
+        Ok(())
     }
     pub(super) fn id(&mut self) -> Result<u64> {
         let id = self.state.next_id;
