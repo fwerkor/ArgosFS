@@ -115,11 +115,27 @@ def check_xattr_observation(mount: Path, url: str):
         assert name in os.listxattr(path)
         assert os.pwrite(fd, b"second", 5) == 6
         during = counters()
-        assert during["metadata"] == before["metadata"], (before, during)
+        # Neither writes nor the intervening xattr observations should
+        # force an ArgosFS data-plane flush in this small-write workload.
+        assert during == before, (before, during)
         assert os.pread(fd, 11, 0) == b"firstsecond"
+        assert counters() == before, "read unexpectedly flushed dirty data"
         os.fsync(fd)
         after = counters()
-        assert after["sync"] - before["sync"] == 1, (before, after)
+        delta = {reason: after[reason] - before[reason] for reason in before}
+        # Linux writeback-cache fsync may send SETATTR (mtime/ctime) after
+        # draining dirty kernel pages but before FUSE_FSYNC. That metadata
+        # barrier drains the same staged data; FUSE_FSYNC still calls sync.
+        # Without kernel writeback, retain the original exact sync assertion.
+        options = set(os.environ.get("ARGOSFS_COMPAT_MOUNT_OPTIONS", "").split(","))
+        kernel_writeback_possible = (
+            "default_permissions" in options
+            and not options.intersection({"no_kernel_writeback", "direct_io", "ro"})
+        )
+        allowed = {"sync", "metadata"} if kernel_writeback_possible else {"sync"}
+        assert sum(delta.values()) == 1, (before, after)
+        assert all(count == 0 or (reason in allowed and count == 1)
+                   for reason, count in delta.items()), (before, after)
     finally:
         os.close(fd)
     assert path.read_bytes() == b"firstsecond" + b"a" * (8192 - 11)
