@@ -38,13 +38,12 @@ pub(super) fn range_keys(disk: &str, range: Range) -> Result<[TypedKey; 2]> {
 pub(super) fn validate_range(region: &DataRegion, range: Range) -> Result<()> {
     if region.block_size == 0
         || range.length == 0
-        || range.offset < region.start
         || !range.offset.is_multiple_of(region.block_size)
         || !range.length.is_multiple_of(region.block_size)
         || range
             .offset
             .checked_add(range.length)
-            .is_none_or(|end| end > region.end)
+            .is_none_or(|end| !region.contains(range.offset, end))
     {
         return Err(corrupt("managed extent outside aligned data region"));
     }
@@ -268,7 +267,7 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
             n.checked_add(r.length)
                 .ok_or_else(|| corrupt("free byte overflow"))
         })?;
-        if count.capacity != region.end - region.start
+        if count.capacity != region.capacity()?
             || count.free != free_total
             || count.free > count.capacity
         {
@@ -307,19 +306,35 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
     for (id, region) in regions {
         let mut ranges = partition.remove(&id).unwrap_or_default();
         ranges.sort_by_key(|(range, _)| range.offset);
-        let mut cursor = region.start;
-        let mut last_free = false;
-        for (range, is_free) in ranges {
-            if range.offset != cursor || last_free && is_free {
-                return Err(corrupt(
-                    "managed region gap, overlap or unmerged free interval",
-                ));
+        let mut ranges = ranges.into_iter().peekable();
+        for (start, end) in region.spans() {
+            let mut cursor = start;
+            let mut last_free = false;
+            while let Some((range, is_free)) = ranges.peek().copied() {
+                if range.offset >= end {
+                    break;
+                }
+                if range.offset != cursor
+                    || last_free && is_free
+                    || range
+                        .offset
+                        .checked_add(range.length)
+                        .is_none_or(|n| n > end)
+                {
+                    return Err(corrupt(
+                        "managed region gap, overlap or unmerged free interval",
+                    ));
+                }
+                cursor = range.offset + range.length;
+                last_free = is_free;
+                ranges.next();
             }
-            cursor = range.offset + range.length;
-            last_free = is_free;
+            if cursor != end {
+                return Err(corrupt("managed region coverage mismatch"));
+            }
         }
-        if cursor != region.end {
-            return Err(corrupt("managed region coverage mismatch"));
+        if ranges.next().is_some() {
+            return Err(corrupt("managed region has extra ownership records"));
         }
     }
     Ok((expected.len() / 2, free_bytes))
@@ -396,11 +411,7 @@ pub(super) fn shrink_tail(
 }
 
 pub(super) fn add_region(tx: &mut edit::Edit<'_>, region: &DataRegion) -> Result<()> {
-    let capacity = region
-        .end
-        .checked_sub(region.start)
-        .filter(|n| *n > 0)
-        .ok_or_else(|| invalid("invalid new region"))?;
+    let capacity = region.capacity()?;
     if tx
         .get::<DataRegion>(region_key(&region.disk_id)?)?
         .is_some()
@@ -416,28 +427,36 @@ pub(super) fn add_region(tx: &mut edit::Edit<'_>, region: &DataRegion) -> Result
             free: capacity,
         },
     )?;
-    insert(
-        tx,
-        region,
-        Range {
-            offset: region.start,
-            length: capacity,
-        },
-    )
+    for (start, end) in region.spans() {
+        insert(
+            tx,
+            region,
+            Range {
+                offset: start,
+                length: end - start,
+            },
+        )?;
+    }
+    Ok(())
 }
 pub(super) fn remove_region(tx: &mut edit::Edit<'_>, region: &DataRegion) -> Result<()> {
-    let capacity = region.end - region.start;
+    let capacity = region.capacity()?;
     let usage: DataUsage = tx.require(usage_key(&region.disk_id)?)?;
     if usage.capacity != capacity || usage.free != capacity {
         return Err(invalid(
             "member must be completely evacuated before removal",
         ));
     }
-    let range = Range {
-        offset: region.start,
-        length: capacity,
-    };
-    remove(tx, &region.disk_id, range)?;
+    for (start, end) in region.spans() {
+        remove(
+            tx,
+            &region.disk_id,
+            Range {
+                offset: start,
+                length: end - start,
+            },
+        )?;
+    }
     tx.remove(region_key(&region.disk_id)?);
     tx.remove(usage_key(&region.disk_id)?);
     Ok(())
@@ -446,29 +465,67 @@ pub(super) fn remove_region(tx: &mut edit::Edit<'_>, region: &DataRegion) -> Res
 /// Extend the data region into a retired metadata reservation. The caller
 /// must stage this edit in a disjoint tree and publish a new configuration
 /// before any allocation in the extension can reach the data plane.
-pub(super) fn grow_tail(tx: &mut edit::Edit<'_>, region: &DataRegion, new_end: u64) -> Result<()> {
-    if new_end <= region.end || !new_end.is_multiple_of(region.block_size) {
-        return Err(invalid("invalid reclaimed metadata boundary"));
+pub(super) fn grow_region(
+    tx: &mut edit::Edit<'_>,
+    old: &DataRegion,
+    new: &DataRegion,
+) -> Result<()> {
+    old.validate_geometry()?;
+    new.validate_geometry()?;
+    if !new.contains_region(old) {
+        return Err(invalid("invalid reclaimed metadata geometry"));
     }
-    let mut next = region.clone();
-    next.end = new_end;
-    let delta = new_end - region.end;
-    let mut usage: DataUsage = tx.require(usage_key(&region.disk_id)?)?;
-    usage.capacity = usage
-        .capacity
-        .checked_add(delta)
-        .ok_or_else(|| corrupt("reclaimed capacity overflow"))?;
-    tx.put(usage_key(&region.disk_id)?, &usage)?;
-    tx.put(region_key(&region.disk_id)?, &next)?;
-    release(
-        tx,
-        &next,
-        &PhysicalExtent {
-            disk_id: region.disk_id.clone(),
-            offset: region.end,
-            length: delta,
-            generation: 0,
-            flags: 0,
-        },
-    )
+    let old_capacity = old.capacity()?;
+    let new_capacity = new.capacity()?;
+    if old == new {
+        return Ok(());
+    }
+    let mut usage: DataUsage = tx.require(usage_key(&old.disk_id)?)?;
+    if usage.capacity != old_capacity || usage.free > old_capacity {
+        return Err(corrupt("invalid pre-reclaim capacity"));
+    }
+    usage.capacity = new_capacity;
+    tx.put(usage_key(&old.disk_id)?, &usage)?;
+    tx.put(region_key(&old.disk_id)?, new)?;
+    // Only the set difference is released. Merging an island with the
+    // primary span must never free its already-owned data again.
+    let mut added = 0u64;
+    for (start, end) in new.spans() {
+        let mut cursor = start;
+        for (a, b) in old.spans().filter(|(a, b)| *a < end && start < *b) {
+            if cursor < a {
+                release(
+                    tx,
+                    new,
+                    &PhysicalExtent {
+                        disk_id: new.disk_id.clone(),
+                        offset: cursor,
+                        length: a - cursor,
+                        generation: 0,
+                        flags: 0,
+                    },
+                )?;
+                added += a - cursor;
+            }
+            cursor = b;
+        }
+        if cursor < end {
+            release(
+                tx,
+                new,
+                &PhysicalExtent {
+                    disk_id: new.disk_id.clone(),
+                    offset: cursor,
+                    length: end - cursor,
+                    generation: 0,
+                    flags: 0,
+                },
+            )?;
+            added += end - cursor;
+        }
+    }
+    if added != new_capacity - old_capacity {
+        return Err(corrupt("reclaimed extent accounting mismatch"));
+    }
+    Ok(())
 }

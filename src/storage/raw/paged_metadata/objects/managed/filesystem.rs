@@ -63,12 +63,9 @@ impl MetadataReclaim {
             || self.old.is_empty()
             || self.old.len() != self.new.len()
             || self.old.iter().zip(&self.new).any(|(a, b)| {
-                a.disk_id != b.disk_id
-                    || a.start != b.start
-                    || a.block_size != b.block_size
-                    || b.end < a.end
-                    || b.block_size == 0
-                    || !b.end.is_multiple_of(b.block_size)
+                a.validate_geometry().is_err()
+                    || b.validate_geometry().is_err()
+                    || !b.contains_region(a)
             })
             || self.old == self.new
         {
@@ -326,9 +323,7 @@ impl ManagedFilesystem {
         let old = self.data_regions();
         let mut tx = self.edit()?;
         for (a, b) in old.iter().zip(regions) {
-            if b.end > a.end {
-                free::grow_tail(&mut tx, a, b.end)?;
-            }
+            free::grow_region(&mut tx, a, b)?;
         }
         tx.remove(Self::segment_reclaim_key());
         tx.remove(Self::segment_reservation_key());
@@ -356,7 +351,11 @@ impl ManagedFilesystem {
         }
         let mut tx = self.edit()?;
         for (a, b) in old.iter().zip(regions) {
-            if a.disk_id != b.disk_id || a.start != b.start || a.block_size != b.block_size {
+            if a.disk_id != b.disk_id
+                || a.start != b.start
+                || a.block_size != b.block_size
+                || a.additional != b.additional
+            {
                 return Err(invalid("invalid segment region"));
             }
             free::shrink_tail(&mut tx, a, b.end)?;
@@ -436,10 +435,12 @@ impl ManagedFilesystem {
                     if old.start != region.start || old.block_size != region.block_size {
                         return Err(invalid("invalid reserve geometry"));
                     }
-                    if region.end > old.end {
-                        free::grow_tail(tx, old, region.end)?;
-                    } else {
+                    if region.contains_region(old) {
+                        free::grow_region(tx, old, region)?;
+                    } else if old.additional == region.additional {
                         free::shrink_tail(tx, old, region.end)?;
+                    } else {
+                        return Err(invalid("unsupported staged data geometry change"));
                     }
                 } else {
                     free::add_region(tx, region)?;
@@ -487,7 +488,9 @@ impl ManagedFilesystem {
                 .iter()
                 .find(|r| r.disk_id == arena.disk_id)
                 .ok_or_else(|| invalid("missing staged data region"))?;
-            if arena.offset < region.end {
+            if region.spans().any(|(start, end)| {
+                start < arena.offset.saturating_add(arena.length) && arena.offset < end
+            }) {
                 return Err(invalid("staged metadata overlaps new data geometry"));
             }
             if source.members.iter().any(|m| {

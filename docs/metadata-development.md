@@ -110,16 +110,21 @@ same transaction as the change.
 ## Reclaiming unused metadata segments
 
 `argosfs managed reclaim-metadata` and mounted control reclaim remove whole
-unreferenced appended segments that physically border the data region. The
+unreferenced logical suffixes, even when physically interleaved with live
+metadata. The data allocator tracks sorted, disjoint intervals and coalesces
+adjacent spans; the certified epoch independently verifies exact physical
+partition coverage across data, both metadata banks and allocator maps. The
 authenticated radix allocator locates the highest referenced page in both
 retained roots without a full scan. A durable intent precedes an epoch
 publication. The allocator's data free index is enlarged only after the new
 mapping is certified. A full-pool reopen completes a certified pending intent
 before returning a writer. A degraded reopen never releases that space.
-The operation retains at least 512 pages of metadata headroom. It can also
-trim physically adjacent spare-bank segments, or release an entire contiguous
-secondary spare bank when the genesis bank is active. Interleaved extents
-that are not adjacent to the data boundary remain reserved.
+The operation retains at least 512 pages of metadata headroom. It can trim
+all appended spare-bank segments, or release the entire secondary spare bank
+when the genesis bank is active. The new free index receives only the set
+difference between old and new data spans, so merging a reclaimed island into
+the primary span cannot free previously allocated data again. Foreground
+metadata growth still reserves from the primary contiguous free tail.
 
 `argosfs managed compact-metadata` (also available through mounted control)
 packs the certified graph into a disjoint bank, with a target sized from the

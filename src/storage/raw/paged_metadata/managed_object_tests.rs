@@ -40,6 +40,7 @@ fn fixture_managed(
             start: ARENA_LEN,
             end: ARENA_LEN + blocks * BLOCK,
             block_size: BLOCK,
+            additional: Vec::new(),
         })
         .collect();
     (dir, backend, arenas, regions)

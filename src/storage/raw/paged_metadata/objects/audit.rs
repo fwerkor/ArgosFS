@@ -227,10 +227,10 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 if old.is_empty()
                     || old.len() != new.len()
                     || old.iter().zip(&new).any(|(a, b)| {
-                        a.disk_id != b.disk_id
-                            || a.start != b.start
-                            || a.block_size != b.block_size
-                            || b.end <= b.start
+                        a.validate_geometry().is_err()
+                            || b.validate_geometry().is_err()
+                            || !a.contains_region(b)
+                            || a.additional != b.additional
                             || b.end >= a.end
                     })
                 {

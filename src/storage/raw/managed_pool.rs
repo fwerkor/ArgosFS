@@ -130,6 +130,7 @@ fn geometry(headers: &[RawSuperblock]) -> Vec<DataRegion> {
             start: sb.data.offset,
             end: sb.data.offset + sb.data.length,
             block_size: 4096,
+            additional: Vec::new(),
         })
         .collect()
 }

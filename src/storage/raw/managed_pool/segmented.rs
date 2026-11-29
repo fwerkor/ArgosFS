@@ -246,33 +246,37 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
             .offset
             .checked_add(sb.data.length)
             .ok_or_else(|| bad("data end overflow"))?;
+        region.validate_geometry()?;
         if region.disk_id != sb.disk_id
             || region.start != sb.data.offset
-            || region.end <= region.start
-            || region.end > data_end
-            || !region.end.is_multiple_of(PAGE)
             || region.block_size != PAGE
+            || region.spans().any(|(_, end)| end > data_end)
         {
             return Err(bad("invalid segment/data boundary"));
         }
-        // The original metadata region and the reserved data tail must form
-        // an exact partition of the two banks. Neither gaps (leaks) nor
-        // overlapping maps, data allocations or superblock space are valid.
-        let mut extents = Vec::new();
-        for bank in std::iter::once(layout).chain(spare) {
-            extents.extend(bank.segments.iter().copied());
-            extents.push(bank.map);
-        }
-        extents.sort_by_key(|r| r.offset);
-        let mut cursor = sb.metadata.offset;
+        // Validate the physical partition independently of logical segment
+        // order: both banks, their maps and all data spans must account for
+        // every usable byte exactly once. The fixed intervening allocator
+        // and catalog area is never eligible for either allocation domain.
         let metadata_end = sb
             .metadata
             .offset
             .checked_add(sb.metadata.length)
             .ok_or_else(|| bad("metadata end overflow"))?;
+        let mut extents = Vec::new();
+        for bank in std::iter::once(layout).chain(spare) {
+            extents.extend(bank.segments.iter().copied());
+            extents.push(bank.map);
+        }
+        extents.extend(region.spans().map(|(start, end)| RawRegion {
+            offset: start,
+            length: end - start,
+        }));
+        extents.sort_by_key(|r| r.offset);
+        let mut cursor = sb.metadata.offset;
         for extent in extents {
             if cursor == metadata_end {
-                cursor = region.end;
+                cursor = sb.data.offset;
             }
             let end = extent
                 .offset
@@ -280,14 +284,11 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
                 .ok_or_else(|| bad("segment overflow"))?;
             if extent.offset != cursor
                 || cursor < metadata_end && end > metadata_end
-                || cursor >= region.end && end > data_end
+                || end > data_end
             {
                 return Err(bad("segmented physical partition mismatch"));
             }
             cursor = end;
-        }
-        if cursor == metadata_end {
-            cursor = region.end;
         }
         if cursor != data_end {
             return Err(bad("unaccounted metadata reserve"));
@@ -337,6 +338,7 @@ pub(super) fn plan_stage_minimum(
                 start: sb.data.offset,
                 end: sb.data.offset + sb.data.length,
                 block_size: PAGE,
+                additional: Vec::new(),
             });
         let mut target = if let Some(active) = old.segments.iter().find(|s| s.disk_id == sb.disk_id)
         {
@@ -584,8 +586,8 @@ impl ManagedPool {
         Ok(true)
     }
 
-    /// Release entirely unreferenced appended segments at the physical
-    /// data boundary. No active or retained metadata page is relocated.
+    /// Release unreferenced logical suffixes and inactive-bank reservations,
+    /// including physical intervals interleaved with retained metadata.
     pub fn reclaim_metadata(mut self) -> Result<Self> {
         self.reclaim_metadata_mounted()?;
         Ok(self)
@@ -614,69 +616,41 @@ impl ManagedPool {
                 .ok_or_else(|| bad("missing member header"))?;
             let base = SegmentLayout::initial(sb)?;
             let active_genesis = layout.bank(&base)? == 0;
-            let mut spare = next
+            // Only a logical suffix of the active bank can be removed: the
+            // remaining virtual-to-physical translation must be identical.
+            // Its physical position no longer needs to border the data tail.
+            while layout.segments.len() > 1 {
+                let last = *layout.segments.last().unwrap();
+                if layout.backed_bytes() - last.length < used.saturating_add(512 * PAGE) {
+                    break;
+                }
+                layout.segments.pop();
+                region.reclaim_extent(last.offset, last.length)?;
+                released = released
+                    .checked_add(last.length)
+                    .ok_or_else(|| bad("reclaim total overflow"))?;
+            }
+            if let Some(other) = next
                 .spare_segments
                 .iter_mut()
-                .find(|s| s.disk_id == layout.disk_id);
-            loop {
-                let mut progress = false;
-                if layout.segments.len() > 1 {
-                    let last = *layout.segments.last().unwrap();
-                    if last.offset == region.end
-                        && layout.backed_bytes() - last.length >= used.saturating_add(512 * PAGE)
-                    {
-                        layout.segments.pop();
-                        region.end += last.length;
-                        released = released
-                            .checked_add(last.length)
-                            .ok_or_else(|| bad("reclaim total overflow"))?;
-                        progress = true;
-                    }
+                .find(|s| s.disk_id == layout.disk_id)
+            {
+                // The inactive bank has no referenced pages. Keep only the
+                // mandatory genesis map and first segment, if applicable.
+                let keep = usize::from(!active_genesis);
+                while other.segments.len() > keep {
+                    let last = other.segments.pop().unwrap();
+                    region.reclaim_extent(last.offset, last.length)?;
+                    released = released
+                        .checked_add(last.length)
+                        .ok_or_else(|| bad("reclaim total overflow"))?;
                 }
-                if let Some(other) = spare.as_deref_mut() {
-                    if other.segments.len() > 1 {
-                        let last = *other.segments.last().unwrap();
-                        if last.offset == region.end {
-                            other.segments.pop();
-                            region.end += last.length;
-                            released = released
-                                .checked_add(last.length)
-                                .ok_or_else(|| bad("reclaim total overflow"))?;
-                            progress = true;
-                        }
-                    }
-                    // A whole secondary spare bank can be released, but the
-                    // fixed genesis bank must always remain reserved.
-                    if active_genesis {
-                        let mut extents = other.segments.clone();
-                        extents.push(other.map);
-                        extents.sort_by_key(|e| e.offset);
-                        let mut cursor = region.end;
-                        for extent in extents {
-                            if extent.offset != cursor {
-                                break;
-                            }
-                            cursor = cursor
-                                .checked_add(extent.length)
-                                .ok_or_else(|| bad("reclaim bank overflow"))?;
-                        }
-                        let bytes = other
-                            .backed_bytes()
-                            .checked_add(other.map.length)
-                            .ok_or_else(|| bad("reclaim bank overflow"))?;
-                        if cursor - region.end == bytes {
-                            region.end = cursor;
-                            released = released
-                                .checked_add(bytes)
-                                .ok_or_else(|| bad("reclaim total overflow"))?;
-                            drop_spares.insert(layout.disk_id.clone());
-                            spare = None;
-                            progress = true;
-                        }
-                    }
-                }
-                if !progress {
-                    break;
+                if active_genesis {
+                    region.reclaim_extent(other.map.offset, other.map.length)?;
+                    released = released
+                        .checked_add(other.map.length)
+                        .ok_or_else(|| bad("reclaim total overflow"))?;
+                    drop_spares.insert(layout.disk_id.clone());
                 }
             }
         }
@@ -922,6 +896,89 @@ mod tests {
         pool.fs.audit().unwrap();
     }
     #[test]
+    fn interleaved_reclaim_reuses_islands_and_merges_without_double_free() {
+        let (_dir, paths, mut pool) = fixture();
+        let bytes = 2 * 1024 * 1024;
+        pool = pool.extend_metadata(bytes).unwrap();
+        let old_suffix = pool.epoch.segments[0].segments[1];
+        // Switch banks: the old suffix now sits physically beyond the
+        // secondary map and its live pages, separated from the data tail.
+        pool = pool.reconfigure(&[], &[], 2, 1, Some(bytes)).unwrap();
+        let capacity = pool.fs.capacity_usage().unwrap();
+        let tail = pool.epoch.regions[0].end;
+        assert!(old_suffix.offset > tail);
+        assert_eq!(pool.reclaim_metadata_mounted().unwrap(), bytes * 3);
+        assert_eq!(pool.epoch.regions[0].end, tail);
+        assert_eq!(
+            pool.epoch.regions[0].additional,
+            vec![(old_suffix.offset, old_suffix.offset + bytes)]
+        );
+        assert_eq!(
+            pool.fs.capacity_usage().unwrap()[0].capacity,
+            capacity[0].capacity + bytes
+        );
+        let id = pool
+            .fs
+            .create("live", 1, b"island", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"reused data", &pool.layout)
+            .unwrap();
+        let (objects, _) = pool.fs.objects_page(None, 8).unwrap();
+        use crate::types::ShardLocation;
+        assert!(objects.iter().flat_map(|o| &o.placement.encoding.shards).any(|s| matches!(&s.location, Some(ShardLocation::RawExtent(e)) if e.disk_id == "disk-0000" && e.offset >= old_suffix.offset && e.offset < old_suffix.offset + bytes)));
+        pool.fs.fork_view("live", "saved", false).unwrap();
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.read_at("saved", id, 0, 32).unwrap(), b"reused data");
+        // Return to the genesis bank and release the intervening secondary
+        // bank. The new primary interval includes the existing island.
+        let pool = pool.compact_metadata().unwrap();
+        assert!(pool.epoch.regions.iter().all(|r| r.additional.is_empty()));
+        assert_eq!(pool.fs.read_at("live", id, 0, 32).unwrap(), b"reused data");
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        pool.fs.audit().unwrap();
+        assert_eq!(pool.fs.read_at("saved", id, 0, 32).unwrap(), b"reused data");
+    }
+    #[test]
+    fn interleaved_reclaim_recovers_after_epoch_publication() {
+        let (_dir, paths, pool) = fixture();
+        let bytes = 2 * 1024 * 1024;
+        let pool = pool.extend_metadata(bytes).unwrap();
+        let mut pool = pool.reconfigure(&[], &[], 2, 1, Some(bytes)).unwrap();
+        let old_capacity = pool.fs.capacity_usage().unwrap();
+        let mut next = pool.epoch.clone();
+        next.number += 1;
+        next.previous = next.members.clone();
+        for (spare, region) in next.spare_segments.iter_mut().zip(&mut next.regions) {
+            let suffix = spare.segments.pop().unwrap();
+            assert!(suffix.offset > region.end);
+            region.reclaim_extent(suffix.offset, suffix.length).unwrap();
+        }
+        pool.fs
+            .prepare_segment_reclaim(next.number, &next.regions)
+            .unwrap();
+        // Until the certified epoch is published, the islands are not data.
+        assert_eq!(pool.fs.capacity_usage().unwrap(), old_capacity);
+        next.source = Some(pool.fs.metadata_identity());
+        epochs::publish(&pool.backend, &pool.headers, &next).unwrap();
+        drop(pool);
+        // A degraded open cannot finalize the free-index transition.
+        let degraded = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+        assert_eq!(degraded.fs.capacity_usage().unwrap(), old_capacity);
+        drop(degraded);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.data_regions(), next.regions);
+        assert_eq!(
+            pool.fs.capacity_usage().unwrap()[0].capacity,
+            old_capacity[0].capacity + bytes
+        );
+        pool.fs.audit().unwrap();
+    }
+    #[test]
     fn reclaim_certified_epoch_recovers_before_free_index_publication() {
         let (_dir, paths, pool) = fixture();
         let original = pool.metadata_backed_bytes();
@@ -1023,6 +1080,7 @@ mod tests {
             start: sb.data.offset,
             end: sb.data.offset + sb.data.length,
             block_size: PAGE,
+            additional: Vec::new(),
         };
         extended
             .extend_to(&mut region, initial.backed_bytes() + 4 * 1024 * 1024)

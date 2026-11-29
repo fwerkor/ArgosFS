@@ -34,6 +34,91 @@ pub struct DataRegion {
     pub start: u64,
     pub end: u64,
     pub block_size: u64,
+    /// Additional disjoint, ordered data intervals (start, exclusive end).
+    /// A gap is reserved metadata; adjacent intervals are always coalesced.
+    pub additional: Vec<(u64, u64)>,
+}
+impl DataRegion {
+    pub(crate) fn spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        std::iter::once((self.start, self.end)).chain(self.additional.iter().copied())
+    }
+    pub(crate) fn validate_geometry(&self) -> Result<()> {
+        if !(4096..=65536).contains(&self.block_size)
+            || !self.block_size.is_power_of_two()
+            || self.additional.len() > 256
+        {
+            return Err(invalid("invalid managed data geometry"));
+        }
+        let mut previous = None;
+        for (start, end) in self.spans() {
+            if start >= end
+                || !start.is_multiple_of(self.block_size)
+                || !end.is_multiple_of(self.block_size)
+                || previous.is_some_and(|p| p >= start)
+            {
+                return Err(invalid("invalid or unmerged managed data interval"));
+            }
+            previous = Some(end);
+        }
+        Ok(())
+    }
+    pub(crate) fn capacity(&self) -> Result<u64> {
+        self.validate_geometry()?;
+        self.spans().try_fold(0u64, |total, (start, end)| {
+            total
+                .checked_add(end - start)
+                .ok_or_else(|| corrupt("data capacity overflow"))
+        })
+    }
+    pub(crate) fn contains(&self, start: u64, end: u64) -> bool {
+        if start >= end || start < self.start {
+            return false;
+        }
+        if end <= self.end {
+            return true;
+        }
+        let i = self.additional.partition_point(|(a, _)| *a <= start);
+        i.checked_sub(1)
+            .is_some_and(|i| end <= self.additional[i].1)
+    }
+    pub(crate) fn contains_region(&self, other: &Self) -> bool {
+        self.disk_id == other.disk_id
+            && self.start == other.start
+            && self.block_size == other.block_size
+            && other.spans().all(|(a, b)| self.contains(a, b))
+    }
+    pub(crate) fn reclaim_extent(&mut self, offset: u64, length: u64) -> Result<()> {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| invalid("reclaimed interval overflow"))?;
+        self.validate_geometry()?;
+        if offset < self.start
+            || offset >= end
+            || !offset.is_multiple_of(self.block_size)
+            || !end.is_multiple_of(self.block_size)
+            || self.spans().any(|(a, b)| offset < b && a < end)
+        {
+            return Err(invalid("invalid or overlapping reclaimed interval"));
+        }
+        let mut spans = self
+            .spans()
+            .chain(std::iter::once((offset, end)))
+            .collect::<Vec<_>>();
+        spans.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in spans {
+            if let Some(last) = merged.last_mut() {
+                if last.1 == a {
+                    last.1 = b;
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        self.end = merged[0].1;
+        self.additional = merged.split_off(1);
+        self.validate_geometry()
+    }
 }
 
 fn region_key(disk: &str) -> Result<TypedKey> {
@@ -64,7 +149,7 @@ fn change_free(
     let key = usage_key(&region.disk_id)?;
     let mut usage: DataUsage = tx.require(key.clone())?;
     if usage.disk_id != region.disk_id
-        || usage.capacity != region.end - region.start
+        || usage.capacity != region.capacity()?
         || usage.free > usage.capacity
     {
         return Err(corrupt("invalid managed capacity counter"));
@@ -95,13 +180,8 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
         .collect::<BTreeMap<_, _>>();
     let mut seen = BTreeSet::new();
     for region in regions {
-        if !seen.insert(&region.disk_id)
-            || !(4096..=65536).contains(&region.block_size)
-            || !region.block_size.is_power_of_two()
-            || !region.start.is_multiple_of(region.block_size)
-            || !region.end.is_multiple_of(region.block_size)
-            || region.end <= region.start
-        {
+        region.validate_geometry()?;
+        if !seen.insert(&region.disk_id) {
             return Err(invalid("invalid managed data region geometry"));
         }
         let arena = tree
@@ -116,8 +196,9 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
                     .checked_add(arena.arena.length)
                     .ok_or_else(|| invalid("metadata arena overflow"))?;
                 if device.status != DiskStatus::Online
-                    || region.end > device.capacity
-                    || (region.start < arena_end && arena.arena.offset < region.end)
+                    || region.spans().any(|(start, end)| {
+                        end > device.capacity || (start < arena_end && arena.arena.offset < end)
+                    })
                 {
                     return Err(invalid("invalid or overlapping managed data region"));
                 }
@@ -157,7 +238,7 @@ impl ManagedObjectGraph {
         let mut records = TypedChanges::new();
         for region in &regions {
             records.insert(region_key(&region.disk_id)?, Some(encode_record(region)?));
-            let capacity = region.end - region.start;
+            let capacity = region.capacity()?;
             records.insert(
                 usage_key(&region.disk_id)?,
                 Some(encode_record(&DataUsage {
@@ -166,12 +247,14 @@ impl ManagedObjectGraph {
                     free: capacity,
                 })?),
             );
-            let extent = free::Range {
-                offset: region.start,
-                length: region.end - region.start,
-            };
-            for key in free::range_keys(&region.disk_id, extent)? {
-                records.insert(key, Some(encode_record(&extent)?));
+            for (start, end) in region.spans() {
+                let extent = free::Range {
+                    offset: start,
+                    length: end - start,
+                };
+                for key in free::range_keys(&region.disk_id, extent)? {
+                    records.insert(key, Some(encode_record(&extent)?));
+                }
             }
         }
         let graph = ObjectGraph::initialize_with(tree, true, records, with_namespace)?;
@@ -238,7 +321,7 @@ impl ManagedObjectGraph {
         for region in &regions {
             let usage: DataUsage = required(&graph.tree, usage_key(&region.disk_id)?)?;
             if usage.disk_id != region.disk_id
-                || usage.capacity != region.end - region.start
+                || usage.capacity != region.capacity()?
                 || usage.free > usage.capacity
             {
                 return Err(corrupt("invalid managed capacity counter"));
@@ -261,7 +344,7 @@ impl ManagedObjectGraph {
             .map(|region| {
                 let usage: DataUsage = required(&self.graph.tree, usage_key(&region.disk_id)?)?;
                 if usage.disk_id != region.disk_id
-                    || usage.capacity != region.end - region.start
+                    || usage.capacity != region.capacity()?
                     || usage.free > usage.capacity
                 {
                     return Err(corrupt("invalid managed capacity counter"));
