@@ -848,10 +848,10 @@ impl ObjectGraph {
         }
         let mut tx = edit::Edit::new(&self.tree)?;
         let mut done = 0;
-        let tags = if self.tree.txid().is_multiple_of(2) {
-            [b'N', b'S']
+        let tags: [u8; 2] = if self.tree.txid().is_multiple_of(2) {
+            *b"NS"
         } else {
-            [b'S', b'N']
+            *b"SN"
         };
         for tag in tags {
             if done == max_edges {

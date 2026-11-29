@@ -36,8 +36,14 @@ esac
 
 case "$mode" in
   all|kernel)
+    # Authorization now lives in the filesystem, so kernel `default_permissions`
+    # is refused rather than silently applied first. This mode keeps exercising
+    # cross-user access, now through the filesystem's own POSIX DAC and NFSv4
+    # ACL evaluation.
     export ARGOSFS_COMPAT_SUITE="mounted-fuse-kernel-permissions"
-    export ARGOSFS_COMPAT_MOUNT_OPTIONS="allow_other,default_permissions"
+    export ARGOSFS_COMPAT_MOUNT_OPTIONS="allow_other"
+    export ARGOSFS_COMPAT_CHECK="readdirplus-permissions"
     "$repo/scripts/compat/run_mounted_fuse_compat.sh"
+    unset ARGOSFS_COMPAT_CHECK
     ;;
 esac

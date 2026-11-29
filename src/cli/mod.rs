@@ -155,10 +155,13 @@ pub fn run() -> Result<()> {
                 bail!("the segmented engine commits certified transactions synchronously");
             }
             let root = root.context("host mkfs requires ROOT")?;
-            let count = disks.unwrap_or(6);
-            if k == 0 || k.checked_add(m) != Some(count) {
-                bail!("--disks must equal --k + --m for a host volume");
+            let requested = disks.unwrap_or(6);
+            // `--disks` may exceed `--k + --m`, as it always has; the extra
+            // members are simply not part of the initial layout.
+            if k == 0 || k.checked_add(m).is_none_or(|n| n > requested) {
+                bail!("--disks must be at least --k + --m for a host volume");
             }
+            let count = k + m;
             if chunk_size != 65536 {
                 bail!("the segmented engine uses fixed 64 KiB data blocks");
             }

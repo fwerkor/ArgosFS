@@ -57,9 +57,13 @@ impl Identity {
     fn posix(&self, node: &NamespaceInode, mask: u32) -> Result<bool> {
         // Traversal/ownership metadata maps onto the POSIX owner bit; data and
         // directory rights map onto read/write/execute respectively.
+        // `DELETE` is not a right over the file itself in POSIX; it comes from
+        // write access to the parent, which `Identity::delete` checks. Mapping
+        // it onto the execute bit here would make an owner-only file
+        // undeletable.
         let read = mask & (READ_DATA | READ_ATTRIBUTES | READ_ACL | READ_NAMED_ATTRS) != 0;
         let write = mask & (WRITE_DATA | APPEND_DATA | WRITE_ATTRIBUTES | DELETE_CHILD) != 0;
-        let execute = mask & (EXECUTE | DELETE) != 0;
+        let execute = mask & EXECUTE != 0;
         let mut right = 0;
         if read {
             right |= 0o4;
