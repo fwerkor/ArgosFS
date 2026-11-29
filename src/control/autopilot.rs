@@ -149,7 +149,10 @@ impl TierPolicy {
         mtime_ns: u64,
     ) -> StorageTier {
         if boot_critical {
-            return self.policies.boot_critical_tier.unwrap_or(StorageTier::Warm);
+            return self
+                .policies
+                .boot_critical_tier
+                .unwrap_or(StorageTier::Warm);
         }
         let idle = now_ns.saturating_sub(mtime_ns);
         if let Some(after) = self.policies.cold_after_seconds {

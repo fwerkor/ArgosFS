@@ -659,7 +659,11 @@ impl ManagedPool {
                 }
             }
             let mut mapped = std::iter::once(&*layout)
-                .chain(next.spare_segments.iter().filter(|s| s.disk_id == layout.disk_id))
+                .chain(
+                    next.spare_segments
+                        .iter()
+                        .filter(|s| s.disk_id == layout.disk_id),
+                )
                 .flat_map(|bank| {
                     bank.segments
                         .iter()
@@ -1305,7 +1309,10 @@ mod tests {
             .find(|r| r.disk_id == regions[0].disk_id)
             .unwrap()
             .clone();
-        assert_eq!(carved.additional, vec![(middle + bytes, regions[0].data_end())]);
+        assert_eq!(
+            carved.additional,
+            vec![(middle + bytes, regions[0].data_end())]
+        );
         assert_eq!(carved.data_end(), regions[0].data_end());
         pool.fs.audit().unwrap();
         // Publishing the reservation must reuse the exact durable intervals
@@ -1382,10 +1389,24 @@ mod tests {
             pool.fs.audit().unwrap();
             let id = pool
                 .fs
-                .create("live", 1, format!("r{round}").as_bytes(), NamespaceKind::File, 0o600, 0, 0)
+                .create(
+                    "live",
+                    1,
+                    format!("r{round}").as_bytes(),
+                    NamespaceKind::File,
+                    0o600,
+                    0,
+                    0,
+                )
                 .unwrap();
             pool.fs
-                .write_at("live", id, 0, format!("round {round}").as_bytes(), &pool.layout)
+                .write_at(
+                    "live",
+                    id,
+                    0,
+                    format!("round {round}").as_bytes(),
+                    &pool.layout,
+                )
                 .unwrap();
             pool.fs.audit().unwrap();
         }
@@ -1395,7 +1416,10 @@ mod tests {
         drop(pool);
         let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
         for round in 0..3u64 {
-            let id = pool.fs.resolve_path("live", format!("/r{round}").as_bytes(), false).unwrap();
+            let id = pool
+                .fs
+                .resolve_path("live", format!("/r{round}").as_bytes(), false)
+                .unwrap();
             assert_eq!(
                 pool.fs.read_at("live", id, 0, 32).unwrap(),
                 format!("round {round}").into_bytes()

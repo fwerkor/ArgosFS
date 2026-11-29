@@ -14,8 +14,8 @@ pub(super) use filesystem::BLOCK_SIZE as NAMESPACE_BLOCK_SIZE;
 pub use filesystem::{FileCreate, InodeUpdate, ManagedFilesystem};
 mod free;
 mod keys;
-pub(super) use keys::{encoding_epoch, registry_key, KeyRegistry};
 pub use keys::ConversionReport;
+pub(super) use keys::{encoding_epoch, registry_key, KeyRegistry};
 mod maintenance;
 mod replacement;
 pub use codec::ObjectLayout;
@@ -438,10 +438,7 @@ impl ManagedObjectGraph {
 
     /// Every published view with its name, for bounded policy walks.
     pub(super) fn views(&self) -> Result<Vec<(String, View)>> {
-        let page = self
-            .graph
-            .tree
-            .scan(&prefix_window(key(VIEW, b""), 64))?;
+        let page = self.graph.tree.scan(&prefix_window(key(VIEW, b""), 64))?;
         let mut views = Vec::new();
         for (record, value) in page.records {
             if record.as_bytes().len() <= 2 {

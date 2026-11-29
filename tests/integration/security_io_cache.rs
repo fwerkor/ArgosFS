@@ -669,7 +669,10 @@ fn export_tree_replaces_existing_leaf_symlink_without_following_it() {
         .unwrap();
     assert!(status.success());
     assert_eq!(fs::read(&outside).unwrap(), b"outside sentinel");
-    assert_eq!(fs::read(fresh.join("data/file.txt")).unwrap(), b"inside export");
+    assert_eq!(
+        fs::read(fresh.join("data/file.txt")).unwrap(),
+        b"inside export"
+    );
     assert!(!fs::symlink_metadata(fresh.join("data/file.txt"))
         .unwrap()
         .file_type()

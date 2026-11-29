@@ -102,7 +102,6 @@ pub(super) fn write_xattr_nofollow(path: &Path, name: &str, value: &[u8]) -> Res
     Ok(())
 }
 
-
 pub(super) fn lchown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
     let c_path = c_path(path)?;
     let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
@@ -112,4 +111,3 @@ pub(super) fn lchown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
     }
     Ok(())
 }
-

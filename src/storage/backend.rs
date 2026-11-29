@@ -133,11 +133,7 @@ impl HostMemberBackend {
 
     /// Create (or reopen) `count` member files under the host member
     /// directory. Existing members are never resized or truncated.
-    pub fn ensure(
-        root: impl AsRef<Path>,
-        count: usize,
-        member_bytes: u64,
-    ) -> Result<Self> {
+    pub fn ensure(root: impl AsRef<Path>, count: usize, member_bytes: u64) -> Result<Self> {
         if count == 0 || member_bytes < 16 * 1024 * 1024 {
             return Err(ArgosError::Invalid(
                 "host members need at least 16 MiB each".into(),
@@ -216,7 +212,10 @@ impl StorageBackend for HostMemberBackend {
 
     fn read_at(&self, device_id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
         let member = self.member(device_id)?;
-        if offset.checked_add(buf.len() as u64).is_none_or(|end| end > member.capacity) {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > member.capacity)
+        {
             return Err(ArgosError::Invalid("host read outside member".into()));
         }
         member.file.read_exact_at(buf, offset)?;

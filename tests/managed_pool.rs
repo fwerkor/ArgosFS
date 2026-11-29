@@ -1047,7 +1047,10 @@ fn host_volume_formats_and_round_trips_through_the_certified_engine() {
         .args(["mkfs", root_arg, "--disks", "2", "--k", "2", "--m", "0"])
         .output()
         .unwrap();
-    assert!(!out.status.success(), "populated host volume was overwritten");
+    assert!(
+        !out.status.success(),
+        "populated host volume was overwritten"
+    );
 }
 
 #[test]
@@ -1073,11 +1076,28 @@ fn capos_boot_sequence_scan_replay_fsck_preflight_and_root_mount() {
         out.stdout
     };
     let images_arg = format!("{},{}", paths[0].display(), paths[1].display());
-    ok(&["mkfs", "--backend", "loop", "--images", &images_arg, "--k", "2", "--m", "0"]);
+    ok(&[
+        "mkfs",
+        "--backend",
+        "loop",
+        "--images",
+        &images_arg,
+        "--k",
+        "2",
+        "--m",
+        "0",
+    ]);
 
     // 1. scan reports the certified superblock as valid and clean, which is
     // what the initramfs uses to decide whether replay/fsck are needed.
-    let scan = ok(&["scan", "--backend", "loop", "--images", &images_arg, "--json"]);
+    let scan = ok(&[
+        "scan",
+        "--backend",
+        "loop",
+        "--images",
+        &images_arg,
+        "--json",
+    ]);
     let scan: serde_json::Value = serde_json::from_slice(&scan).unwrap();
     assert_eq!(scan.as_array().unwrap().len(), 2);
     for device in scan.as_array().unwrap() {
@@ -1088,7 +1108,13 @@ fn capos_boot_sequence_scan_replay_fsck_preflight_and_root_mount() {
 
     // 2. replay on a certified root is a no-op that reports the metadata
     // source instead of pretending a journal was replayed.
-    let replay = ok(&["replay-journal", "--backend", "loop", "--images", &images_arg]);
+    let replay = ok(&[
+        "replay-journal",
+        "--backend",
+        "loop",
+        "--images",
+        &images_arg,
+    ]);
     let replay: serde_json::Value = serde_json::from_slice(&replay).unwrap();
     assert_eq!(replay["metadata_source"], "certified-root");
     assert_eq!(replay["replayed"], false);
@@ -1120,8 +1146,11 @@ fn capos_boot_sequence_scan_replay_fsck_preflight_and_root_mount() {
     std::fs::create_dir(&target).unwrap();
     let control = dir.path().join("control");
     std::fs::create_dir(&control).unwrap();
-    std::fs::set_permissions(&control, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .unwrap();
+    std::fs::set_permissions(
+        &control,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let socket = control.join("root.sock");
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
         .args([

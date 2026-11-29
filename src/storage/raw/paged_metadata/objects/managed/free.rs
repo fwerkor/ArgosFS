@@ -35,7 +35,8 @@ pub(super) fn range_keys(disk: &str, range: Range) -> Result<[TypedKey; 2]> {
     ])
 }
 
-pub(super) fn validate_range(region: &DataRegion, range: Range) -> Result<()> {    if region.block_size == 0
+pub(super) fn validate_range(region: &DataRegion, range: Range) -> Result<()> {
+    if region.block_size == 0
         || range.length == 0
         || !range.offset.is_multiple_of(region.block_size)
         || !range.length.is_multiple_of(region.block_size)
@@ -473,7 +474,9 @@ pub(super) fn carve_interval(
         ScanOrder::Descending,
     )?
     else {
-        return Err(invalid("metadata reserve requires an exactly free interval"));
+        return Err(invalid(
+            "metadata reserve requires an exactly free interval",
+        ));
     };
     let range = checked_range(tx, region, &found, &bytes)?;
     let range_end = range
@@ -481,7 +484,9 @@ pub(super) fn carve_interval(
         .checked_add(range.length)
         .ok_or_else(|| corrupt("free range overflow"))?;
     if range.offset > start || range_end < end {
-        return Err(invalid("metadata reserve requires an exactly free interval"));
+        return Err(invalid(
+            "metadata reserve requires an exactly free interval",
+        ));
     }
     remove(tx, &region.disk_id, range)?;
     if range.offset < start {

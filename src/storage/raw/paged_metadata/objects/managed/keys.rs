@@ -164,7 +164,9 @@ impl ManagedObjectGraph {
         layout: ObjectLayout,
     ) -> Result<ConversionReport> {
         if self.active_key_epoch()? != Some(epoch) {
-            return Err(ArgosError::Conflict("conversion epoch is not active".into()));
+            return Err(ArgosError::Conflict(
+                "conversion epoch is not active".into(),
+            ));
         }
         self.require_rekey_keys(epoch)?;
         // Resume an interrupted conversion instead of refusing it: the durable

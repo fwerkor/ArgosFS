@@ -119,9 +119,9 @@ pub(super) fn mount_root(
     for option in options.iter().flat_map(|s| s.split(',')) {
         match option {
             "" => {}
-            "default_permissions" => bail!(
-                "default_permissions would disable NFSv4 ACL authorization"
-            ),
+            "default_permissions" => {
+                bail!("default_permissions would disable NFSv4 ACL authorization")
+            }
             "allow_other" => config.acl = SessionACL::All,
             "allow_root" if config.acl != SessionACL::All => config.acl = SessionACL::RootAndOwner,
             "allow_root" => {}
@@ -239,7 +239,7 @@ pub(super) fn mkfs_host(
     }
     // Never overwrite a populated volume, and never mix a host volume with
     // the retired directory-based metadata.
-    if root.join(".argosfs/metadata.json") .exists() || root.join(".argosfs/devices").exists() {
+    if root.join(".argosfs/metadata.json").exists() || root.join(".argosfs/devices").exists() {
         bail!(
             "{} already holds the retired host-format metadata; use a fresh root",
             root.display()
@@ -855,10 +855,7 @@ pub(super) fn autopilot(
         pause = Some("observe policy");
     } else if !locked.is_empty() {
         pause = Some("payload keys are locked");
-    } else if policy
-        .background_io
-        .pause_if_foreground_p99_ms
-        .is_some()
+    } else if policy.background_io.pause_if_foreground_p99_ms.is_some()
         && !crate::control::autopilot::has_latency_telemetry()
     {
         pause = Some("requested latency pause needs certified-engine telemetry");
@@ -902,23 +899,24 @@ pub(super) fn autopilot(
     // A pool that has never been scrubbed gets one automatically. A finished
     // sweep is only repeated once its recorded completion time is older than
     // the configured interval; restarting every cycle would never converge.
-    let scrub_due = |scrub: &Option<crate::storage::raw::paged_metadata::objects::ScrubProgress>| {
-        let Some(progress) = scrub else {
-            return true;
+    let scrub_due =
+        |scrub: &Option<crate::storage::raw::paged_metadata::objects::ScrubProgress>| {
+            let Some(progress) = scrub else {
+                return true;
+            };
+            let Some(interval) = policy.scrub.interval_seconds else {
+                return false;
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            progress.complete
+                && progress.completed_at_ns.is_none_or(|done| {
+                    now.saturating_sub(done) >= interval.saturating_mul(1_000_000_000)
+                })
         };
-        let Some(interval) = policy.scrub.interval_seconds else {
-            return false;
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
-        progress.complete
-            && progress
-                .completed_at_ns
-                .is_none_or(|done| now.saturating_sub(done) >= interval.saturating_mul(1_000_000_000))
-    };
     let planned = if pause.is_some() {
         "observe"
     } else if evacuation.as_ref().is_some_and(|p| !p.complete) {
@@ -994,4 +992,3 @@ pub(super) fn autopilot(
         json!({"health":{"volume_uuid":pool.pool_uuid,"txid":pool.fs.txid(),"capacity":pool.fs.capacity_usage()?,"available_members":pool.available,"locked_key_epochs":locked},"telemetry":telemetry,"planner":{"adaptive_mode":policy.mode,"pause_reason":pause,"budget":budget},"decisions":[{"target":"object-graph","chosen_action":planned,"executed":!dry_run && pause.is_none()}],"result":result}),
     )
 }
-

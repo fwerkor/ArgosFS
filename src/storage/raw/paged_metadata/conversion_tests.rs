@@ -1,6 +1,6 @@
 //! Plaintext-to-encrypted conversion and per-tier placement policy.
-use super::managed_object_tests::{fixture_managed, key, put};
 use super::super::objects::{ManagedFilesystem, ManagedObjectGraph, NamespaceKind, ObjectLayout};
+use super::managed_object_tests::{fixture_managed, key, put};
 use super::*;
 use crate::types::{Compression, StorageTier};
 
@@ -67,9 +67,11 @@ fn plaintext_conversion_rewrites_every_object_and_resumes_after_interruption() {
 #[test]
 fn plaintext_conversion_is_required_before_any_new_plaintext_write() {
     let (_dir, backend, arenas, regions) = fixture_managed(1, 32);
-    let mut graph =
-        ManagedObjectGraph::initialize(TypedMetadata::format(backend, POOL, arenas).unwrap(), regions)
-            .unwrap();
+    let mut graph = ManagedObjectGraph::initialize(
+        TypedMetadata::format(backend, POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
     let data = vec![9; 4096];
     let layout = layout_for(&["disk-0000"], 1, 0);
     graph.write_plain("live", key(0), &data, &layout).unwrap();
@@ -131,7 +133,10 @@ fn tier_policy_reencodes_objects_and_reports_per_tier_usage() {
         paths: Default::default(),
     };
     let report = fs.apply_tier_policy(&policy).unwrap();
-    assert_eq!(report.migrated, 1, "only the small file is within the hot cap");
+    assert_eq!(
+        report.migrated, 1,
+        "only the small file is within the hot cap"
+    );
     let after = fs.tier_usage().unwrap();
     assert_eq!(after[&StorageTier::Hot].inodes, 1);
     // Root directory plus the large file stay Warm.

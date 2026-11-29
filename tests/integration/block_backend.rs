@@ -41,12 +41,6 @@ fn raw_superblock_builder_rejects_overflowing_layout_fields() {
     assert_eq!(err.errno(), libc::EINVAL);
 }
 
-
-
-
-
-
-
 #[test]
 fn single_device_loop_rootfs_smoke_import_export() {
     let tmp = TempDir::new().unwrap();
@@ -619,8 +613,6 @@ fn raw_journal_partial_tail_is_audited_and_data_remains_readable() {
     assert_eq!(report.raw_journal_members.len(), 1);
     assert!(report.raw_journal_members[0].invalid_entries > 0);
 }
-
-
 
 #[test]
 fn raw_journal_member_reports_quorum_across_devices() {
@@ -1357,8 +1349,6 @@ fn loop_block_add_device_initializes_new_member() {
     assert_eq!(scan.iter().filter(|device| device.valid).count(), 4);
 }
 
-
-
 #[test]
 fn offline_loop_member_can_be_reconstructed_onto_replacement() {
     let tmp = TempDir::new().unwrap();
@@ -1410,8 +1400,6 @@ fn offline_loop_member_can_be_reconstructed_onto_replacement() {
     assert_eq!(repaired.read_file("/payload", false).unwrap(), payload);
     assert!(repaired.fsck(false, false).unwrap().errors.is_empty());
 }
-
-
 
 #[test]
 fn raw_recovery_ignores_unquorumed_metadata_and_journal_tail() {

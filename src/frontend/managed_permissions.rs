@@ -162,11 +162,9 @@ impl Identity {
             ArgosError::PermissionDenied("cannot authenticate supplementary groups".into())
         })?;
         let decision = |node: &NamespaceInode, mask| {
-            node.nfs4_acl
-                .as_ref()
-                .map_or(Decision::Unspecified, |acl| {
-                    decide(acl, node.uid, node.gid, self.uid, groups, mask)
-                })
+            node.nfs4_acl.as_ref().map_or(Decision::Unspecified, |acl| {
+                decide(acl, node.uid, node.gid, self.uid, groups, mask)
+            })
         };
         // An explicit DENY on either side is authoritative.
         if decision(target, DELETE) == Decision::Deny

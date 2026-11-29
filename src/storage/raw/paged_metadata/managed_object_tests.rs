@@ -925,8 +925,7 @@ fn managed_acl_grants_rights_that_posix_mode_bits_deny() {
         .map(|d| (d.device_id, d.path))
         .collect::<Vec<_>>();
     drop(backend);
-    let mut fs =
-        ManagedFilesystem::format_exclusive_loop(devices, POOL, arenas, regions).unwrap();
+    let mut fs = ManagedFilesystem::format_exclusive_loop(devices, POOL, arenas, regions).unwrap();
     let layout = ObjectLayout {
         data_shards: 1,
         parity_shards: 0,
@@ -971,8 +970,7 @@ fn managed_acl_grants_rights_that_posix_mode_bits_deny() {
         fuser_crate::MountOption::NoDev,
     ];
     let _session = fuser_crate::spawn_mount(
-        crate::frontend::managed_writable::ManagedWritable::new(fs, "live".into(), layout)
-            .unwrap(),
+        crate::frontend::managed_writable::ManagedWritable::new(fs, "live".into(), layout).unwrap(),
         &mountpoint,
         &config,
     )
@@ -1683,7 +1681,9 @@ fn managed_encryption_rejects_external_plaintext_and_nonempty_enable() {
     graph.write_plain("live", key(0), &data, &layout).unwrap();
     // Registering an epoch without converting would leave that object behind
     // as unreadable plaintext; the conversion path is the supported one.
-    let report = graph.convert_plaintext("test-passphrase", layout.clone()).unwrap();
+    let report = graph
+        .convert_plaintext("test-passphrase", layout.clone())
+        .unwrap();
     assert_eq!(report.epoch, 1);
     assert_eq!(report.rekeyed, 1);
     assert_eq!(report.failures, 0);
@@ -1736,10 +1736,8 @@ fn plaintext_conversion_rewrites_every_object_and_resumes_after_interruption() {
     let cursor = partial.after;
     drop(graph);
     // Resume on a reopened handle; the durable cursor must not restart.
-    let mut graph = ManagedObjectGraph::open(
-        TypedMetadata::open(backend, POOL, arenas).unwrap(),
-    )
-    .unwrap();
+    let mut graph =
+        ManagedObjectGraph::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
     // The key registry survives reopen but the passphrase does not, so the
     // sweep must refuse to continue until the epoch is unlocked again.
     assert!(graph.scrub_progress().unwrap().is_some_and(|p| !p.complete));
@@ -2336,7 +2334,3 @@ fn managed_punch_hole_is_atomic_preserves_history_and_reclaims_full_windows() {
     assert_eq!(fs.stat("live", id).unwrap().allocated_sectors, 0);
     fs.audit().unwrap();
 }
-
-
-
-

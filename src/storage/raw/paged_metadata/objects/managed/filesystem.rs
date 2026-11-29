@@ -291,9 +291,9 @@ impl ManagedFilesystem {
     ) -> Result<Option<Vec<(String, u64, u64)>>> {
         let pending: Option<(Vec<DataRegion>, Vec<DataRegion>)> =
             read(&self.inner.graph.tree, Self::segment_reservation_key())?;
-        let Some((old, new)) = pending.filter(|(old, new)| {
-            old == previous && new == &self.data_regions()
-        }) else {
+        let Some((old, new)) =
+            pending.filter(|(old, new)| old == previous && new == &self.data_regions())
+        else {
             return Ok(None);
         };
         let mut intervals = Vec::with_capacity(new.len());
@@ -484,7 +484,10 @@ impl ManagedFilesystem {
             next.push(free::reserve_tail_interval(&mut tx, region, start, length)?);
         }
         next.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
-        tx.put(Self::segment_reservation_key(), &(self.data_regions(), next.clone()))?;
+        tx.put(
+            Self::segment_reservation_key(),
+            &(self.data_regions(), next.clone()),
+        )?;
         tx.remove(Self::segment_reclaim_key());
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
@@ -681,7 +684,12 @@ impl ManagedFilesystem {
         self.inner
             .regions
             .values()
-            .map(|region| Ok((region.disk_id.clone(), free::largest_run_below(&tx, region, limit)?)))
+            .map(|region| {
+                Ok((
+                    region.disk_id.clone(),
+                    free::largest_run_below(&tx, region, limit)?,
+                ))
+            })
             .collect()
     }
     pub fn compression_policy(&self) -> Result<(crate::types::Compression, i32)> {
