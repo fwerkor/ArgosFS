@@ -22,8 +22,8 @@ mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
 pub use managed::{
-    DataRegion, DataUsage, EvacuationProgress, InodeUpdate, ManagedFilesystem, ManagedObjectGraph,
-    ObjectLayout, ReplacementReport, ScrubFailure, ScrubPage, ScrubProgress,
+    DataRegion, DataUsage, EvacuationProgress, FileCreate, InodeUpdate, ManagedFilesystem,
+    ManagedObjectGraph, ObjectLayout, ReplacementReport, ScrubFailure, ScrubPage, ScrubProgress,
 };
 
 const VIEW: u16 = 17;
@@ -135,6 +135,8 @@ struct NodeRef {
     min: BlockKey,
     max: BlockKey,
     last_end: u64,
+    mapped_bytes: u128,
+    mapped_sectors: u128,
     level: u8,
 }
 
@@ -201,8 +203,37 @@ impl NodeBody {
                 )
             }
         };
+        let (mapped_bytes, mapped_sectors) = match self {
+            Self::Leaf(items) => {
+                items
+                    .iter()
+                    .try_fold((0u128, 0u128), |(bytes, sectors), (_, m)| -> Result<_> {
+                        Ok((
+                            bytes
+                                .checked_add(m.length as u128)
+                                .ok_or_else(|| corrupt("mapped byte count overflow"))?,
+                            sectors
+                                .checked_add(m.length.div_ceil(512) as u128)
+                                .ok_or_else(|| corrupt("mapped sector count overflow"))?,
+                        ))
+                    })?
+            }
+            Self::Branch(children) => children.iter().try_fold(
+                (0u128, 0u128),
+                |(bytes, sectors), child| -> Result<_> {
+                    Ok((
+                        bytes
+                            .checked_add(child.mapped_bytes)
+                            .ok_or_else(|| corrupt("mapped byte count overflow"))?,
+                        sectors
+                            .checked_add(child.mapped_sectors)
+                            .ok_or_else(|| corrupt("mapped sector count overflow"))?,
+                    ))
+                },
+            )?,
+        };
         let mut digest = Sha256::new();
-        digest.update(b"ArgosFS/V3/BlockNode/v1\0");
+        digest.update(b"ArgosFS/V3/BlockNode/v2\0");
         digest.update(id.to_be_bytes());
         digest.update(serde_json::to_vec(self)?);
         Ok(NodeRef {
@@ -211,6 +242,8 @@ impl NodeBody {
             min,
             max,
             last_end,
+            mapped_bytes,
+            mapped_sectors,
             level,
         })
     }
@@ -236,6 +269,8 @@ struct Lifecycle {
     next_id: u64,
     #[serde(default)]
     managed: bool,
+    #[serde(default)]
+    block_aggregate_version: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -328,6 +363,7 @@ impl ObjectGraph {
             Some(encode_record(&Lifecycle {
                 next_id: if with_namespace { 3 } else { 2 },
                 managed,
+                block_aggregate_version: 1,
             })?),
         );
         changes.insert(
@@ -350,7 +386,12 @@ impl ObjectGraph {
     fn open_with(tree: TypedMetadata, managed: bool) -> Result<Self> {
         let state: Lifecycle = required(&tree, lifecycle_key())?;
         let live: View = required(&tree, view_key("live")?)?;
-        if state.next_id < 2 || live.id != 1 || !live.writable || state.managed != managed {
+        if state.next_id < 2
+            || live.id != 1
+            || !live.writable
+            || state.managed != managed
+            || state.block_aggregate_version != 1
+        {
             return Err(corrupt("invalid object graph lifecycle or allocator mode"));
         }
         if let Some(root) = live.root {
@@ -392,6 +433,143 @@ impl ObjectGraph {
             }
         }
         Ok(None)
+    }
+    fn verified_block_node(&self, ptr: NodeRef) -> Result<NodeBody> {
+        let node: Node = required(&self.tree, id_key(NODE, ptr.id))?;
+        if node.refs == 0 || node.body.descriptor(ptr.id)? != ptr {
+            return Err(corrupt("logical block node identity mismatch"));
+        }
+        Ok(node.body)
+    }
+    fn view_block_root(&self, view: &str) -> Result<Option<NodeRef>> {
+        let record: View = read(&self.tree, view_key(view)?)?
+            .ok_or_else(|| ArgosError::NotFound("logical view".into()))?;
+        Ok(record.root)
+    }
+    fn inode_sectors(&self, ptr: NodeRef, inode: u64) -> Result<u128> {
+        if inode < ptr.min.inode || inode > ptr.max.inode {
+            return Ok(0);
+        }
+        // Validate the root descriptor before using its aggregates. Child
+        // descriptors are authenticated by the parent's content hash.
+        let body = self.verified_block_node(ptr)?;
+        if ptr.min.inode == inode && ptr.max.inode == inode {
+            return Ok(ptr.mapped_sectors);
+        }
+        match body {
+            NodeBody::Leaf(items) => Ok(items
+                .iter()
+                .filter(|(key, _)| key.inode == inode)
+                .map(|(_, m)| m.length.div_ceil(512) as u128)
+                .sum()),
+            NodeBody::Branch(children) => children.into_iter().try_fold(0u128, |sum, child| {
+                let count = if child.min.inode == inode && child.max.inode == inode {
+                    child.mapped_sectors
+                } else {
+                    self.inode_sectors(child, inode)?
+                };
+                sum.checked_add(count)
+                    .ok_or_else(|| corrupt("allocated sector count overflow"))
+            }),
+        }
+    }
+    pub fn allocated_sectors(&self, view: &str, inode: u64) -> Result<u64> {
+        let Some(root) = self.view_block_root(view)? else {
+            return Ok(0);
+        };
+        u64::try_from(self.inode_sectors(root, inode)?)
+            .map_err(|_| corrupt("allocated sector count exceeds u64"))
+    }
+    fn next_data(&self, ptr: NodeRef, inode: u64, offset: u64) -> Result<Option<u64>> {
+        if inode < ptr.min.inode
+            || inode > ptr.max.inode
+            || (ptr.max.inode == inode && ptr.last_end <= offset)
+        {
+            return Ok(None);
+        }
+        match self.verified_block_node(ptr)? {
+            NodeBody::Leaf(items) => Ok(items.into_iter().find_map(|(key, m)| {
+                (key.inode == inode && key.offset + m.length > offset)
+                    .then_some(key.offset.max(offset))
+            })),
+            NodeBody::Branch(children) => {
+                for child in children {
+                    if let Some(next) = self.next_data(child, inode, offset)? {
+                        return Ok(Some(next));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+    // Return the end of the contiguous mapped prefix from offset.
+    // Fully dense same-inode subtrees can be skipped by authenticated
+    // byte count and boundary descriptors, regardless of file size.
+    fn contiguous_end(&self, ptr: NodeRef, inode: u64, offset: u64) -> Result<u64> {
+        if inode < ptr.min.inode
+            || inode > ptr.max.inode
+            || (ptr.max.inode == inode && ptr.last_end <= offset)
+            || (ptr.min.inode == inode && ptr.min.offset > offset)
+        {
+            return Ok(offset);
+        }
+        let body = self.verified_block_node(ptr)?;
+        if ptr.min.inode == inode
+            && ptr.max.inode == inode
+            && ptr.mapped_bytes == (ptr.last_end - ptr.min.offset) as u128
+        {
+            return Ok(ptr.last_end);
+        }
+        let mut end = offset;
+        match body {
+            NodeBody::Leaf(items) => {
+                for (key, m) in items {
+                    if key.inode != inode || key.offset + m.length <= end {
+                        continue;
+                    }
+                    if key.offset > end {
+                        break;
+                    }
+                    end = key.offset + m.length;
+                }
+            }
+            NodeBody::Branch(children) => {
+                for child in children {
+                    if child.max.inode < inode || child.max.inode == inode && child.last_end <= end
+                    {
+                        continue;
+                    }
+                    if child.min.inode > inode || child.min.inode == inode && child.min.offset > end
+                    {
+                        break;
+                    }
+                    let next = self.contiguous_end(child, inode, end)?;
+                    if next == end {
+                        break;
+                    }
+                    end = next;
+                    // A hole within this child must not be crossed.
+                    if child.max.inode == inode && end < child.last_end {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(end)
+    }
+    pub fn seek_mapping(
+        &self,
+        view: &str,
+        inode: u64,
+        offset: u64,
+        hole: bool,
+    ) -> Result<Option<u64>> {
+        match (self.view_block_root(view)?, hole) {
+            (Some(root), true) => Ok(Some(self.contiguous_end(root, inode, offset)?)),
+            (Some(root), false) => self.next_data(root, inode, offset),
+            (None, true) => Ok(Some(offset)),
+            (None, false) => Ok(None),
+        }
     }
     /// Resolve through the current global object table, never historical
     /// placement. The caller must eventually hold an I/O placement lease;

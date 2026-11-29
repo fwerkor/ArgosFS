@@ -173,7 +173,7 @@ managed prototypes are not a supported on-disk upgrade source.
 
 ## Managed metadata arena growth and compaction
 
-New managed pools require managed V3, arena-epoch, joint-topology, replacement and multi-replacement feature bits.
+New managed pools require managed V3, arena-epoch, joint-topology, replacement and multi-replacement and block-aggregate feature bits.
 Older development binaries reject the additional required bit. No released
 format or default mkfs is changed. The immutable genesis catalog binds
 two alternating epoch vote slots and independent per-member certificate
@@ -307,6 +307,35 @@ This is mounted, quiesced reconfiguration, not nonblocking incremental
 metadata segmentation. Large pool transfers can stall foreground I/O.
 A real FUSE test holds an open handle across growth, member addition,
 evacuation and removal, then writes and audits a reopened pool.
+
+## Sparse allocation accounting and extent operations
+
+Authenticated Block descriptors now include aggregate mapped logical bytes
+and mapped 512-byte sectors, independently recomputed during graph audit.
+A file's sector count skips whole same-inode subtrees and visits only
+boundary branches. FUSE reports that count in st_blocks rather than
+rounding the entire logical file size. This measures mapped plaintext
+allocation (including zero-filled parts of a mapped window), not physical
+compressed/erasure-coded storage attributable to shared objects.
+
+Both read-only and writable mounts implement SEEK_DATA and SEEK_HOLE
+against the selected view. A dense same-inode subtree is skipped using
+its authenticated extent bounds and mapped-byte count. EOF is ENXIO
+for a seek starting at or after EOF. Writable mounts implement
+FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE. Whole covered 64 KiB windows
+are removed by one range detach; at most two boundary windows are
+rewritten, preserving unaffected bytes and inode size. Interior zeros
+within a mapped boundary window may still count as data. Snapshot roots
+retain original objects until their ordinary retirement barriers expire.
+Other fallocate modes remain unsupported.
+
+Unit tests cover multiple block leaves, sparse offsets, truncate,
+snapshots, reopen, and failed
+boundary writes. The real mounted configuration test additionally checks
+kernel st_blocks, lseek, and fallocate calls. The block descriptor digest
+version and managed required feature flags change; older experimental
+managed pools are intentionally not accepted. Released formats are
+unchanged.
 
 ## Real namespace scale workload
 
@@ -541,7 +570,12 @@ A bounded write queue groups at most eight independent inode writes
 append offsets are resolved under the writer lock. Syscalls wait for
 the certified result. Pre-publication semantic failures are retried
 individually to preserve unrelated writes; ambiguous durability failures
-are never replayed. Multi-inode namespace operations still serialize. Leased managed handles now enable a bounded
+are never replayed. Concurrent ordinary FUSE creates across independent directories can likewise share a certified sorted namespace
+update (up to eight requests, at most 500 microseconds gathering delay).
+Each request retains its own parent, mode, umask, credentials, quota roots,
+open flags and handle. Semantic failures
+fall back to independent creates; ambiguous failures are not retried.
+Other multi-inode namespace operations still serialize. Leased managed handles now enable a bounded
 16 MiB point record cache. Successful certified commits invalidate only
 changed keys, negative entries are charged, fenced readers cannot serve
 cache hits, and full audit/range scans bypass the cache.
@@ -551,7 +585,7 @@ rename, append, symlinks, truncation/regrowth, ACL inheritance/chmod,
 FIFO creation, flock/OFD locking, unmount and audited reopen.
 
 This is not the complete production namespace implementation. Reads use
-noatime; creation time, NFSv4 ACLs, exact allocated block accounting,
+noatime; creation time, NFSv4 ACLs, physical compressed/parity attribution,
 full POSIX conformance, and concurrent metadata commits remain release
 gates. Local loop and raw-device leases are not distributed fencing.
 Automatic degraded layout selection, nonblocking online topology

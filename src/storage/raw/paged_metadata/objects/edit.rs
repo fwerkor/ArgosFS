@@ -321,6 +321,18 @@ impl<'a> Edit<'a> {
         inode: u64,
         offset: u64,
     ) -> Result<()> {
+        self.remove_inode_block_range(name, inode, offset, u64::MAX)
+    }
+    pub(super) fn remove_inode_block_range(
+        &mut self,
+        name: &str,
+        inode: u64,
+        lower: u64,
+        upper: u64,
+    ) -> Result<()> {
+        if lower > upper {
+            return Ok(());
+        }
         let mut view = self.view(name)?;
         if !view.writable {
             return Err(ArgosError::PermissionDenied(
@@ -332,10 +344,13 @@ impl<'a> Edit<'a> {
         };
         let roots = self.remove_range(
             old,
-            BlockKey { inode, offset },
             BlockKey {
                 inode,
-                offset: u64::MAX,
+                offset: lower,
+            },
+            BlockKey {
+                inode,
+                offset: upper,
             },
         )?;
         let next = match roots.as_slice() {

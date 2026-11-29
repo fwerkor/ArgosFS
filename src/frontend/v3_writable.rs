@@ -6,6 +6,7 @@ use crate::storage::raw::managed_pool::ManagedPool;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 mod control;
+mod create_group;
 mod write_group;
 use crate::storage::raw::paged_metadata::objects::{
     InodeUpdate, ManagedFilesystem, NamespaceInode, NamespaceKind, ObjectLayout,
@@ -60,6 +61,8 @@ struct State {
     shutting_down: bool,
     write_transactions: u64,
     grouped_writes: u64,
+    create_transactions: u64,
+    grouped_creates: u64,
 }
 impl State {
     fn lookup_ref(&mut self, ino: u64) {
@@ -130,6 +133,7 @@ impl State {
 pub struct V3Writable {
     state: Arc<RwLock<State>>,
     writes: write_group::Queue,
+    creates: create_group::Queue,
 }
 impl V3Writable {
     pub fn new(fs: ManagedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
@@ -157,9 +161,16 @@ impl V3Writable {
             shutting_down: false,
             write_transactions: 0,
             grouped_writes: 0,
+            create_transactions: 0,
+            grouped_creates: 0,
         }));
         let writes = write_group::Queue::start(state.clone())?;
-        Ok(Self { state, writes })
+        let creates = create_group::Queue::start(state.clone())?;
+        Ok(Self {
+            state,
+            writes,
+            creates,
+        })
     }
 }
 fn empty(reply: ReplyEmpty, result: Result<()>) {
@@ -328,6 +339,67 @@ impl Filesystem for V3Writable {
             Err(e) => reply.error(errno(&e)),
         }
     }
+    fn fallocate(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        length: u64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        if mode != libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE {
+            reply.error(Errno::EOPNOTSUPP);
+            return;
+        }
+        let mut s = self.state.write();
+        if s.get(ino, fh, false)
+            .is_none_or(|h| h.flags & libc::O_ACCMODE == libc::O_RDONLY)
+        {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        let State {
+            fs, view, layout, ..
+        } = &mut *s;
+        match fs.punch_hole(view, ino.0, offset, length, layout) {
+            Ok(()) => {
+                s.maintenance();
+                reply.ok();
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn lseek(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: i64,
+        whence: i32,
+        reply: ReplyLseek,
+    ) {
+        let s = self.state.read();
+        if s.get(ino, fh, false).is_none() {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        if offset < 0 {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+        match s
+            .fs
+            .seek_data_or_hole(&s.view, ino.0, offset as u64, whence)
+        {
+            Ok(n) => match i64::try_from(n) {
+                Ok(n) => reply.offset(n),
+                Err(_) => reply.error(Errno::EOVERFLOW),
+            },
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
     fn read(
         &self,
         _: &Request,
@@ -412,36 +484,25 @@ impl Filesystem for V3Writable {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        let mut s = self.state.write();
-        let result = (|| {
-            let State { fs, view, .. } = &mut *s;
-            let id = fs.create_with_umask(
-                view,
-                parent.0,
-                name.as_bytes(),
-                NamespaceKind::File,
+        match self.creates.submit(
+            create_group::Spec {
+                parent: parent.0,
                 mode,
                 umask,
-                req.uid(),
-                req.gid(),
-            )?;
-            let n = s.stat(id)?;
-            let h = s.handle(id, flags, false)?;
-            s.lookup_ref(id);
-            Ok((n, h))
-        })();
-        match result {
-            Ok((n, h)) => {
-                s.maintenance();
-                reply.created(
-                    &TTL,
-                    &attr(&n),
-                    Generation(0),
-                    h,
-                    FopenFlags::FOPEN_DIRECT_IO,
-                );
-            }
-            Err(e) => reply.error(errno(&e)),
+                uid: req.uid(),
+                gid: req.gid(),
+            },
+            name.as_bytes(),
+            flags,
+        ) {
+            Ok((n, h)) => reply.created(
+                &TTL,
+                &attr(&n),
+                Generation(0),
+                h,
+                FopenFlags::FOPEN_DIRECT_IO,
+            ),
+            Err(e) => reply.error(e),
         }
     }
     fn mknod(

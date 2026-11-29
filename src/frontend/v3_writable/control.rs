@@ -78,7 +78,7 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
     };
     if matches!(request, ControlRequest::Info) {
         return Ok(
-            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"fenced":pool.fs.configuration_fenced(),"write_transactions":state.write_transactions,"grouped_writes":state.grouped_writes}),
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"fenced":pool.fs.configuration_fenced(),"write_transactions":state.write_transactions,"grouped_writes":state.grouped_writes,"create_transactions":state.create_transactions,"grouped_creates":state.grouped_creates}),
         );
     }
     if pool.fs.configuration_fenced() {
@@ -523,6 +523,87 @@ mod tests {
         file.seek(SeekFrom::End(0)).unwrap();
         file.write_all(b"!").unwrap();
         file.sync_all().unwrap();
+        // Exercise the actual kernel sparse-file interfaces.
+        use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+        let sparse_path = mountpoint.join("sparse");
+        let mut sparse = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&sparse_path)
+            .unwrap();
+        sparse.seek(SeekFrom::Start(65536)).unwrap();
+        sparse.write_all(&vec![9; 65536 * 3]).unwrap();
+        sparse.set_len(65536 * 6).unwrap();
+        sparse.sync_all().unwrap();
+        assert_eq!(sparse.metadata().unwrap().blocks(), 384);
+        assert_eq!(
+            unsafe { libc::lseek(sparse.as_raw_fd(), 0, libc::SEEK_DATA) },
+            65536
+        );
+        assert_eq!(
+            unsafe { libc::lseek(sparse.as_raw_fd(), 65536, libc::SEEK_HOLE) },
+            65536 * 4
+        );
+        assert_eq!(
+            unsafe {
+                libc::fallocate(
+                    sparse.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    65536 * 2,
+                    65536,
+                )
+            },
+            0
+        );
+        assert_eq!(sparse.metadata().unwrap().blocks(), 256);
+        assert_eq!(
+            unsafe { libc::lseek(sparse.as_raw_fd(), 65536, libc::SEEK_HOLE) },
+            65536 * 2
+        );
+        assert_eq!(
+            unsafe { libc::lseek(sparse.as_raw_fd(), 65536 * 2, libc::SEEK_DATA) },
+            65536 * 3
+        );
+        sparse.seek(SeekFrom::Start(65536 * 2)).unwrap();
+        let mut punched = vec![1; 65536];
+        sparse.read_exact(&mut punched).unwrap();
+        assert_eq!(punched, vec![0; 65536]);
+        drop(sparse);
+        for i in 0..8 {
+            std::fs::create_dir(mountpoint.join(format!("group-dir-{i}"))).unwrap();
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let path = mountpoint.join(format!("group-dir-{i}/file"));
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    barrier.wait();
+                    let mut f = std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .mode(0o600)
+                        .write(true)
+                        .open(path)
+                        .unwrap();
+                    f.write_all(&[i as u8]).unwrap();
+                });
+            }
+        });
+        let info = control_request(&socket, &ControlRequest::Info).unwrap();
+        assert!(info["grouped_creates"].as_u64().unwrap() > 0, "{info}");
+        eprintln!(
+            "mounted create grouping: {} transactions, {} grouped creates",
+            info["create_transactions"], info["grouped_creates"]
+        );
+        for i in 0..8 {
+            assert_eq!(
+                std::fs::read(mountpoint.join(format!("group-dir-{i}/file"))).unwrap(),
+                vec![i as u8]
+            );
+        }
         // Real concurrent FUSE calls: independent inodes can share a
         // certified write group, while each syscall waits for durability.
         let barrier = Arc::new(std::sync::Barrier::new(8));

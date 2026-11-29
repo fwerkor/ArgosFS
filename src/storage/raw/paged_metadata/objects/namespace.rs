@@ -49,6 +49,9 @@ pub struct NamespaceInode {
     pub uid: u32,
     pub gid: u32,
     pub size: u64,
+    /// Derived from authenticated Block root; never part of the namespace wire.
+    #[serde(skip)]
+    pub allocated_sectors: u64,
     pub links: u64,
     pub parent: u64,
     pub subdirs: u64,
@@ -208,7 +211,7 @@ pub(super) enum NsKey {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) enum NsValue {
-    Inode(NamespaceInode),
+    Inode(Box<NamespaceInode>),
     Entry(u64),
     Orphan,
     QuotaMember(u64),
@@ -341,6 +344,7 @@ pub(super) fn initial_root() -> Result<(NsRef, NsNode)> {
         uid: 0,
         gid: 0,
         size: 0,
+        allocated_sectors: 0,
         links: 1,
         parent: 1,
         subdirs: 0,
@@ -357,7 +361,7 @@ pub(super) fn initial_root() -> Result<(NsRef, NsNode)> {
         boot_critical: true,
         storage_class: crate::types::StorageTier::Warm,
     };
-    let body = NsBody::Leaf(vec![(NsKey::Inode(1), NsValue::Inode(inode))]);
+    let body = NsBody::Leaf(vec![(NsKey::Inode(1), NsValue::Inode(Box::new(inode)))]);
     let ptr = body.descriptor(2)?;
     Ok((ptr, NsNode { body, refs: 1 }))
 }
@@ -882,7 +886,7 @@ pub(super) fn audit_view(
                 for (key, value) in records {
                     match (key, value) {
                         (NsKey::Inode(id), NsValue::Inode(inode)) => {
-                            if inodes.insert(*id, inode.clone()).is_some() {
+                            if inodes.insert(*id, (**inode).clone()).is_some() {
                                 return Err(corrupt("duplicate namespace inode"));
                             }
                         }
@@ -982,7 +986,7 @@ pub(super) fn audit_view(
 
 pub(super) fn inode(tx: &Edit<'_>, view: &str, id: u64) -> Result<NamespaceInode> {
     match tx.ns_get(view, &NsKey::Inode(id))? {
-        Some(NsValue::Inode(inode)) => Ok(inode),
+        Some(NsValue::Inode(inode)) => Ok(*inode),
         None => Err(ArgosError::NotFound(format!("inode {id}"))),
         _ => Err(corrupt("namespace inode type mismatch")),
     }
@@ -1001,7 +1005,11 @@ pub(super) fn child(tx: &Edit<'_>, view: &str, parent: u64, name: &[u8]) -> Resu
     }
 }
 pub(super) fn set_inode(tx: &mut Edit<'_>, view: &str, inode: NamespaceInode) -> Result<()> {
-    tx.ns_set(view, NsKey::Inode(inode.id), Some(NsValue::Inode(inode)))
+    tx.ns_set(
+        view,
+        NsKey::Inode(inode.id),
+        Some(NsValue::Inode(Box::new(inode))),
+    )
 }
 pub(super) fn set_child(
     tx: &mut Edit<'_>,

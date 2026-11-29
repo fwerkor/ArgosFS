@@ -20,6 +20,16 @@ pub struct InodeUpdate {
     pub mtime: Option<u64>,
     pub size: Option<u64>,
 }
+/// One regular-file creation in a cross-directory namespace transaction.
+#[derive(Clone, Copy, Debug)]
+pub struct FileCreate<'a> {
+    pub parent: u64,
+    pub name: &'a [u8],
+    pub mode: u32,
+    pub umask: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
 impl InodeUpdate {
     fn apply(self, inode: &mut NamespaceInode) {
         if let Some(mode) = self.mode {
@@ -405,7 +415,30 @@ impl ManagedFilesystem {
         self.inner.txid()
     }
     pub fn stat(&self, view: &str, ino: u64) -> Result<NamespaceInode> {
-        ns::inode(&self.edit()?, view, ino)
+        let mut node = ns::inode(&self.edit()?, view, ino)?;
+        if node.kind == NamespaceKind::File {
+            node.allocated_sectors = self.inner.graph.allocated_sectors(view, ino)?;
+        }
+        Ok(node)
+    }
+    pub fn seek_data_or_hole(&self, view: &str, ino: u64, offset: u64, whence: i32) -> Result<u64> {
+        let node = ns::inode(&self.edit()?, view, ino)?;
+        if node.kind != NamespaceKind::File {
+            return Err(ArgosError::IsDirectory(ino.to_string()));
+        }
+        if whence != libc::SEEK_DATA && whence != libc::SEEK_HOLE {
+            return Err(invalid("unsupported seek mode"));
+        }
+        if offset >= node.size {
+            return Err(ArgosError::NoData("seek at or beyond EOF".into()));
+        }
+        let hole = whence == libc::SEEK_HOLE;
+        let next = self.inner.graph.seek_mapping(view, ino, offset, hole)?;
+        if hole {
+            return Ok(next.unwrap_or(offset).min(node.size));
+        }
+        next.filter(|n| *n < node.size)
+            .ok_or_else(|| ArgosError::NoData("no data before EOF".into()))
     }
     pub fn lookup(&self, view: &str, parent: u64, name: &[u8]) -> Result<Option<u64>> {
         ns::child(&self.edit()?, view, parent, name)
@@ -559,26 +592,71 @@ impl ManagedFilesystem {
         uid: u32,
         gid: u32,
     ) -> Result<Vec<u64>> {
-        if names.is_empty() || names.len() > 128 {
+        self.create_empty_files_with_umask(view, parent, names, mode, 0, uid, gid)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_empty_files_with_umask(
+        &mut self,
+        view: &str,
+        parent: u64,
+        names: &[Vec<u8>],
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Vec<u64>> {
+        let requests = names
+            .iter()
+            .map(|name| FileCreate {
+                parent,
+                name,
+                mode,
+                umask,
+                uid,
+                gid,
+            })
+            .collect::<Vec<_>>();
+        self.create_files(view, &requests)
+    }
+    /// Create independent regular files in one authenticated namespace
+    /// update, preserving each request's own permissions and quota roots.
+    pub fn create_files(&mut self, view: &str, requests: &[FileCreate<'_>]) -> Result<Vec<u64>> {
+        if requests.is_empty() || requests.len() > 128 {
             return Err(invalid("empty file batch must contain 1..128 names"));
         }
         let mut tx = self.edit()?;
-        let mut directory = ns::inode(&tx, view, parent)?;
-        if directory.kind != NamespaceKind::Directory || directory.links == 0 {
-            return Err(ArgosError::NotDirectory(parent.to_string()));
-        }
-        let quotas = ns::quota::ancestors(&tx, view, parent)?;
-        let (mode, access, default) = ns::inherited_acl(&directory, NamespaceKind::File, mode, 0);
-        let gid = if directory.mode & 0o2000 != 0 {
-            directory.gid
-        } else {
-            gid
-        };
+        let mut parents = BTreeMap::new();
         let now = ns::now_ns();
         let mut updates = BTreeMap::new();
-        let mut ids = Vec::with_capacity(names.len());
-        for name in names {
-            let entry = ns::NsKey::Entry(parent, name.clone());
+        let mut ids = Vec::with_capacity(requests.len());
+        for &FileCreate {
+            parent,
+            name,
+            mode,
+            umask,
+            uid,
+            gid,
+        } in requests
+        {
+            let (directory, quotas) = match parents.entry(parent) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let directory = ns::inode(&tx, view, parent)?;
+                    if directory.kind != NamespaceKind::Directory || directory.links == 0 {
+                        return Err(ArgosError::NotDirectory(parent.to_string()));
+                    }
+                    let quotas = ns::quota::ancestors(&tx, view, parent)?;
+                    e.insert((directory, quotas))
+                }
+            };
+            let (mode, access, default) =
+                ns::inherited_acl(directory, NamespaceKind::File, mode, umask);
+            let gid = if directory.mode & 0o2000 != 0 {
+                directory.gid
+            } else {
+                gid
+            };
+            let entry = ns::NsKey::Entry(parent, name.to_vec());
             if !ns::name_valid(name) {
                 return Err(invalid("invalid directory entry name"));
             }
@@ -594,6 +672,7 @@ impl ManagedFilesystem {
                 uid,
                 gid,
                 size: 0,
+                allocated_sectors: 0,
                 links: 1,
                 parent,
                 subdirs: 0,
@@ -610,9 +689,9 @@ impl ManagedFilesystem {
                 boot_critical: false,
                 storage_class: crate::types::StorageTier::Warm,
             };
-            updates.insert(ns::NsKey::Inode(id), ns::NsValue::Inode(inode));
+            updates.insert(ns::NsKey::Inode(id), ns::NsValue::Inode(Box::new(inode)));
             updates.insert(entry, ns::NsValue::Entry(id));
-            for &root in &quotas {
+            for &root in quotas.iter() {
                 // Empty files are charged zero bytes but already have
                 // one reachable link in every ancestor quota.
                 updates.insert(
@@ -621,9 +700,14 @@ impl ManagedFilesystem {
                 );
             }
         }
-        directory.mtime_ns = now;
-        directory.ctime_ns = now;
-        updates.insert(ns::NsKey::Inode(parent), ns::NsValue::Inode(directory));
+        for (parent, (mut directory, _)) in parents {
+            directory.mtime_ns = now;
+            directory.ctime_ns = now;
+            updates.insert(
+                ns::NsKey::Inode(parent),
+                ns::NsValue::Inode(Box::new(directory)),
+            );
+        }
         tx.ns_insert_batch(view, updates)?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
@@ -668,6 +752,7 @@ impl ManagedFilesystem {
                 uid: owner.0,
                 gid: owner.1,
                 size: target.as_ref().map_or(0, |v| v.len() as u64),
+                allocated_sectors: 0,
                 links: 1,
                 parent,
                 subdirs: 0,
@@ -1192,6 +1277,106 @@ impl ManagedFilesystem {
         self.inner.graph.tree.commit(&changes)?;
         Ok(())
     }
+    /// Punch a hole without changing the inode size. Whole mapped
+    /// windows are detached by subtree range; only the two boundary
+    /// windows can require data reads or replacement payloads.
+    pub fn punch_hole(
+        &mut self,
+        view: &str,
+        ino: u64,
+        offset: u64,
+        length: u64,
+        layout: &ObjectLayout,
+    ) -> Result<()> {
+        if length == 0 {
+            return Err(invalid("zero-length hole punch"));
+        }
+        let requested_end = offset
+            .checked_add(length)
+            .ok_or_else(|| invalid("hole range overflow"))?;
+        let mut node = ns::inode(&self.edit()?, view, ino)?;
+        if node.kind != NamespaceKind::File {
+            return Err(ArgosError::IsDirectory(ino.to_string()));
+        }
+        if offset >= node.size {
+            return Ok(());
+        }
+        let end = requested_end.min(node.size);
+        let first = offset / BLOCK_SIZE * BLOCK_SIZE;
+        let last = (end - 1) / BLOCK_SIZE * BLOCK_SIZE;
+        let mut rewrite = Vec::<(BlockKey, Vec<u8>)>::new();
+        let mut detach = Vec::<u64>::new();
+        for block in [first, last].into_iter().collect::<BTreeSet<_>>() {
+            let key = BlockKey {
+                inode: ino,
+                offset: block,
+            };
+            let start = offset.saturating_sub(block);
+            let stop = end.saturating_sub(block);
+            // Complete windows are removed by the bulk range edit.
+            if start == 0 && stop >= BLOCK_SIZE {
+                continue;
+            }
+            let Some(mapping) = self.inner.graph.lookup(view, key)? else {
+                continue;
+            };
+            if start >= mapping.length {
+                continue;
+            }
+            if start == 0 && stop >= mapping.length {
+                detach.push(block);
+                continue;
+            }
+            let mut bytes = self
+                .inner
+                .read_plain(view, key)?
+                .ok_or_else(|| corrupt("missing punch boundary mapping"))?;
+            if stop >= mapping.length {
+                bytes.truncate(start as usize);
+            } else {
+                bytes[start as usize..stop as usize].fill(0);
+            }
+            rewrite.push((key, bytes));
+        }
+        self.inner.ensure_data_barrier()?;
+        let mut tx = self.edit()?;
+        let aligned_start = offset
+            .checked_add(BLOCK_SIZE - 1)
+            .map(|x| x / BLOCK_SIZE * BLOCK_SIZE);
+        let aligned_end = end / BLOCK_SIZE * BLOCK_SIZE;
+        if let Some(start) = aligned_start.filter(|n| *n < aligned_end) {
+            tx.remove_inode_block_range(view, ino, start, aligned_end - BLOCK_SIZE)?;
+        }
+        for block in detach {
+            tx.replace_mapping(
+                view,
+                BlockKey {
+                    inode: ino,
+                    offset: block,
+                },
+                None,
+            )?;
+        }
+        let mut staged = Vec::new();
+        for (key, bytes) in rewrite {
+            let (object, payloads) = self
+                .inner
+                .stage_native(&mut tx, view, key, &bytes, layout)?;
+            staged.push((object.placement.encoding, payloads));
+        }
+        node.mtime_ns = ns::now_ns();
+        node.ctime_ns = node.mtime_ns;
+        node.mode &= !0o6000;
+        ns::set_inode(&mut tx, view, node)?;
+        let changes = tx.finish()?;
+        self.inner.persist_payload_batches(
+            staged
+                .iter()
+                .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
+        )?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
     /// Shrink removes whole covered Block subtrees without enumerating
     /// their mappings. A partial last block is rewritten in the same
     /// transaction as the inode and range removal, so regrowth cannot
@@ -1288,7 +1473,7 @@ impl ManagedFilesystem {
     }
 
     pub fn read_at(&self, view: &str, ino: u64, offset: u64, length: usize) -> Result<Vec<u8>> {
-        let node = self.stat(view, ino)?;
+        let node = ns::inode(&self.edit()?, view, ino)?;
         if node.kind != NamespaceKind::File {
             return Err(ArgosError::IsDirectory(ino.to_string()));
         }

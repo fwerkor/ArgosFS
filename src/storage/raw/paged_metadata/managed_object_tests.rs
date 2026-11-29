@@ -2008,3 +2008,182 @@ fn managed_batch_create_discards_unpublished_roots_and_is_atomic() {
     }
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_sparse_accounting_and_seek_across_branches_snapshots_and_truncate() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::Lz4,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let a = fs
+        .create("live", 1, b"a", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let b = fs
+        .create("live", 1, b"b", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let c = fs
+        .create("live", 1, b"c", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    const B: u64 = 65536;
+    fs.write_at("live", a, 0, b"a", &layout).unwrap();
+    fs.write_at("live", c, 0, b"c", &layout).unwrap();
+    // 40 mapped windows cross multiple block leaves; the 16-window
+    // writes are bounded by the public compound write API.
+    for i in 0..3 {
+        let n = if i == 2 { 8 } else { 16 };
+        fs.write_at(
+            "live",
+            b,
+            (1 + i * 16) * B,
+            &vec![7; n * B as usize],
+            &layout,
+        )
+        .unwrap();
+    }
+    fs.write_at("live", b, 43 * B + 7, b"x", &layout).unwrap();
+    fs.truncate("live", b, 50 * B, &layout).unwrap();
+    assert_eq!(fs.stat("live", a).unwrap().allocated_sectors, 1);
+    assert_eq!(fs.stat("live", c).unwrap().allocated_sectors, 1);
+    assert_eq!(fs.stat("live", b).unwrap().allocated_sectors, 40 * 128 + 1);
+    assert_eq!(
+        fs.seek_data_or_hole("live", b, 0, libc::SEEK_DATA).unwrap(),
+        B
+    );
+    assert_eq!(
+        fs.seek_data_or_hole("live", b, 0, libc::SEEK_HOLE).unwrap(),
+        0
+    );
+    assert_eq!(
+        fs.seek_data_or_hole("live", b, B + 123, libc::SEEK_HOLE)
+            .unwrap(),
+        41 * B
+    );
+    assert_eq!(
+        fs.seek_data_or_hole("live", b, 41 * B, libc::SEEK_DATA)
+            .unwrap(),
+        43 * B
+    );
+    assert_eq!(
+        fs.seek_data_or_hole("live", b, 43 * B, libc::SEEK_HOLE)
+            .unwrap(),
+        43 * B + 8
+    );
+    assert!(matches!(
+        fs.seek_data_or_hole("live", b, 44 * B, libc::SEEK_DATA),
+        Err(ArgosError::NoData(_))
+    ));
+    assert!(matches!(
+        fs.seek_data_or_hole("live", b, 50 * B, libc::SEEK_HOLE),
+        Err(ArgosError::NoData(_))
+    ));
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.truncate("live", b, 3 * B + 1, &layout).unwrap();
+    assert_eq!(fs.stat("live", b).unwrap().allocated_sectors, 2 * 128 + 1);
+    assert_eq!(
+        fs.seek_data_or_hole("live", b, B, libc::SEEK_HOLE).unwrap(),
+        3 * B + 1
+    );
+    assert_eq!(fs.stat("saved", b).unwrap().allocated_sectors, 40 * 128 + 1);
+    fs.audit().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.stat("saved", b).unwrap().allocated_sectors, 40 * 128 + 1);
+    assert_eq!(
+        fs.seek_data_or_hole("saved", b, B, libc::SEEK_HOLE)
+            .unwrap(),
+        41 * B
+    );
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_punch_hole_is_atomic_preserves_history_and_reclaims_full_windows() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::Lz4,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let id = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    const B: usize = 65536;
+    let data = vec![42; B * 6 + 9];
+    fs.write_at("live", id, 0, &data, &layout).unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    let before = fs.txid();
+    faults
+        .failures
+        .lock()
+        .insert("disk-0001".into(), Phase::Body);
+    assert!(fs
+        .punch_hole("live", id, 23, (B * 4 + 9) as u64, &layout)
+        .is_err());
+    faults.failures.lock().clear();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(faults.clone(), POOL, arenas.clone()).unwrap())
+            .unwrap();
+    assert_eq!(fs.txid(), before);
+    assert_eq!(fs.read_at("live", id, 0, data.len()).unwrap(), data);
+    let end = B * 4 + 32;
+    fs.punch_hole("live", id, 23, (end - 23) as u64, &layout)
+        .unwrap();
+    let mut expected = data.clone();
+    expected[23..end].fill(0);
+    assert_eq!(fs.stat("live", id).unwrap().size, data.len() as u64);
+    assert_eq!(fs.read_at("live", id, 0, data.len()).unwrap(), expected);
+    assert_eq!(
+        fs.stat("live", id).unwrap().allocated_sectors,
+        1 + 2 * 128 + 1
+    );
+    assert_eq!(
+        fs.seek_data_or_hole("live", id, 0, libc::SEEK_HOLE)
+            .unwrap(),
+        23
+    );
+    assert_eq!(
+        fs.seek_data_or_hole("live", id, 23, libc::SEEK_DATA)
+            .unwrap(),
+        4 * B as u64
+    );
+    assert_eq!(fs.read_at("saved", id, 0, data.len()).unwrap(), data);
+    fs.punch_hole("live", id, 0, data.len() as u64, &layout)
+        .unwrap();
+    assert_eq!(fs.stat("live", id).unwrap().allocated_sectors, 0);
+    assert_eq!(
+        fs.read_at("live", id, 0, data.len()).unwrap(),
+        vec![0; data.len()]
+    );
+    assert!(matches!(
+        fs.seek_data_or_hole("live", id, 0, libc::SEEK_DATA),
+        Err(ArgosError::NoData(_))
+    ));
+    fs.audit().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("saved", id, 0, data.len()).unwrap(), data);
+    assert_eq!(fs.stat("live", id).unwrap().allocated_sectors, 0);
+    fs.audit().unwrap();
+}

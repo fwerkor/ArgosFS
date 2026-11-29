@@ -8,8 +8,8 @@ use crate::storage::raw::paged_metadata::objects::{
 };
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
-    ReplyXattr, Request,
+    LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry,
+    ReplyLseek, ReplyOpen, ReplyXattr, Request,
 };
 use std::{
     ffi::OsStr,
@@ -51,7 +51,7 @@ pub(super) fn attr(node: &NamespaceInode) -> FileAttr {
     FileAttr {
         ino: INodeNo(node.id),
         size: node.size,
-        blocks: node.size.div_ceil(512),
+        blocks: node.allocated_sectors,
         atime: UNIX_EPOCH + Duration::from_nanos(node.atime_ns),
         mtime: UNIX_EPOCH + Duration::from_nanos(node.mtime_ns),
         ctime: UNIX_EPOCH + Duration::from_nanos(node.ctime_ns),
@@ -164,6 +164,34 @@ impl Filesystem for V3Readonly {
             }
             Ok(_) => reply.error(Errno::EISDIR),
             Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn lseek(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: i64,
+        whence: i32,
+        reply: ReplyLseek,
+    ) {
+        if fh.0 != ino.0 {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        if offset < 0 {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+        match self
+            .fs
+            .seek_data_or_hole(&self.view, ino.0, offset as u64, whence)
+        {
+            Ok(n) => match i64::try_from(n) {
+                Ok(n) => reply.offset(n),
+                Err(_) => reply.error(Errno::EOVERFLOW),
+            },
+            Err(e) => reply.error(errno(&e)),
         }
     }
     fn read(

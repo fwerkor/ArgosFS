@@ -10,7 +10,7 @@ use crate::types::DiskStatus;
 mod codec;
 mod filesystem;
 pub(super) use filesystem::BLOCK_SIZE as NAMESPACE_BLOCK_SIZE;
-pub use filesystem::{InodeUpdate, ManagedFilesystem};
+pub use filesystem::{FileCreate, InodeUpdate, ManagedFilesystem};
 mod free;
 mod keys;
 pub(super) use keys::{encoding_epoch, registry_key, KeyRegistry};
