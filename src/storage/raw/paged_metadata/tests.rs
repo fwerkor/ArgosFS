@@ -578,3 +578,6 @@ mod v3_tests;
 
 #[path = "snapshot_tests.rs"]
 mod snapshot_tests;
+
+#[path = "object_tests.rs"]
+mod object_tests;

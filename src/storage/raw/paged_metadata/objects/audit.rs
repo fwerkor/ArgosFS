@@ -1,0 +1,268 @@
+use super::*;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuditReport {
+    pub views: usize,
+    pub logical_nodes: usize,
+    pub objects: usize,
+    pub retired_edges: usize,
+    pub retired_placements: usize,
+    pub owned_extents: usize,
+}
+
+fn number(bytes: &[u8]) -> Result<u64> {
+    Ok(u64::from_be_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| corrupt("invalid object graph ID key"))?,
+    ))
+}
+
+fn inc(counts: &mut BTreeMap<u64, u64>, id: u64) -> Result<()> {
+    let count = counts.entry(id).or_default();
+    *count = count
+        .checked_add(1)
+        .ok_or_else(|| corrupt("audit reference overflow"))?;
+    Ok(())
+}
+
+fn expected_placement(
+    index: &mut BTreeMap<TypedKey, PlacementOwner>,
+    id: u64,
+    placement: &Placement,
+) -> Result<()> {
+    if placement.revision == 0
+        || placement.encoding.raw_offset != 0
+        || placement.encoding.raw_size == 0
+        || placement.encoding.raw_sha256.len() != 64
+        || hex::decode(&placement.encoding.raw_sha256).is_err()
+        || placement.encoding.shards.is_empty()
+    {
+        return Err(corrupt("invalid object placement descriptor"));
+    }
+    let mut slots = BTreeSet::new();
+    for shard in &placement.encoding.shards {
+        let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+            return Err(corrupt("missing raw placement"));
+        };
+        if !slots.insert(shard.slot)
+            || extent.disk_id != shard.disk_id
+            || extent.length == 0
+            || extent.length < shard.size as u64
+            || extent.offset.checked_add(extent.length).is_none()
+        {
+            return Err(corrupt("invalid owned extent"));
+        }
+        if index
+            .insert(
+                placement_key(extent)?,
+                PlacementOwner {
+                    object: id,
+                    revision: placement.revision,
+                    slot: shard.slot,
+                    extent: extent.clone(),
+                },
+            )
+            .is_some()
+        {
+            return Err(corrupt("duplicate owned physical address"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
+    let records = tree.records()?;
+    let state: Lifecycle = decode_record(
+        records
+            .get(&lifecycle_key())
+            .ok_or_else(|| corrupt("missing lifecycle"))?,
+    )?;
+    let valid_id = |id: u64| id != 0 && id < state.next_id;
+    let mut ids = BTreeSet::new();
+    let mut nodes = BTreeMap::<u64, Node>::new();
+    let mut objects = BTreeMap::<u64, Object>::new();
+    let mut refs = BTreeMap::<u64, u64>::new();
+    let mut views = BTreeMap::<String, View>::new();
+    let mut queue = Vec::<RetiredNode>::new();
+    let mut retired = Vec::<RetiredPlacement>::new();
+    let mut placement = BTreeMap::<TypedKey, PlacementOwner>::new();
+    for (key, value) in records {
+        let suffix = &key.as_bytes()[2..];
+        let allocated = match key.domain() {
+            VIEW => {
+                let name = std::str::from_utf8(suffix)
+                    .map_err(|_| corrupt("invalid view name"))?
+                    .to_owned();
+                if view_key(&name)? != key {
+                    return Err(corrupt("invalid view key"));
+                }
+                let view: View = decode_record(&value)?;
+                let id = view.id;
+                views.insert(name, view);
+                Some(id)
+            }
+            NODE => {
+                let id = number(suffix)?;
+                let node: Node = decode_record(&value)?;
+                node.body.descriptor(id)?;
+                nodes.insert(id, node);
+                Some(id)
+            }
+            OBJECT => {
+                let id = number(suffix)?;
+                let object: Object = decode_record(&value)?;
+                if object.id != id
+                    || object.length != object.placement.encoding.raw_size as u64
+                    || object.digest != object.placement.encoding.raw_sha256
+                {
+                    return Err(corrupt("object immutable identity mismatch"));
+                }
+                objects.insert(id, object);
+                Some(id)
+            }
+            OBJECT_REF => {
+                let id = number(suffix)?;
+                refs.insert(id, decode_record(&value)?);
+                None
+            }
+            PLACEMENT => {
+                let owner: PlacementOwner = decode_record(&value)?;
+                if placement_key(&owner.extent)? != key {
+                    return Err(corrupt("placement index mismatch"));
+                }
+                placement.insert(key, owner);
+                None
+            }
+            RETIRE => {
+                let (&tag, tail) = suffix
+                    .split_first()
+                    .ok_or_else(|| corrupt("invalid retirement key"))?;
+                let id = number(tail)?;
+                match tag {
+                    b'N' => {
+                        let record: RetiredNode = decode_record(&value)?;
+                        if record.eligible_after == 0
+                            || record.eligible_after > tree.txid().saturating_add(1)
+                        {
+                            return Err(corrupt("invalid retirement barrier"));
+                        }
+                        queue.push(record);
+                    }
+                    b'P' => {
+                        let record: RetiredPlacement = decode_record(&value)?;
+                        if !valid_id(record.object)
+                            || record.retired_at == 0
+                            || record.retired_at > tree.txid()
+                        {
+                            return Err(corrupt("invalid placement retirement"));
+                        }
+                        retired.push(record);
+                    }
+                    _ => return Err(corrupt("unknown retirement record")),
+                }
+                Some(id)
+            }
+            LIFECYCLE if key == lifecycle_key() => None,
+            _ => return Err(corrupt("foreign record in isolated object graph")),
+        };
+        if allocated.is_some_and(|id| !valid_id(id) || !ids.insert(id)) {
+            return Err(corrupt("duplicate or invalid logical allocation ID"));
+        }
+    }
+    if !views.get("live").is_some_and(|v| v.writable && v.id == 1) {
+        return Err(corrupt("missing active live view"));
+    }
+    // Count incoming edges even if their target has already been expanded.
+    // Outgoing ownership is contributed once per distinct immutable node.
+    let mut pending = views
+        .values()
+        .filter_map(|v| v.root)
+        .chain(queue.iter().map(|r| r.root))
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    let mut node_counts = BTreeMap::new();
+    let mut object_counts = BTreeMap::new();
+    while let Some(ptr) = pending.pop() {
+        inc(&mut node_counts, ptr.id)?;
+        let node = nodes
+            .get(&ptr.id)
+            .ok_or_else(|| corrupt("dangling logical node reference"))?;
+        if node.body.descriptor(ptr.id)? != ptr {
+            return Err(corrupt("logical node edge identity mismatch"));
+        }
+        if !seen.insert(ptr.id) {
+            continue;
+        }
+        match &node.body {
+            NodeBody::Branch(children) => pending.extend(children),
+            NodeBody::Leaf(items) => {
+                for (_, mapping) in items {
+                    let object = objects
+                        .get(&mapping.object)
+                        .ok_or_else(|| corrupt("dangling object mapping"))?;
+                    if object.length != mapping.length {
+                        return Err(corrupt("mapping length disagrees with object"));
+                    }
+                    inc(&mut object_counts, mapping.object)?;
+                }
+            }
+        }
+    }
+    if nodes.len() != node_counts.len()
+        || nodes
+            .iter()
+            .any(|(id, node)| node_counts.get(id) != Some(&node.refs) || node.refs == 0)
+    {
+        return Err(corrupt("logical node ownership ledger mismatch"));
+    }
+    if refs != object_counts
+        || objects.len() != refs.len()
+        || refs.values().any(|&count| count == 0)
+    {
+        return Err(corrupt("logical object ownership ledger mismatch"));
+    }
+    let mut expected = BTreeMap::new();
+    let mut versions = BTreeSet::new();
+    for object in objects.values() {
+        versions.insert((object.id, object.placement.revision));
+        expected_placement(&mut expected, object.id, &object.placement)?;
+    }
+    for record in &retired {
+        if !versions.insert((record.object, record.placement.revision)) {
+            return Err(corrupt("duplicate placement revision"));
+        }
+        if objects.get(&record.object).is_some_and(|object| {
+            object.placement.revision <= record.placement.revision
+                || object.length != record.placement.encoding.raw_size as u64
+                || object.digest != record.placement.encoding.raw_sha256
+        }) {
+            return Err(corrupt("retired placement disagrees with object identity"));
+        }
+        expected_placement(&mut expected, record.object, &record.placement)?;
+    }
+    if expected != placement {
+        return Err(corrupt("placement ownership index mismatch"));
+    }
+    let mut previous: Option<&PhysicalExtent> = None;
+    for owner in placement.values() {
+        let extent = &owner.extent;
+        if previous.is_some_and(|old| {
+            old.disk_id == extent.disk_id && old.offset.saturating_add(old.length) > extent.offset
+        }) {
+            return Err(corrupt("overlapping owned physical extents"));
+        }
+        previous = Some(extent);
+    }
+    if tree.audit_allocators().values().any(Result::is_err) {
+        return Err(corrupt("member-local physical allocator audit failed"));
+    }
+    Ok(AuditReport {
+        views: views.len(),
+        logical_nodes: nodes.len(),
+        objects: objects.len(),
+        retired_edges: queue.len(),
+        retired_placements: retired.len(),
+        owned_extents: placement.len(),
+    })
+}

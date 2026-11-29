@@ -10,6 +10,7 @@
 mod image;
 mod member;
 pub mod migration;
+pub mod objects;
 pub mod physical;
 mod reader;
 pub mod typed;

@@ -1,0 +1,665 @@
+//! Canonical logical Block DAG and pool-wide object ownership.
+//!
+//! This engine is isolated from the materializing volume adapter until the
+//! allocator, reader fences and namespace root set are integrated. It uses
+//! the final reserved object domains, but does not advertise final feature
+//! negotiation. No method returns a physical extent to the raw allocator.
+use super::typed::{decode_record, encode_record};
+use super::{ScanOrder, ScanWindow, TypedChanges, TypedKey, TypedMetadata};
+use crate::error::{ArgosError, Result};
+use crate::types::{FileBlock, PhysicalExtent, ShardLocation};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+};
+
+mod audit;
+mod edit;
+
+const VIEW: u16 = 17;
+const OBJECT: u16 = 18;
+const OBJECT_REF: u16 = 19;
+const NODE: u16 = 20;
+const RETIRE: u16 = 21;
+const LIFECYCLE: u16 = 23;
+const PLACEMENT: u16 = 12;
+const FANOUT: usize = 32;
+const MAX_LEVEL: u8 = 16;
+const SCAN_BYTES: usize = super::wire::MAX_VALUE + 4096;
+
+fn corrupt(message: &str) -> ArgosError {
+    ArgosError::CorruptedMetadata(message.into())
+}
+fn invalid(message: &str) -> ArgosError {
+    ArgosError::Invalid(message.into())
+}
+fn key(domain: u16, suffix: &[u8]) -> TypedKey {
+    TypedKey::new(domain, suffix).expect("bounded internal key")
+}
+fn id_key(domain: u16, id: u64) -> TypedKey {
+    key(domain, &id.to_be_bytes())
+}
+fn lifecycle_key() -> TypedKey {
+    key(LIFECYCLE, b"object-graph/v1")
+}
+fn view_key(name: &str) -> Result<TypedKey> {
+    if name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\0'])
+    {
+        return Err(invalid("invalid logical view name"));
+    }
+    Ok(key(VIEW, name.as_bytes()))
+}
+fn retirement_key(tag: u8, id: u64) -> TypedKey {
+    let mut suffix = [0; 9];
+    suffix[0] = tag;
+    suffix[1..].copy_from_slice(&id.to_be_bytes());
+    key(RETIRE, &suffix)
+}
+fn placement_prefix(disk: &str) -> Result<TypedKey> {
+    if disk.is_empty() || disk.len() > 512 {
+        return Err(invalid("invalid object placement disk ID"));
+    }
+    let mut suffix = (disk.len() as u16).to_be_bytes().to_vec();
+    suffix.extend_from_slice(disk.as_bytes());
+    Ok(key(PLACEMENT, &suffix))
+}
+fn placement_key(extent: &PhysicalExtent) -> Result<TypedKey> {
+    let mut bytes = placement_prefix(&extent.disk_id)?.as_bytes().to_vec();
+    bytes.extend_from_slice(&extent.offset.to_be_bytes());
+    TypedKey::from_bytes(bytes)
+}
+fn prefix_window(prefix: TypedKey, limit: usize) -> ScanWindow<TypedKey> {
+    ScanWindow {
+        start: Bound::Included(prefix.clone()),
+        end: prefix
+            .prefix_end()
+            .map_or(Bound::Unbounded, Bound::Excluded),
+        max_records: limit,
+        max_bytes: SCAN_BYTES,
+        order: ScanOrder::Ascending,
+    }
+}
+fn read<T: DeserializeOwned>(tree: &TypedMetadata, key: TypedKey) -> Result<Option<T>> {
+    tree.get(key)?.as_deref().map(decode_record).transpose()
+}
+fn required<T: DeserializeOwned>(tree: &TypedMetadata, key: TypedKey) -> Result<T> {
+    read(tree, key)?.ok_or_else(|| corrupt("missing logical ownership record"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct BlockKey {
+    pub inode: u64,
+    pub offset: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Mapping {
+    pub object: u64,
+    pub length: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Placement {
+    pub revision: u64,
+    /// Existing stripe encoding, normalized to raw_offset=0. Placement is
+    /// independent of a view/mapping; encryption identity is not rewritten.
+    pub encoding: FileBlock,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Object {
+    pub id: u64,
+    pub length: u64,
+    pub digest: String,
+    pub placement: Placement,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct NodeRef {
+    id: u64,
+    digest: [u8; 32],
+    min: BlockKey,
+    max: BlockKey,
+    last_end: u64,
+    level: u8,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum NodeBody {
+    Leaf(Vec<(BlockKey, Mapping)>),
+    Branch(Vec<NodeRef>),
+}
+
+impl NodeBody {
+    fn descriptor(&self, id: u64) -> Result<NodeRef> {
+        let (min, max, last_end, level) = match self {
+            Self::Leaf(items) => {
+                if items.is_empty()
+                    || items.len() > FANOUT
+                    || items.iter().any(|(key, m)| {
+                        key.inode == 0
+                            || m.object == 0
+                            || m.length == 0
+                            || key.offset.checked_add(m.length).is_none()
+                    })
+                    || items.windows(2).any(|pair| {
+                        pair[0].0 >= pair[1].0
+                            || (pair[0].0.inode == pair[1].0.inode
+                                && pair[0].0.offset.saturating_add(pair[0].1.length)
+                                    > pair[1].0.offset)
+                    })
+                {
+                    return Err(corrupt("invalid logical block leaf"));
+                }
+                (
+                    items[0].0,
+                    items.last().unwrap().0,
+                    items.last().unwrap().0.offset + items.last().unwrap().1.length,
+                    0,
+                )
+            }
+            Self::Branch(children) => {
+                if children.is_empty()
+                    || children.len() > FANOUT
+                    || children.iter().any(|c| {
+                        c.id == 0
+                            || c.min > c.max
+                            || c.last_end <= c.max.offset
+                            || c.level != children[0].level
+                    })
+                    || children.windows(2).any(|pair| {
+                        pair[0].max >= pair[1].min
+                            || (pair[0].max.inode == pair[1].min.inode
+                                && pair[0].last_end > pair[1].min.offset)
+                    })
+                {
+                    return Err(corrupt("invalid logical block branch"));
+                }
+                (
+                    children[0].min,
+                    children.last().unwrap().max,
+                    children.last().unwrap().last_end,
+                    children[0]
+                        .level
+                        .checked_add(1)
+                        .filter(|l| *l <= MAX_LEVEL)
+                        .ok_or_else(|| corrupt("logical block height exceeds limit"))?,
+                )
+            }
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"ArgosFS/V3/BlockNode/v1\0");
+        digest.update(id.to_be_bytes());
+        digest.update(serde_json::to_vec(self)?);
+        Ok(NodeRef {
+            id,
+            digest: digest.finalize().into(),
+            min,
+            max,
+            last_end,
+            level,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Node {
+    body: NodeBody,
+    refs: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct View {
+    id: u64,
+    writable: bool,
+    root: Option<NodeRef>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Lifecycle {
+    next_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct RetiredNode {
+    root: NodeRef,
+    eligible_after: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetiredPlacement {
+    pub object: u64,
+    pub placement: Placement,
+    pub retired_at: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlacementOwner {
+    pub object: u64,
+    pub revision: u64,
+    pub slot: usize,
+    pub extent: PhysicalExtent,
+}
+
+fn verify_encoding(encoding: &FileBlock, plaintext: &[u8]) -> Result<()> {
+    if encoding.raw_size == 0
+        || encoding.raw_size != plaintext.len()
+        || encoding.raw_sha256 != hex::encode(Sha256::digest(plaintext))
+        || encoding.stripe_id.is_empty()
+        || encoding.shards.is_empty()
+    {
+        return Err(invalid("encoding does not match verified object bytes"));
+    }
+    let mut slots = BTreeSet::new();
+    for shard in &encoding.shards {
+        let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+            return Err(invalid("object encoding requires raw extents"));
+        };
+        if extent.disk_id != shard.disk_id
+            || extent.length == 0
+            || extent.offset.checked_add(extent.length).is_none()
+            || extent.length < shard.size as u64
+            || !slots.insert(shard.slot)
+        {
+            return Err(invalid("invalid object shard extent or slot"));
+        }
+    }
+    Ok(())
+}
+
+pub struct ObjectGraph {
+    tree: TypedMetadata,
+}
+
+impl ObjectGraph {
+    /// Initialize a fresh, exclusively owned graph. Do not mix with a
+    /// materialized image: that adapter cannot represent final object domains.
+    pub fn initialize(mut tree: TypedMetadata) -> Result<Self> {
+        if tree.txid() != 0
+            || !tree
+                .scan(&ScanWindow {
+                    start: Bound::Unbounded,
+                    end: Bound::Unbounded,
+                    max_records: 1,
+                    max_bytes: SCAN_BYTES,
+                    order: ScanOrder::Ascending,
+                })?
+                .records
+                .is_empty()
+        {
+            return Err(invalid("object graph requires unused metadata arena"));
+        }
+        tree.commit(&TypedChanges::from([
+            (
+                lifecycle_key(),
+                Some(encode_record(&Lifecycle { next_id: 2 })?),
+            ),
+            (
+                view_key("live")?,
+                Some(encode_record(&View {
+                    id: 1,
+                    writable: true,
+                    root: None,
+                })?),
+            ),
+        ]))?;
+        Ok(Self { tree })
+    }
+
+    pub fn open(tree: TypedMetadata) -> Result<Self> {
+        let state: Lifecycle = required(&tree, lifecycle_key())?;
+        let live: View = required(&tree, view_key("live")?)?;
+        if state.next_id < 2 || live.id != 1 || !live.writable {
+            return Err(corrupt("invalid object graph lifecycle or live view"));
+        }
+        if let Some(root) = live.root {
+            let node: Node = required(&tree, id_key(NODE, root.id))?;
+            if node.refs == 0 || node.body.descriptor(root.id)? != root {
+                return Err(corrupt("invalid live logical root"));
+            }
+        }
+        Ok(Self { tree })
+    }
+
+    pub fn txid(&self) -> u64 {
+        self.tree.txid()
+    }
+    pub fn root_hash(&self) -> [u8; 32] {
+        self.tree.root_hash()
+    }
+    pub fn lookup(&self, view: &str, key: BlockKey) -> Result<Option<Mapping>> {
+        let view: View = read(&self.tree, view_key(view)?)?
+            .ok_or_else(|| ArgosError::NotFound("logical view".into()))?;
+        let mut next = view.root;
+        while let Some(ptr) = next {
+            let node: Node = required(&self.tree, id_key(NODE, ptr.id))?;
+            if node.refs == 0 || node.body.descriptor(ptr.id)? != ptr {
+                return Err(corrupt("logical block node identity mismatch"));
+            }
+            match node.body {
+                NodeBody::Leaf(items) => {
+                    return Ok(items
+                        .binary_search_by_key(&key, |(k, _)| *k)
+                        .ok()
+                        .map(|index| items[index].1))
+                }
+                NodeBody::Branch(children) => {
+                    next = children
+                        .into_iter()
+                        .find(|child| child.min <= key && key <= child.max)
+                }
+            }
+        }
+        Ok(None)
+    }
+    /// Resolve through the current global object table, never historical
+    /// placement. The caller must eventually hold an I/O placement lease;
+    /// this isolated engine has no raw allocator or concurrent data readers.
+    pub fn resolve(&self, view: &str, key: BlockKey) -> Result<Option<Object>> {
+        let Some(mapping) = self.lookup(view, key)? else {
+            return Ok(None);
+        };
+        let object: Object = required(&self.tree, id_key(OBJECT, mapping.object))?;
+        let refs: u64 = required(&self.tree, id_key(OBJECT_REF, mapping.object))?;
+        if object.id != mapping.object || object.length != mapping.length || refs == 0 {
+            return Err(corrupt("object mapping identity mismatch"));
+        }
+        Ok(Some(object))
+    }
+    /// Immutable view identity is independent of current object placement.
+    pub fn view_digest(&self, name: &str) -> Result<Option<[u8; 32]>> {
+        let view: View = required(&self.tree, view_key(name)?)?;
+        Ok(view.root.map(|root| root.digest))
+    }
+
+    /// Decode and check an object under the graph's read borrow, so a local
+    /// writer cannot retire its placement during this operation. A future
+    /// volume integration must also hold a cross-session/backend I/O lease.
+    pub fn read_verified(
+        &self,
+        view: &str,
+        key: BlockKey,
+        decode: impl FnOnce(&FileBlock) -> Result<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(object) = self.resolve(view, key)? else {
+            return Ok(None);
+        };
+        let data = decode(&object.placement.encoding)?;
+        if data.len() as u64 != object.length || hex::encode(Sha256::digest(&data)) != object.digest
+        {
+            return Err(ArgosError::Checksum(
+                "logical object content verification failed".into(),
+            ));
+        }
+        Ok(Some(data))
+    }
+
+    /// The device reverse index includes both current and retired placements.
+    /// Ordered by physical offset, and independent of the number of views.
+    pub fn member_placements(
+        &self,
+        disk: &str,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<(Vec<PlacementOwner>, bool)> {
+        if !(1..=1024).contains(&limit) {
+            return Err(invalid("placement page budget must be 1..1024"));
+        }
+        let prefix = placement_prefix(disk)?;
+        let mut window = prefix_window(prefix.clone(), limit);
+        if let Some(offset) = after {
+            let mut bytes = prefix.as_bytes().to_vec();
+            bytes.extend_from_slice(&offset.to_be_bytes());
+            window.start = Bound::Excluded(TypedKey::from_bytes(bytes)?);
+        }
+        let page = self.tree.scan(&window)?;
+        let owners = page
+            .records
+            .into_iter()
+            .map(|(key, value)| {
+                let owner: PlacementOwner = decode_record(&value)?;
+                if owner.extent.disk_id != disk || placement_key(&owner.extent)? != key {
+                    return Err(corrupt("invalid member placement identity"));
+                }
+                Ok(owner)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((owners, page.more))
+    }
+
+    pub fn object_references(&self, id: u64) -> Result<Option<u64>> {
+        read(&self.tree, id_key(OBJECT_REF, id))
+    }
+    pub fn fork_view(&mut self, source: &str, name: &str, writable: bool) -> Result<u64> {
+        let mut tx = edit::Edit::new(&self.tree)?;
+        let source = tx.view(source)?;
+        if tx.get::<View>(view_key(name)?)?.is_some() {
+            return Err(ArgosError::AlreadyExists(name.into()));
+        }
+        let id = tx.id()?;
+        if let Some(root) = source.root {
+            tx.add_node_ref(root)?;
+        }
+        tx.put(
+            view_key(name)?,
+            &View {
+                id,
+                writable,
+                root: source.root,
+            },
+        )?;
+        let changes = tx.finish()?;
+        self.tree.commit(&changes)?;
+        Ok(id)
+    }
+    pub fn delete_view(&mut self, name: &str) -> Result<()> {
+        if name == "live" {
+            return Err(invalid("cannot delete active live view"));
+        }
+        let mut tx = edit::Edit::new(&self.tree)?;
+        let view = tx.view(name)?;
+        if let Some(root) = view.root {
+            tx.retire_node(root)?;
+        }
+        tx.remove(view_key(name)?);
+        {
+            let changes = tx.finish()?;
+            self.tree.commit(&changes).map(|_| ())
+        }
+    }
+    /// Replace only a writable Block root with a retained view root.
+    /// This is a logical block operation, not a complete filesystem rollback.
+    pub fn rollback_blocks(&mut self, destination: &str, source: &str) -> Result<()> {
+        let mut tx = edit::Edit::new(&self.tree)?;
+        let source = tx.view(source)?;
+        let mut destination_view = tx.view(destination)?;
+        if !destination_view.writable {
+            return Err(ArgosError::PermissionDenied(
+                "immutable logical view".into(),
+            ));
+        }
+        if destination_view.root == source.root {
+            return Ok(());
+        }
+        if let Some(root) = source.root {
+            tx.add_node_ref(root)?;
+        }
+        if let Some(root) = destination_view.root {
+            tx.retire_node(root)?;
+        }
+        destination_view.root = source.root;
+        tx.put(view_key(destination)?, &destination_view)?;
+        let changes = tx.finish()?;
+        self.tree.commit(&changes)?;
+        Ok(())
+    }
+
+    /// Create an immutable content object and publish a whole-block mapping.
+    /// The supplied verifier must read and decode the staged encoding. Actual
+    /// data flush/verification and allocator reservation are external gates.
+    pub fn write_new(
+        &mut self,
+        view: &str,
+        key: BlockKey,
+        mut encoding: FileBlock,
+        verify: impl FnOnce(&FileBlock) -> Result<Vec<u8>>,
+    ) -> Result<u64> {
+        verify_encoding(&encoding, &verify(&encoding)?)?;
+        encoding.raw_offset = 0;
+        let mut tx = edit::Edit::new(&self.tree)?;
+        let id = tx.id()?;
+        let object = Object {
+            id,
+            length: encoding.raw_size as u64,
+            digest: encoding.raw_sha256.clone(),
+            placement: Placement {
+                revision: 1,
+                encoding,
+            },
+        };
+        tx.index_placement(id, &object.placement)?;
+        tx.put(id_key(OBJECT, id), &object)?;
+        tx.put(id_key(OBJECT_REF, id), &0u64)?;
+        tx.replace_mapping(
+            view,
+            key,
+            Some(Mapping {
+                object: id,
+                length: object.length,
+            }),
+        )?;
+        let changes = tx.finish()?;
+        self.tree.commit(&changes)?;
+        Ok(id)
+    }
+    pub fn share_object(&mut self, view: &str, key: BlockKey, id: u64) -> Result<()> {
+        let mut tx = edit::Edit::new(&self.tree)?;
+        let object: Object = tx.require(id_key(OBJECT, id))?;
+        if object.id != id || tx.require::<u64>(id_key(OBJECT_REF, id))? == 0 {
+            return Err(corrupt("cannot share unowned object"));
+        }
+        tx.replace_mapping(
+            view,
+            key,
+            Some(Mapping {
+                object: id,
+                length: object.length,
+            }),
+        )?;
+        {
+            let changes = tx.finish()?;
+            self.tree.commit(&changes).map(|_| ())
+        }
+    }
+    pub fn unmap(&mut self, view: &str, key: BlockKey) -> Result<()> {
+        let mut tx = edit::Edit::new(&self.tree)?;
+        tx.replace_mapping(view, key, None)?;
+        {
+            let changes = tx.finish()?;
+            self.tree.commit(&changes).map(|_| ())
+        }
+    }
+    /// Relocate or re-encode a verified object. Retain the previous
+    /// placement and its reverse ownership records; no physical free here.
+    pub fn relocate(
+        &mut self,
+        id: u64,
+        expected_revision: u64,
+        mut encoding: FileBlock,
+        verify: impl FnOnce(&FileBlock) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        verify_encoding(&encoding, &verify(&encoding)?)?;
+        encoding.raw_offset = 0;
+        let mut tx = edit::Edit::new(&self.tree)?;
+        let mut object: Object = tx.require(id_key(OBJECT, id))?;
+        if object.id != id
+            || object.placement.revision != expected_revision
+            || tx.require::<u64>(id_key(OBJECT_REF, id))? == 0
+        {
+            return Err(ArgosError::Conflict(
+                "object placement revision changed".into(),
+            ));
+        }
+        if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
+            return Err(invalid("relocation changes immutable content"));
+        }
+        let revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| corrupt("object placement revision exhausted"))?;
+        let next = Placement { revision, encoding };
+        tx.index_placement(id, &next)?;
+        tx.retire_placement(id, object.placement)?;
+        object.placement = next;
+        tx.put(id_key(OBJECT, id), &object)?;
+        {
+            let changes = tx.finish()?;
+            self.tree.commit(&changes).map(|_| ())
+        }
+    }
+    /// Rotate the previous recovery root before processing retired edges.
+    /// This is an engine-local barrier, not a substitute for a future
+    /// volume-wide reader/writer/placement lease protocol.
+    pub fn rotate(&mut self) -> Result<()> {
+        self.tree.commit(&TypedChanges::new()).map(|_| ())
+    }
+    pub fn collect_nodes(&mut self, max_edges: usize) -> Result<usize> {
+        if !(1..=128).contains(&max_edges) {
+            return Err(invalid("logical GC budget must be 1..128"));
+        }
+        let page = self
+            .tree
+            .scan(&prefix_window(key(RETIRE, b"N"), max_edges))?;
+        let mut tx = edit::Edit::new(&self.tree)?;
+        let mut done = 0;
+        for (key, value) in page.records {
+            let record: RetiredNode = decode_record(&value)?;
+            if record.eligible_after > self.tree.txid() {
+                break;
+            }
+            tx.release_node(record.root)?;
+            tx.remove(key);
+            done += 1;
+        }
+        if done > 0 {
+            let changes = tx.finish()?;
+            self.tree.commit(&changes)?;
+        }
+        Ok(done)
+    }
+    pub fn retired_placements(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<(Vec<(u64, RetiredPlacement)>, bool)> {
+        let mut window = prefix_window(key(RETIRE, b"P"), limit);
+        if let Some(id) = after {
+            window.start = Bound::Excluded(retirement_key(b'P', id));
+        }
+        let page = self.tree.scan(&window)?;
+        let entries = page
+            .records
+            .into_iter()
+            .map(|(k, v)| {
+                let id = u64::from_be_bytes(
+                    k.as_bytes()
+                        .get(3..)
+                        .ok_or_else(|| corrupt("invalid retirement key"))?
+                        .try_into()
+                        .map_err(|_| corrupt("invalid retirement ID"))?,
+                );
+                Ok((id, decode_record(&v)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((entries, page.more))
+    }
+
+    pub fn audit(&self) -> Result<audit::AuditReport> {
+        audit::run(&self.tree)
+    }
+}

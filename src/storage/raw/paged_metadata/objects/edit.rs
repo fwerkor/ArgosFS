@@ -1,0 +1,405 @@
+use super::*;
+
+/// The single canonical edit plan is computed before any member-local
+/// physical COW plan. IDs and reference deltas are therefore replica-neutral.
+pub(super) struct Edit<'a> {
+    tree: &'a TypedMetadata,
+    changes: TypedChanges,
+    state: Lifecycle,
+}
+
+impl<'a> Edit<'a> {
+    pub(super) fn new(tree: &'a TypedMetadata) -> Result<Self> {
+        Ok(Self {
+            tree,
+            changes: TypedChanges::new(),
+            state: required(tree, lifecycle_key())?,
+        })
+    }
+    pub(super) fn get<T: DeserializeOwned>(&self, key: TypedKey) -> Result<Option<T>> {
+        match self.changes.get(&key) {
+            Some(value) => value.as_deref().map(decode_record).transpose(),
+            None => read(self.tree, key),
+        }
+    }
+    pub(super) fn require<T: DeserializeOwned>(&self, key: TypedKey) -> Result<T> {
+        self.get(key)?
+            .ok_or_else(|| corrupt("missing logical edit record"))
+    }
+    pub(super) fn put(&mut self, key: TypedKey, value: &impl Serialize) -> Result<()> {
+        self.changes.insert(key, Some(encode_record(value)?));
+        Ok(())
+    }
+    pub(super) fn remove(&mut self, key: TypedKey) {
+        self.changes.insert(key, None);
+    }
+    pub(super) fn id(&mut self) -> Result<u64> {
+        let id = self.state.next_id;
+        self.state.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| corrupt("logical ID exhausted"))?;
+        Ok(id)
+    }
+    pub(super) fn finish(mut self) -> Result<TypedChanges> {
+        let state = self.state;
+        self.put(lifecycle_key(), &state)?;
+        Ok(self.changes)
+    }
+    pub(super) fn view(&self, name: &str) -> Result<View> {
+        self.get(view_key(name)?)?
+            .ok_or_else(|| ArgosError::NotFound(name.into()))
+    }
+    fn node(&self, ptr: NodeRef) -> Result<Node> {
+        let node: Node = self.require(id_key(NODE, ptr.id))?;
+        if node.body.descriptor(ptr.id)? != ptr {
+            return Err(corrupt("logical node descriptor mismatch"));
+        }
+        Ok(node)
+    }
+    pub(super) fn add_node_ref(&mut self, ptr: NodeRef) -> Result<()> {
+        let mut node = self.node(ptr)?;
+        node.refs = node
+            .refs
+            .checked_add(1)
+            .ok_or_else(|| corrupt("logical node count overflow"))?;
+        self.put(id_key(NODE, ptr.id), &node)
+    }
+    fn add_object_ref(&mut self, mapping: Mapping) -> Result<()> {
+        let object: Object = self.require(id_key(OBJECT, mapping.object))?;
+        if object.id != mapping.object || object.length != mapping.length {
+            return Err(corrupt("logical object mapping mismatch"));
+        }
+        let key = id_key(OBJECT_REF, mapping.object);
+        let count: u64 = self.require(key.clone())?;
+        self.put(
+            key,
+            &count
+                .checked_add(1)
+                .ok_or_else(|| corrupt("object count overflow"))?,
+        )
+    }
+    fn create_node(&mut self, body: NodeBody) -> Result<NodeRef> {
+        let id = self.id()?;
+        let ptr = body.descriptor(id)?;
+        match &body {
+            NodeBody::Leaf(entries) => {
+                for (_, mapping) in entries {
+                    self.add_object_ref(*mapping)?;
+                }
+            }
+            NodeBody::Branch(children) => {
+                for child in children {
+                    self.add_node_ref(*child)?;
+                }
+            }
+        }
+        self.put(id_key(NODE, id), &Node { body, refs: 0 })?;
+        Ok(ptr)
+    }
+    fn create_leaf_parts(&mut self, mut entries: Vec<(BlockKey, Mapping)>) -> Result<Vec<NodeRef>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let right = if entries.len() > FANOUT {
+            Some(entries.split_off(entries.len() / 2))
+        } else {
+            None
+        };
+        let mut nodes = vec![self.create_node(NodeBody::Leaf(entries))?];
+        if let Some(right) = right {
+            nodes.push(self.create_node(NodeBody::Leaf(right))?);
+        }
+        Ok(nodes)
+    }
+    fn create_branch_parts(&mut self, mut children: Vec<NodeRef>) -> Result<Vec<NodeRef>> {
+        if children.is_empty() {
+            return Ok(Vec::new());
+        }
+        let right = if children.len() > FANOUT {
+            Some(children.split_off(children.len() / 2))
+        } else {
+            None
+        };
+        let mut nodes = vec![self.create_node(NodeBody::Branch(children))?];
+        if let Some(right) = right {
+            nodes.push(self.create_node(NodeBody::Branch(right))?);
+        }
+        Ok(nodes)
+    }
+    fn update(
+        &mut self,
+        root: NodeRef,
+        key: BlockKey,
+        mapping: Option<Mapping>,
+    ) -> Result<Vec<NodeRef>> {
+        let node = self.node(root)?;
+        if node.refs == 0 {
+            return Err(corrupt("unowned logical block root"));
+        }
+        match node.body {
+            NodeBody::Leaf(mut entries) => {
+                match (entries.binary_search_by_key(&key, |(k, _)| *k), mapping) {
+                    (Ok(i), Some(value)) if entries[i].1 == value => return Ok(vec![root]),
+                    (Ok(i), Some(value)) => entries[i].1 = value,
+                    (Ok(i), None) => {
+                        entries.remove(i);
+                    }
+                    (Err(i), Some(value)) => entries.insert(i, (key, value)),
+                    (Err(_), None) => return Ok(vec![root]),
+                }
+                self.create_leaf_parts(entries)
+            }
+            NodeBody::Branch(mut children) => {
+                let index = children
+                    .partition_point(|child| child.max < key)
+                    .min(children.len() - 1);
+                let child = children[index];
+                if mapping.is_none() && (key < child.min || key > child.max) {
+                    return Ok(vec![root]);
+                }
+                let changed = self.update(child, key, mapping)?;
+                if changed.as_slice() == [child] {
+                    return Ok(vec![root]);
+                }
+                children.splice(index..index + 1, changed);
+                self.create_branch_parts(children)
+            }
+        }
+    }
+    /// Strict predecessor/successor, skipping the mapping being replaced.
+    fn neighbor(
+        &self,
+        root: NodeRef,
+        key: BlockKey,
+        before: bool,
+    ) -> Result<Option<(BlockKey, Mapping)>> {
+        let node = self.node(root)?;
+        match node.body {
+            NodeBody::Leaf(items) => Ok(if before {
+                items.into_iter().rev().find(|(k, _)| *k < key)
+            } else {
+                items.into_iter().find(|(k, _)| *k > key)
+            }),
+            NodeBody::Branch(children) => {
+                if before {
+                    for child in children.into_iter().rev().filter(|child| child.min < key) {
+                        if let Some(found) = self.neighbor(child, key, before)? {
+                            return Ok(Some(found));
+                        }
+                    }
+                } else {
+                    for child in children.into_iter().filter(|child| child.max > key) {
+                        if let Some(found) = self.neighbor(child, key, before)? {
+                            return Ok(Some(found));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+    pub(super) fn replace_mapping(
+        &mut self,
+        name: &str,
+        key: BlockKey,
+        mapping: Option<Mapping>,
+    ) -> Result<()> {
+        let mut view = self.view(name)?;
+        if !view.writable {
+            return Err(ArgosError::PermissionDenied(
+                "immutable logical view".into(),
+            ));
+        }
+        if key.inode == 0 {
+            return Err(invalid("zero inode ID"));
+        }
+        if let Some(mapping) = mapping {
+            let end = key
+                .offset
+                .checked_add(mapping.length)
+                .filter(|_| mapping.length != 0)
+                .ok_or_else(|| invalid("invalid block mapping length"))?;
+            if let Some(root) = view.root {
+                if let Some((prior, other)) = self.neighbor(root, key, true)? {
+                    if prior.inode == key.inode
+                        && prior
+                            .offset
+                            .checked_add(other.length)
+                            .is_none_or(|end| end > key.offset)
+                    {
+                        return Err(invalid("overlapping logical block mapping"));
+                    }
+                }
+                if let Some((next, _)) = self.neighbor(root, key, false)? {
+                    if next.inode == key.inode && next.offset < end {
+                        return Err(invalid("overlapping logical block mapping"));
+                    }
+                }
+            }
+        }
+        let roots = match (view.root, mapping) {
+            (Some(root), mapping) => self.update(root, key, mapping)?,
+            (None, Some(mapping)) => self.create_leaf_parts(vec![(key, mapping)])?,
+            (None, None) => return Ok(()),
+        };
+        let next = match roots.as_slice() {
+            [] => None,
+            [root] => Some(*root),
+            _ => Some(self.create_node(NodeBody::Branch(roots))?),
+        };
+        if next == view.root {
+            return Ok(());
+        }
+        if let Some(root) = next {
+            self.add_node_ref(root)?;
+        }
+        if let Some(old) = view.root {
+            self.retire_node(old)?;
+        }
+        view.root = next;
+        self.put(view_key(name)?, &view)
+    }
+    pub(super) fn retire_node(&mut self, root: NodeRef) -> Result<()> {
+        // Transfer an existing incoming reference into the queue without
+        // decrementing it. Retain the predecessor through one more commit.
+        let id = self.id()?;
+        let eligible_after = self
+            .tree
+            .txid()
+            .checked_add(2)
+            .ok_or_else(|| corrupt("retirement epoch exhausted"))?;
+        self.put(
+            retirement_key(b'N', id),
+            &RetiredNode {
+                root,
+                eligible_after,
+            },
+        )
+    }
+    pub(super) fn retire_placement(&mut self, object: u64, placement: Placement) -> Result<()> {
+        let id = self.id()?;
+        let retired_at = self
+            .tree
+            .txid()
+            .checked_add(1)
+            .ok_or_else(|| corrupt("placement retirement epoch exhausted"))?;
+        self.put(
+            retirement_key(b'P', id),
+            &RetiredPlacement {
+                object,
+                placement,
+                retired_at,
+            },
+        )
+    }
+    pub(super) fn release_node(&mut self, ptr: NodeRef) -> Result<()> {
+        let mut node = self.node(ptr)?;
+        node.refs = node
+            .refs
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("logical node refcount underflow"))?;
+        if node.refs != 0 {
+            return self.put(id_key(NODE, ptr.id), &node);
+        }
+        self.remove(id_key(NODE, ptr.id));
+        match node.body {
+            NodeBody::Branch(children) => {
+                for child in children {
+                    self.retire_node(child)?;
+                }
+            }
+            NodeBody::Leaf(entries) => {
+                for (_, mapping) in entries {
+                    let key = id_key(OBJECT_REF, mapping.object);
+                    let count: u64 = self.require(key.clone())?;
+                    let next = count
+                        .checked_sub(1)
+                        .ok_or_else(|| corrupt("object refcount underflow"))?;
+                    if next == 0 {
+                        let object: Object = self.require(id_key(OBJECT, mapping.object))?;
+                        if object.id != mapping.object || object.length != mapping.length {
+                            return Err(corrupt("retired object identity mismatch"));
+                        }
+                        self.retire_placement(object.id, object.placement)?;
+                        self.remove(id_key(OBJECT, object.id));
+                        self.remove(key);
+                    } else {
+                        self.put(key, &next)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn validate_neighbor(extent: &PhysicalExtent, owner: &PlacementOwner) -> Result<()> {
+        let end = extent
+            .offset
+            .checked_add(extent.length)
+            .ok_or_else(|| invalid("extent end overflow"))?;
+        let other = &owner.extent;
+        if other.disk_id != extent.disk_id {
+            return Err(corrupt("placement index disk mismatch"));
+        }
+        let other_end = other
+            .offset
+            .checked_add(other.length)
+            .ok_or_else(|| corrupt("placement index overflow"))?;
+        if extent.offset < other_end && other.offset < end {
+            return Err(invalid("object placement overlaps existing ownership"));
+        }
+        Ok(())
+    }
+    pub(super) fn index_placement(&mut self, id: u64, placement: &Placement) -> Result<()> {
+        for shard in &placement.encoding.shards {
+            let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                return Err(invalid("missing raw placement"));
+            };
+            let prefix = placement_prefix(&extent.disk_id)?;
+            let index = placement_key(extent)?;
+            let upper = prefix
+                .prefix_end()
+                .map_or(Bound::Unbounded, Bound::Excluded);
+            for window in [
+                ScanWindow {
+                    start: Bound::Included(prefix.clone()),
+                    end: Bound::Included(index.clone()),
+                    max_records: 1,
+                    max_bytes: SCAN_BYTES,
+                    order: ScanOrder::Descending,
+                },
+                ScanWindow {
+                    start: Bound::Excluded(index.clone()),
+                    end: upper.clone(),
+                    max_records: 1,
+                    max_bytes: SCAN_BYTES,
+                    order: ScanOrder::Ascending,
+                },
+            ] {
+                if let Some((key, bytes)) = self.tree.scan(&window)?.records.first() {
+                    let owner: PlacementOwner = decode_record(bytes)?;
+                    if placement_key(&owner.extent)? != *key {
+                        return Err(corrupt("placement index key mismatch"));
+                    }
+                    Self::validate_neighbor(extent, &owner)?;
+                }
+            }
+            // Only new placement entries are staged here; they cannot
+            // shadow a previously occupied physical address.
+            for (_, value) in self.changes.range((Bound::Included(prefix), upper)) {
+                if let Some(value) = value {
+                    Self::validate_neighbor(extent, &decode_record(value)?)?;
+                }
+            }
+            self.put(
+                index,
+                &PlacementOwner {
+                    object: id,
+                    revision: placement.revision,
+                    slot: shard.slot,
+                    extent: extent.clone(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+}

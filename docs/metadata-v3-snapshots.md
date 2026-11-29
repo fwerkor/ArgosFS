@@ -13,6 +13,14 @@ snapshot. It must not be advertised or silently imported as one.
 > The logical object/placement and retirement design below remains the
 > release contract; prototype behavior must not be mistaken for completion.
 
+> The canonical `ObjectGraph` engine now implements stable object IDs,
+> immutable logical Block nodes, shared root views, current placement
+> resolution, reverse placement indexes, checked ownership counts and a
+> certified bounded logical retirement queue. It is isolated from the
+> existing extent-pin volume adapter; actual allocator free-space
+> publication, namespace roots, FUSE and the final feature bit remain
+> release gates. See the development document for implementation status.
+
 ## 1. Scope and contract
 
 The first production implementation supports atomic, pool-wide read-only

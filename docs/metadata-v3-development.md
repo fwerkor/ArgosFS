@@ -20,6 +20,53 @@ export. The typed physical DAG and a transitional extent-pin implementation now
 exercise native snapshots. The final logical ownership model is not yet
 implemented; the current experimental wire format must not be frozen.
 
+## Canonical logical object ownership engine
+
+The `paged_metadata::objects::ObjectGraph` engine implements the final
+architecture's replica-neutral Block ownership model independently of the
+materialized volume adapter. It is not a new production format or mkfs path.
+
+- A monotonic durable ID allocator assigns object, logical node, view and
+  retirement IDs. Immutable logical Block nodes use authenticated child
+  descriptors, ordered nonoverlapping ranges and bounded fanout (32).
+  A single canonical edit produces the changes before member-local page
+  planning. Splits and path copies update object and node incoming counts;
+  shared roots contribute only one additional root edge. Empty branches
+  are removed; occupancy rebalancing and packed bulk import remain open.
+- Object records separate immutable length/digest from a versioned encoding
+  and physical placement. All Block views resolve through the same current
+  object table. Relocation requires the caller's staged-data decoder and
+  checks the decoded content digest and size; overlapping physical ownership
+  and stale placement revisions are rejected. The ordered member placement
+  index includes both current and retired extents.
+- Named immutable and writable Block views share a root without traversing
+  its mappings. Clones can diverge; Block-root rollback changes only the
+  selected writable root, not the durable ID counter or placement table.
+  This is not yet full namespace snapshots, clone mounts or rollback.
+- Removing a view or displacing a root transfers its reference into a
+  certified retirement record. GC processes at most 128 queued edges per
+  transaction (each has at most 32 child/object references); work resumes
+  from the persistent ordered queue after reopening. An edge is ineligible
+  until the predecessor recovery root has rotated. Zero object ownership
+  and placement replacement enqueue the old encoding; its physical extent
+  ownership is retained. The engine never publishes raw free space.
+- An explicit exhaustive audit independently reconstructs node and object
+  counts and placement indexes from all published and retired roots and
+  verifies member-local allocator state. Normal open reads the lifecycle
+  marker and live root, not all object records.
+
+The isolated engine uses the design's object domains 17–21 and 23 plus an
+ordered placement index in domain 12. The existing experimental root
+feature bit remains unchanged: the materialized volume adapter rejects
+these domains rather than interpreting an incompatible Block mapping.
+Do not enable the final bit 3 yet. Before volume integration, the actual
+data allocator must own reservations and atomically consume retired
+placements after the full reader/recovery barrier; encryption/key
+registry, namespace roots and stable object AAD still require integration.
+The current raw encoding descriptor reuses FileBlock encoding fields.
+The logical-node GC budget is a record/edge bound, not a measured
+wall-clock or physical-I/O limit.
+
 ## Experimental snapshot implementation
 
 The transitional V3 engine implements named historical catalog edges in a
