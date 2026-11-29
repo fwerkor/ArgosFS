@@ -269,11 +269,17 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
     if !source.is_dir() {
         bail!("source must be a directory");
     }
+    // Validate the whole destination before creating anything, so a rejected
+    // path cannot leave behind the intermediate directories it named.
+    let parts = dest
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect::<Vec<_>>();
+    if parts.contains(&"..") {
+        bail!("invalid destination path");
+    }
     let mut base = 1;
-    for part in dest.split('/').filter(|s| !s.is_empty() && *s != ".") {
-        if part == ".." {
-            bail!("invalid destination path");
-        }
+    for part in parts {
         base = match pool.fs.lookup("live", base, part.as_bytes())? {
             Some(id) => id,
             None => pool.fs.create(

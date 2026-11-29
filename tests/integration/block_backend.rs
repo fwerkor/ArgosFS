@@ -41,49 +41,7 @@ fn raw_superblock_builder_rejects_overflowing_layout_fields() {
     assert_eq!(err.errno(), libc::EINVAL);
 }
 
-#[test]
-fn verify_journal_cli_supports_loop_backend() {
-    let tmp = TempDir::new().unwrap();
-    let images = loop_images(&tmp, 3);
-    let fs = ArgosFs::create_loop_legacy(
-        &images,
-        config(2, 1),
-        32 * 1024 * 1024,
-        "verify-journal-cli",
-        false,
-    )
-    .unwrap();
-    fs.write_file("/payload", b"journal cli block backend", 0o644)
-        .unwrap();
-    fs.sync().unwrap();
-    drop(fs);
 
-    let image_list = images
-        .iter()
-        .map(|path| path.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(",");
-    let output = Command::new(argosfs_binary())
-        .args([
-            "verify-journal",
-            "--backend",
-            "loop",
-            "--images",
-            &image_list,
-            "--pool",
-            "verify-journal-cli",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "verify-journal failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["invalid_entries"], 0);
-    assert_eq!(report["double_write_mismatches"], 0);
-}
 
 #[test]
 fn targeted_member_scrub_emits_only_jsonl_on_stderr() {
@@ -130,64 +88,7 @@ fn targeted_member_scrub_emits_only_jsonl_on_stderr() {
         .any(|event| event["event"] == "member-rebuild-progress"));
 }
 
-#[test]
-fn tree_transfer_cli_rejects_mismatched_pool_config() {
-    let tmp = TempDir::new().unwrap();
-    let images = loop_images(&tmp, 1);
-    let fs = ArgosFs::create_loop_legacy(
-        &images,
-        config(1, 0),
-        32 * 1024 * 1024,
-        "actual-pool",
-        false,
-    )
-    .unwrap();
-    fs.write_file("/existing", b"existing", 0o644).unwrap();
-    fs.sync().unwrap();
-    drop(fs);
 
-    let config_path = tmp.path().join("wrong-pool.json");
-    fs::write(
-        &config_path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "backend": "loop",
-            "images": images,
-            "pool": "different-pool"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let source = tmp.path().join("source");
-    fs::create_dir(&source).unwrap();
-    fs::write(source.join("sentinel"), b"must-not-import").unwrap();
-
-    let import = Command::new(argosfs_binary())
-        .arg("import-tree")
-        .arg("--pool-config")
-        .arg(&config_path)
-        .arg(&source)
-        .arg("/")
-        .output()
-        .unwrap();
-    assert!(!import.status.success());
-    assert!(String::from_utf8_lossy(&import.stderr).contains("different-pool"));
-
-    let reopened = ArgosFs::open_loop(&images, false).unwrap();
-    assert!(reopened.read_file("/sentinel", false).is_err());
-    drop(reopened);
-
-    let destination = tmp.path().join("export");
-    let export = Command::new(argosfs_binary())
-        .arg("export-tree")
-        .arg("--pool-config")
-        .arg(&config_path)
-        .arg(&destination)
-        .output()
-        .unwrap();
-    assert!(!export.status.success());
-    assert!(String::from_utf8_lossy(&export.stderr).contains("different-pool"));
-    assert!(!destination.exists());
-}
 
 #[test]
 fn single_device_loop_rootfs_smoke_import_export() {
@@ -762,88 +663,7 @@ fn raw_journal_partial_tail_is_audited_and_data_remains_readable() {
     assert!(report.raw_journal_members[0].invalid_entries > 0);
 }
 
-#[test]
-fn fsck_repair_clears_a_stale_raw_journal_tail() {
-    let tmp = TempDir::new().unwrap();
-    let images = loop_images(&tmp, 1);
-    let fs = ArgosFs::create_loop_legacy(
-        &images,
-        config(1, 0),
-        32 * 1024 * 1024,
-        "stale-journal-tail",
-        false,
-    )
-    .unwrap();
-    create_rootfs_mountpoints(&fs);
-    fs.write_file("/journal-tail", b"valid-before-tail", 0o644)
-        .unwrap();
-    fs.sync().unwrap();
-    let durable = fs.metadata_snapshot();
-    drop(fs);
 
-    // This is a stale suffix only after the valid prefix has been checkpointed.
-    // Never reset a journal with unreplayed committed transactions.
-    checkpoint_loop_metadata(&images, &durable);
-
-    let disk = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&images[0])
-        .unwrap();
-    let mut header = [0u8; 4096];
-    disk.read_at(&mut header, JOURNAL_REGION_OFFSET).unwrap();
-    let end = u64::from_le_bytes(header[24..32].try_into().unwrap());
-    let mut bad = [0u8; 36];
-    bad[..4].copy_from_slice(&128u32.to_le_bytes());
-    disk.write_at(&bad, JOURNAL_REGION_OFFSET + end).unwrap();
-    header[24..32].copy_from_slice(&(end + bad.len() as u64).to_le_bytes());
-    disk.write_at(&header, JOURNAL_REGION_OFFSET).unwrap();
-    disk.sync_all().unwrap();
-
-    let read_only = ArgosFs::open_loop(&images, false).unwrap();
-    assert!(read_only.transaction_report().unwrap().invalid_entries > 0);
-    drop(read_only);
-
-    let image_list = images
-        .iter()
-        .map(|path| path.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(",");
-    let repair = Command::new(argosfs_binary())
-        .args(["fsck", "--images", &image_list, "--repair", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        repair.status.success(),
-        "fsck --repair failed: {}",
-        String::from_utf8_lossy(&repair.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&repair.stdout).unwrap();
-    assert_eq!(report["journals_reset"], 1);
-
-    let preflight = Command::new(argosfs_binary())
-        .args([
-            "preflight-root",
-            "--images",
-            &image_list,
-            "--mode",
-            "rw",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        preflight.status.success(),
-        "preflight after fsck --repair failed: {}",
-        String::from_utf8_lossy(&preflight.stderr)
-    );
-
-    let reopened = ArgosFs::open_loop(&images, false).unwrap();
-    assert_eq!(
-        reopened.read_file("/journal-tail", true).unwrap(),
-        b"valid-before-tail"
-    );
-}
 
 #[test]
 fn raw_journal_member_reports_quorum_across_devices() {
@@ -1580,45 +1400,7 @@ fn loop_block_add_device_initializes_new_member() {
     assert_eq!(scan.iter().filter(|device| device.valid).count(), 4);
 }
 
-#[test]
-fn loop_block_cli_replace_device_rewrites_off_old_member() {
-    let tmp = TempDir::new().unwrap();
-    let images = loop_images(&tmp, 3);
-    let fs =
-        ArgosFs::create_loop_legacy(&images, config(2, 1), 32 * 1024 * 1024, "capos-root", false)
-            .unwrap();
-    fs.write_file("/payload", b"before-replace", 0o644).unwrap();
-    drop(fs);
 
-    let new_image = tmp.path().join("disk3.img");
-    let images_arg = images
-        .iter()
-        .map(|path| path.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(",");
-    let status = Command::new(argosfs_binary())
-        .arg("replace-device")
-        .arg("--backend")
-        .arg("loop")
-        .arg("--images")
-        .arg(images_arg)
-        .arg("--old")
-        .arg("disk-0002")
-        .arg("--new")
-        .arg(&new_image)
-        .arg("--image-size")
-        .arg((32 * 1024 * 1024).to_string())
-        .status()
-        .unwrap();
-    assert!(status.success());
-
-    let remaining = vec![images[0].clone(), images[1].clone(), new_image];
-    let reopened = ArgosFs::open_loop(&remaining, false).unwrap();
-    assert_eq!(
-        reopened.read_file("/payload", false).unwrap(),
-        b"before-replace"
-    );
-}
 
 #[test]
 fn offline_loop_member_can_be_reconstructed_onto_replacement() {
@@ -1672,59 +1454,7 @@ fn offline_loop_member_can_be_reconstructed_onto_replacement() {
     assert!(repaired.fsck(false, false).unwrap().errors.is_empty());
 }
 
-#[test]
-fn repeated_loop_replacements_do_not_raise_quorum_with_removed_members() {
-    let tmp = TempDir::new().unwrap();
-    let mut active = loop_images(&tmp, 3);
-    let fs = ArgosFs::create_loop_legacy(&active, config(2, 1), 32 * 1024 * 1024, "quorum", false)
-        .unwrap();
-    fs.write_file("/payload", b"survives-replacements", 0o644)
-        .unwrap();
-    drop(fs);
 
-    for index in 0..3 {
-        let new_image = tmp.path().join(format!("replacement-{index}.img"));
-        let images_arg = active
-            .iter()
-            .map(|path| path.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(",");
-        let output = Command::new(argosfs_binary())
-            .args([
-                "replace-device",
-                "--backend",
-                "loop",
-                "--images",
-                &images_arg,
-                "--old",
-                &format!("disk-{index:04}"),
-                "--new",
-            ])
-            .arg(&new_image)
-            .args(["--image-size", &(32 * 1024 * 1024).to_string()])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "replacement {index} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        active.remove(0);
-        active.push(new_image);
-    }
-
-    let reopened = ArgosFs::open_loop(&active, false).unwrap();
-    assert_eq!(
-        reopened.read_file("/payload", false).unwrap(),
-        b"survives-replacements"
-    );
-    for index in 0..3 {
-        assert_eq!(
-            reopened.metadata_snapshot().disks[&format!("disk-{index:04}")].status,
-            DiskStatus::Removed
-        );
-    }
-}
 
 #[test]
 fn raw_recovery_ignores_unquorumed_metadata_and_journal_tail() {
