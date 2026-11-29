@@ -709,7 +709,7 @@ impl ArgosFs {
         write_time: Option<BufferedWriteTime>,
     ) -> Result<()> {
         let rollback = self.commit_previous_with_advisory_locked(meta);
-        let (storage_class, boot_critical, old_size, old_blocks) = {
+        let (storage_class, boot_critical, old_size, old_blocks, old_inline) = {
             let inode = meta
                 .inodes
                 .get(&ino)
@@ -724,6 +724,7 @@ impl ArgosFs {
                 inode.boot_critical,
                 inode.size,
                 inode.blocks.clone(),
+                decode_inline_data(inode)?,
             )
         };
 
@@ -738,7 +739,7 @@ impl ArgosFs {
         } else {
             None
         };
-        let written_blocks = if inline_payload.is_some() {
+        let mut written_blocks = if inline_payload.is_some() {
             Vec::new()
         } else if !window.is_empty() {
             self.encode_data_locked(
@@ -752,6 +753,39 @@ impl ArgosFs {
         } else {
             Vec::new()
         };
+        // Inline data has no FileBlocks entry for the portions outside
+        // the rewrite window. Preserve those bytes separately when the
+        // operation promotes the inode to block storage, without
+        // materializing the potentially enormous sparse gap.
+        if inline_payload.is_none() {
+            if let Some(inline) = old_inline {
+                let keep = inline.len().min(new_size);
+                let prefix = affected_start.min(keep);
+                let suffix = affected_end.min(keep);
+                for (start, end) in [(0, prefix), (suffix, keep)] {
+                    if start >= end {
+                        continue;
+                    }
+                    match self.encode_data_locked(
+                        meta,
+                        &inline[start..end],
+                        start as u64,
+                        storage_class,
+                        boot_critical,
+                        &BTreeSet::new(),
+                    ) {
+                        Ok(blocks) => written_blocks.extend(blocks),
+                        Err(err) => {
+                            self.delete_blocks_locked(meta, &written_blocks);
+                            if let Some(rollback) = rollback {
+                                *meta = rollback;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
         merged.insert_sorted(written_blocks.iter().cloned());
 
         let now = write_time.map_or_else(now_f64, |time| time.at);
