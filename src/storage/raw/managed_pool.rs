@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 mod epochs;
 mod migrate;
+mod topology;
 pub use migrate::MigrationReport;
 
 const MAGIC: &[u8; 8] = b"ARGMGT01";
@@ -104,8 +105,8 @@ fn validate_catalog(headers: &[RawSuperblock]) -> Result<()> {
 }
 
 fn lease(kind: BackendKind, paths: &[PathBuf]) -> Result<FileBlockBackend> {
-    if paths.is_empty() || paths.len() > LIMIT {
-        return Err(bad("managed V3 requires 1..32 paths"));
+    if paths.is_empty() || paths.len() > LIMIT * 2 {
+        return Err(bad("managed V3 requires 1..64 discovery paths"));
     }
     let ids = paths
         .iter()
@@ -146,6 +147,7 @@ pub struct ManagedPool {
     pub available: Vec<String>,
     headers: Vec<RawSuperblock>,
     epoch: epochs::Epoch,
+    backend: FileBlockBackend,
 }
 impl ManagedPool {
     /// Never overwrites a recognized pool or a nonzero protected region.
@@ -189,13 +191,14 @@ impl ManagedPool {
             backend.flush_device(&sb.disk_id)?;
         }
         let (arenas, regions) = geometry(&headers);
-        let tree = TypedMetadata::format(Arc::new(backend), *pool.as_bytes(), arenas)?;
+        let tree = TypedMetadata::format(Arc::new(backend.clone()), *pool.as_bytes(), arenas)?;
         let fs = ManagedFilesystem::initialize_leased(tree, regions)?;
         Ok(Self::finish(
             fs,
             &headers,
             headers.iter().map(|s| s.disk_id.clone()).collect(),
             epochs::Epoch::initial(&headers),
+            backend,
         ))
     }
 
@@ -204,6 +207,8 @@ impl ManagedPool {
         let mut catalog = None;
         let mut ids = BTreeMap::new();
         let mut present = BTreeSet::new();
+        let mut supplied = Vec::new();
+        let mut uuids = BTreeSet::new();
         for device in backend.list_devices()? {
             let (sb, _) =
                 store::read_managed_superblock(&backend, &device.device_id, device.capacity)?;
@@ -215,8 +220,11 @@ impl ManagedPool {
             let mut bytes = vec![0; CATALOG_BYTES];
             backend.read_at(&device.device_id, sb.allocator.offset, &mut bytes)?;
             let headers = decode_catalog(&bytes)?;
-            if headers.get(sb.disk_index as usize) != Some(&sb) {
-                return Err(bad("managed member identity differs from catalog"));
+            if sb.pool_uuid != headers[0].pool_uuid
+                || !uuids.insert(sb.device_uuid)
+                || sb.disk_id != format!("disk-{:04}", sb.disk_index)
+            {
+                return Err(bad("invalid managed member identity"));
             }
             if catalog.as_ref().is_some_and(|old| old != &headers) {
                 return Err(bad("divergent managed catalogs"));
@@ -225,31 +233,52 @@ impl ManagedPool {
             if !present.insert(sb.disk_id.clone()) {
                 return Err(bad("duplicate managed member"));
             }
-            ids.insert(device.device_id, sb.disk_id);
+            ids.insert(device.device_id, sb.disk_id.clone());
+            supplied.push(sb);
         }
         let headers = catalog.ok_or_else(|| bad("missing managed catalog"))?;
-        if present.len() <= headers.len() / 2 || !degraded && present.len() != headers.len() {
-            return Err(bad("insufficient managed members"));
-        }
         let pool = headers[0].pool_uuid;
-        let backend = Arc::new(backend.relabel(ids)?);
-        let (epoch, votes) = epochs::select(&*backend, &headers, &present)?;
-        let tree = TypedMetadata::open(backend.clone(), *pool.as_bytes(), epoch.active.clone())?;
-        let fs = ManagedFilesystem::open_leased(tree, degraded)?;
+        let union = backend.relabel(ids)?;
+        let (epoch, votes, needs_audit) = epochs::select(&union, &headers, &supplied)?;
+        let current = supplied
+            .iter()
+            .filter(|s| epoch.members.contains(s))
+            .cloned()
+            .collect::<Vec<_>>();
+        let present = current
+            .iter()
+            .map(|s| s.disk_id.clone())
+            .collect::<BTreeSet<_>>();
+        if present.len() <= epoch.members.len() / 2
+            || !degraded && present.len() != epoch.members.len()
+        {
+            return Err(bad("insufficient current managed members"));
+        }
+        let backend = union.subset_claimed(&present)?;
+        let tree = TypedMetadata::open(
+            Arc::new(backend.clone()),
+            *pool.as_bytes(),
+            epoch.active.clone(),
+        )?;
+        let fs = ManagedFilesystem::open_leased(tree, present.len() != epoch.members.len())?;
         if fs.data_regions() != epoch.regions {
             return Err(bad(
                 "managed data geometry differs from authenticated epoch",
             ));
         }
-        if present.len() == headers.len() {
-            epochs::reconcile(&*backend, &headers, &epoch, &votes)?;
+        if needs_audit {
+            fs.audit()?;
         }
-        epochs::certify(&*backend, &headers, &epoch, &present)?;
+        if present.len() == epoch.members.len() {
+            epochs::reconcile(&union, &headers, &epoch, &votes)?;
+        }
+        epochs::certify(&union, &headers, &epoch, &current)?;
         Ok(Self::finish(
             fs,
             &headers,
             present.into_iter().collect(),
             epoch,
+            backend,
         ))
     }
     fn finish(
@@ -257,15 +286,16 @@ impl ManagedPool {
         headers: &[RawSuperblock],
         available: Vec<String>,
         epoch: epochs::Epoch,
+        backend: FileBlockBackend,
     ) -> Self {
         let first = &headers[0];
         Self {
             fs,
             pool_uuid: first.pool_uuid,
             layout: ObjectLayout {
-                data_shards: first.k as usize,
-                parity_shards: first.m as usize,
-                devices: headers.iter().map(|s| s.disk_id.clone()).collect(),
+                data_shards: epoch.k as usize,
+                parity_shards: epoch.m as usize,
+                devices: epoch.members.iter().map(|s| s.disk_id.clone()).collect(),
                 compression: Compression::Lz4,
                 compression_level: 3,
                 tier: StorageTier::Warm,
@@ -273,6 +303,7 @@ impl ManagedPool {
             available,
             headers: headers.to_vec(),
             epoch,
+            backend,
         }
     }
 }

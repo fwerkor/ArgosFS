@@ -165,14 +165,15 @@ argosfs managed-v3 mount --images new.img --write /mnt/new
 ```
 
 The command family is opt-in and experimental. This envelope's member
-catalog of device identities is immutable. Offline metadata growth and
-compaction use certified arena epochs (below). Online membership changes
-and dynamic segment allocation remain release gates. Earlier unshipped
+genesis catalog is immutable. Identity-bound joint epochs describe the
+current members and layout. Offline membership changes and metadata
+growth/compaction use the protocol below. Online transitions and
+dynamic segment allocation remain release gates. Earlier unshipped
 managed prototypes are not a supported on-disk upgrade source.
 
 ## Managed metadata arena growth and compaction
 
-New managed pools require both managed V3 and arena-epoch feature bits.
+New managed pools require managed V3, arena-epoch, and joint-topology feature bits.
 Older development binaries reject the additional required bit. No released
 format or default mkfs is changed. The immutable genesis catalog binds
 two alternating epoch vote slots and independent per-member certificate
@@ -199,10 +200,44 @@ returning a writer. Degraded mixed votes and malformed records fail closed.
 Independent certificates reject rollback behind a known committed epoch,
 even if vote records disappear. The operation consumes the source handle:
 any publication error requires reopen. This is an offline full-tree
-transfer, not online segment growth, and uses additional space. The
+transfer, not online segment growth, and uses additional space. For growth alone, the
 member set does not change. Fault tests cover 0/1/2/3 votes on three
 members, two of four votes, certified vote loss, repeated arena reuse,
 snapshot contents and insufficient capacity.
+
+## Managed joint-quorum topology changes
+
+`managed-v3 reconfigure --offline-confirmed` adds blank devices and/or
+removes completely evacuated members. Every current and added device is
+held under its exclusive local lease throughout the switch. The genesis
+catalog is copied to newly initialized members; their unique device UUID,
+monotonically allocated disk ID and exact superblock identity are part
+of the authenticated configuration descriptor. The descriptor includes
+both old and new memberships and the new write layout. Old data objects
+retain their original encodings and stable identity.
+
+The staged tree transfers all namespace, snapshot, clone, allocation and
+key records. It adds new empty-region free indexes, removes only fully
+free/ownerless old regions, and certifies and audits the new graph. The
+union receives the new votes before any certificate. Recovery counts
+votes separately against the old and new identities; a new majority
+alone is insufficient. After certification, the selected new quorum can
+open without retired devices. A retired device is never included in the
+new I/O backend. If neither configuration has a majority, recovery
+requires the entire old/new union and an adjacent predecessor; the
+staged tree is audited before reconciliation. Any ambiguous failure
+requires reopening under local leases.
+
+The existing evacuation API moves all live and snapshot-only object
+placements, then waits for retirement GC. Removing a still-owned device
+is rejected. A healthy replacement can be implemented by adding the
+replacement, evacuating the old member and removing it. The CLI supports
+single or combined changes, but requires all old members accessible.
+Missing-member replacement, mounted online transitions, automatic
+recovery of torn configuration slots, retrying a partially initialized
+blank-device addition, and dynamic metadata segment allocation remain
+release gates. These are unreleased experimental format bits; previous
+prototype builds cannot open this topology envelope.
 
 ## Stable object payload encryption and key epochs
 
@@ -407,8 +442,9 @@ This is not the complete production namespace implementation. Reads use
 noatime; creation time, NFSv4 ACLs, exact allocated block accounting,
 full POSIX conformance, and concurrent metadata commits remain release
 gates. Local loop and raw-device leases are not distributed fencing.
-Automatic degraded layout selection, in-place topology reconfiguration,
-dynamic metadata segmentation and production activation remain open.
+Automatic degraded layout selection, mounted online topology
+reconfiguration, missing-member replacement, dynamic metadata
+segmentation and production activation remain open.
 The prototype format remains unfrozen.
 
 

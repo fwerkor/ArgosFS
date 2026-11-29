@@ -1,6 +1,5 @@
-//! Same-membership arena switches. A fresh tree is fully certified before
-//! any configuration vote is written. Each member votes only its highest
-//! durable epoch. An old and new majority cannot coexist.
+//! Identity-bound configuration epochs. A fresh tree is fully certified
+//! before voting. Publication requires both old and new majorities.
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -8,11 +7,18 @@ const SLOT_BYTES: usize = 128 * 1024;
 const EPOCH_MAGIC: &[u8; 8] = b"ARGMGE01";
 const CERT_MAGIC: &[u8; 8] = b"ARGMGC01";
 const CERT_BYTES: usize = 4096;
-pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_V3 | REQUIRED_FEATURE_MANAGED_EPOCHS;
+pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_V3
+    | REQUIRED_FEATURE_MANAGED_EPOCHS
+    | REQUIRED_FEATURE_MANAGED_TOPOLOGY;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Epoch {
     pub number: u64,
+    pub members: Vec<RawSuperblock>,
+    pub previous: Vec<RawSuperblock>,
+    pub next_disk_index: u32,
+    pub k: u32,
+    pub m: u32,
     pub active: Vec<Arena>,
     pub alternate: Vec<Arena>,
     pub regions: Vec<DataRegion>,
@@ -22,12 +28,17 @@ impl Epoch {
         let (active, regions) = geometry(headers);
         Self {
             number: 0,
+            members: headers.to_vec(),
+            previous: Vec::new(),
+            next_disk_index: headers.len() as u32,
+            k: headers[0].k,
+            m: headers[0].m,
             active,
             alternate: Vec::new(),
             regions,
         }
     }
-    fn validate(&self, headers: &[RawSuperblock]) -> Result<()> {
+    pub(super) fn validate(&self, headers: &[RawSuperblock]) -> Result<()> {
         if self.number == 0 {
             return if *self == Self::initial(headers) {
                 Ok(())
@@ -35,13 +46,56 @@ impl Epoch {
                 Err(bad("invalid initial arena epoch"))
             };
         }
-        if self.active.len() != headers.len()
-            || self.alternate.len() != headers.len()
-            || self.regions.len() != headers.len()
+        if self.members.is_empty()
+            || self.members.len() > LIMIT
+            || self.previous.is_empty()
+            || self.previous.len() > LIMIT
+            || self.k == 0
+            || self.k.checked_add(self.m).map(|n| n as usize) != Some(self.members.len())
+            || self.next_disk_index > 10000
         {
-            return Err(bad("invalid epoch membership"));
+            return Err(bad("invalid managed membership/layout"));
         }
-        for (((sb, a), b), r) in headers
+        for members in [&self.members, &self.previous] {
+            let mut ids = BTreeSet::new();
+            let mut uuids = BTreeSet::new();
+            for sb in members {
+                if sb.pool_uuid != headers[0].pool_uuid
+                    || sb.required_feature_flags != FLAGS
+                    || sb.generation != 1
+                    || sb.disk_id != format!("disk-{:04}", sb.disk_index)
+                    || sb.disk_index >= self.next_disk_index
+                    || !ids.insert(&sb.disk_id)
+                    || !uuids.insert(sb.device_uuid)
+                    || RawSuperblock::decode(&sb.encode())? != *sb
+                {
+                    return Err(bad("invalid epoch member identity"));
+                }
+                sb.validate_device_capacity(
+                    sb.backup_superblock_offset
+                        .checked_add(BACKUP_REGION_SIZE)
+                        .ok_or_else(|| bad("member capacity overflow"))?,
+                )?;
+            }
+            if members.windows(2).any(|w| w[0].disk_id >= w[1].disk_id) {
+                return Err(bad("unsorted epoch members"));
+            }
+        }
+        for sb in &self.members {
+            if self.previous.iter().any(|old| {
+                (old.disk_id == sb.disk_id || old.device_uuid == sb.device_uuid) && old != sb
+            }) {
+                return Err(bad("disk identity reuse in topology"));
+            }
+        }
+        if self.active.len() != self.members.len()
+            || self.alternate.len() != self.members.len()
+            || self.regions.len() != self.members.len()
+        {
+            return Err(bad("invalid epoch membership geometry"));
+        }
+        for (((sb, a), b), r) in self
+            .members
             .iter()
             .zip(&self.active)
             .zip(&self.alternate)
@@ -195,18 +249,21 @@ fn read_certificate(
 }
 pub(super) fn certify(
     backend: &dyn StorageBackend,
-    headers: &[RawSuperblock],
+    genesis: &[RawSuperblock],
     epoch: &Epoch,
-    present: &BTreeSet<String>,
+    supplied: &[RawSuperblock],
 ) -> Result<()> {
     if epoch.number == 0 {
         return Ok(());
     }
     let slot = (epoch.number % 2) as usize;
-    for sb in headers.iter().filter(|s| present.contains(&s.disk_id)) {
-        let expected = cert_bytes(epoch, headers, sb)?;
+    for sb in supplied
+        .iter()
+        .filter(|s| contains(&epoch.members, s) || contains(&epoch.previous, s))
+    {
+        let expected = cert_bytes(epoch, genesis, sb)?;
         if read_certificate(backend, sb, slot)?
-            == Some((epoch.number, Sha256::digest(encode(epoch, headers)?).into()))
+            == Some((epoch.number, Sha256::digest(encode(epoch, genesis)?).into()))
         {
             continue;
         }
@@ -221,108 +278,191 @@ pub(super) fn certify(
     }
     Ok(())
 }
+fn contains(members: &[RawSuperblock], sb: &RawSuperblock) -> bool {
+    members.iter().any(|m| m == sb)
+}
+fn member_union(epoch: &Epoch) -> Vec<RawSuperblock> {
+    let mut result = epoch.previous.clone();
+    for sb in &epoch.members {
+        if !contains(&result, sb) {
+            result.push(sb.clone());
+        }
+    }
+    result.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
+    result
+}
+type Vote = (RawSuperblock, Option<Epoch>);
+fn quorum(epoch: &Epoch, members: &[RawSuperblock], votes: &[Vote]) -> bool {
+    votes
+        .iter()
+        .filter(|(sb, v)| contains(members, sb) && v.as_ref() == Some(epoch))
+        .count()
+        > members.len() / 2
+}
+fn identity(epoch: &Epoch, genesis: &[RawSuperblock]) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(encode(epoch, genesis)?).into())
+}
 pub(super) fn select(
     backend: &dyn StorageBackend,
-    headers: &[RawSuperblock],
-    present: &BTreeSet<String>,
-) -> Result<(Epoch, Vec<(String, Epoch)>)> {
+    genesis: &[RawSuperblock],
+    supplied: &[RawSuperblock],
+) -> Result<(Epoch, Vec<Vote>, bool)> {
+    let initial = Epoch::initial(genesis);
     let mut votes = Vec::new();
     let mut certificates = Vec::new();
-    for sb in headers.iter().filter(|s| present.contains(&s.disk_id)) {
-        let mut latest = Epoch::initial(headers);
+    let mut candidates = BTreeMap::from([(0, initial.clone())]);
+    for sb in supplied {
+        let mut latest = contains(genesis, sb).then(|| initial.clone());
         for slot in 0..2 {
             if let Some(cert) = read_certificate(backend, sb, slot)? {
-                certificates.push(cert);
+                certificates.push((sb.clone(), cert));
             }
             let mut bytes = vec![0; SLOT_BYTES];
             backend.read_at(&sb.disk_id, offset(sb, slot)?, &mut bytes)?;
-            if let Some(epoch) = decode(&bytes, headers, slot)? {
-                if epoch.number > latest.number {
-                    latest = epoch;
+            if let Some(epoch) = decode(&bytes, genesis, slot)? {
+                if !contains(&epoch.members, sb) && !contains(&epoch.previous, sb) {
+                    return Err(bad("epoch vote not bound to device identity"));
+                }
+                if candidates
+                    .get(&epoch.number)
+                    .is_some_and(|old| old != &epoch)
+                {
+                    return Err(bad("divergent same-number arena epochs"));
+                }
+                candidates.insert(epoch.number, epoch.clone());
+                if latest.as_ref().is_none_or(|old| epoch.number > old.number) {
+                    latest = Some(epoch);
                 }
             }
         }
-        votes.push((sb.disk_id.clone(), latest));
+        votes.push((sb.clone(), latest));
     }
-    let majority = votes.iter().find_map(|(_, epoch)| {
-        (votes.iter().filter(|(_, other)| other == epoch).count() > headers.len() / 2)
-            .then_some(epoch.clone())
-    });
-    // Even-member prepare can stop exactly halfway. With every member
-    // exclusively open and an exact adjacent-epoch split, neither old
-    // nor new config could have independently admitted writes. Finish
-    // the fully staged newer epoch after checking its authenticated tree.
-    let chosen = if let Some(epoch) = majority {
-        epoch
-    } else if present.len() == headers.len() && headers.len().is_multiple_of(2) {
+    let mut chosen = None;
+    for epoch in candidates.values().rev() {
+        if !quorum(epoch, &epoch.members, &votes) {
+            continue;
+        }
+        let certified = if epoch.number == 0 {
+            false
+        } else {
+            let digest = identity(epoch, genesis)?;
+            certificates.iter().any(|(sb, (number, hash))| {
+                *number == epoch.number
+                    && *hash == digest
+                    && (contains(&epoch.members, sb) || contains(&epoch.previous, sb))
+            })
+        };
+        if epoch.number == 0 || certified || quorum(epoch, &epoch.previous, &votes) {
+            chosen = Some(epoch.clone());
+            break;
+        }
+    }
+    // If neither configuration has a majority, an interrupted transition
+    // may be completed only with the whole union exclusively present.
+    // Every voter must still be at the adjacent predecessor or this
+    // staged epoch (new devices have no predecessor vote).
+    let chosen = if let Some(chosen) = chosen {
+        chosen
+    } else {
         let newer = votes
             .iter()
-            .map(|(_, e)| e)
+            .filter_map(|(_, v)| v.as_ref())
             .max_by_key(|e| e.number)
-            .ok_or_else(|| bad("missing epoch votes"))?;
-        let older = votes
-            .iter()
-            .map(|(_, e)| e)
-            .min_by_key(|e| e.number)
-            .unwrap();
-        if older.number.checked_add(1) != Some(newer.number)
-            || votes.iter().filter(|(_, e)| e == newer).count() != headers.len() / 2
-            || votes.iter().any(|(_, e)| e != older && e != newer)
+            .ok_or_else(|| bad("no managed arena configuration"))?;
+        if newer.number == 0 || !member_union(newer).iter().all(|sb| contains(supplied, sb)) {
+            return Err(bad(
+                "no joint configuration quorum; reopen complete old/new member union",
+            ));
+        }
+        let prior = candidates.get(&(newer.number - 1));
+        if prior.is_none_or(|p| p.members != newer.previous)
+            || votes
+                .iter()
+                .filter(|(sb, _)| contains(&member_union(newer), sb))
+                .any(|(sb, v)| match v {
+                    Some(e) => e != newer && Some(e) != prior,
+                    None => contains(&newer.previous, sb),
+                })
         {
-            return Err(bad("no recoverable managed arena epoch majority"));
+            return Err(bad("no recoverable adjacent managed topology"));
         }
         newer.clone()
-    } else {
-        return Err(bad(
-            "no majority for managed arena epoch; reopen all members",
-        ));
     };
-    if present.len() != headers.len() && votes.iter().any(|(_, e)| e != &chosen) {
-        return Err(bad("mixed arena votes require complete pool recovery"));
-    }
     let digest = if chosen.number == 0 {
         None
     } else {
-        Some(<[u8; 32]>::from(Sha256::digest(encode(&chosen, headers)?)))
+        Some(identity(&chosen, genesis)?)
     };
-    if certificates.iter().any(|(epoch, hash)| {
-        *epoch > chosen.number || *epoch == chosen.number && Some(*hash) != digest
-    }) {
-        return Err(bad("cannot roll back behind certified managed arena epoch"));
+    if certificates
+        .iter()
+        .any(|(_, (n, hash))| *n > chosen.number || *n == chosen.number && Some(*hash) != digest)
+    {
+        return Err(bad(
+            "cannot roll back behind certified managed configuration",
+        ));
     }
-    if votes.iter().any(|(_, e)| {
-        e.number.abs_diff(chosen.number) > 1 || e.number == chosen.number && e != &chosen
-    }) {
-        return Err(bad("inconsistent managed arena epoch history"));
+    let present = chosen
+        .members
+        .iter()
+        .filter(|sb| contains(supplied, sb))
+        .count();
+    if present <= chosen.members.len() / 2 {
+        return Err(bad("insufficient selected configuration members"));
     }
-    Ok((chosen, votes))
+    if present != chosen.members.len()
+        && votes
+            .iter()
+            .any(|(sb, v)| contains(&chosen.members, sb) && v.as_ref() != Some(&chosen))
+    {
+        return Err(bad("mixed active votes require complete pool recovery"));
+    }
+    for (sb, vote) in &votes {
+        if contains(&chosen.members, sb)
+            && vote
+                .as_ref()
+                .is_some_and(|e| e.number.abs_diff(chosen.number) > 1)
+        {
+            return Err(bad("distant active configuration vote"));
+        }
+    }
+    let needs_audit = chosen.number > 0
+        && !certificates.iter().any(|(sb, (n, hash))| {
+            *n == chosen.number
+                && Some(*hash) == digest
+                && (contains(&chosen.members, sb) || contains(&chosen.previous, sb))
+        });
+    Ok((chosen, votes, needs_audit))
 }
 pub(super) fn reconcile(
     backend: &dyn StorageBackend,
-    headers: &[RawSuperblock],
+    genesis: &[RawSuperblock],
     chosen: &Epoch,
-    votes: &[(String, Epoch)],
+    votes: &[Vote],
 ) -> Result<()> {
-    for (disk, epoch) in votes {
-        if epoch == chosen {
+    for (sb, vote) in votes {
+        // Only current members can be rolled back from an uncommitted
+        // higher vote. Retired devices never regain voting eligibility.
+        if !contains(&chosen.members, sb) && !contains(&chosen.previous, sb) {
             continue;
         }
-        let sb = headers
-            .iter()
-            .find(|sb| &sb.disk_id == disk)
-            .ok_or_else(|| bad("unknown epoch voter"))?;
-        // Restore the majority choice while keeping that majority intact.
+        if vote.as_ref() == Some(chosen) {
+            continue;
+        }
+        if vote.as_ref().is_some_and(|v| v.number > chosen.number) && !contains(&chosen.members, sb)
+        {
+            continue;
+        }
         if chosen.number > 0 {
             write_slot(
                 backend,
                 sb,
                 (chosen.number % 2) as usize,
-                &encode(chosen, headers)?,
+                &encode(chosen, genesis)?,
             )?;
         }
-        if epoch.number > chosen.number {
-            if epoch.number % 2 == chosen.number % 2 && chosen.number != 0 {
-                return Err(bad("invalid distant minority epoch"));
+        if let Some(epoch) = vote.as_ref().filter(|v| v.number > chosen.number) {
+            if epoch.number != chosen.number + 1 {
+                return Err(bad("invalid future minority vote"));
             }
             write_slot(
                 backend,
@@ -336,19 +476,17 @@ pub(super) fn reconcile(
 }
 pub(super) fn publish(
     backend: &dyn StorageBackend,
-    headers: &[RawSuperblock],
+    genesis: &[RawSuperblock],
     epoch: &Epoch,
 ) -> Result<()> {
-    let bytes = encode(epoch, headers)?;
-    for sb in headers {
+    let bytes = encode(epoch, genesis)?;
+    let union = member_union(epoch);
+    // All old and new devices are exclusively available for a topology
+    // change. Prepare the union before issuing any configuration certificate.
+    for sb in &union {
         write_slot(backend, sb, (epoch.number % 2) as usize, &bytes)?;
     }
-    certify(
-        backend,
-        headers,
-        epoch,
-        &headers.iter().map(|s| s.disk_id.clone()).collect(),
-    )
+    certify(backend, genesis, epoch, &union)
 }
 impl ManagedPool {
     /// Offline, same-member metadata growth or compaction. Consumes the
@@ -364,10 +502,14 @@ impl ManagedPool {
         Ok(self)
     }
     fn plan_growth(&self, bytes: u64) -> Result<Epoch> {
-        if self.available.len() != self.headers.len() || bytes == 0 || !bytes.is_multiple_of(4096) {
+        if self.available.len() != self.epoch.members.len()
+            || bytes == 0
+            || !bytes.is_multiple_of(4096)
+        {
             return Err(bad("growth requires all members and page-aligned capacity"));
         }
         let mut next = self.epoch.clone();
+        next.previous = self.epoch.members.clone();
         next.number = next
             .number
             .checked_add(1)
@@ -583,5 +725,121 @@ mod even_tests {
         assert_eq!(pool.metadata_epoch(), 0);
         assert_eq!(pool.fs.txid(), txid);
         pool.fs.audit().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod topology_interrupt_tests {
+    use super::*;
+    #[test]
+    fn interrupted_add_from_single_member_recovers_only_with_complete_union() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(96 * 1024 * 1024)
+                    .unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let mut pool =
+            ManagedPool::format(BackendKind::LoopBlock, &paths[..1], 1, 0, "add-interrupt")
+                .unwrap();
+        let file = pool
+            .fs
+            .create(
+                "live",
+                1,
+                b"data",
+                crate::storage::raw::paged_metadata::objects::NamespaceKind::File,
+                0o600,
+                0,
+                0,
+            )
+            .unwrap();
+        pool.fs
+            .write_at("live", file, 0, b"source", &pool.layout)
+            .unwrap();
+        let pool = pool.reconfigure(&paths[1..], &[], 2, 1, None).unwrap();
+        let backend = pool.fs.metadata_backend();
+        // Reproduce the persisted state just after the first union vote:
+        // staged new tree is complete, old member has prepared, new
+        // devices have neither voted nor received a certificate.
+        for sb in &pool.epoch.members {
+            backend
+                .write_at(&sb.disk_id, cert_offset(sb, 1).unwrap(), &[0; CERT_BYTES])
+                .unwrap();
+            if sb.disk_id != "disk-0000" {
+                write_slot(&*backend, sb, 1, &vec![0; SLOT_BYTES]).unwrap();
+            }
+            backend.flush_device(&sb.disk_id).unwrap();
+        }
+        drop(backend);
+        drop(pool);
+        assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[..1], false).is_err());
+        assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).is_err());
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.metadata_epoch(), 1);
+        assert_eq!(pool.available.len(), 3);
+        assert_eq!(pool.fs.read_at("live", file, 0, 100).unwrap(), b"source");
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+        assert_eq!(pool.metadata_epoch(), 1);
+    }
+}
+
+#[cfg(test)]
+mod joint_proof_tests {
+    use super::*;
+    #[test]
+    fn new_majority_alone_cannot_activate_disjoint_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..6)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(96 * 1024 * 1024)
+                    .unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let pool =
+            ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "joint-proof").unwrap();
+        let removed = pool.available.clone();
+        let pool = pool.reconfigure(&paths[3..], &removed, 2, 1, None).unwrap();
+        let old = FileBlockBackend::open_loop_exclusive(
+            removed
+                .iter()
+                .cloned()
+                .zip(paths[..3].iter().cloned())
+                .collect(),
+        )
+        .unwrap();
+        let union = pool.backend.join_claimed(&old).unwrap();
+        // Simulate an interrupted prepare with new quorum but only one old
+        // vote. No certificate may be fabricated from the new quorum alone.
+        for sb in pool.epoch.members.iter().chain(pool.epoch.previous.iter()) {
+            union
+                .write_at(&sb.disk_id, cert_offset(sb, 1).unwrap(), &[0; CERT_BYTES])
+                .unwrap();
+            if removed.contains(&sb.disk_id) && sb.disk_id != "disk-0000" {
+                write_slot(&union, sb, 1, &vec![0; SLOT_BYTES]).unwrap();
+            }
+            union.flush_device(&sb.disk_id).unwrap();
+        }
+        drop(union);
+        drop(old);
+        drop(pool);
+        assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[3..], false).is_err());
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.metadata_epoch(), 0);
+        assert_eq!(pool.available, removed);
+        pool.fs.audit().unwrap();
+        drop(pool);
+        assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[3..], false).is_err());
     }
 }

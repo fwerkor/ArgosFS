@@ -1,6 +1,6 @@
 use crate::error::{ArgosError, Result};
 use crate::types::{BackendKind, DiskStatus, IoMode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
@@ -229,6 +229,54 @@ impl FileBlockBackend {
         Ok(Self {
             kind: self.kind,
             devices: Arc::new(result),
+        })
+    }
+    /// Duplicate the already claimed file descriptions, preserving the
+    /// original local exclusive lease. Never reopen by pathname.
+    fn duplicate_device(device: &BlockDevice) -> Result<BlockDevice> {
+        Ok(BlockDevice {
+            path: device.path.clone(),
+            file: device.file.try_clone()?,
+            shard_file: device
+                .shard_file
+                .as_ref()
+                .map(File::try_clone)
+                .transpose()?,
+            capacity: device.capacity,
+        })
+    }
+    pub(crate) fn join_claimed(&self, other: &Self) -> Result<Self> {
+        if self.kind != other.kind {
+            return Err(ArgosError::Invalid("mixed backend types".into()));
+        }
+        let mut devices = BTreeMap::new();
+        for (id, device) in self.devices.iter().chain(other.devices.iter()) {
+            if devices
+                .insert(id.clone(), Self::duplicate_device(device)?)
+                .is_some()
+            {
+                return Err(ArgosError::Invalid(
+                    "duplicate member ID in topology".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            kind: self.kind,
+            devices: Arc::new(devices),
+        })
+    }
+    pub(crate) fn subset_claimed(&self, ids: &BTreeSet<String>) -> Result<Self> {
+        let mut devices = BTreeMap::new();
+        for id in ids {
+            let device = self
+                .devices
+                .get(id)
+                .ok_or_else(|| ArgosError::MissingDevice(id.clone()))?;
+            devices.insert(id.clone(), Self::duplicate_device(device)?);
+        }
+        Ok(Self {
+            kind: self.kind,
+            devices: Arc::new(devices),
         })
     }
     fn open_with_ids_mode(

@@ -377,3 +377,51 @@ pub(super) fn shrink_tail(
     tx.put(usage_key(&region.disk_id)?, &usage)?;
     tx.put(region_key(&region.disk_id)?, &next)
 }
+
+pub(super) fn add_region(tx: &mut edit::Edit<'_>, region: &DataRegion) -> Result<()> {
+    let capacity = region
+        .end
+        .checked_sub(region.start)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid("invalid new region"))?;
+    if tx
+        .get::<DataRegion>(region_key(&region.disk_id)?)?
+        .is_some()
+    {
+        return Err(invalid("region already exists"));
+    }
+    tx.put(region_key(&region.disk_id)?, region)?;
+    tx.put(
+        usage_key(&region.disk_id)?,
+        &DataUsage {
+            disk_id: region.disk_id.clone(),
+            capacity,
+            free: capacity,
+        },
+    )?;
+    insert(
+        tx,
+        region,
+        Range {
+            offset: region.start,
+            length: capacity,
+        },
+    )
+}
+pub(super) fn remove_region(tx: &mut edit::Edit<'_>, region: &DataRegion) -> Result<()> {
+    let capacity = region.end - region.start;
+    let usage: DataUsage = tx.require(usage_key(&region.disk_id)?)?;
+    if usage.capacity != capacity || usage.free != capacity {
+        return Err(invalid(
+            "member must be completely evacuated before removal",
+        ));
+    }
+    let range = Range {
+        offset: region.start,
+        length: capacity,
+    };
+    remove(tx, &region.disk_id, range)?;
+    tx.remove(region_key(&region.disk_id)?);
+    tx.remove(usage_key(&region.disk_id)?);
+    Ok(())
+}

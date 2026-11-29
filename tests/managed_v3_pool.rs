@@ -253,3 +253,104 @@ fn managed_pool_corrupt_catalog_and_wrong_device_type_fail_closed() {
     assert!(ManagedPool::open(BackendKind::LoopBlock, &paths, false).is_err());
     assert!(ArgosFs::open_loop(&paths, false).is_err());
 }
+
+#[test]
+fn managed_topology_add_evacuate_remove_and_reopen_retired_members() {
+    use argosfs::storage::raw::paged_metadata::objects::ObjectLayout;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = (0..4)
+        .map(|i| {
+            let p = dir.path().join(format!("disk-{i}.img"));
+            std::fs::File::create(&p)
+                .unwrap()
+                .set_len(96 * 1024 * 1024)
+                .unwrap();
+            p
+        })
+        .collect::<Vec<_>>();
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "topology").unwrap();
+    let file = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    pool.fs
+        .write_at("live", file, 0, b"historic", &pool.layout)
+        .unwrap();
+    pool.fs.fork_view("live", "saved", false).unwrap();
+    pool.fs
+        .write_at("live", file, 0, b"current!", &pool.layout)
+        .unwrap();
+    let uuid = pool.pool_uuid;
+    let pool = pool.reconfigure(&paths[3..], &[], 2, 2, None).unwrap();
+    assert_eq!(pool.metadata_epoch(), 1);
+    assert_eq!(pool.available.len(), 4);
+    assert_eq!(pool.pool_uuid, uuid);
+    assert_eq!(pool.fs.read_at("saved", file, 0, 100).unwrap(), b"historic");
+    drop(pool);
+    let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    let remaining = ObjectLayout {
+        devices: vec!["disk-0001".into(), "disk-0002".into(), "disk-0003".into()],
+        data_shards: 2,
+        parity_shards: 1,
+        ..pool.layout.clone()
+    };
+    pool.fs.start_evacuation("disk-0000", remaining).unwrap();
+    for _ in 0..128 {
+        if pool.fs.evacuation_step(16).unwrap().complete {
+            break;
+        }
+    }
+    assert!(pool.fs.evacuation_progress().unwrap().unwrap().complete);
+    let pool = pool
+        .reconfigure(&[], &["disk-0000".into()], 2, 1, None)
+        .unwrap();
+    assert_eq!(pool.metadata_epoch(), 2);
+    assert_eq!(pool.available, vec!["disk-0001", "disk-0002", "disk-0003"]);
+    assert!(pool.fs.evacuation_progress().unwrap().is_none());
+    assert_eq!(pool.fs.read_at("saved", file, 0, 100).unwrap(), b"historic");
+    assert_eq!(pool.fs.read_at("live", file, 0, 100).unwrap(), b"current!");
+    pool.fs.audit().unwrap();
+    drop(pool);
+    assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[..1], true).is_err());
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(pool.available.len(), 3);
+    assert_eq!(pool.metadata_epoch(), 2);
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], false)
+        .unwrap()
+        .grow_metadata(8 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(pool.metadata_epoch(), 3);
+    assert_eq!(pool.fs.read_at("saved", file, 0, 100).unwrap(), b"historic");
+    pool.fs.audit().unwrap();
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(pool.metadata_epoch(), 3);
+    assert_eq!(pool.available.len(), 3);
+}
+
+#[test]
+fn managed_topology_refuses_member_with_owned_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 3);
+    let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "topology").unwrap();
+    let file = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    pool.fs
+        .write_at("live", file, 0, b"still owned", &pool.layout)
+        .unwrap();
+    let txid = pool.fs.txid();
+    assert!(pool
+        .reconfigure(&[], &["disk-0000".into()], 1, 1, None)
+        .is_err());
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(pool.metadata_epoch(), 0);
+    assert_eq!(pool.fs.txid(), txid);
+    assert_eq!(
+        pool.fs.read_at("live", file, 0, 100).unwrap(),
+        b"still owned"
+    );
+}

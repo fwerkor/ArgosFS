@@ -215,27 +215,80 @@ impl ManagedFilesystem {
         arenas: Vec<super::super::super::Arena>,
         regions: &[DataRegion],
     ) -> Result<Self> {
+        self.stage_configuration(arenas, regions, None)
+    }
+    pub(in crate::storage::raw) fn stage_configuration(
+        &mut self,
+        arenas: Vec<super::super::super::Arena>,
+        regions: &[DataRegion],
+        union: Option<Arc<dyn StorageBackend>>,
+    ) -> Result<Self> {
         if !self.leased || self.inner.degraded {
             return Err(invalid("arena switch requires a complete exclusive pool"));
         }
         self.sync()?;
         self.audit()?;
-        // Validate the whole reserve against the old authoritative free
-        // index BEFORE touching any byte of the staging arenas.
-        let mut check = self.edit()?;
-        for region in regions {
-            let old = self
-                .inner
-                .regions
-                .get(&region.disk_id)
-                .ok_or_else(|| invalid("unknown reserve member"))?;
-            if old.start != region.start || old.block_size != region.block_size {
-                return Err(invalid("invalid reserve geometry"));
-            }
-            free::shrink_tail(&mut check, old, region.end)?;
+        let topology = union.is_some();
+        if topology && self.scrub_progress()?.is_some_and(|p| !p.complete) {
+            return Err(invalid("finish scrub/rekey before topology change"));
         }
+        if topology && self.evacuation_progress()?.is_some_and(|p| !p.complete) {
+            return Err(invalid("finish evacuation before topology change"));
+        }
+        let next_ids = regions
+            .iter()
+            .map(|r| r.disk_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let old_regions = self.inner.regions.clone();
+        let adjust = |tx: &mut edit::Edit<'_>| -> Result<()> {
+            for old in old_regions
+                .values()
+                .filter(|old| !next_ids.contains(old.disk_id.as_str()))
+            {
+                free::remove_region(tx, old)?;
+            }
+            for region in regions {
+                if let Some(old) = old_regions.get(&region.disk_id) {
+                    if old.start != region.start || old.block_size != region.block_size {
+                        return Err(invalid("invalid reserve geometry"));
+                    }
+                    free::shrink_tail(tx, old, region.end)?;
+                } else {
+                    free::add_region(tx, region)?;
+                }
+            }
+            if topology
+                && tx
+                    .get::<EvacuationProgress>(evacuation_key())?
+                    .is_some_and(|p| !next_ids.contains(p.disk.as_str()))
+            {
+                tx.remove(evacuation_key());
+            }
+            Ok(())
+        };
+        // Prove all target data geometry and removed-member ownership before
+        // any staging writes. All old roots and free indexes remain intact.
+        for old in old_regions
+            .values()
+            .filter(|old| !next_ids.contains(old.disk_id.as_str()))
+        {
+            if !self
+                .inner
+                .graph
+                .member_placements(&old.disk_id, None, 1)?
+                .0
+                .is_empty()
+            {
+                return Err(invalid("member still owns current or retired data"));
+            }
+        }
+        let mut check = self.edit()?;
+        adjust(&mut check)?;
         drop(check);
         let source = &mut self.inner.graph.tree;
+        if let Some(union) = union {
+            source.backend = union;
+        }
         let backend = source.backend.clone();
         for arena in &arenas {
             if source.members.iter().any(|m| {
@@ -254,9 +307,7 @@ impl ManagedFilesystem {
         target.transfer_from(source)?;
         target.confirm_all(target.configured_members)?;
         let mut tx = edit::Edit::new(&target)?;
-        for region in regions {
-            free::shrink_tail(&mut tx, &self.inner.regions[&region.disk_id], region.end)?;
-        }
+        adjust(&mut tx)?;
         let changes = tx.finish()?;
         target.commit(&changes)?;
         target.confirm_all(target.configured_members)?;
@@ -264,6 +315,12 @@ impl ManagedFilesystem {
         next.inner.keys = std::mem::take(&mut self.inner.keys);
         next.audit()?;
         Ok(next)
+    }
+    pub(in crate::storage::raw) fn replace_claimed_backend(
+        &mut self,
+        backend: Arc<dyn StorageBackend>,
+    ) {
+        self.inner.graph.tree.backend = backend;
     }
     pub(in crate::storage::raw) fn metadata_backend(&self) -> Arc<dyn StorageBackend> {
         self.inner.graph.tree.backend.clone()

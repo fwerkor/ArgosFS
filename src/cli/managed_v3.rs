@@ -138,6 +138,23 @@ pub(super) enum ManagedCommand {
         #[arg(long)]
         bytes: u64,
     },
+    /// Offline joint-quorum add/remove. Removed members must be evacuated.
+    Reconfigure {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long, value_delimiter = ',')]
+        add: Vec<PathBuf>,
+        #[arg(long, value_delimiter = ',')]
+        remove: Vec<String>,
+        #[arg(long)]
+        data_shards: u32,
+        #[arg(long)]
+        parity_shards: u32,
+        #[arg(long)]
+        metadata_bytes: Option<u64>,
+        #[arg(long)]
+        offline_confirmed: bool,
+    },
     /// Read the pool identity and authenticated capacity counters.
     Info {
         #[command(flatten)]
@@ -336,6 +353,30 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"arenas":pool.metadata_arenas()})
+            );
+        }
+        ManagedCommand::Reconfigure {
+            storage,
+            add,
+            remove,
+            data_shards,
+            parity_shards,
+            metadata_bytes,
+            offline_confirmed,
+        } => {
+            if !offline_confirmed {
+                bail!("reconfiguration requires --offline-confirmed and exclusive access to the complete old/new member set");
+            }
+            let pool = storage.open()?.reconfigure(
+                &add,
+                &remove,
+                data_shards,
+                parity_shards,
+                metadata_bytes,
+            )?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"arenas":pool.metadata_arenas()})
             );
         }
         ManagedCommand::Info { storage } => {
