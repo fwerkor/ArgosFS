@@ -345,12 +345,11 @@ where
         )));
     }
 
-    if superblocks
-        .iter()
-        .any(|sb| sb.required_feature_flags & crate::raw_format::REQUIRED_FEATURE_MANAGED_V3 != 0)
-    {
+    if superblocks.iter().any(|sb| {
+        sb.required_feature_flags & crate::raw_format::REQUIRED_FEATURE_MANAGED_METADATA != 0
+    }) {
         return Err(ArgosError::IncompatibleFormat(
-            "managed V3 pool requires the managed-v3 command family".into(),
+            "managed metadata pool requires the managed command family".into(),
         ));
     }
     let present_paths = devices

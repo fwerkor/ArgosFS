@@ -1,7 +1,4 @@
-//! Experimental read-only FUSE view of the disk-resident V3 namespace.
-//! Owns the complete managed handle; no mutation or concurrent external
-//! pool handle is permitted. Production raw-device leases are still a
-//! release gate. No user-facing CLI format/mount path is registered here.
+//! Read-only mount of a certified disk-resident namespace view.
 use crate::error::{ArgosError, Result};
 use crate::storage::raw::paged_metadata::objects::{
     ManagedFilesystem, NamespaceInode, NamespaceKind,
@@ -20,16 +17,18 @@ use std::{
 
 const TTL: Duration = Duration::from_secs(60);
 
-pub struct V3Readonly {
+pub struct ManagedReadonly {
     fs: ManagedFilesystem,
     view: String,
 }
 
-impl V3Readonly {
+impl ManagedReadonly {
     pub fn new(fs: ManagedFilesystem, view: String) -> Result<Self> {
         let root = fs.stat(&view, 1)?;
         if root.kind != NamespaceKind::Directory {
-            return Err(ArgosError::CorruptedMetadata("invalid V3 FUSE root".into()));
+            return Err(ArgosError::CorruptedMetadata(
+                "invalid managed FUSE root".into(),
+            ));
         }
         Ok(Self { fs, view })
     }
@@ -71,13 +70,13 @@ pub(super) fn errno(err: &ArgosError) -> Errno {
     Errno::from_i32(err.errno())
 }
 
-impl Filesystem for V3Readonly {
+impl Filesystem for ManagedReadonly {
     fn init(&mut self, _: &Request, cfg: &mut fuser::KernelConfig) -> std::io::Result<()> {
         cfg.add_capabilities(fuser::InitFlags::FUSE_POSIX_ACL)
             .map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
-                    "managed V3 requires kernel POSIX ACL support",
+                    "managed metadata requires kernel POSIX ACL support",
                 )
             })?;
         Ok(())
@@ -286,7 +285,7 @@ pub fn mount(fs: ManagedFilesystem, view: String, mountpoint: impl AsRef<Path>) 
         MountOption::DefaultPermissions,
         MountOption::NoSuid,
         MountOption::NoDev,
-        MountOption::FSName("argosfs-v3-experimental".into()),
+        MountOption::FSName("argosfs".into()),
     ];
-    fuser::mount2(V3Readonly::new(fs, view)?, mountpoint, &config).map_err(ArgosError::Io)
+    fuser::mount2(ManagedReadonly::new(fs, view)?, mountpoint, &config).map_err(ArgosError::Io)
 }

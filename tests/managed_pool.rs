@@ -84,7 +84,7 @@ fn managed_cli_creates_and_reopens_pool_and_snapshot() {
         String::from_utf8(output.stdout).unwrap()
     };
     let output = run(&[
-        "managed-v3",
+        "managed",
         "mkfs",
         "--images",
         path,
@@ -93,141 +93,12 @@ fn managed_cli_creates_and_reopens_pool_and_snapshot() {
         "--parity-shards",
         "0",
     ]);
-    assert!(output.contains("managed-v3-experimental"));
-    run(&["managed-v3", "snapshot", "--images", path, "saved"]);
-    run(&["managed-v3", "clone", "--images", path, "saved", "clone"]);
-    run(&["managed-v3", "rollback", "--images", path, "clone"]);
-    run(&["managed-v3", "audit", "--images", path]);
-    assert!(run(&["managed-v3", "info", "--images", path]).contains("pool_uuid"));
-}
-
-#[test]
-fn managed_migration_preserves_sparse_data_hardlinks_and_attributes() {
-    use argosfs::types::VolumeConfig;
-    use std::ffi::OsStr;
-    let source_dir = tempfile::tempdir().unwrap();
-    let source_paths = vec![source_dir.path().join("source.img")];
-    let config = VolumeConfig {
-        k: 1,
-        m: 0,
-        l2_cache_bytes: 0,
-        ..Default::default()
-    };
-    let source =
-        ArgosFs::create_loop(&source_paths, config, 128 * 1024 * 1024, "source", false).unwrap();
-    let sub = source.mkdir("/sub", 0o755).unwrap();
-    let id = source.create_file_path("/sub/file", 0o640).unwrap();
-    source.write_inode_range(id, 0, b"first").unwrap();
-    source
-        .write_inode_range(id, 4 * 1024 * 1024 + 3, b"tail")
-        .unwrap();
-    source.link_at(id, 1, OsStr::new("alias")).unwrap();
-    source.symlink_path("sub/file", "/symlink").unwrap();
-    source.setxattr_inode(id, "user.tag", b"metadata").unwrap();
-    source.mark_clean_unmount().unwrap();
-    drop(source);
-    let target_dir = tempfile::tempdir().unwrap();
-    let target_paths = images(&target_dir, 1);
-    let mut target =
-        ManagedPool::format(BackendKind::LoopBlock, &target_paths, 1, 0, "target").unwrap();
-    // A live source handle prevents migration before staging creation.
-    let source = ArgosFs::open_loop(&source_paths, false).unwrap();
-    assert_eq!(source.read_inode(id, 0, 5, false).unwrap(), b"first");
-    assert_eq!(
-        source.read_inode(id, 4 * 1024 * 1024, 7, false).unwrap(),
-        b"\0\0\0tail"
-    );
-    assert!(target
-        .migrate_from(BackendKind::LoopBlock, &source_paths, "stage")
-        .is_err());
-    drop(source);
-    let report = target
-        .migrate_from(BackendKind::LoopBlock, &source_paths, "stage")
-        .unwrap();
-    assert_eq!(report.inodes, 4);
-    assert!(report.verified_bytes < report.logical_bytes);
-    let sub_id = target.fs.lookup("live", 1, b"sub").unwrap().unwrap();
-    let file = target.fs.lookup("live", sub_id, b"file").unwrap().unwrap();
-    assert_eq!(target.fs.lookup("live", 1, b"alias").unwrap(), Some(file));
-    assert_eq!(target.fs.stat("live", file).unwrap().nlink(), 2);
-    assert_eq!(target.fs.read_at("live", file, 0, 5).unwrap(), b"first");
-    assert_eq!(
-        target.fs.read_at("live", file, 4 * 1024 * 1024, 7).unwrap(),
-        b"\0\0\0tail"
-    );
-    assert_eq!(
-        target.fs.read_at("live", file, 1024 * 1024, 128).unwrap(),
-        vec![0; 128]
-    );
-    assert_eq!(
-        target.fs.getxattr("live", file, "user.tag").unwrap(),
-        b"metadata"
-    );
-    let sym = target.fs.lookup("live", 1, b"symlink").unwrap().unwrap();
-    assert_eq!(target.fs.readlink("live", sym).unwrap(), b"sub/file");
-    assert_eq!(target.fs.stat("live", file).unwrap().mode, 0o640);
-    target.fs.audit().unwrap();
-    drop(target);
-    let target = ManagedPool::open(BackendKind::LoopBlock, &target_paths, false).unwrap();
-    assert_eq!(target.fs.lookup("stage", 1, b"alias").unwrap(), Some(file));
-    target.fs.audit().unwrap();
-    let source = ArgosFs::open_loop(&source_paths, false).unwrap();
-    assert_eq!(source.resolve_path("/sub/file", true).unwrap(), id);
-    assert_eq!(source.resolve_path("/alias", true).unwrap(), id);
-    assert_eq!(source.resolve_path("/sub", true).unwrap(), sub);
-}
-
-#[test]
-fn managed_migration_preserves_and_enforces_quota() {
-    use argosfs::types::VolumeConfig;
-    let source_dir = tempfile::tempdir().unwrap();
-    let source_paths = vec![source_dir.path().join("source.img")];
-    let source = ArgosFs::create_loop(
-        &source_paths,
-        VolumeConfig {
-            k: 1,
-            m: 0,
-            l2_cache_bytes: 0,
-            ..Default::default()
-        },
-        64 * 1024 * 1024,
-        "source",
-        false,
-    )
-    .unwrap();
-    source.mkdir("/quota", 0o755).unwrap();
-    source.set_directory_quota("/quota", 4096).unwrap();
-    source.mark_clean_unmount().unwrap();
-    drop(source);
-    let target_dir = tempfile::tempdir().unwrap();
-    let target_paths = images(&target_dir, 1);
-    let mut target =
-        ManagedPool::format(BackendKind::LoopBlock, &target_paths, 1, 0, "target").unwrap();
-    target
-        .migrate_from(BackendKind::LoopBlock, &source_paths, "stage")
-        .unwrap();
-    let dir = target.fs.lookup("live", 1, b"quota").unwrap().unwrap();
-    assert_eq!(
-        target.fs.directory_quota("live", dir).unwrap(),
-        (Some(4096), 0)
-    );
-    let file = target
-        .fs
-        .create("live", dir, b"file", NamespaceKind::File, 0o600, 0, 0)
-        .unwrap();
-    assert!(target
-        .fs
-        .write_at("live", file, 0, &vec![1; 4097], &target.layout)
-        .is_err());
-    target
-        .fs
-        .write_at("live", file, 0, &vec![1; 4096], &target.layout)
-        .unwrap();
-    assert_eq!(
-        target.fs.directory_quota("live", dir).unwrap(),
-        (Some(4096), 4096)
-    );
-    target.fs.audit().unwrap();
+    assert!(output.contains(r#""format":"segmented""#));
+    run(&["managed", "snapshot", "--images", path, "saved"]);
+    run(&["managed", "clone", "--images", path, "saved", "clone"]);
+    run(&["managed", "rollback", "--images", path, "clone"]);
+    run(&["managed", "audit", "--images", path]);
+    assert!(run(&["managed", "info", "--images", path]).contains("pool_uuid"));
 }
 
 #[test]
@@ -319,7 +190,7 @@ fn managed_topology_add_evacuate_remove_and_reopen_retired_members() {
     drop(pool);
     let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], false)
         .unwrap()
-        .grow_metadata(8 * 1024 * 1024)
+        .extend_metadata(8 * 1024 * 1024)
         .unwrap();
     assert_eq!(pool.metadata_epoch(), 3);
     assert_eq!(pool.fs.read_at("saved", file, 0, 100).unwrap(), b"historic");
@@ -416,7 +287,7 @@ fn managed_missing_member_replacement_preserves_encrypted_history_and_fences_ret
     drop(pool);
     let mut pool = ManagedPool::open(BackendKind::LoopBlock, &active, false)
         .unwrap()
-        .grow_metadata(8 * 1024 * 1024)
+        .extend_metadata(8 * 1024 * 1024)
         .unwrap();
     assert_eq!(pool.metadata_epoch(), 2);
     pool.fs.unlock_epoch(1, "replacement test key").unwrap();

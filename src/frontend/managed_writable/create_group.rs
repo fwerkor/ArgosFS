@@ -30,7 +30,7 @@ impl Queue {
     pub(super) fn start(state: Arc<RwLock<State>>) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(32);
         let worker = thread::Builder::new()
-            .name("argosfs-v3-create-group".into())
+            .name("argosfs-create-group".into())
             .spawn(move || run(state, receiver))?;
         Ok(Self {
             sender: Some(sender),
@@ -202,7 +202,7 @@ mod tests {
             .create("live", 1, b"exists", NamespaceKind::File, 0o600, 0, 0)
             .unwrap();
         let layout = pool.layout.clone();
-        let mount = V3Writable::new_pool(pool, "live".into(), layout).unwrap();
+        let mount = ManagedWritable::new_pool(pool, "live".into(), layout).unwrap();
         let spec = Spec {
             parent: 1,
             mode: 0o666,

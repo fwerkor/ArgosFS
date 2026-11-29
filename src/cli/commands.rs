@@ -227,10 +227,10 @@ fn validate_backend_selector(
 
 #[derive(Subcommand)]
 pub(super) enum Command {
-    /// Experimental managed object format (explicit opt-in).
-    ManagedV3 {
+    /// Segmented metadata pool administration.
+    Managed {
         #[command(subcommand)]
-        command: super::managed_v3::ManagedCommand,
+        command: super::managed::ManagedCommand,
     },
     #[command(about = "Create a new host, loop-image, or raw-device ArgosFS volume")]
     Mkfs {

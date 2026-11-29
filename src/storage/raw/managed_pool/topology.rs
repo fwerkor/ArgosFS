@@ -42,7 +42,6 @@ impl ManagedPool {
         m: u32,
         metadata_bytes: Option<u64>,
     ) -> Result<()> {
-        let segmented = !self.epoch.segments.is_empty();
         if self.fs.data_regions() != self.epoch.regions {
             return Err(bad(
                 "complete pending metadata extension before topology change",
@@ -64,17 +63,6 @@ impl ManagedPool {
             || k.checked_add(m).map(|n| n as usize) != Some(count)
         {
             return Err(bad("new layout must use every selected member"));
-        }
-        let size = metadata_bytes.unwrap_or(0).max(
-            self.epoch
-                .active
-                .iter()
-                .map(|a| a.length)
-                .max()
-                .unwrap_or(0),
-        );
-        if size < 4096 * 8 || !size.is_multiple_of(4096) {
-            return Err(bad("metadata arena size must be page-aligned"));
         }
         let mut next = self.epoch.clone();
         next.number = next
@@ -131,61 +119,7 @@ impl ManagedPool {
         }
         next.members.extend(fresh.iter().cloned());
         next.members.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
-        if segmented {
-            super::segmented::plan_stage(&self.epoch, &mut next, metadata_bytes)?;
-        } else {
-            next.active.clear();
-            next.alternate.clear();
-            next.regions.clear();
-            let reserve = size
-                .checked_mul(2)
-                .ok_or_else(|| bad("metadata reserve overflow"))?;
-            for sb in &next.members {
-                let old = self.epoch.regions.iter().find(|r| r.disk_id == sb.disk_id);
-                let mut region = old.cloned().unwrap_or(DataRegion {
-                    disk_id: sb.disk_id.clone(),
-                    start: sb.data.offset,
-                    end: sb.data.offset + sb.data.length,
-                    block_size: 4096,
-                });
-                if let Some(alternate) = self
-                    .epoch
-                    .alternate
-                    .iter()
-                    .find(|a| a.disk_id == sb.disk_id && a.length >= size)
-                {
-                    next.active.push(alternate.clone());
-                    next.alternate.push(
-                        self.epoch
-                            .active
-                            .iter()
-                            .find(|a| a.disk_id == sb.disk_id)
-                            .ok_or_else(|| bad("missing prior arena"))?
-                            .clone(),
-                    );
-                } else {
-                    let start = region
-                        .end
-                        .checked_sub(reserve)
-                        .filter(|s| *s > region.start)
-                        .ok_or_else(|| {
-                            bad("insufficient contiguous data tail for topology staging")
-                        })?;
-                    next.active.push(Arena {
-                        disk_id: sb.disk_id.clone(),
-                        offset: start,
-                        length: size,
-                    });
-                    next.alternate.push(Arena {
-                        disk_id: sb.disk_id.clone(),
-                        offset: start + size,
-                        length: size,
-                    });
-                    region.end = start;
-                }
-                next.regions.push(region);
-            }
-        }
+        super::segmented::plan_stage(&self.epoch, &mut next, metadata_bytes)?;
         epochs::encode(&next, &self.headers)?;
         // Confirm removed devices have no live or retired ownership before
         // initializing any new device. The full audit runs again in staging.

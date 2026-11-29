@@ -24,7 +24,7 @@ impl Queue {
     pub(super) fn start(state: Arc<RwLock<State>>) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Job>(32);
         let worker = thread::Builder::new()
-            .name("argosfs-v3-write-group".into())
+            .name("argosfs-write-group".into())
             .spawn(move || run(state, receiver))?;
         Ok(Self {
             sender: Some(sender),

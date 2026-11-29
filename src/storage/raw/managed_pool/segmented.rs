@@ -166,15 +166,11 @@ impl SegmentLayout {
 }
 
 pub(super) fn initial(headers: &[RawSuperblock]) -> Result<Vec<SegmentLayout>> {
-    if headers[0].required_feature_flags & FLAG == 0 {
-        return Ok(Vec::new());
-    }
     headers.iter().map(SegmentLayout::initial).collect()
 }
 pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Result<()> {
     let headers = &epoch.members;
-    if !epoch.alternate.is_empty()
-        || epoch.segments.len() != headers.len()
+    if epoch.segments.len() != headers.len()
         || epoch.active.len() != headers.len()
         || epoch.regions.len() != headers.len()
         || epoch.spare_segments.len() > headers.len()
@@ -287,7 +283,6 @@ pub(super) fn plan_stage(
     next.segments.clear();
     next.spare_segments.clear();
     next.active.clear();
-    next.alternate.clear();
     next.regions.clear();
     for sb in &next.members {
         let base = SegmentLayout::initial(sb)?;
@@ -481,15 +476,11 @@ pub(super) fn wrap(
 
 impl ManagedPool {
     pub fn metadata_backed_bytes(&self) -> Vec<u64> {
-        if self.epoch.segments.is_empty() {
-            self.epoch.active.iter().map(|a| a.length).collect()
-        } else {
-            self.epoch
-                .segments
-                .iter()
-                .map(SegmentLayout::backed_bytes)
-                .collect()
-        }
+        self.epoch
+            .segments
+            .iter()
+            .map(SegmentLayout::backed_bytes)
+            .collect()
     }
     pub fn extend_metadata(mut self, bytes: u64) -> Result<Self> {
         self.extend_metadata_mounted(bytes)?;
@@ -583,8 +574,7 @@ mod tests {
                 p
             })
             .collect::<Vec<_>>();
-        let pool = ManagedPool::format_segmented(BackendKind::LoopBlock, &paths, 2, 1, "segments")
-            .unwrap();
+        let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "segments").unwrap();
         (dir, paths, pool)
     }
     #[test]

@@ -267,13 +267,6 @@ impl ManagedFilesystem {
             .collect();
         Ok(())
     }
-    pub(in crate::storage::raw) fn stage_arena_switch(
-        &mut self,
-        arenas: Vec<super::super::super::Arena>,
-        regions: &[DataRegion],
-    ) -> Result<Self> {
-        self.stage_configuration(arenas, regions, None)
-    }
     pub(in crate::storage::raw) fn stage_configuration(
         &mut self,
         arenas: Vec<super::super::super::Arena>,
@@ -423,6 +416,7 @@ impl ManagedFilesystem {
     ) {
         self.inner.graph.tree.backend = backend;
     }
+    #[cfg(test)]
     pub(in crate::storage::raw) fn metadata_backend(&self) -> Arc<dyn StorageBackend> {
         self.inner.graph.tree.backend.clone()
     }
@@ -937,37 +931,6 @@ impl ManagedFilesystem {
             return Err(ArgosError::NoData(name.into()));
         }
         inode.ctime_ns = ns::now_ns();
-        ns::set_inode(&mut tx, view, inode)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
-        Ok(())
-    }
-    /// Offline import restores source metadata after all namespace/data
-    /// operations have completed. No caller-controlled structural fields.
-    pub(crate) fn restore_import_attributes(
-        &mut self,
-        view: &str,
-        id: u64,
-        source: &crate::types::Inode,
-    ) -> Result<()> {
-        let mut tx = self.edit()?;
-        let mut inode = ns::inode(&tx, view, id)?;
-        inode.mode = source.mode & 0o7777;
-        inode.uid = source.uid;
-        inode.gid = source.gid;
-        inode.boot_critical = source.boot_critical;
-        inode.storage_class = source.storage_class;
-        inode.posix_acl_access = source.posix_acl_access.clone();
-        inode.posix_acl_default = source.posix_acl_default.clone();
-        fn ns_time(value: f64) -> Result<u64> {
-            if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 / 1e9 {
-                return Err(invalid("source timestamp cannot be represented"));
-            }
-            Ok((value * 1e9).round() as u64)
-        }
-        inode.atime_ns = ns_time(source.atime)?;
-        inode.mtime_ns = ns_time(source.mtime)?;
-        inode.ctime_ns = ns_time(source.ctime)?;
         ns::set_inode(&mut tx, view, inode)?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
@@ -1568,63 +1531,6 @@ impl ManagedFilesystem {
     }
     /// Atomically publish the verified live staging root and all named
     /// historical roots. Every staging view is isolated until this commit.
-    pub(crate) fn publish_migration(
-        &mut self,
-        staging: &str,
-        snapshots: &[(String, String)],
-    ) -> Result<()> {
-        let mut tx = self.edit()?;
-        let source = tx.view(staging)?;
-        let mut dest = tx.view("live")?;
-        if !dest.writable
-            || !tx.ns_orphans("live", 1)?.is_empty()
-            || !tx.ns_orphans(staging, 1)?.is_empty()
-        {
-            return Err(invalid("migration destination cannot be published"));
-        }
-        for (name, stage) in snapshots {
-            if tx.get::<View>(view_key(name)?)?.is_some() {
-                return Err(ArgosError::AlreadyExists(name.clone()));
-            }
-            if !tx.ns_orphans(stage, 1)?.is_empty() {
-                return Err(invalid("migration snapshot has orphan inodes"));
-            }
-            let mut view = tx.view(stage)?;
-            if let Some(root) = view.root {
-                tx.add_node_ref(root)?;
-            }
-            if let Some(root) = &view.namespace {
-                tx.ns_add_ref(root)?;
-            }
-            view.id = tx.id()?;
-            view.writable = false;
-            tx.put(view_key(name)?, &view)?;
-        }
-        if let Some(root) = source.root {
-            tx.add_node_ref(root)?;
-        }
-        if let Some(root) = dest.root {
-            tx.retire_node(root)?;
-        }
-        if let Some(root) = &source.namespace {
-            tx.ns_add_ref(root)?;
-        }
-        if let Some(root) = dest.namespace.take() {
-            tx.ns_retire(root)?;
-        }
-        dest.root = source.root;
-        dest.namespace = source.namespace;
-        tx.put(view_key("live")?, &dest)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
-        Ok(())
-    }
-    pub(crate) fn validate_migration_view_name(&self, name: &str) -> Result<()> {
-        if self.edit()?.get::<View>(view_key(name)?)?.is_some() {
-            return Err(ArgosError::AlreadyExists(name.into()));
-        }
-        Ok(())
-    }
     pub fn rollback(&mut self, destination: &str, source: &str) -> Result<()> {
         let mut tx = self.edit()?;
         if !tx.ns_orphans(source, 1)?.is_empty() || !tx.ns_orphans(destination, 1)?.is_empty() {

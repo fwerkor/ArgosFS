@@ -202,7 +202,7 @@ fn v3_record_envelope_and_atomic_parent_index() {
 }
 
 #[test]
-fn v3_writable_cold_open_is_bounded_and_allocation_audit_matches() {
+fn managed_writable_cold_open_is_bounded_and_allocation_audit_matches() {
     use super::typed::Domain;
     let (_dir, backend, arenas) = fixture(3, 8192);
     let faults = Arc::new(FaultBackend::new(backend));

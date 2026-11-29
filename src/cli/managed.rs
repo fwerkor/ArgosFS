@@ -1,5 +1,4 @@
-//! Explicit opt-in CLI for the managed object engine. Never routes a
-//! managed pool through the legacy materialized-volume adapter.
+//! Administration of the segmented metadata pool.
 use super::*;
 use crate::storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::ObjectLayout};
 
@@ -91,36 +90,10 @@ pub(super) enum ManagedCommand {
         data_shards: u32,
         #[arg(long)]
         parity_shards: u32,
-        #[arg(long, default_value = "argosfs-v3")]
+        #[arg(long, default_value = "argosfs")]
         label: String,
         #[arg(long)]
         encrypt_key_file: Option<PathBuf>,
-        /// Use the experimental append-only segmented metadata layout.
-        #[arg(long)]
-        segmented: bool,
-    },
-    /// Offline, verified copy from an existing legacy pool to a fresh managed pool.
-    Migrate {
-        #[command(flatten)]
-        storage: Selector,
-        #[arg(
-            long,
-            value_delimiter = ',',
-            required_unless_present = "source_devices",
-            conflicts_with = "source_devices"
-        )]
-        source_images: Vec<PathBuf>,
-        #[arg(
-            long,
-            value_delimiter = ',',
-            required_unless_present = "source_images",
-            conflicts_with = "source_images"
-        )]
-        source_devices: Vec<PathBuf>,
-        #[arg(long, default_value = "migration-staging")]
-        staging: String,
-        #[arg(long)]
-        offline_confirmed: bool,
     },
     /// Mount a selected managed view (read-only unless --write is supplied).
     Mount {
@@ -142,14 +115,7 @@ pub(super) enum ManagedCommand {
         #[arg(long)]
         socket: PathBuf,
         #[command(subcommand)]
-        command: crate::frontend::v3_writable::ControlRequest,
-    },
-    /// Offline metadata arena growth/compaction, preserving every view.
-    GrowMetadata {
-        #[command(flatten)]
-        storage: Selector,
-        #[arg(long)]
-        bytes: u64,
+        command: crate::frontend::managed_writable::ControlRequest,
     },
     /// Append physical metadata capacity without relocating existing pages.
     ExtendMetadata {
@@ -157,11 +123,6 @@ pub(super) enum ManagedCommand {
         storage: Selector,
         #[arg(long)]
         bytes: u64,
-    },
-    /// Reclaim abandoned metadata reserve into usable data capacity.
-    ReclaimMetadata {
-        #[command(flatten)]
-        storage: Selector,
     },
     /// Offline joint-quorum add/remove. Removed members must be evacuated.
     Reconfigure {
@@ -335,7 +296,6 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             parity_shards,
             label,
             encrypt_key_file,
-            segmented,
         } => {
             if storage.degraded || !storage.key_files.is_empty() {
                 bail!("mkfs does not accept degraded or existing key epochs");
@@ -351,38 +311,15 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 bail!("empty encryption passphrase");
             }
             let (kind, paths) = storage.paths();
-            let mut pool = if segmented {
-                ManagedPool::format_segmented(kind, paths, data_shards, parity_shards, &label)?
-            } else {
-                ManagedPool::format(kind, paths, data_shards, parity_shards, &label)?
-            };
+            let mut pool = ManagedPool::format(kind, paths, data_shards, parity_shards, &label)?;
             if let Some(pass) = passphrase {
                 pool.fs.add_key_epoch(pass.trim_end_matches(['\r', '\n']))?;
             }
             pool.fs.sync()?;
             println!(
                 "{}",
-                json!({"pool_uuid":pool.pool_uuid,"format":"managed-v3-experimental"})
+                json!({"pool_uuid":pool.pool_uuid,"format":"segmented"})
             );
-        }
-        ManagedCommand::Migrate {
-            storage,
-            source_images,
-            source_devices,
-            staging,
-            offline_confirmed,
-        } => {
-            if !offline_confirmed {
-                bail!("migration requires --offline-confirmed and an unmounted source");
-            }
-            let mut pool = storage.open()?;
-            let (kind, paths) = if source_devices.is_empty() {
-                (BackendKind::LoopBlock, source_images)
-            } else {
-                (BackendKind::RawBlock, source_devices)
-            };
-            let report=pool.migrate_from(kind,&paths,&staging).with_context(||format!("migration failed; any staging view {staging:?} is retained, source was not overwritten"))?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         ManagedCommand::Mount {
             storage,
@@ -395,7 +332,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             let pool = storage.open()?;
             if write {
                 let layout = layout.resolve(&pool)?;
-                crate::frontend::v3_writable::mount_pool(
+                crate::frontend::managed_writable::mount_pool(
                     pool,
                     view,
                     layout,
@@ -403,32 +340,18 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                     control_socket.as_deref(),
                 )?;
             } else {
-                crate::frontend::v3_readonly::mount(pool.fs, view, mountpoint)?;
+                crate::frontend::managed_readonly::mount(pool.fs, view, mountpoint)?;
             }
         }
         ManagedCommand::Control { socket, command } => {
-            let result = crate::frontend::v3_writable::control_request(&socket, &command)?;
+            let result = crate::frontend::managed_writable::control_request(&socket, &command)?;
             println!("{}", result);
-        }
-        ManagedCommand::GrowMetadata { storage, bytes } => {
-            let pool = storage.open()?.grow_metadata(bytes)?;
-            println!(
-                "{}",
-                json!({"epoch":pool.metadata_epoch(),"arenas":pool.metadata_arenas()})
-            );
         }
         ManagedCommand::ExtendMetadata { storage, bytes } => {
             let pool = storage.open()?.extend_metadata(bytes)?;
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
-            );
-        }
-        ManagedCommand::ReclaimMetadata { storage } => {
-            let pool = storage.open()?.reclaim_metadata()?;
-            println!(
-                "{}",
-                json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
             );
         }
         ManagedCommand::Reconfigure {

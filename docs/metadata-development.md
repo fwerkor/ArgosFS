@@ -1,16 +1,27 @@
-# Metadata V3 development: disk-resident authenticated engine
+# Metadata architecture and development
 
-**Development-only wire format. Do not use this engine to format or upgrade a
-production pool.** The raw/loop CLI still creates the existing numeric paged
-format. An internal test-only loop constructor sets the experimental V3
-incompatible feature bit; the normal open and commit paths can exercise it.
-No user-facing V3 mkfs or upgrade is provided. Do not freeze the format until
-the remaining qualification gates pass.
+## Format policy
+
+ArgosFS is moving to one disk-resident, authenticated, segmented metadata
+architecture. No legacy on-disk migration, downgrade or format compatibility
+is required for this transition. Existing pools are not converted automatically:
+use fresh devices or explicitly erase obsolete pools after backing up data.
+Recognized or nonempty devices are still refused by formatting; incompatibility
+must never be treated as permission to overwrite user data.
+
+The managed pool implementation now accepts only the segmented format.
+The fixed-arena managed variant, its copy-based growth, and the legacy-to-managed
+migration implementation have been removed. The management CLI is
+`argosfs managed`, with no version suffix. The normal block and host volume
+entry points still use the previous volume implementation; replacing them,
+including CapOS root mounting and tree import, remains a release blocker.
+This document also records historical development details below; those are
+not additional supported formats or migration requirements.
 
 ## Final-format snapshot architecture
 
 The required on-disk ownership model is specified in
-[Metadata V3: durable snapshots and shared data](metadata-v3-snapshots.md).
+[Metadata V3: durable snapshots and shared data](metadata-snapshots.md).
 It is a format release gate even for pools with no snapshots: immutable
 namespace root sets, typed graph edges, stable data object IDs with current
 placement indirection, a replicated logical ownership ledger separate from
@@ -113,101 +124,28 @@ the complete production namespace contract, or automatic maintenance scheduling.
 The native codec is unencrypted; the generic payload decoder is a trusted
 internal callback. These limitations remain production release gates.
 
-## Opt-in managed pool envelope and command family
+## Managed pool envelope and command family
 
-The canonical managed graph now has its own experimental raw superblock
-required feature bit (bit 7), distinct from the previous materialized V3
-adapter. The legacy volume open path explicitly rejects these pools.
-The existing mkfs default is unchanged. A replicated fixed membership
-catalog contains each member's exact superblock identity and geometry,
-with a checksum, and is read under local exclusive leases. The metadata
-root binds the pool UUID and configured arena geometry; the authenticated
-data-region catalog is cross-checked against the envelope. Reopen accepts
-arbitrary device ordering and a strict majority in explicit degraded mode.
+The managed pool uses a replicated immutable genesis catalog, authenticated
+configuration epochs, majority metadata certificates and exclusive local
+device leases. Every newly formatted pool uses segmented metadata; earlier
+fixed-arena and legacy formats are rejected by this pool implementation.
 
-The new `argosfs managed-v3` family provides mkfs, mount, info, audit,
-snapshot, clone, rollback, delete-view, collect, metadata repair,
-persistent scrub/evacuation/rekey controls and key epoch management.
-It uses existing images or explicit devices; mkfs does not accept force
-or overwrite existing recognized pools. On Linux raw block-device
-opens request a kernel O_EXCL claim; loop images use flock. The leases
-cover local cooperative access, not arbitrary raw writes or cross-host
-fencing. Raw hardware qualification is still required.
-
-The offline `managed-v3 migrate` command copies a complete verified
-legacy raw/loop source into a separate, already formatted empty managed
-destination. Source devices are opened read-only with exclusive local
-claims, and member identities are checked again under those claims.
-Isolated staging views are populated for the live image and each native
-historical snapshot. They preserve directory entries (including non-UTF8),
-hardlinks, symlinks, special inode types/rdev, sparse data windows,
-permissions, ownership, timestamps, user xattrs, POSIX access/default
-ACLs, directory quotas and retained storage-class/boot-critical flags.
-The importer restores attributes after namespace/data writes and
-independently checks inode metadata, directory identities and decoded
-data. One transaction publishes the live root and every original snapshot
-name, with historical views immutable. The source is never overwritten.
-Failure leaves staging views for inspection/deletion; automatic copy
-resume is not implemented. The report lists staging views on success.
-The target's inode numbers can differ from the source. Historical images
-are copied independently; old physical sharing is not preserved across
-the copy. NFSv4 ACLs, unsupported xattrs and active reshape are refused.
-An encrypted source requires an encrypted target. Storage policy flags
-are preserved; boot-aware placement policy remains open.
-
-Example for pre-created disposable images:
+Example using a fresh, pre-sized image:
 
 ```sh
-argosfs managed-v3 mkfs --images new.img --data-shards 1 --parity-shards 0
-argosfs managed-v3 migrate --images new.img --source-images old.img --offline-confirmed
-argosfs managed-v3 audit --images new.img
-argosfs managed-v3 mount --images new.img --write /mnt/new
+argosfs managed mkfs --images new.img --data-shards 1 --parity-shards 0
+argosfs managed audit --images new.img
+argosfs managed mount --images new.img --write /mnt/new
 ```
 
-The command family is opt-in and experimental. This envelope's member
-genesis catalog is immutable. Identity-bound joint epochs describe the
-current members and layout. Offline membership changes and metadata
-growth/compaction use the protocol below. Online transitions and
-dynamic segment allocation remain release gates. Earlier unshipped
-managed prototypes are not a supported on-disk upgrade source.
+The command family also supports snapshot, clone, rollback, delete-view,
+metadata repair, scrub, evacuation, member replacement and key epochs.
+No migration command or alternative metadata format selector is provided.
 
-## Managed metadata arena growth and compaction
+## Append-only segmented metadata
 
-New managed pools require managed V3, arena-epoch, joint-topology, replacement and multi-replacement and block-aggregate feature bits.
-Older development binaries reject the additional required bit. No released
-format or default mkfs is changed. The immutable genesis catalog binds
-two alternating epoch vote slots and independent per-member certificate
-slots in the reserved allocator region.
-
-`managed-v3 grow-metadata --images ... --bytes N` holds all configured
-member leases. A complete audit and all-member certification precede the
-switch. The free extent index must prove that the entire reserved data
-tail is free; insufficient contiguous space rejects the operation.
-Growth reserves a pair of disjoint page arenas, transfers the complete
-authenticated tree (including the managed namespace, all snapshot and
-clone roots, ownership and key registry), updates region/free-capacity
-records only in the staged tree, and audits/certifies the result before
-publishing any epoch vote. The old configuration is untouched during
-staging. Subsequent compaction alternates the reserved arenas without
-consuming further data space. Growing beyond the existing pair reserves
-a larger new pair. `reclaim-metadata` relocates the current-sized pair to the high end of the device and returns abandoned contiguous metadata reserves to the data allocator in the newly certified configuration. A disjoint target is required; the operation may require rotating the current pair first. Before publication the original data region remains authoritative.
-
-Each member votes only its latest valid epoch. A majority of identical
-votes selects authority. With all members available, an exact adjacent
-half/half split on even membership can finish the fully staged newer tree
-after verified open. Full-pool reopen reconciles minority votes before
-returning a writer. Degraded mixed votes and malformed records fail closed.
-Independent certificates reject rollback behind a known committed epoch,
-even if vote records disappear. The operation consumes the source handle:
-any publication error requires reopen. This is an offline full-tree
-transfer, not online segment growth, and uses additional space. For growth alone, the
-member set does not change. Fault tests cover 0/1/2/3 votes on three
-members, two of four votes, certified vote loss, repeated arena reuse,
-snapshot contents and insufficient capacity.
-
-## Append-only segmented metadata (opt-in)
-
-Fresh `managed-v3 mkfs --segmented` pools use a stable virtual metadata
+All freshly formatted managed pools use a stable virtual metadata
 address space. The member-local radix allocator has a fixed geometry
 reserved at genesis, sized for up to sixteen times the original metadata
 region (also bounded by device capacity). Only the backed prefix of
@@ -216,7 +154,7 @@ from contiguous free data tails and are translated to physical ranges,
 including I/O spanning segment boundaries. Existing roots, page IDs,
 allocator addresses and logical checksums are unchanged.
 
-`managed-v3 extend-metadata --bytes N` and the corresponding mounted
+`managed extend-metadata --bytes N` and the corresponding mounted
 control command first commit a bounded data-tail reservation in the
 current tree, certify it on all members, and then publish a configuration
 epoch with the appended segments. If publication is interrupted before
@@ -226,8 +164,7 @@ unavailable to data allocation. No full-tree copy is performed. The
 mounted control command briefly excludes foreground transactions while
 reserving and publishing; no claim of lock-free growth is made.
 
-This is a separate required feature bit. Ordinary managed pools retain
-their existing arena-pair layout. Segmented pools currently require all
+The segment feature bit is mandatory. Extension currently requires all
 members for extension, enough existing metadata headroom to commit the
 reservation, and a contiguous free data tail. Joint-quorum member
 addition, removal after evacuation, and replacement use a second,
@@ -243,7 +180,7 @@ maximum and the encoded epoch slot size.
 
 ## Managed joint-quorum topology changes
 
-`managed-v3 reconfigure --offline-confirmed` adds blank devices and/or
+`managed reconfigure --offline-confirmed` adds blank devices and/or
 removes completely evacuated members. Every current and added device is
 held under its exclusive local lease throughout the switch. The genesis
 catalog is copied to newly initialized members; their unique device UUID,
@@ -283,7 +220,7 @@ configuration changes.
 
 ## Missing-member replacement
 
-`managed-v3 replace-missing --degraded --offline-confirmed --disk ID
+`managed replace-missing --degraded --offline-confirmed --disk ID
 --replacement PATH` replaces exactly one missing member with a blank
 device of the same aligned capacity while all surviving members are
 exclusively leased. The old configuration must still have a majority.
@@ -318,13 +255,13 @@ A writable managed mount can expose a local administration socket:
 
 ```sh
 mkdir -m 700 /run/user/$(id -u)/argosfs-control
-argosfs managed-v3 mount --images a.img,b.img,c.img --write \
+argosfs managed mount --images a.img,b.img,c.img --write \
   --control-socket /run/user/$(id -u)/argosfs-control/pool.sock /mnt/pool
-argosfs managed-v3 control --socket /run/user/$(id -u)/argosfs-control/pool.sock \
-  grow-metadata --bytes 33554432
+argosfs managed control --socket /run/user/$(id -u)/argosfs-control/pool.sock \
+  extend-metadata --bytes 33554432
 ```
 
-Control commands include info, snapshot, grow-metadata, reconfigure,
+Control commands include info, snapshot, extend-metadata, reconfigure,
 start-evacuation, evacuation-step, cancel-evacuation and replace-missing.
 Use a separate terminal for control commands. The server retains the
 pool envelope and local device leases. Configuration operations acquire
@@ -384,7 +321,7 @@ within a transaction are released directly, without pinning a nonexistent
 historical root. Only previously published roots require deferred GC.
 
 ```sh
-ARGOSFS_MANAGED_NAMESPACE_FILES=10000 cargo test --locked --test managed_v3_pool managed_large_actual_namespace_cold_open_and_snapshot -- --ignored --nocapture
+ARGOSFS_MANAGED_NAMESPACE_FILES=10000 cargo test --locked --test managed_pool managed_large_actual_namespace_cold_open_and_snapshot -- --ignored --nocapture
 ```
 
 This creates actual inode and directory records in a managed loop-image
@@ -444,7 +381,7 @@ This is payload encryption only. Names, metadata, logical sizes and
 plaintext content digests remain visible; enabling encryption on an
 empty previously used graph does not securely erase old media. Metadata
 Merkle integrity is not a keyed authentication of the entire pool
-against a malicious disk writer. The separate experimental managed-v3 CLI is opt-in; default mkfs and existing volume paths remain unchanged.
+against a malicious disk writer. The separate experimental managed CLI is opt-in; default mkfs and existing volume paths remain unchanged.
 
 ## Degraded object operations and resumable maintenance
 
@@ -514,7 +451,7 @@ materializing the namespace. The block-only API refuses namespace arenas.
   bounded logical GC budget. The exhaustive audit checks each published
   view's reachability, directory parents, link counts, and Block mappings
   against the view's file sizes.
-- The experimental `frontend::v3_readonly` adapter owns a managed
+- The experimental `frontend::managed_readonly` adapter owns a managed
   filesystem handle and exposes a selected view through actual Linux FUSE
   lookup/getattr/open/read/readdir. It enforces read-only mount options and
   kernel permission checks. Ranked directory offsets do not require a
@@ -790,37 +727,20 @@ normal writable open and writes ten pages per member for a single
 record edit. This measures the **standalone metadata engine**, not FUSE
 mount, whole-volume startup, physical disk latency or Borg performance.
 
-Before exposing any final-format mkfs/migration:
+Remaining release gates:
 
-1. Finish runtime namespace/quota/index mutation paths and data-extent
-   accounting. Extend the root catalog if required and finalize record schema
-   evolution rules. Preserve unknown compatible data.
-2. Replace the experimental materialized compatibility adapter with
-   disk-resident transactions in the live volume model and remove whole-image dependencies from namespace, data allocation,
-   quotas, verification, FUSE, CLI, health and Autopilot. Bound dirty
-   memory, page caches, snapshot readers and maintenance windows.
-3. Replace full-copy paired-arena growth with dynamic metadata segment
-   growth/compaction and reclaim superseded regions. Implement the
-   [snapshot ownership design](metadata-v3-snapshots.md) in full, including
-   typed DAG edges, object placement indirection, reference ledgers, durable
-   retirement, shared-root clone lifecycle and snapshot-aware topology,
-   maintenance and recovery. Generalize local metadata repair and physical
-   map retention to the complete graph; add safe allocator rebuild protocols.
-   Snapshot semantics and format negotiation are mandatory even for an empty
-   snapshot catalog.
-4. Qualify V3 topology epochs and joint-quorum transitions under fault
-   injection; design and
-   connect authenticated source recovery to the implemented resumable
-   staging/verification, then implement crash-safe superblock publication
-   from both legacy formats. No production conversion without explicit approval.
-5. Run mixed workload and power-cut/fault-injection qualification, compare
-   old/new namespaces and physical extents, verify compatibility with old
-   software, and measure real cold mounts at 294k, million and larger
-   inode populations. Only then finalize feature flags and enable the
-   format by default.
+1. Finish the disk-resident namespace, full NFSv4 ACL enforcement, concurrency
+   and metadata capacity/compaction work.
+2. Replace the previous materialized volume entry points in CLI, FUSE,
+   health, maintenance and CapOS boot paths; remove obsolete implementation
+   and tests once their live functionality is provided by this engine.
+3. Qualify dynamic segment growth, safe capacity reclaim, allocator rebuild,
+   and snapshot-aware topology under sustained fault injection.
+4. Complete real million-inode, FUSE and CapOS startup qualification and full
+   CI. No old-format migration or compatibility work is required.
 
-The existing format remains the supported deployment path while these
-gates are open.
+The normal production entry points have not yet been switched. Do not infer
+production readiness from the completed managed-only format consolidation.
 
 ## Experimental volume integration tests
 

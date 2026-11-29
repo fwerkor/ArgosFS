@@ -47,7 +47,6 @@ impl ManagedPool {
         &mut self,
         replacements: Vec<(String, PathBuf)>,
     ) -> Result<ReplacementReport> {
-        let segmented = !self.epoch.segments.is_empty();
         if self.fs.data_regions() != self.epoch.regions {
             return Err(bad(
                 "complete pending metadata extension before replacement",
@@ -83,26 +82,14 @@ impl ManagedPool {
         }
         self.fs.sync()?;
         self.fs.audit()?;
-        let size = self
-            .epoch
-            .active
-            .iter()
-            .map(|a| a.length)
-            .max()
-            .ok_or_else(|| bad("missing arena"))?;
-        let mut next = if segmented {
-            let mut next = self.epoch.clone();
-            next.number = next
-                .number
-                .checked_add(1)
-                .ok_or_else(|| bad("replacement epoch exhausted"))?;
-            next.previous = self.epoch.members.clone();
-            next.source = Some(self.fs.metadata_identity());
-            super::segmented::plan_stage(&self.epoch, &mut next, None)?;
-            next
-        } else {
-            self.plan_growth_mode(size, true)?
-        };
+        let mut next = self.epoch.clone();
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("replacement epoch exhausted"))?;
+        next.previous = self.epoch.members.clone();
+        next.source = Some(self.fs.metadata_identity());
+        super::segmented::plan_stage(&self.epoch, &mut next, None)?;
         let destination = match self.backend.backend_kind() {
             BackendKind::LoopBlock => FileBlockBackend::open_loop_exclusive(replacements)?,
             BackendKind::RawBlock => FileBlockBackend::open_raw_exclusive(replacements)?,

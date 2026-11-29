@@ -1,4 +1,4 @@
-# Metadata V3: durable snapshots and shared data
+# Metadata: durable snapshots and shared data
 
 **Normative design target for the final V3 format; not implemented yet.**
 The experimental V3 format is not frozen. The existing JSON
@@ -7,7 +7,7 @@ snapshot. It must not be advertised or silently imported as one.
 
 > Implementation note: the experimental branch now has native typed
 > metadata snapshot edges and an extent-pin compatibility prototype.
-> See [metadata-v3-development.md](metadata-v3-development.md) for verified
+> See [metadata-development.md](metadata-development.md) for verified
 > capabilities and limitations. It deliberately uses temporary required
 > bit 63 and private domain 0xff00, not the final bit/domain reservations.
 > The logical object/placement and retirement design below remains the

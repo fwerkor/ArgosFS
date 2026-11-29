@@ -1,6 +1,5 @@
-//! Experimental single-owner writable FUSE mount. The exclusive loop lease
-//! and serialized request state cover both data reads and retirement.
-use super::v3_readonly::{attr, errno, kind};
+//! Writable FUSE frontend for certified disk-resident metadata.
+use super::managed_readonly::{attr, errno, kind};
 use crate::error::{ArgosError, Result};
 use crate::storage::raw::managed_pool::ManagedPool;
 use std::ops::{Deref, DerefMut};
@@ -107,7 +106,7 @@ impl State {
         self.ops = self.ops.wrapping_add(1);
         if self.ops.is_multiple_of(8) {
             if let Err(e) = self.fs.maintenance_step() {
-                eprintln!("V3 maintenance: {e}");
+                eprintln!("metadata maintenance: {e}");
             }
         }
     }
@@ -130,12 +129,12 @@ impl State {
         Ok(())
     }
 }
-pub struct V3Writable {
+pub struct ManagedWritable {
     state: Arc<RwLock<State>>,
     writes: write_group::Queue,
     creates: create_group::Queue,
 }
-impl V3Writable {
+impl ManagedWritable {
     pub fn new(fs: ManagedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
         Self::new_inner(MountedFilesystem::Standalone(Box::new(fs)), view, layout)
     }
@@ -145,7 +144,7 @@ impl V3Writable {
     fn new_inner(mut fs: MountedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
         if !fs.has_exclusive_lease() || !fs.view_writable(&view)? {
             return Err(ArgosError::UnsafeMount(
-                "writable V3 requires an exclusive local lease and writable view".into(),
+                "writable filesystem requires an exclusive local lease and writable view".into(),
             ));
         }
         // No old mount handles can survive exclusive acquisition.
@@ -189,13 +188,13 @@ fn timestamp(t: TimeOrNow) -> u64 {
         .as_nanos()
         .min(u64::MAX as u128) as u64
 }
-impl Filesystem for V3Writable {
+impl Filesystem for ManagedWritable {
     fn init(&mut self, _: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
         cfg.add_capabilities(InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_DONT_MASK)
             .map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
-                    "managed V3 requires kernel POSIX ACL and umask support",
+                    "managed metadata requires kernel POSIX ACL and umask support",
                 )
             })?;
         let _ = cfg.set_max_write(1024 * 1024);
@@ -237,7 +236,7 @@ impl Filesystem for V3Writable {
             }
         }
         if let Err(e) = s.reap(ino.0) {
-            eprintln!("V3 orphan reap: {e}");
+            eprintln!("metadata orphan reap: {e}");
         }
     }
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
@@ -916,9 +915,10 @@ pub fn mount(
         MountOption::DefaultPermissions,
         MountOption::NoSuid,
         MountOption::NoDev,
-        MountOption::FSName("argosfs-v3-experimental".into()),
+        MountOption::FSName("argosfs".into()),
     ];
-    fuser::mount2(V3Writable::new(fs, view, layout)?, mountpoint, &config).map_err(ArgosError::Io)
+    fuser::mount2(ManagedWritable::new(fs, view, layout)?, mountpoint, &config)
+        .map_err(ArgosError::Io)
 }
 
 /// Hold the pool envelope and all device claims for the lifetime of a
@@ -931,7 +931,7 @@ pub fn mount_pool(
     mountpoint: impl AsRef<Path>,
     socket: Option<&Path>,
 ) -> Result<()> {
-    let filesystem = V3Writable::new_pool(pool, view, layout)?;
+    let filesystem = ManagedWritable::new_pool(pool, view, layout)?;
     let _control = socket
         .map(|path| {
             control::Server::start(path, filesystem.state.clone(), Some(mountpoint.as_ref()))
@@ -943,7 +943,7 @@ pub fn mount_pool(
         MountOption::DefaultPermissions,
         MountOption::NoSuid,
         MountOption::NoDev,
-        MountOption::FSName("argosfs-v3-experimental".into()),
+        MountOption::FSName("argosfs".into()),
     ];
     fuser::mount2(filesystem, mountpoint, &config).map_err(ArgosError::Io)
 }

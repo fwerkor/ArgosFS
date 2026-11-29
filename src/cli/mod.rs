@@ -30,7 +30,7 @@ use std::time::Duration;
 const DEFAULT_LOOP_IMAGE_SIZE: u64 = 64 * 1024 * 1024;
 
 mod commands;
-mod managed_v3;
+mod managed;
 mod tree;
 
 use commands::{BackendArgs, CacheCommand, Command};
@@ -78,7 +78,7 @@ fn mkfs_commit_policy(
 pub fn run() -> Result<()> {
     let Cli { command, json } = Cli::parse();
     match command {
-        Command::ManagedV3 { command } => managed_v3::run(command)?,
+        Command::Managed { command } => managed::run(command)?,
         Command::Mkfs {
             root,
             storage,

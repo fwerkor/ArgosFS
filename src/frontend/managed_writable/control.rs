@@ -20,15 +20,10 @@ const MAX_MESSAGE: usize = 128 * 1024;
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ControlRequest {
     Info,
-    GrowMetadata {
-        #[arg(long)]
-        bytes: u64,
-    },
     ExtendMetadata {
         #[arg(long)]
         bytes: u64,
     },
-    ReclaimMetadata,
     Reconfigure {
         #[arg(long, value_delimiter = ',')]
         add: Vec<PathBuf>,
@@ -92,17 +87,9 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
     }
     let value = match request {
         ControlRequest::Info => unreachable!(),
-        ControlRequest::GrowMetadata { bytes } => {
-            pool.grow_metadata_mounted(bytes)?;
-            json!({"epoch":pool.metadata_epoch(),"arenas":pool.metadata_arenas()})
-        }
         ControlRequest::ExtendMetadata { bytes } => {
             pool.extend_metadata_mounted(bytes)?;
             json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
-        }
-        ControlRequest::ReclaimMetadata => {
-            pool.reclaim_metadata_mounted()?;
-            json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
         }
         ControlRequest::Reconfigure {
             add,
@@ -438,7 +425,7 @@ mod tests {
         let pool =
             ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "mounted").unwrap();
         let layout = pool.layout.clone();
-        let fs = V3Writable::new_pool(pool, "live".into(), layout).unwrap();
+        let fs = ManagedWritable::new_pool(pool, "live".into(), layout).unwrap();
         let socket = dir.path().join("control.sock");
         let server = Server::start(&socket, fs.state.clone(), None).unwrap();
         assert_eq!(std::fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
@@ -471,7 +458,7 @@ mod tests {
         .unwrap();
         let reply = control_request(
             &socket,
-            &ControlRequest::GrowMetadata {
+            &ControlRequest::ExtendMetadata {
                 bytes: 12 * 1024 * 1024,
             },
         )
@@ -662,14 +649,14 @@ mod tests {
         let paths = images(&dir, 1);
         let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 1, 0, "mounted").unwrap();
         let layout = pool.layout.clone();
-        let fs = V3Writable::new_pool(pool, "live".into(), layout).unwrap();
+        let fs = ManagedWritable::new_pool(pool, "live".into(), layout).unwrap();
         let socket = dir.path().join("control.sock");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(Server::start(&socket, fs.state.clone(), None).is_err());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let server = Server::start(&socket, fs.state.clone(), None).unwrap();
         assert!(Server::start(&socket, fs.state.clone(), None).is_err());
-        assert!(control_request(&socket, &ControlRequest::GrowMetadata { bytes: 1 }).is_err());
+        assert!(control_request(&socket, &ControlRequest::ExtendMetadata { bytes: 1 }).is_err());
         assert_eq!(
             control_request(&socket, &ControlRequest::Info).unwrap()["fenced"],
             true

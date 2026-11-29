@@ -1,5 +1,4 @@
-//! Opt-in managed V3 pool envelope. This is separate from the materialized
-//! V3 adapter and cannot be opened by the old volume API. All geometry is
+//! Managed metadata pool envelope with segmented storage and certified epochs. All geometry is
 //! replicated in an immutable catalog, read under exclusive local leases.
 use super::{
     format::*,
@@ -23,18 +22,16 @@ use std::{
 use uuid::Uuid;
 
 mod epochs;
-mod migrate;
 mod replacement;
 mod segmented;
 mod topology;
-pub use migrate::MigrationReport;
 
 const MAGIC: &[u8; 8] = b"ARGMGT01";
 const LIMIT: usize = 32;
 const CATALOG_BYTES: usize = 4096 * (LIMIT + 1);
 
 fn valid_flags(flags: u64) -> bool {
-    flags == epochs::FLAGS || flags == epochs::FLAGS | segmented::FLAG
+    flags == epochs::FLAGS | segmented::FLAG
 }
 fn bad(message: &str) -> ArgosError {
     ArgosError::IncompatibleFormat(message.into())
@@ -60,7 +57,7 @@ fn decode_catalog(bytes: &[u8]) -> Result<Vec<RawSuperblock>> {
         || bytes[12..16] != [0; 4]
         || Sha256::digest(&bytes[..CATALOG_BYTES - 32])[..] != bytes[CATALOG_BYTES - 32..]
     {
-        return Err(bad("invalid managed V3 catalog"));
+        return Err(bad("invalid managed metadata catalog"));
     }
     let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
     if !(1..=LIMIT).contains(&count) {
@@ -104,7 +101,7 @@ fn validate_catalog(headers: &[RawSuperblock]) -> Result<()> {
             || !uuids.insert(sb.device_uuid)
             || sb.allocator.length < CATALOG_BYTES as u64
         {
-            return Err(bad("inconsistent managed V3 catalog"));
+            return Err(bad("inconsistent managed metadata catalog"));
         }
     }
     Ok(())
@@ -112,7 +109,7 @@ fn validate_catalog(headers: &[RawSuperblock]) -> Result<()> {
 
 fn lease(kind: BackendKind, paths: &[PathBuf]) -> Result<FileBlockBackend> {
     if paths.is_empty() || paths.len() > LIMIT * 2 {
-        return Err(bad("managed V3 requires 1..64 discovery paths"));
+        return Err(bad("managed metadata requires 1..64 discovery paths"));
     }
     let ids = paths
         .iter()
@@ -122,19 +119,11 @@ fn lease(kind: BackendKind, paths: &[PathBuf]) -> Result<FileBlockBackend> {
     match kind {
         BackendKind::LoopBlock => FileBlockBackend::open_loop_exclusive(ids),
         BackendKind::RawBlock => FileBlockBackend::open_raw_exclusive(ids),
-        _ => Err(bad("managed V3 requires block or loop devices")),
+        _ => Err(bad("managed metadata requires block or loop devices")),
     }
 }
-fn geometry(headers: &[RawSuperblock]) -> (Vec<Arena>, Vec<DataRegion>) {
-    let arenas = headers
-        .iter()
-        .map(|sb| Arena {
-            disk_id: sb.disk_id.clone(),
-            offset: sb.metadata.offset,
-            length: sb.metadata.length,
-        })
-        .collect();
-    let regions = headers
+fn geometry(headers: &[RawSuperblock]) -> Vec<DataRegion> {
+    headers
         .iter()
         .map(|sb| DataRegion {
             disk_id: sb.disk_id.clone(),
@@ -142,8 +131,7 @@ fn geometry(headers: &[RawSuperblock]) -> (Vec<Arena>, Vec<DataRegion>) {
             end: sb.data.offset + sb.data.length,
             block_size: 4096,
         })
-        .collect();
-    (arenas, regions)
+        .collect()
 }
 
 pub struct ManagedPool {
@@ -165,25 +153,6 @@ impl ManagedPool {
         m: u32,
         label: &str,
     ) -> Result<Self> {
-        Self::format_mode(kind, paths, k, m, label, false)
-    }
-    pub fn format_segmented(
-        kind: BackendKind,
-        paths: &[PathBuf],
-        k: u32,
-        m: u32,
-        label: &str,
-    ) -> Result<Self> {
-        Self::format_mode(kind, paths, k, m, label, true)
-    }
-    fn format_mode(
-        kind: BackendKind,
-        paths: &[PathBuf],
-        k: u32,
-        m: u32,
-        label: &str,
-        segmented: bool,
-    ) -> Result<Self> {
         if k == 0 || k.checked_add(m).map(|n| n as usize) != Some(paths.len()) {
             return Err(bad("layout must use every member"));
         }
@@ -202,7 +171,7 @@ impl ManagedPool {
                 d.capacity,
                 label.into(),
             )?;
-            sb.required_feature_flags = epochs::FLAGS | if segmented { segmented::FLAG } else { 0 };
+            sb.required_feature_flags = epochs::FLAGS | segmented::FLAG;
             headers.push(sb);
         }
         let epoch = epochs::Epoch::initial(&headers)?;
@@ -243,7 +212,7 @@ impl ManagedPool {
                 store::read_managed_superblock(&backend, &device.device_id, device.capacity)?;
             if !valid_flags(sb.required_feature_flags) || sb.allocator.length < CATALOG_BYTES as u64
             {
-                return Err(bad("not a managed V3 member"));
+                return Err(bad("not a managed metadata member"));
             }
             let mut bytes = vec![0; CATALOG_BYTES];
             backend.read_at(&device.device_id, sb.allocator.offset, &mut bytes)?;
@@ -313,8 +282,7 @@ impl ManagedPool {
         )?;
         let fs = ManagedFilesystem::open_leased(tree, present.len() != epoch.members.len())?;
         if fs.data_regions() != epoch.regions
-            && (epoch.segments.is_empty()
-                || !fs.valid_pending_segment_reservation(&epoch.regions)?)
+            && !fs.valid_pending_segment_reservation(&epoch.regions)?
         {
             return Err(bad(
                 "managed data geometry differs from authenticated epoch",

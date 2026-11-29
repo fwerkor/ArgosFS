@@ -695,7 +695,7 @@ fn managed_namespace_readonly_fuse_snapshot_mount() {
         fuser::MountOption::NoDev,
     ];
     let session = fuser_crate::spawn_mount(
-        crate::frontend::v3_readonly::V3Readonly::new(fs, "saved".into()).unwrap(),
+        crate::frontend::managed_readonly::ManagedReadonly::new(fs, "saved".into()).unwrap(),
         &mountpoint,
         &config,
     )
@@ -944,7 +944,7 @@ fn managed_namespace_writable_fuse_open_unlink_and_reopen() {
         fuser_crate::MountOption::NoDev,
     ];
     let session = fuser_crate::spawn_mount(
-        crate::frontend::v3_writable::V3Writable::new(fs, "live".into(), layout).unwrap(),
+        crate::frontend::managed_writable::ManagedWritable::new(fs, "live".into(), layout).unwrap(),
         &mountpoint,
         &config,
     )

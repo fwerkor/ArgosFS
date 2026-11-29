@@ -7,7 +7,7 @@ const SLOT_BYTES: usize = 128 * 1024;
 const EPOCH_MAGIC: &[u8; 8] = b"ARGMGE01";
 const CERT_MAGIC: &[u8; 8] = b"ARGMGC01";
 const CERT_BYTES: usize = 4096;
-pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_V3
+pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_METADATA
     | REQUIRED_FEATURE_MANAGED_EPOCHS
     | REQUIRED_FEATURE_MANAGED_TOPOLOGY
     | REQUIRED_FEATURE_MANAGED_REPLACEMENT
@@ -25,7 +25,6 @@ pub(super) struct Epoch {
     pub k: u32,
     pub m: u32,
     pub active: Vec<Arena>,
-    pub alternate: Vec<Arena>,
     pub regions: Vec<DataRegion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<super::segmented::SegmentLayout>,
@@ -34,11 +33,9 @@ pub(super) struct Epoch {
 }
 impl Epoch {
     pub fn initial(headers: &[RawSuperblock]) -> Result<Self> {
-        let (mut active, regions) = geometry(headers);
+        let regions = geometry(headers);
         let segments = super::segmented::initial(headers)?;
-        if !segments.is_empty() {
-            active = segments.iter().map(|s| s.arena.clone()).collect();
-        }
+        let active = segments.iter().map(|s| s.arena.clone()).collect();
         Ok(Self {
             number: 0,
             members: headers.to_vec(),
@@ -49,7 +46,6 @@ impl Epoch {
             k: headers[0].k,
             m: headers[0].m,
             active,
-            alternate: Vec::new(),
             regions,
             segments,
             spare_segments: Vec::new(),
@@ -134,61 +130,7 @@ impl Epoch {
         } else if changed != 0 {
             return Err(bad("unexpected replacement identity"));
         }
-        if headers[0].required_feature_flags & super::segmented::FLAG != 0 {
-            return super::segmented::validate(self, headers);
-        }
-        if !self.segments.is_empty() || !self.spare_segments.is_empty() {
-            return Err(bad("unexpected segmented geometry"));
-        }
-        if self.active.len() != self.members.len()
-            || self.alternate.len() != self.members.len()
-            || self.regions.len() != self.members.len()
-        {
-            return Err(bad("invalid epoch membership geometry"));
-        }
-        for (((sb, a), b), r) in self
-            .members
-            .iter()
-            .zip(&self.active)
-            .zip(&self.alternate)
-            .zip(&self.regions)
-        {
-            let data_end = sb
-                .data
-                .offset
-                .checked_add(sb.data.length)
-                .ok_or_else(|| bad("data geometry overflow"))?;
-            if r.disk_id != sb.disk_id
-                || r.start != sb.data.offset
-                || r.end <= r.start
-                || r.end > data_end
-                || r.block_size != 4096
-                || !r.end.is_multiple_of(4096)
-            {
-                return Err(bad("invalid epoch region"));
-            }
-            for arena in [a, b] {
-                let end = arena
-                    .offset
-                    .checked_add(arena.length)
-                    .ok_or_else(|| bad("arena overflow"))?;
-                if arena.disk_id != sb.disk_id
-                    || arena.length < 8 * 4096
-                    || !arena.offset.is_multiple_of(4096)
-                    || !arena.length.is_multiple_of(4096)
-                    || arena.offset < r.end
-                    || end > data_end
-                {
-                    return Err(bad("invalid epoch arena"));
-                }
-            }
-            if a.length != b.length
-                || a.offset < b.offset + b.length && b.offset < a.offset + a.length
-            {
-                return Err(bad("overlapping epoch arenas"));
-            }
-        }
-        Ok(())
+        super::segmented::validate(self, headers)
     }
 }
 fn offset(sb: &RawSuperblock, slot: usize) -> Result<u64> {
@@ -697,161 +639,6 @@ pub(super) fn publish(
     certify(backend, genesis, epoch, &union)
 }
 impl ManagedPool {
-    /// Offline, same-member metadata growth or compaction. Consumes the
-    /// source handle, so errors after the first vote require reopen.
-    pub fn grow_metadata(mut self, bytes: u64) -> Result<Self> {
-        self.grow_metadata_inner(bytes)?;
-        Ok(self)
-    }
-    pub(crate) fn grow_metadata_mounted(&mut self, bytes: u64) -> Result<()> {
-        let result = self.grow_metadata_inner(bytes);
-        if result.is_err() {
-            self.fs.fence_configuration();
-        }
-        result
-    }
-    fn grow_metadata_inner(&mut self, bytes: u64) -> Result<()> {
-        if !self.epoch.segments.is_empty() {
-            return Err(bad("use extend-metadata for segmented pools"));
-        }
-        let next = self.plan_growth(bytes)?;
-        let staged = self
-            .fs
-            .stage_arena_switch(next.active.clone(), &next.regions)?;
-        publish(&*staged.metadata_backend(), &self.headers, &next)?;
-        self.fs = staged;
-        self.epoch = next;
-        Ok(())
-    }
-    fn plan_growth(&self, bytes: u64) -> Result<Epoch> {
-        self.plan_growth_mode(bytes, false)
-    }
-    pub(super) fn plan_growth_mode(&self, bytes: u64, replacing: bool) -> Result<Epoch> {
-        if (!replacing && self.available.len() != self.epoch.members.len())
-            || bytes == 0
-            || !bytes.is_multiple_of(4096)
-        {
-            return Err(bad("growth requires all members and page-aligned capacity"));
-        }
-        let mut next = self.epoch.clone();
-        next.previous = self.epoch.members.clone();
-        next.replacements.clear();
-        next.source = Some(self.fs.metadata_identity());
-        next.number = next
-            .number
-            .checked_add(1)
-            .ok_or_else(|| bad("arena epoch exhausted"))?;
-        if next.alternate.iter().all(|a| a.length >= bytes) && !next.alternate.is_empty() {
-            std::mem::swap(&mut next.active, &mut next.alternate);
-        } else {
-            let size = bytes.max(next.active.iter().map(|a| a.length).max().unwrap_or(0));
-            let reserve = size
-                .checked_mul(2)
-                .ok_or_else(|| bad("arena reserve overflow"))?;
-            next.active.clear();
-            next.alternate.clear();
-            for region in &mut next.regions {
-                let start = region
-                    .end
-                    .checked_sub(reserve)
-                    .filter(|start| *start > region.start)
-                    .ok_or_else(|| bad("insufficient free data tail for metadata pair"))?;
-                next.active.push(Arena {
-                    disk_id: region.disk_id.clone(),
-                    offset: start,
-                    length: size,
-                });
-                next.alternate.push(Arena {
-                    disk_id: region.disk_id.clone(),
-                    offset: start + size,
-                    length: size,
-                });
-                region.end = start;
-            }
-        }
-        next.validate(&self.headers)?;
-        Ok(next)
-    }
-    /// Return abandoned arena reserves to the data allocator. Repack the
-    /// current-sized pair at the high end of each member. Only the new
-    /// active arena is written before the old configuration is fenced.
-    pub fn reclaim_metadata(mut self) -> Result<Self> {
-        self.reclaim_metadata_inner()?;
-        Ok(self)
-    }
-    pub(crate) fn reclaim_metadata_mounted(&mut self) -> Result<()> {
-        let result = self.reclaim_metadata_inner();
-        if result.is_err() {
-            self.fs.fence_configuration();
-        }
-        result
-    }
-    fn reclaim_metadata_inner(&mut self) -> Result<()> {
-        let next = self.plan_reclaim()?;
-        let staged = self
-            .fs
-            .stage_arena_switch(next.active.clone(), &next.regions)?;
-        publish(&*staged.metadata_backend(), &self.headers, &next)?;
-        self.fs = staged;
-        self.epoch = next;
-        Ok(())
-    }
-    fn plan_reclaim(&self) -> Result<Epoch> {
-        if !self.epoch.segments.is_empty() {
-            return Err(bad("segmented compaction not supported"));
-        }
-        if self.available.len() != self.epoch.members.len() || self.epoch.alternate.is_empty() {
-            return Err(bad(
-                "reclaim requires complete pool and reserved arena pair",
-            ));
-        }
-        let mut next = self.epoch.clone();
-        next.number = next
-            .number
-            .checked_add(1)
-            .ok_or_else(|| bad("arena epoch exhausted"))?;
-        next.previous = self.epoch.members.clone();
-        next.replacements.clear();
-        next.source = Some(self.fs.metadata_identity());
-        for (((sb, active), alternate), region) in next
-            .members
-            .iter()
-            .zip(&mut next.active)
-            .zip(&mut next.alternate)
-            .zip(&mut next.regions)
-        {
-            let size = active.length;
-            let end = sb
-                .data
-                .offset
-                .checked_add(sb.data.length)
-                .ok_or_else(|| bad("data geometry overflow"))?;
-            let start = end
-                .checked_sub(size.checked_mul(2).ok_or_else(|| bad("reserve overflow"))?)
-                .ok_or_else(|| bad("reserve overflow"))?;
-            if start < region.end {
-                return Err(bad("reclaim would consume existing data space"));
-            }
-            let old = active.clone();
-            let overlaps =
-                |offset: u64| offset < old.offset + old.length && old.offset < offset + size;
-            let (target, other) = if !overlaps(start) {
-                (start, start + size)
-            } else if !overlaps(start + size) {
-                (start + size, start)
-            } else {
-                return Err(bad(
-                    "reclaim needs disjoint staging arena; rotate current pair and retry",
-                ));
-            };
-            active.offset = target;
-            alternate.offset = other;
-            alternate.length = size;
-            region.end = start;
-        }
-        next.validate(&self.headers)?;
-        Ok(next)
-    }
     pub fn metadata_epoch(&self) -> u64 {
         self.epoch.number
     }
@@ -866,11 +653,6 @@ mod tests {
     use crate::storage::raw::paged_metadata::objects::NamespaceKind;
     const MIB: u64 = 1024 * 1024;
     fn fixture() -> (tempfile::TempDir, Vec<PathBuf>, ManagedPool, u64) {
-        fixture_with_segments(false)
-    }
-    fn fixture_with_segments(
-        segmented: bool,
-    ) -> (tempfile::TempDir, Vec<PathBuf>, ManagedPool, u64) {
         let dir = tempfile::tempdir().unwrap();
         let paths = (0..3)
             .map(|i| {
@@ -882,12 +664,8 @@ mod tests {
                 path
             })
             .collect::<Vec<_>>();
-        let mut pool = if segmented {
-            ManagedPool::format_segmented(BackendKind::LoopBlock, &paths, 2, 1, "epoch-test")
-        } else {
-            ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "epoch-test")
-        }
-        .unwrap();
+        let mut pool =
+            ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "epoch-test").unwrap();
         let id = pool
             .fs
             .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
@@ -907,79 +685,9 @@ mod tests {
         pool.fs.audit().unwrap();
     }
     #[test]
-    fn growth_and_compaction_preserve_snapshots_and_reuse_reserved_pair() {
-        let (_dir, paths, pool, id) = fixture();
-        let initial = pool.fs.capacity_usage().unwrap();
-        let pool = pool.grow_metadata(12 * MIB).unwrap();
-        assert_eq!(pool.metadata_epoch(), 1);
-        let arena = pool.metadata_arenas().to_vec();
-        assert_eq!(arena[0].length, 12 * MIB);
-        let capacity = pool.fs.capacity_usage().unwrap();
-        for (a, b) in initial.iter().zip(&capacity) {
-            assert_eq!(a.capacity - b.capacity, 24 * MIB);
-        }
-        verify(&pool, id);
-        drop(pool);
-        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false)
-            .unwrap()
-            .grow_metadata(12 * MIB)
-            .unwrap();
-        assert_eq!(pool.metadata_epoch(), 2);
-        assert_ne!(pool.metadata_arenas(), arena);
-        assert_eq!(pool.fs.capacity_usage().unwrap(), capacity);
-        verify(&pool, id);
-        drop(pool);
-        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false)
-            .unwrap()
-            .grow_metadata(12 * MIB)
-            .unwrap();
-        assert_eq!(pool.metadata_epoch(), 3);
-        assert_eq!(pool.metadata_arenas(), arena);
-        verify(&pool, id);
-        drop(pool);
-        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
-        assert_eq!(pool.metadata_epoch(), 3);
-        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
-    }
-    #[test]
-    fn interrupted_epoch_votes_recover_by_majority() {
-        for (written, expected) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
-            let (_dir, paths, mut pool, id) = fixture();
-            let next = pool.plan_growth(12 * MIB).unwrap();
-            let staged = pool
-                .fs
-                .stage_arena_switch(next.active.clone(), &next.regions)
-                .unwrap();
-            let backend = staged.metadata_backend();
-            let bytes = encode(&next, &pool.headers).unwrap();
-            for sb in pool.headers.iter().take(written) {
-                write_slot(&*backend, sb, 1, &bytes).unwrap();
-            }
-            drop(backend);
-            drop(staged);
-            drop(pool);
-            let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
-            assert_eq!(pool.metadata_epoch(), expected);
-            verify(&pool, id);
-            // Reconciliation must leave the selected config usable for writes
-            // and an additional epoch change.
-            pool.fs
-                .write_at("live", id, 0, b"updated!", &pool.layout)
-                .unwrap();
-            drop(pool);
-            let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false)
-                .unwrap()
-                .grow_metadata(12 * MIB)
-                .unwrap();
-            assert_eq!(pool.metadata_epoch(), expected + 1);
-            assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"updated!");
-            assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
-        }
-    }
-    #[test]
     fn segmented_interrupted_extension_votes_recover_by_majority() {
         for (written, expected) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
-            let (_dir, paths, pool, id) = fixture_with_segments(true);
+            let (_dir, paths, pool, id) = fixture();
             let pool = pool.extend_metadata(2 * MIB).unwrap();
             let backend = pool.fs.metadata_backend();
             for (i, sb) in pool.epoch.members.iter().enumerate() {
@@ -1011,7 +719,7 @@ mod tests {
     #[test]
     fn certificate_prevents_rollback_when_new_votes_disappear() {
         let (_dir, paths, pool, _) = fixture();
-        let pool = pool.grow_metadata(12 * MIB).unwrap();
+        let pool = pool.extend_metadata(12 * MIB).unwrap();
         let backend = pool.fs.metadata_backend();
         for sb in pool.headers.iter().take(2) {
             write_slot(&*backend, sb, 1, &vec![0; SLOT_BYTES]).unwrap();
@@ -1039,18 +747,20 @@ mod even_tests {
                 p
             })
             .collect::<Vec<_>>();
-        let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 2, "even").unwrap();
-        let next = pool.plan_growth(12 * 1024 * 1024).unwrap();
-        let staged = pool
-            .fs
-            .stage_arena_switch(next.active.clone(), &next.regions)
+        let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 2, "even")
+            .unwrap()
+            .extend_metadata(12 * 1024 * 1024)
             .unwrap();
-        let backend = staged.metadata_backend();
-        for sb in pool.headers.iter().take(2) {
-            write_slot(&*backend, sb, 1, &encode(&next, &pool.headers).unwrap()).unwrap();
+        let backend = pool.fs.metadata_backend();
+        for sb in &pool.epoch.members {
+            backend
+                .write_at(&sb.disk_id, cert_offset(sb, 1).unwrap(), &[0; CERT_BYTES])
+                .unwrap();
+        }
+        for sb in pool.epoch.members.iter().skip(2) {
+            write_slot(&*backend, sb, 1, &vec![0; SLOT_BYTES]).unwrap();
         }
         drop(backend);
-        drop(staged);
         drop(pool);
         assert!(ManagedPool::open(BackendKind::LoopBlock, &paths[..3], true).is_err());
         let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
@@ -1068,7 +778,7 @@ mod even_tests {
         let paths = vec![path];
         let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 1, 0, "full").unwrap();
         let txid = pool.fs.txid();
-        assert!(pool.grow_metadata(32 * 1024 * 1024).is_err());
+        assert!(pool.extend_metadata(64 * 1024 * 1024).is_err());
         let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
         assert_eq!(pool.metadata_epoch(), 0);
         assert_eq!(pool.fs.txid(), txid);
@@ -1081,11 +791,6 @@ mod topology_interrupt_tests {
     use super::*;
     #[test]
     fn interrupted_add_from_single_member_recovers_only_with_complete_union() {
-        for segmented in [false, true] {
-            interrupted_add(segmented);
-        }
-    }
-    fn interrupted_add(segmented: bool) {
         let dir = tempfile::tempdir().unwrap();
         let paths = (0..3)
             .map(|i| {
@@ -1097,18 +802,9 @@ mod topology_interrupt_tests {
                 path
             })
             .collect::<Vec<_>>();
-        let mut pool = if segmented {
-            ManagedPool::format_segmented(
-                BackendKind::LoopBlock,
-                &paths[..1],
-                1,
-                0,
-                "add-interrupt",
-            )
-        } else {
+        let mut pool =
             ManagedPool::format(BackendKind::LoopBlock, &paths[..1], 1, 0, "add-interrupt")
-        }
-        .unwrap();
+                .unwrap();
         let file = pool
             .fs
             .create(
@@ -1347,7 +1043,7 @@ mod torn_slot_tests {
             .collect::<Vec<_>>();
         let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "torn")
             .unwrap()
-            .grow_metadata(8 * 1024 * 1024)
+            .extend_metadata(8 * 1024 * 1024)
             .unwrap();
         (dir, paths, pool)
     }
@@ -1378,7 +1074,7 @@ mod torn_slot_tests {
         drop(pool);
         let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false)
             .unwrap()
-            .grow_metadata(8 * 1024 * 1024)
+            .extend_metadata(8 * 1024 * 1024)
             .unwrap();
         assert_eq!(pool.metadata_epoch(), 2);
         pool.fs.audit().unwrap();
@@ -1398,90 +1094,5 @@ mod torn_slot_tests {
         drop(backend);
         drop(pool);
         assert!(ManagedPool::open(BackendKind::LoopBlock, &paths, false).is_err());
-    }
-}
-
-#[cfg(test)]
-mod reclaim_tests {
-    use super::*;
-    use crate::storage::raw::paged_metadata::objects::NamespaceKind;
-    const MIB: u64 = 1024 * 1024;
-    #[test]
-    fn reclaimed_reserve_is_published_only_by_new_configuration() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = (0..3)
-            .map(|i| {
-                let path = dir.path().join(format!("{i}.img"));
-                std::fs::File::create(&path)
-                    .unwrap()
-                    .set_len(112 * MIB)
-                    .unwrap();
-                path
-            })
-            .collect::<Vec<_>>();
-        let mut pool =
-            ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "reclaim").unwrap();
-        let id = pool
-            .fs
-            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
-            .unwrap();
-        pool.fs
-            .write_at("live", id, 0, b"historic", &pool.layout)
-            .unwrap();
-        pool.fs.fork_view("live", "saved", false).unwrap();
-        pool.fs
-            .write_at("live", id, 0, b"current!", &pool.layout)
-            .unwrap();
-        let initial = pool.fs.capacity_usage().unwrap();
-        let pool = pool
-            .grow_metadata(8 * MIB)
-            .unwrap()
-            .grow_metadata(12 * MIB)
-            .unwrap();
-        let before = pool.fs.capacity_usage().unwrap();
-        for (a, b) in initial.iter().zip(&before) {
-            assert_eq!(a.capacity - b.capacity, 40 * MIB);
-        }
-        let mut pool = pool;
-        let next = pool.plan_reclaim().unwrap();
-        let staged = pool
-            .fs
-            .stage_arena_switch(next.active.clone(), &next.regions)
-            .unwrap();
-        // One uncommitted vote: original allocator geometry remains
-        // authoritative even though the staged tree has larger data regions.
-        write_slot(
-            &*staged.metadata_backend(),
-            &pool.headers[0],
-            1,
-            &encode(&next, &pool.headers).unwrap(),
-        )
-        .unwrap();
-        drop(staged);
-        drop(pool);
-        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
-        assert_eq!(pool.metadata_epoch(), 2);
-        assert_eq!(pool.fs.capacity_usage().unwrap(), before);
-        let pool = pool.reclaim_metadata().unwrap();
-        assert_eq!(pool.metadata_epoch(), 3);
-        let reclaimed = pool.fs.capacity_usage().unwrap();
-        for (a, b) in before.iter().zip(&reclaimed) {
-            assert_eq!(b.capacity - a.capacity, 16 * MIB);
-            assert_eq!(b.free - a.free, 16 * MIB);
-        }
-        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
-        assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"current!");
-        pool.fs.audit().unwrap();
-        drop(pool);
-        let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false)
-            .unwrap()
-            .grow_metadata(12 * MIB)
-            .unwrap();
-        assert_eq!(pool.fs.capacity_usage().unwrap(), reclaimed);
-        pool.fs
-            .write_at("live", id, 0, b"after", &pool.layout)
-            .unwrap();
-        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
-        pool.fs.audit().unwrap();
     }
 }

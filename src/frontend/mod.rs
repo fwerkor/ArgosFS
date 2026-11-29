@@ -4,6 +4,6 @@ pub mod fusefs;
 pub mod metrics;
 pub mod rootfs;
 
-pub mod v3_readonly;
+pub mod managed_readonly;
 
-pub mod v3_writable;
+pub mod managed_writable;
