@@ -851,3 +851,62 @@ fn managed_namespace_multiblock_write_is_atomic_and_preserves_snapshot() {
     assert_eq!(fs.read_at("saved", ino, 0, first.len()).unwrap(), first);
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_namespace_open_unlink_and_rename_orphans_survive_reopen() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 64);
+    let devices = backend
+        .list_devices()
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.device_id, d.path))
+        .collect::<Vec<_>>();
+    drop(backend);
+    let mut fs =
+        ManagedFilesystem::format_exclusive_loop(devices.clone(), POOL, arenas.clone(), regions)
+            .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let a = fs
+        .create("live", 1, b"a", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let b = fs
+        .create("live", 1, b"b", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", a, 0, b"first", &layout).unwrap();
+    fs.write_at("live", b, 0, b"second", &layout).unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.rename_preserving_target("live", 1, b"a", 1, b"b")
+        .unwrap();
+    assert_eq!(fs.lookup("live", 1, b"b").unwrap(), Some(a));
+    assert_eq!(fs.stat("live", b).unwrap().nlink(), 0);
+    assert_eq!(fs.read_at("live", b, 0, 20).unwrap(), b"second");
+    fs.write_at("live", b, 6, b" still open", &layout).unwrap();
+    fs.unlink_preserving("live", 1, b"b").unwrap();
+    assert_eq!(fs.lookup("live", 1, b"b").unwrap(), None);
+    assert_eq!(fs.read_at("live", a, 0, 20).unwrap(), b"first");
+    assert_eq!(fs.pending_orphans("live", 128).unwrap(), vec![a, b]);
+    assert!(fs.fork_view("live", "unsafe", false).is_err());
+    assert!(fs.rollback("live", "saved").is_err());
+    assert!(fs.link("live", a, 1, b"resurrect").is_err());
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs = ManagedFilesystem::open_exclusive_loop(devices, POOL, arenas).unwrap();
+    assert_eq!(fs.read_at("live", b, 0, 20).unwrap(), b"second still open");
+    assert_eq!(fs.recover_orphans("live", 1).unwrap(), 1);
+    assert!(fs.stat("live", a).is_err());
+    assert_eq!(fs.recover_orphans("live", 1).unwrap(), 1);
+    assert!(fs.stat("live", b).is_err());
+    assert_eq!(fs.recover_orphans("live", 1).unwrap(), 0);
+    assert_eq!(fs.read_at("saved", a, 0, 20).unwrap(), b"first");
+    assert_eq!(fs.read_at("saved", b, 0, 20).unwrap(), b"second");
+    fs.rollback("live", "saved").unwrap();
+    fs.audit().unwrap();
+}

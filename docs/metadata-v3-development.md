@@ -163,9 +163,20 @@ FileBlockBackend regular-file opens take a shared advisory lock.
 The exclusive lease therefore also conflicts with legacy backend opens
 and hard-link/symlink aliases. Locks are tied to open file descriptions.
 
+The namespace additionally supports persistent zero-link inode markers.
+Unlink and replacement rename can retain an inode and its Block mappings
+for a caller that owns outstanding open/kernel references. The inode
+remains readable and writable by ID but cannot be relinked. Last-reference
+reaping atomically removes the marker and detaches its Block range; ordinary
+GC then releases the underlying ownership. After exclusive reopen, callers
+can recover orphan markers in bounded batches. Snapshot, rollback and view
+deletion currently refuse a view with open orphan inodes, rather than
+accidentally capturing or discarding their lifetime.
+
 This is not the complete production namespace implementation. Reads use
 noatime semantics; creation time, ACLs, quotas, full statfs, larger I/O
-requests, open-unlink lifetime and writable FUSE remain unfinished. The
+requests, integration of orphan ownership with kernel lookup/open counts,
+and writable FUSE remain unfinished. The
 local lease is cooperative and covers ordinary image files, not direct
 uncooperative I/O, raw-device aliases or multiple hosts. It has no CLI
 or production superblock entry. The read-only adapter reports approximate

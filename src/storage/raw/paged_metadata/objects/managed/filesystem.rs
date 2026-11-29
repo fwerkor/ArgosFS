@@ -5,7 +5,7 @@
 use super::*;
 use crate::storage::backend::FileBlockBackend;
 use crate::storage::raw::paged_metadata::objects::namespace::{
-    self as ns, DirectoryPage, NamespaceInode, NamespaceKind, NsKey,
+    self as ns, DirectoryPage, NamespaceInode, NamespaceKind, NsKey, NsValue,
 };
 use std::{path::PathBuf, sync::Arc};
 
@@ -197,8 +197,8 @@ impl ManagedFilesystem {
     }
     fn touch_dir(tx: &mut edit::Edit<'_>, view: &str, id: u64, delta: i64) -> Result<()> {
         let mut node = ns::inode(tx, view, id)?;
-        if node.kind != NamespaceKind::Directory {
-            return Err(corrupt("parent is not directory"));
+        if node.kind != NamespaceKind::Directory || node.links == 0 {
+            return Err(invalid("parent is not linked directory"));
         }
         node.subdirs = node
             .subdirs
@@ -288,6 +288,9 @@ impl ManagedFilesystem {
     pub fn link(&mut self, view: &str, ino: u64, parent: u64, name: &[u8]) -> Result<()> {
         let mut tx = self.edit()?;
         let mut node = ns::inode(&tx, view, ino)?;
+        if node.links == 0 {
+            return Err(invalid("cannot relink an orphan inode"));
+        }
         if node.kind == NamespaceKind::Directory {
             return Err(invalid("directory hard links are forbidden"));
         }
@@ -312,6 +315,7 @@ impl ManagedFilesystem {
         parent: u64,
         name: &[u8],
         id: u64,
+        preserve: bool,
     ) -> Result<()> {
         let mut node = ns::inode(tx, view, id)?;
         if node.kind == NamespaceKind::Directory && !tx.ns_page(view, id, None, 1)?.0.is_empty() {
@@ -335,6 +339,9 @@ impl ManagedFilesystem {
             .ok_or_else(|| corrupt("link count underflow"))?;
         if node.links != 0 {
             ns::set_inode(tx, view, node)?;
+        } else if preserve {
+            ns::set_inode(tx, view, node)?;
+            tx.ns_set(view, NsKey::Orphan(id), Some(NsValue::Orphan))?;
         } else {
             tx.remove_inode_blocks(view, id, 0)?;
             tx.ns_set(view, NsKey::Inode(id), None)?;
@@ -342,15 +349,52 @@ impl ManagedFilesystem {
         Ok(())
     }
     pub fn unlink(&mut self, view: &str, parent: u64, name: &[u8]) -> Result<()> {
+        self.unlink_with_preserve(view, parent, name, false)
+    }
+
+    /// Use only when the mount owns a live kernel/open reference. The
+    /// inode and Block root remain addressable until explicitly reaped.
+    pub fn unlink_preserving(&mut self, view: &str, parent: u64, name: &[u8]) -> Result<()> {
+        self.unlink_with_preserve(view, parent, name, true)
+    }
+    fn unlink_with_preserve(
+        &mut self,
+        view: &str,
+        parent: u64,
+        name: &[u8],
+        preserve: bool,
+    ) -> Result<()> {
         let mut tx = self.edit()?;
         let id = ns::child(&tx, view, parent, name)?
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))?;
-        Self::remove_link(&mut tx, view, parent, name, id)?;
+        Self::remove_link(&mut tx, view, parent, name, id, preserve)?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
         Ok(())
     }
     pub fn rename(&mut self, view: &str, from: u64, old: &[u8], to: u64, new: &[u8]) -> Result<()> {
+        self.rename_with_preserve(view, from, old, to, new, false)
+    }
+
+    pub fn rename_preserving_target(
+        &mut self,
+        view: &str,
+        from: u64,
+        old: &[u8],
+        to: u64,
+        new: &[u8],
+    ) -> Result<()> {
+        self.rename_with_preserve(view, from, old, to, new, true)
+    }
+    fn rename_with_preserve(
+        &mut self,
+        view: &str,
+        from: u64,
+        old: &[u8],
+        to: u64,
+        new: &[u8],
+        preserve: bool,
+    ) -> Result<()> {
         let mut tx = self.edit()?;
         let id = ns::child(&tx, view, from, old)?
             .ok_or_else(|| ArgosError::NotFound("rename source".into()))?;
@@ -380,7 +424,7 @@ impl ManagedFilesystem {
             {
                 return Err(invalid("rename type mismatch"));
             }
-            Self::remove_link(&mut tx, view, to, new, target)?;
+            Self::remove_link(&mut tx, view, to, new, target, preserve)?;
         }
         ns::set_child(&mut tx, view, from, old, None)?;
         ns::set_child(&mut tx, view, to, new, Some(id))?;
@@ -400,6 +444,40 @@ impl ManagedFilesystem {
         self.inner.graph.tree.commit(&changes)?;
         Ok(())
     }
+    /// Caller must have released every kernel lookup and file handle for
+    /// this inode. Reaping is a certified range detach, not synchronous
+    /// per-block freeing. The persistent orphan marker survives crashes.
+    pub fn reap_orphan(&mut self, view: &str, id: u64) -> Result<bool> {
+        let mut tx = self.edit()?;
+        if tx.ns_get(view, &NsKey::Orphan(id))?.is_none() {
+            return Ok(false);
+        }
+        if ns::inode(&tx, view, id)?.links != 0 {
+            return Err(corrupt("orphan inode has links"));
+        }
+        tx.remove_inode_blocks(view, id, 0)?;
+        tx.ns_set(view, NsKey::Inode(id), None)?;
+        tx.ns_set(view, NsKey::Orphan(id), None)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(true)
+    }
+    pub fn pending_orphans(&self, view: &str, limit: usize) -> Result<Vec<u64>> {
+        self.edit()?.ns_orphans(view, limit)
+    }
+    /// After exclusive reopen, when no previous mount handles survive,
+    /// recover a bounded page of unlinked inodes.
+    pub fn recover_orphans(&mut self, view: &str, budget: usize) -> Result<usize> {
+        if !self.leased {
+            return Err(invalid("orphan recovery requires exclusive loop lease"));
+        }
+        let ids = self.pending_orphans(view, budget)?;
+        for &id in &ids {
+            self.reap_orphan(view, id)?;
+        }
+        Ok(ids.len())
+    }
+
     /// A bounded arbitrary-offset write is one certified transaction,
     /// including all new Block mappings and the inode size. All allocation
     /// and namespace preflight completes before writing any payload.
@@ -579,13 +657,28 @@ impl ManagedFilesystem {
     }
     /// Whole view operation, both roots published in one certified commit.
     pub fn fork_view(&mut self, source: &str, name: &str, writable: bool) -> Result<u64> {
+        if !self.pending_orphans(source, 1)?.is_empty() {
+            return Err(ArgosError::Conflict(
+                "snapshot requires no open orphan inodes".into(),
+            ));
+        }
         self.inner.fork_view(source, name, writable)
     }
     pub fn delete_view(&mut self, name: &str) -> Result<()> {
+        if !self.pending_orphans(name, 1)?.is_empty() {
+            return Err(ArgosError::Conflict(
+                "view deletion requires no open orphan inodes".into(),
+            ));
+        }
         self.inner.delete_view(name)
     }
     pub fn rollback(&mut self, destination: &str, source: &str) -> Result<()> {
         let mut tx = self.edit()?;
+        if !tx.ns_orphans(source, 1)?.is_empty() || !tx.ns_orphans(destination, 1)?.is_empty() {
+            return Err(ArgosError::Conflict(
+                "rollback requires no open orphan inodes".into(),
+            ));
+        }
         let source = tx.view(source)?;
         let mut dest = tx.view(destination)?;
         if !dest.writable {

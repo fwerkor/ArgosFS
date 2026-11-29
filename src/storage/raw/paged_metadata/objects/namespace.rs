@@ -43,6 +43,9 @@ pub(super) fn now_ns() -> u64 {
 }
 impl NamespaceInode {
     pub fn nlink(&self) -> u64 {
+        if self.links == 0 {
+            return 0;
+        }
         if self.kind == NamespaceKind::Directory {
             2u64.saturating_add(self.subdirs)
         } else {
@@ -51,11 +54,13 @@ impl NamespaceInode {
     }
     fn valid(&self) -> bool {
         self.id != 0
-            && self.links > 0
             && self.parent != 0
             && match self.kind {
                 NamespaceKind::Directory => {
-                    self.size == 0 && self.symlink.is_none() && self.links == 1
+                    self.size == 0
+                        && self.symlink.is_none()
+                        && self.links <= 1
+                        && (self.links != 0 || self.subdirs == 0)
                 }
                 NamespaceKind::File => self.subdirs == 0 && self.symlink.is_none(),
                 NamespaceKind::Symlink => {
@@ -92,12 +97,14 @@ pub(super) fn valid_xattr(name: &str) -> bool {
 pub(super) enum NsKey {
     Inode(u64),
     Entry(u64, Vec<u8>),
+    Orphan(u64),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) enum NsValue {
     Inode(NamespaceInode),
     Entry(u64),
+    Orphan,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -166,6 +173,7 @@ impl NsBody {
                             if *id == inode.id && inode.valid() => {}
                         (NsKey::Entry(parent, name), NsValue::Entry(child))
                             if *parent != 0 && *child != 0 && name_valid(name) => {}
+                        (NsKey::Orphan(id), NsValue::Orphan) if *id > 1 => {}
                         _ => return Err(corrupt("invalid namespace key/value")),
                     }
                 }
@@ -517,6 +525,40 @@ impl Edit<'_> {
         Ok((page, more))
     }
 
+    pub(super) fn ns_orphans(&self, view: &str, limit: usize) -> Result<Vec<u64>> {
+        if !(1..=128).contains(&limit) {
+            return Err(invalid("orphan page budget must be 1..128"));
+        }
+        let mut pending = self.view(view)?.namespace.into_iter().collect::<Vec<_>>();
+        let mut out = Vec::new();
+        while let Some(ptr) = pending.pop() {
+            if ptr.max < NsKey::Orphan(0) {
+                continue;
+            }
+            let node = self.ns_node(&ptr)?;
+            if node.refs == 0 {
+                return Err(corrupt("unowned orphan index node"));
+            }
+            match node.body {
+                NsBody::Branch(children) => pending.extend(children.into_iter().rev()),
+                NsBody::Leaf(entries) => {
+                    for (key, value) in entries {
+                        if let NsKey::Orphan(id) = key {
+                            if value != NsValue::Orphan {
+                                return Err(corrupt("invalid orphan marker"));
+                            }
+                            out.push(id);
+                            if out.len() == limit {
+                                return Ok(out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn ns_page(
         &self,
         view: &str,
@@ -607,6 +649,7 @@ pub(super) fn audit_view(
 ) -> Result<BTreeMap<u64, NamespaceInode>> {
     let mut inodes = BTreeMap::new();
     let mut entries = Vec::new();
+    let mut orphans = BTreeSet::new();
     let mut pending = vec![root.clone()];
     let mut seen = BTreeSet::new();
     while let Some(ptr) = pending.pop() {
@@ -629,6 +672,11 @@ pub(super) fn audit_view(
                         (NsKey::Entry(parent, _), NsValue::Entry(child)) => {
                             entries.push((*parent, *child))
                         }
+                        (NsKey::Orphan(id), NsValue::Orphan) => {
+                            if !orphans.insert(*id) {
+                                return Err(corrupt("duplicate orphan marker"));
+                            }
+                        }
                         _ => return Err(corrupt("invalid namespace audit record")),
                     }
                 }
@@ -646,7 +694,7 @@ pub(super) fn audit_view(
     for (parent, child) in entries {
         if !inodes
             .get(&parent)
-            .is_some_and(|node| node.kind == NamespaceKind::Directory)
+            .is_some_and(|node| node.kind == NamespaceKind::Directory && node.links != 0)
         {
             return Err(corrupt(
                 "directory entry has missing or non-directory parent",
@@ -655,7 +703,10 @@ pub(super) fn audit_view(
         let inode = inodes
             .get(&child)
             .ok_or_else(|| corrupt("directory entry references missing inode"))?;
-        if child == 1 || (inode.kind == NamespaceKind::Directory && inode.parent != parent) {
+        if inode.links == 0
+            || child == 1
+            || (inode.kind == NamespaceKind::Directory && inode.parent != parent)
+        {
             return Err(corrupt("invalid directory parent edge"));
         }
         if inode.kind == NamespaceKind::Directory {
@@ -671,7 +722,11 @@ pub(super) fn audit_view(
         if inode.subdirs != subdirs.get(&id).copied().unwrap_or(0) {
             return Err(corrupt("directory subdirectory ledger mismatch"));
         }
+        if orphans.contains(&id) != (inode.links == 0) {
+            return Err(corrupt("orphan ownership mismatch"));
+        }
         if id != 1
+            && inode.links != 0
             && (links.get(&id) != Some(&inode.links)
                 || inode.kind == NamespaceKind::Directory && inode.links != 1)
         {
@@ -689,6 +744,11 @@ pub(super) fn audit_view(
         }
         if let Some(children) = children.get(&id) {
             pending.extend(children);
+        }
+    }
+    for id in orphans {
+        if !inodes.contains_key(&id) || !reachable.insert(id) {
+            return Err(corrupt("invalid orphan reachability"));
         }
     }
     if reachable.len() != inodes.len() {
