@@ -234,9 +234,12 @@ migration on the host backend, and actual ENOSPC followed by extent reuse.
 
 `sweep` exercises rename replacement, unlink, overwrite, cross-block range
 write, truncate, hard link, quota and xattr. For each transaction, complete
-baseline runs measure mutating I/O calls through sync. Fresh pools exercise
-each observed ordinal; a short path that never reaches the selected ordinal
-does not count. Multiple end probes detect longer paths, and failure to
+baseline runs measure mutating I/O calls through sync. Each trial restores the
+same synchronized image bytes at the same paths, clears backend caches, and
+uses a fixed fixture-derived wall clock in the isolated mutation worker.
+This prevents unrelated metadata compression or tree layout differences from
+changing the observed boundary count. Trials exercise each observed ordinal;
+a short path that never reaches the selected ordinal does not count. Multiple end probes detect longer paths, and failure to
 reach an observed ordinal or exceeding the configured limit fails the run.
 Every recovery must match the whole old or new state, and a completed sync
 requires the new state. This enumerates observed I/O ordinals, not every

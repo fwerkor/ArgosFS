@@ -7,7 +7,25 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "ztest-clock")]
+static ZTEST_CLOCK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Set the logical wall clock in a disposable, single-operation ztest worker.
+/// Normal builds have no override; even opt-in builds use the real clock
+/// unless the worker explicitly calls this function before mounting.
+#[cfg(feature = "ztest-clock")]
+#[doc(hidden)]
+pub fn set_ztest_clock(seconds: u64) {
+    ZTEST_CLOCK
+        .set(seconds)
+        .expect("ztest clock already initialized");
+}
+
 pub fn now_f64() -> f64 {
+    #[cfg(feature = "ztest-clock")]
+    if let Some(seconds) = ZTEST_CLOCK.get() {
+        return *seconds as f64;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
