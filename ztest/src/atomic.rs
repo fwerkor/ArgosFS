@@ -67,11 +67,16 @@ pub struct MutationConfig {
     cut: u64,
     #[serde(default)]
     eio: bool,
+    #[serde(default)]
+    clock_seconds: Option<u64>,
     events: PathBuf,
     synced: PathBuf,
 }
 
 pub fn worker(config: MutationConfig) -> Result<()> {
+    if let Some(seconds) = config.clock_seconds {
+        argosfs::util::set_ztest_clock(seconds);
+    }
     let backend = Arc::new(
         FaultBackend::new(
             FaultConfig::default(),
@@ -184,7 +189,7 @@ pub(crate) fn run_interrupted(
     cut: u64,
     eio: bool,
 ) -> Result<(bool, Option<u64>)> {
-    let (injected, ack) = run_observed(images, dir, prefix, operation, cut, eio)?;
+    let (injected, ack) = run_observed(images, dir, prefix, operation, cut, eio, None)?;
     Ok((injected, ack.map(|a| a.txid)))
 }
 
@@ -195,12 +200,14 @@ fn run_observed(
     operation: WorkerAction,
     cut: u64,
     eio: bool,
+    clock_seconds: Option<u64>,
 ) -> Result<(bool, Option<SyncAck>)> {
     let config = MutationConfig {
         images: images.to_vec(),
         operation: operation.clone(),
         cut,
         eio,
+        clock_seconds,
         events: dir.join(format!("{prefix}.events")),
         synced: dir.join(format!("{prefix}.synced")),
     };
@@ -280,18 +287,19 @@ fn exercise_observed(
     operation: Mutation,
     cut: u64,
 ) -> Result<Observation> {
-    let fixture = prepare_fixture(fs, operation)?;
-    exercise_fixture(&fixture, images, dir, index, operation, cut)
+    let prepared = prepare(fs, operation)?;
+    exercise_prepared(images, dir, index, operation, cut, &prepared, None)
 }
 
-struct MutationFixture {
+struct Prepared {
     initial: Vec<u8>,
     source: u64,
     target: u64,
     before_txid: u64,
+    clock_seconds: u64,
 }
 
-fn prepare_fixture(fs: ArgosFs, operation: Mutation) -> Result<MutationFixture> {
+fn prepare(fs: ArgosFs, operation: Mutation) -> Result<Prepared> {
     let initial = if matches!(operation, Mutation::Range | Mutation::Truncate) {
         payload()
     } else {
@@ -309,33 +317,36 @@ fn prepare_fixture(fs: ArgosFs, operation: Mutation) -> Result<MutationFixture> 
         OsStr::new("atomic-anchor"),
     )?;
     fs.sync()?;
-    let before_txid = fs.metadata_snapshot().txid;
+    let meta = fs.metadata_snapshot();
+    let before_txid = meta.txid;
+    let clock_seconds = (meta.updated_at as u64).saturating_add(1);
     drop(fs);
-
-    Ok(MutationFixture {
+    Ok(Prepared {
         initial,
         source,
         target,
         before_txid,
+        clock_seconds,
     })
 }
 
-fn exercise_fixture(
-    fixture: &MutationFixture,
+fn exercise_prepared(
     images: &[PathBuf],
     dir: &Path,
     index: usize,
     operation: Mutation,
     cut: u64,
+    prepared: &Prepared,
+    clock_seconds: Option<u64>,
 ) -> Result<Observation> {
-    let MutationFixture {
+    let Prepared {
         initial,
         source,
         target,
         before_txid,
-    } = fixture;
+        ..
+    } = prepared;
     let (source, target, before_txid) = (*source, *target, *before_txid);
-
     let (cut_observed, ack) = run_observed(
         images,
         dir,
@@ -343,6 +354,7 @@ fn exercise_fixture(
         WorkerAction::Namespace(operation),
         cut,
         false,
+        clock_seconds,
     )?;
     let synced = ack.map(|a| a.txid);
     let boundaries = ack.map(|a| a.boundaries);
@@ -444,9 +456,8 @@ fn exercise_fixture(
     })
 }
 
-/// Replay every cut from the same synchronized on-disk fixture. Formatting
-/// independent pools changes record sizes and page allocation/batching, so a
-/// boundary observed on one layout need not exist on another.
+/// Each trial restores the same synchronized image fixture, avoiding state
+/// left by earlier cuts and irrelevant changes in serialized metadata layout.
 pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutation]) -> Result<()> {
     use argosfs::types::{Compression, VolumeConfig};
     fs::create_dir(dir)?;
@@ -455,7 +466,18 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
     for &operation in operations {
         let phase = dir.join(format!("{operation:?}"));
         fs::create_dir(&phase)?;
-        let images: Vec<_> = (0..3).map(|i| phase.join(format!("disk{i}.img"))).collect();
+        // Keep both image bytes and their absolute paths identical across
+        // trials. A newly formatted pool changes UUID, timestamps, paths and
+        // compressed record lengths, which can alter the paged tree's shape.
+        let active = phase.join("active");
+        let template = phase.join("template");
+        fs::create_dir(&active)?;
+        let images: Vec<_> = (0..3)
+            .map(|i| active.join(format!("disk{i}.img")))
+            .collect();
+        let originals: Vec<_> = (0..3)
+            .map(|i| template.join(format!("disk{i}.img")))
+            .collect();
         let config = VolumeConfig {
             k: 2,
             m: 1,
@@ -470,44 +492,35 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
             ArgosFs::create_loop_legacy
         };
         let fs = create(&images, config, 64 * 1024 * 1024, "ztest-sweep", false)?;
-        let fixture = prepare_fixture(fs, operation)?;
-        let originals: Vec<_> = images
-            .iter()
-            .map(|image| image.with_extension("fixture"))
-            .collect();
-        for (image, original) in images.iter().zip(&originals) {
-            fs::rename(image, original)?;
-        }
+        let prepared = prepare(fs, operation)?;
+        fs::rename(&active, &template)?;
         let trial = |cut: u64, name: &str| -> Result<(bool, Option<u64>)> {
             let root = phase.join(name);
             fs::create_dir(&root)?;
-            // Restore at the original paths: changing member paths can
-            // introduce mount-time metadata updates unrelated to the cut.
+            fs::create_dir(&active)?;
             for (image, original) in images.iter().zip(&originals) {
-                let status = Command::new("cp")
-                    .args(["--reflink=auto", "--sparse=always", "--"])
-                    .arg(original)
-                    .arg(image)
-                    .status()
-                    .context("copy sweep fixture")?;
-                ensure!(status.success(), "could not restore sweep fixture");
+                fs::copy(original, image)?;
             }
-            let outcome = exercise_fixture(&fixture, &images, &root, 0, operation, cut)
-                .with_context(|| format!("sweep {operation:?} cut={cut}"))?;
+            let outcome = exercise_prepared(
+                &images,
+                &root,
+                0,
+                operation,
+                cut,
+                &prepared,
+                Some(prepared.clock_seconds),
+            )
+            .with_context(|| format!("sweep {operation:?} cut={cut}, images={active:?}"))?;
             verify_clean(&outcome.fs)?;
             drop(outcome.fs);
-            for image in &images {
-                fs::remove_file(image)?;
-            }
+            // Reset the entire trial directory, including backend caches.
+            fs::remove_dir_all(&active)?;
             Ok((outcome.interrupted, outcome.boundaries))
         };
-        // Even with the same fixture, runtime metadata (timestamps and
-        // telemetry) can affect serialization and page batching. Count
-        // multiple complete executions, cover their maximum, then probe
-        // the next boundary. A short complete execution never counts.
-        // Rare longer paths need more than a handful of independent trials;
-        // the bounded retry budget still fails on any uncovered ordinal.
-        const MAX_CUT_ATTEMPTS: usize = 64;
+        // Paged checkpoints may take a different number of writes depending
+        // on batching and tree layout. Count multiple complete executions,
+        // cover their maximum, then probe the next boundary. A short complete
+        // execution is not a crash and must not count as covered.
         let mut count = 0;
         for sample in 0..3 {
             let (_, measured) = trial(u64::MAX, &format!("baseline-{sample}"))?;
@@ -522,7 +535,7 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
             );
             if cut < count {
                 let mut reached = false;
-                for attempt in 0..MAX_CUT_ATTEMPTS {
+                for attempt in 0..8 {
                     let (interrupted, measured) = trial(cut, &format!("cut-{cut:05}-{attempt}"))?;
                     if interrupted {
                         reached = true;
@@ -534,7 +547,7 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
                         "missed reachable boundary {cut}"
                     );
                 }
-                ensure!(reached, "{operation:?}: boundary {cut} observed in a baseline but not reached in {MAX_CUT_ATTEMPTS} attempts");
+                ensure!(reached, "{operation:?}: boundary {cut} observed in a baseline but not reached in eight attempts");
                 cut += 1;
                 continue;
             }
@@ -557,9 +570,7 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
                 break;
             }
         }
-        for original in originals {
-            fs::remove_file(original)?;
-        }
+        fs::remove_dir_all(&template)?;
         eprintln!("ztest sweep: {operation:?}: {count} cut points passed");
     }
     println!("ztest sweep: {total} observed cuts, paged={paged}");

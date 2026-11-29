@@ -58,7 +58,6 @@ esac
 
 disable_unused_microsoft_feed
 prefer_stable_ubuntu_mirrors
-apt_get update
 if [[ ${1:-} == --benchmark ]]; then
 	# A failed archive can otherwise consume several minutes per package
 	# before the outer retry even starts. Download separately, so retries
@@ -67,11 +66,30 @@ if [[ ${1:-} == --benchmark ]]; then
 		build-essential e2fsprogs xfsprogs btrfs-progs f2fs-tools
 		zfsutils-linux fuse3 libfuse3-dev libssl-dev pkg-config
 	)
-	apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"
+	if ! (apt_get -o APT::Update::Error-Mode=any update &&
+		apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"); then
+		# The hosted amd64 runner normally uses the Azure Ubuntu mirror.
+		# Retry via that independent endpoint if archive.ubuntu.com fails.
+		# Keep package signature verification and the full dependency set.
+		if [[ ${GITHUB_ACTIONS:-} != true || $(dpkg --print-architecture) != amd64 ]]; then
+			exit 1
+		fi
+		echo 'warning: primary Ubuntu archive unavailable; retrying via Azure mirror' >&2
+		if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+			printf '%s\n' 'https://azure.archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+		fi
+		for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+			[[ -f "$source" ]] || continue
+			sudo sed -i 's|https://archive.ubuntu.com/ubuntu|https://azure.archive.ubuntu.com/ubuntu|g' "$source"
+		done
+		apt_get -o APT::Update::Error-Mode=any update
+		apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"
+	fi
 	apt_get install -y --no-download --no-install-recommends "${packages[@]}"
 	exit 0
 fi
 
+apt_get update
 apt_get install -y --no-install-recommends \
 	acl \
 	attr \
