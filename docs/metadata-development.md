@@ -886,6 +886,57 @@ Host volumes and the remaining policy/maintenance features still need
 conversion. CapOS now has a mounted-engine monitoring handoff; actual boot
 and production qualification remain release gates.
 
+## Mandatory mounted large-namespace regression ([#390](https://github.com/fwerkor/ArgosFS/issues/390))
+
+This is a release gate for PR #383, independent of the standalone million-inode
+engine workload and of obsolete-format import/upgrade issues. On `fff2df4`,
+a freshly created 4+4 pool grown from eight to nine 31.3 GB members completed
+an 18,206-entry control but returned `EROFS` through FUSE after 84,187 copied
+entries (84,291 inodes, 9.2 GB copied) of a roughly 333k-entry backup.
+The mount still reported `rw`, offline inspection listed no errors, and the
+verifier reported 157,328 unverified shards on stopping. The root cause is
+unconfirmed; verifier shutdown alone is not evidence of write fencing.
+
+Acceptance checklist (all outstanding until demonstrated on the final engine):
+
+- [ ] Reproduce the workload through the actual writable production FUSE mount
+  on a freshly formatted 4+4 pool, adding the ninth member through the real
+  topology API. Use raw devices or loop-backed block devices in CI; retain a
+  physical SD-card/slow-device qualification separately. Run the 18k control
+  and then a deterministic mixed tree of at least 333,000 entries on the same
+  pool, with nested directories, varied file sizes, symlinks, hardlinks and
+  attribute changes. Include enough payload to pass 9.2 GB and cross the old
+  failure threshold; reserve sufficient device capacity for completion.
+- [ ] Require a successful rsync exit, correct namespace, contents, links and
+  supported attributes, continued create/write/rename/unlink after the copy,
+  and an incremental rsync. Exercise dynamic metadata growth with a small
+  initial reservation and repeated reclamation/compaction without disrupting
+  mounted writes. No unexpected `EROFS`, silent fence or fixed-arena ceiling.
+- [ ] Measure peak RSS, live/backed/free metadata pages, segment growth,
+  transaction failures and verification backlog. Exercise slow verification
+  and sustained writes; backlog must be bounded or apply explicit backpressure,
+  and required verification must complete or be durably resumable. Investigate
+  whether the historical verifier warning was a cause or a shutdown symptom;
+  if that path is removed, qualify its replacement integrity guarantees.
+- [ ] Explicitly test genuine data/metadata exhaustion, I/O faults and quorum
+  loss. Report the actual failure class and first causal error via mounted
+  health/metrics and logs; report `ENOSPC` for recoverable exhaustion and
+  distinguish justified fencing from an apparently healthy writable mount.
+  Do not weaken integrity checks or bypass a necessary fence to pass this gate.
+- [ ] Unmount, reopen, verify journal/certified roots and allocator ownership,
+  run full payload verification and compare the resulting tree to the source.
+  Exercise interruption during growth, writes and verification and confirm
+  safe recovery, with no loss of acknowledged durable data. Document recovery
+  guidance that does not require erasing a recoverable pool.
+- [ ] Add a dedicated real-FUSE GitHub Actions regression to metadata
+  qualification, with deterministic fixture generation, explicit assertions,
+  recorded resource use and diagnostic artifacts on failure. A skipped FUSE
+  test, direct engine benchmark or success on the 18k control alone does not
+  satisfy this gate. Report actual SD-card coverage separately from CI.
+
+Keep #390 open until the relevant regression and recovery evidence are
+available. No old-format migration or compatibility work is required.
+
 ## Experimental volume integration tests
 
 Loop-backed volume tests exercise immediate and group commit, file writes,
