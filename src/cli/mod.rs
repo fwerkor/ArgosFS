@@ -1126,23 +1126,37 @@ pub fn run() -> Result<()> {
             root,
             storage,
             mode,
-            direct_io,
-            no_zero_copy,
-            no_numa,
+            direct_io: _,
+            no_zero_copy: _,
+            no_numa: _,
         } => {
-            let storage = storage.resolve(BackendKind::Host)?;
-            validate_root_backend(root.as_deref(), storage.backend)?;
-            let fs = open_backend(root, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            fs.set_io_policy(
-                mode,
-                direct_io || mode == IoMode::Direct,
-                !no_zero_copy,
-                !no_numa,
-            )?;
+            // ROOT is a pool selector file, a segmented host directory, or
+            // absent with --images/--devices.
+            let storage = storage.resolve(BackendKind::LoopBlock)?;
+            // The certified engine has one data path: direct, read-back-verified
+            // I/O with no zero-copy or NUMA placement policy to tune. Report
+            // that instead of pretending a knob was stored.
+            let mut pool = match root.as_deref() {
+                Some(location) => {
+                    production::open_location(location, false)?.context("not a segmented pool")?
+                }
+                None => production::open(storage, false)?,
+            };
+            pool.fs.sync()?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&fs.metadata_snapshot().config)?
+                json!({
+                    "io_mode": match mode {
+                        IoMode::Buffered => "buffered",
+                        IoMode::Direct => "direct",
+                        IoMode::IoUring => "io-uring",
+                    },
+                    "tunable": false,
+                    "data_path": "certified direct I/O with readback verification",
+                    "zero_copy": false,
+                    "numa_placement": false,
+                    "note": "the segmented engine has no configurable I/O transport"
+                })
             );
         }
         Command::Prometheus { root, listen } => {

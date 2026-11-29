@@ -125,8 +125,18 @@ pub(super) fn lchown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
     let c_path = c_path(path)?;
     let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
     if rc != 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("lchown {}", path.display()));
+        let err = io::Error::last_os_error();
+        // An unprivileged export cannot hand ownership to another uid, and a
+        // host filesystem may refuse it outright. Report and continue: the
+        // caller is producing a portable copy, not restoring a filesystem.
+        if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP)) {
+            eprintln!(
+                "export: cannot set owner {uid}:{gid} on {}; kept current owner",
+                path.display()
+            );
+            return Ok(());
+        }
+        return Err(err).with_context(|| format!("lchown {}", path.display()));
     }
     Ok(())
 }
