@@ -118,6 +118,15 @@ impl ManagedFilesystem {
     }
     /// Physical capacity (not logical capacity under a selected RS layout).
     /// O(number of members) authenticated counter reads; no inode scan.
+    pub fn active_key_epoch(&self) -> Result<Option<u64>> {
+        self.inner.active_key_epoch()
+    }
+    pub fn add_key_epoch(&mut self, passphrase: &str) -> Result<u64> {
+        self.inner.add_key_epoch(passphrase)
+    }
+    pub fn unlock_epoch(&mut self, epoch: u64, passphrase: &str) -> Result<()> {
+        self.inner.unlock_epoch(epoch, passphrase)
+    }
     pub fn start_evacuation(
         &mut self,
         disk: &str,
@@ -133,6 +142,9 @@ impl ManagedFilesystem {
     }
     pub fn cancel_evacuation(&mut self) -> Result<()> {
         self.inner.cancel_evacuation()
+    }
+    pub fn start_rekey(&mut self, layout: ObjectLayout) -> Result<ScrubProgress> {
+        self.inner.start_rekey(layout)
     }
     pub fn start_scrub(&mut self, repair: Option<ObjectLayout>) -> Result<ScrubProgress> {
         self.inner.start_scrub(repair)
@@ -648,23 +660,15 @@ impl ManagedFilesystem {
             };
             bytes.resize(bytes.len().max(within + amount), 0);
             bytes[within..within + amount].copy_from_slice(&data[done..done + amount]);
-            let (encoding, payloads) = codec::encode(&bytes, layout)?;
-            self.inner.ensure_layout_available(&encoding)?;
+            let (object, payloads) = self
+                .inner
+                .stage_native(&mut tx, view, key, &bytes, layout)?;
             for payload in &payloads {
                 total_payload = total_payload
                     .checked_add(payload.len())
                     .filter(|n| *n <= MAX_PAYLOAD)
                     .ok_or_else(|| invalid("compound encoded payload budget exceeded"))?;
             }
-            let object = ManagedObjectGraph::stage_object(
-                &self.inner.regions,
-                &mut tx,
-                view,
-                key,
-                encoding,
-                &payloads,
-                codec::decode_full,
-            )?;
             staged.push((object.placement.encoding, payloads));
             done += amount;
         }
@@ -749,20 +753,13 @@ impl ManagedFilesystem {
             if let Some(mut bytes) = self.inner.read_plain(view, key)? {
                 if bytes.len() > within {
                     bytes.truncate(within);
-                    let (encoding, payloads) = codec::encode(&bytes, layout)?;
-                    self.inner.write_with_edit(
-                        view,
-                        key,
-                        encoding,
-                        &payloads,
-                        codec::decode_full,
-                        |tx| {
+                    self.inner
+                        .write_native_with_edit(view, key, &bytes, layout, |tx| {
                             if let Some(offset) = remove_from {
                                 tx.remove_inode_blocks(view, ino, offset)?;
                             }
                             ns::set_inode(tx, view, inode)
-                        },
-                    )?;
+                        })?;
                     return Ok(());
                 }
             }

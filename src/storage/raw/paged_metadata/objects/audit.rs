@@ -81,6 +81,25 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
             .get(&lifecycle_key())
             .ok_or_else(|| corrupt("missing lifecycle"))?,
     )?;
+    let registry = records
+        .get(&managed::registry_key())
+        .map(|v| decode_record::<managed::KeyRegistry>(v))
+        .transpose()?;
+    if let Some(registry) = &registry {
+        registry.validate()?;
+    }
+    let verify_epoch = |encoding: &FileBlock| -> Result<()> {
+        if !state.managed {
+            return Ok(());
+        }
+        match (managed::encoding_epoch(encoding)?, &registry) {
+            (None, None) => Ok(()),
+            (Some(epoch), Some(registry)) if registry.slots.contains_key(&epoch) => Ok(()),
+            _ => Err(corrupt(
+                "object refers to unavailable key epoch or violates encryption policy",
+            )),
+        }
+    };
     let valid_id = |id: u64| id != 0 && id < state.next_id;
     let mut ids = BTreeSet::new();
     let mut nodes = BTreeMap::<u64, Node>::new();
@@ -188,6 +207,7 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 None
             }
             LIFECYCLE if key == lifecycle_key() => None,
+            LIFECYCLE if state.managed && key == managed::registry_key() => None,
             LIFECYCLE if state.managed && key == managed::evacuation_key() => {
                 decode_record::<managed::EvacuationProgress>(&value)?.validate()?;
                 None
@@ -306,10 +326,12 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     let mut expected = BTreeMap::new();
     let mut versions = BTreeSet::new();
     for object in objects.values() {
+        verify_epoch(&object.placement.encoding)?;
         versions.insert((object.id, object.placement.revision));
         expected_placement(&mut expected, object.id, &object.placement)?;
     }
     for record in &retired {
+        verify_epoch(&record.placement.encoding)?;
         if !versions.insert((record.object, record.placement.revision)) {
             return Err(corrupt("duplicate placement revision"));
         }

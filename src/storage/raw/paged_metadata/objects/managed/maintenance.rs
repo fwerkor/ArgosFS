@@ -14,6 +14,7 @@ pub struct ScrubPage {
     pub scanned: usize,
     pub damaged: usize,
     pub repaired: usize,
+    pub rekeyed: usize,
     pub failures: Vec<ScrubFailure>,
     pub next: Option<u64>,
     pub more: bool,
@@ -29,6 +30,10 @@ pub struct ScrubProgress {
     pub scanned: u64,
     pub damaged: u64,
     pub repaired: u64,
+    #[serde(default)]
+    pub rekeyed: u64,
+    #[serde(default)]
+    pub rekey_epoch: Option<u64>,
     pub failed: u64,
     pub complete: bool,
     pub repair_layout: Option<ObjectLayout>,
@@ -47,6 +52,11 @@ impl ScrubProgress {
             || self.damaged > self.scanned
             || self.repaired > self.damaged
             || self.failed > self.scanned
+            || self.rekeyed > self.scanned
+            || self
+                .rekey_epoch
+                .is_some_and(|epoch| epoch == 0 || self.repair_layout.is_none())
+            || self.rekey_epoch.is_none() && self.rekeyed != 0
             || self
                 .last_error
                 .as_ref()
@@ -92,18 +102,12 @@ impl ManagedObjectGraph {
         if object.id != id || required::<u64>(&self.graph.tree, id_key(OBJECT_REF, id))? == 0 {
             return Err(corrupt("invalid object maintenance ID"));
         }
-        let data = codec::decode(
+        let data = self.decode_object(
+            id,
             &object.placement.encoding,
             self.read_shards(&object.placement.encoding)?,
         )?;
-        let (encoding, shards) = codec::encode(&data, layout)?;
-        self.relocate(
-            id,
-            object.placement.revision,
-            encoding,
-            &shards,
-            codec::decode_full,
-        )
+        self.reencode_data(&object, &data, layout)
     }
 
     /// Scrub a bounded page of object records. If repair_layout is supplied,
@@ -116,7 +120,7 @@ impl ManagedObjectGraph {
         budget: usize,
         repair_layout: Option<&ObjectLayout>,
     ) -> Result<ScrubPage> {
-        self.scrub_page_until(after, budget, repair_layout, None)
+        self.scrub_page_until(after, budget, repair_layout, None, None)
     }
     fn scrub_page_until(
         &mut self,
@@ -124,6 +128,7 @@ impl ManagedObjectGraph {
         budget: usize,
         repair_layout: Option<&ObjectLayout>,
         end: Option<u64>,
+        rekey_epoch: Option<u64>,
     ) -> Result<ScrubPage> {
         let (mut objects, mut more) = self.objects_page(after, budget)?;
         if let Some(end) = end {
@@ -140,26 +145,25 @@ impl ManagedObjectGraph {
             report.scanned += 1;
             report.next = Some(object.id);
             let encoding = &object.placement.encoding;
+            let rekey = rekey_epoch.is_some() && encoding_epoch(encoding)? != rekey_epoch;
             let shards = self.read_shards(encoding)?;
             let damaged = shards.iter().any(Option::is_none);
             if damaged {
                 report.damaged += 1;
             }
-            match codec::decode(encoding, shards) {
+            match self.decode_object(object.id, encoding, shards) {
                 Ok(data) => {
-                    if let Some(layout) = repair_layout.filter(|_| damaged) {
-                        let result = (|| {
-                            let (new, payloads) = codec::encode(&data, layout)?;
-                            self.relocate(
-                                object.id,
-                                object.placement.revision,
-                                new,
-                                &payloads,
-                                codec::decode_full,
-                            )
-                        })();
+                    if let Some(layout) = repair_layout.filter(|_| damaged || rekey) {
+                        let result = self.reencode_data(&object, &data, layout);
                         match result {
-                            Ok(()) => report.repaired += 1,
+                            Ok(()) => {
+                                if damaged {
+                                    report.repaired += 1;
+                                }
+                                if rekey {
+                                    report.rekeyed += 1;
+                                }
+                            }
                             Err(err) => {
                                 if self.graph.tree.fenced {
                                     return Err(err);
@@ -188,6 +192,23 @@ impl ManagedObjectGraph {
         Ok(progress)
     }
     pub fn start_scrub(&mut self, repair_layout: Option<ObjectLayout>) -> Result<ScrubProgress> {
+        self.start_sweep(repair_layout, None)
+    }
+    /// Rekey all historical and current objects to the active epoch in a
+    /// finite resumable sweep. Old keys remain registered; this operation
+    /// never claims that an old recovery root has ceased to need them.
+    pub fn start_rekey(&mut self, layout: ObjectLayout) -> Result<ScrubProgress> {
+        let epoch = self
+            .active_key_epoch()?
+            .ok_or_else(|| invalid("rekey requires an encrypted graph"))?;
+        self.require_rekey_keys(epoch)?;
+        self.start_sweep(Some(layout), Some(epoch))
+    }
+    fn start_sweep(
+        &mut self,
+        repair_layout: Option<ObjectLayout>,
+        rekey_epoch: Option<u64>,
+    ) -> Result<ScrubProgress> {
         if self.scrub_progress()?.is_some_and(|p| !p.complete) {
             return Err(ArgosError::Conflict("scrub already active".into()));
         }
@@ -210,6 +231,8 @@ impl ManagedObjectGraph {
             scanned: 0,
             damaged: 0,
             repaired: 0,
+            rekeyed: 0,
+            rekey_epoch,
             failed: 0,
             complete: false,
             repair_layout,
@@ -227,11 +250,15 @@ impl ManagedObjectGraph {
         if progress.complete {
             return Ok((progress, ScrubPage::default()));
         }
+        if let Some(epoch) = progress.rekey_epoch {
+            self.require_rekey_keys(epoch)?;
+        }
         let page = self.scrub_page_until(
             progress.after,
             budget,
             progress.repair_layout.as_ref(),
             Some(progress.end_id),
+            progress.rekey_epoch,
         )?;
         progress.after = page.next.or(progress.after);
         progress.scanned = progress
@@ -246,6 +273,10 @@ impl ManagedObjectGraph {
             .repaired
             .checked_add(page.repaired as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
+        progress.rekeyed = progress
+            .rekeyed
+            .checked_add(page.rekeyed as u64)
+            .ok_or_else(|| corrupt("rekey counter overflow"))?;
         progress.failed = progress
             .failed
             .checked_add(page.failures.len() as u64)

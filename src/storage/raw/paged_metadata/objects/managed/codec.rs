@@ -1,6 +1,8 @@
 //! Native Reed-Solomon whole-object encoding. The layout descriptor travels
 //! with the current placement, independent of the namespace or old encoding.
+use super::keys::{encoding_epoch, ObjectCipher};
 use super::*;
+use crate::data::crypto;
 use crate::data::erasure::RsCodec;
 use crate::types::{Compression, Shard, StorageTier};
 
@@ -40,7 +42,6 @@ pub(super) fn geometry(encoding: &FileBlock) -> Result<(usize, usize)> {
     if k == 0
         || count != encoding.shards.len()
         || layout_id(k, m) != encoding.layout_id
-        || encoding.encrypted
         || encoding.raw_size == 0
         || encoding.raw_size > MAX_PAYLOAD
         || encoding.shard_size == 0
@@ -58,10 +59,26 @@ pub(super) fn geometry(encoding: &FileBlock) -> Result<(usize, usize)> {
     {
         return Err(corrupt("invalid managed RS geometry"));
     }
+    encoding_epoch(encoding)?;
+    if !encoding.encrypted
+        && (!encoding.nonce_hex.is_empty() || encoding.stripe_id != "managed-rs-v1")
+    {
+        return Err(corrupt("invalid native plaintext encoding identity"));
+    }
+    if encoding.encrypted && encoding.compressed_size <= 16 {
+        return Err(corrupt("truncated encrypted payload"));
+    }
     Ok((k, m))
 }
 
 pub(super) fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+    encode_with(data, layout, None)
+}
+fn encode_with(
+    data: &[u8],
+    layout: &ObjectLayout,
+    cipher: Option<&ObjectCipher<'_>>,
+) -> Result<(FileBlock, Vec<Vec<u8>>)> {
     let k = layout.data_shards;
     let m = layout.parity_shards;
     let count = k
@@ -78,8 +95,24 @@ pub(super) fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, V
             "managed RS requires distinct devices and bounded nonempty data",
         ));
     }
-    let compressed =
+    let mut compressed =
         crate::data::compression::compress(data, layout.compression, layout.compression_level)?;
+    let digest = hex::encode(Sha256::digest(data));
+    let (stripe_id, nonce_hex, encrypted) = if let Some(cipher) = cipher {
+        let (nonce, ciphertext) = crypto::encrypt_with_key(
+            cipher.key,
+            &compressed,
+            &cipher.aad(data.len(), layout.compression, &digest),
+        )?;
+        compressed = ciphertext;
+        (
+            format!("managed-rs-enc-v1:{}", cipher.epoch),
+            hex::encode(nonce),
+            true,
+        )
+    } else {
+        ("managed-rs-v1".into(), String::new(), false)
+    };
     let shard_size = compressed.len().div_ceil(k);
     if shard_size
         .checked_mul(count)
@@ -96,13 +129,13 @@ pub(super) fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, V
     let shards = RsCodec::new(k, m)?.encode(&data_shards)?;
     let encoding = FileBlock {
         layout_id: layout_id(k, m),
-        stripe_id: "managed-rs-v1".into(),
+        stripe_id,
         raw_offset: 0,
         raw_size: data.len(),
-        raw_sha256: hex::encode(Sha256::digest(data)),
+        raw_sha256: digest,
         codec: layout.compression,
-        encrypted: false,
-        nonce_hex: String::new(),
+        encrypted,
+        nonce_hex,
         compressed_size: compressed.len(),
         shard_size,
         shards: shards
@@ -125,7 +158,11 @@ pub(super) fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, V
     Ok((encoding, shards))
 }
 
-pub(super) fn decode(encoding: &FileBlock, shards: Vec<Option<Vec<u8>>>) -> Result<Vec<u8>> {
+fn decode_with(
+    encoding: &FileBlock,
+    shards: Vec<Option<Vec<u8>>>,
+    cipher: Option<&ObjectCipher<'_>>,
+) -> Result<Vec<u8>> {
     let (k, m) = geometry(encoding)?;
     if shards.len() != k + m {
         return Err(corrupt("managed RS shard count mismatch"));
@@ -142,6 +179,19 @@ pub(super) fn decode(encoding: &FileBlock, shards: Vec<Option<Vec<u8>>>) -> Resu
     }
     let mut compressed = recovered.into_iter().take(k).flatten().collect::<Vec<_>>();
     compressed.truncate(encoding.compressed_size);
+    if let Some(epoch) = encoding_epoch(encoding)? {
+        let cipher = cipher
+            .filter(|c| c.epoch == epoch)
+            .ok_or_else(|| ArgosError::PermissionDenied("object key epoch is locked".into()))?;
+        let nonce =
+            hex::decode(&encoding.nonce_hex).map_err(|_| corrupt("invalid object nonce"))?;
+        compressed = crypto::decrypt_with_key(
+            cipher.key,
+            &nonce,
+            &compressed,
+            &cipher.aad(encoding.raw_size, encoding.codec, &encoding.raw_sha256),
+        )?;
+    }
     // Limit decompression by authenticated logical size (including malformed
     // compressed streams). No unbounded decode_all or size-prefixed LZ4.
     let data = match encoding.codec {
@@ -168,11 +218,71 @@ pub(super) fn decode(encoding: &FileBlock, shards: Vec<Option<Vec<u8>>>) -> Resu
     Ok(data)
 }
 
-pub(super) fn decode_full(encoding: &FileBlock, shards: &[Vec<u8>]) -> Result<Vec<u8>> {
-    decode(encoding, shards.iter().cloned().map(Some).collect())
-}
-
 impl ManagedObjectGraph {
+    pub(super) fn encode_object(
+        &self,
+        id: u64,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+        let cipher = self.write_cipher(id)?;
+        encode_with(data, layout, cipher.as_ref())
+    }
+    pub(super) fn decode_object(
+        &self,
+        id: u64,
+        encoding: &FileBlock,
+        shards: Vec<Option<Vec<u8>>>,
+    ) -> Result<Vec<u8>> {
+        let epoch = encoding_epoch(encoding)?;
+        if epoch.is_none() && self.active_key_epoch()?.is_some() {
+            return Err(corrupt("plaintext object in encrypted graph"));
+        }
+        let cipher = epoch.map(|epoch| self.cipher(id, epoch)).transpose()?;
+        decode_with(encoding, shards, cipher.as_ref())
+    }
+    pub(super) fn stage_native(
+        &self,
+        tx: &mut edit::Edit<'_>,
+        view: &str,
+        key: BlockKey,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<(Object, Vec<Vec<u8>>)> {
+        let id = tx.id()?;
+        let (encoding, payloads) = self.encode_object(id, data, layout)?;
+        self.ensure_layout_available(&encoding)?;
+        let object = Self::stage_object_with_id(
+            &self.regions,
+            tx,
+            view,
+            key,
+            id,
+            encoding,
+            &payloads,
+            |encoding, shards| {
+                self.decode_object(id, encoding, shards.iter().cloned().map(Some).collect())
+            },
+        )?;
+        Ok((object, payloads))
+    }
+    pub(super) fn write_native_with_edit(
+        &mut self,
+        view: &str,
+        key: BlockKey,
+        data: &[u8],
+        layout: &ObjectLayout,
+        namespace_edit: impl FnOnce(&mut edit::Edit<'_>) -> Result<()>,
+    ) -> Result<u64> {
+        self.ensure_data_barrier()?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let (object, payloads) = self.stage_native(&mut tx, view, key, data, layout)?;
+        namespace_edit(&mut tx)?;
+        let changes = tx.finish()?;
+        self.persist_payloads(&object.placement.encoding, &payloads)?;
+        self.graph.tree.commit(&changes)?;
+        Ok(object.id)
+    }
     pub fn write_plain(
         &mut self,
         view: &str,
@@ -180,22 +290,43 @@ impl ManagedObjectGraph {
         data: &[u8],
         layout: &ObjectLayout,
     ) -> Result<u64> {
-        let (encoding, shards) = encode(data, layout)?;
-        self.write_new(view, key, encoding, &shards, decode_full)
+        self.write_native_with_edit(view, key, data, layout, |_| Ok(()))
     }
-
-    /// Read through current placement and reconstruct any missing or damaged
-    /// shards within the encoding's parity budget. Metadata failures still
-    /// fail closed; the decoder cannot turn them into data erasures.
     pub fn read_plain(&self, view: &str, key: BlockKey) -> Result<Option<Vec<u8>>> {
-        self.graph.read_verified(view, key, |encoding| {
-            decode(encoding, self.read_shards(encoding)?)
-        })
+        let Some(object) = self.resolve(view, key)? else {
+            return Ok(None);
+        };
+        let encoding = &object.placement.encoding;
+        let data = self.decode_object(object.id, encoding, self.read_shards(encoding)?)?;
+        if data.len() as u64 != object.length || hex::encode(Sha256::digest(&data)) != object.digest
+        {
+            return Err(corrupt("object identity mismatch"));
+        }
+        Ok(Some(data))
     }
-
-    /// Re-encode an existing verified object using a different layout,
-    /// codec or tier. The selected view's mapping and all other view roots
-    /// remain unchanged. Old placements stay allocated until retirement.
+    pub(super) fn reencode_data(
+        &mut self,
+        object: &Object,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<()> {
+        let (encoding, shards) = self.encode_object(object.id, data, layout)?;
+        // The native codec authenticates the staged data before handing
+        // it to the private placement publisher. Allocation modifies only
+        // physical addresses, which are intentionally outside object AAD.
+        let verified = self.decode_object(
+            object.id,
+            &encoding,
+            shards.iter().cloned().map(Some).collect(),
+        )?;
+        self.relocate_inner(
+            object.id,
+            object.placement.revision,
+            encoding,
+            &shards,
+            |_, _| Ok(verified),
+        )
+    }
     pub fn reencode(&mut self, view: &str, key: BlockKey, layout: &ObjectLayout) -> Result<()> {
         let object = self
             .resolve(view, key)?
@@ -203,13 +334,47 @@ impl ManagedObjectGraph {
         let data = self
             .read_plain(view, key)?
             .ok_or_else(|| corrupt("object mapping disappeared"))?;
-        let (encoding, shards) = encode(&data, layout)?;
-        self.relocate(
-            object.id,
-            object.placement.revision,
-            encoding,
-            &shards,
-            decode_full,
-        )
+        self.reencode_data(&object, &data, layout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn encrypted_object_aad_rejects_cross_object_and_cross_pool_replay() {
+        let key = [37; 32];
+        let layout = ObjectLayout {
+            data_shards: 1,
+            parity_shards: 1,
+            devices: vec!["a".into(), "b".into()],
+            compression: Compression::Lz4,
+            compression_level: 0,
+            tier: StorageTier::Warm,
+        };
+        let cipher = ObjectCipher {
+            pool: [1; 16],
+            id: 9,
+            epoch: 1,
+            key: &key,
+        };
+        let data = b"content authenticated to immutable object identity";
+        let (encoding, shards) = encode_with(data, &layout, Some(&cipher)).unwrap();
+        let shards = || shards.iter().cloned().map(Some).collect();
+        assert_eq!(
+            decode_with(&encoding, shards(), Some(&cipher)).unwrap(),
+            data
+        );
+        for wrong in [
+            ObjectCipher {
+                pool: [2; 16],
+                ..cipher
+            },
+            ObjectCipher { id: 10, ..cipher },
+            ObjectCipher { epoch: 2, ..cipher },
+        ] {
+            assert!(decode_with(&encoding, shards(), Some(&wrong)).is_err());
+        }
+        assert!(decode_with(&encoding, shards(), None).is_err());
     }
 }

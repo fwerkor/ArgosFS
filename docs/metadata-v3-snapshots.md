@@ -56,6 +56,11 @@ snapshot. It must not be advertised or silently imported as one.
 > membership changes, raw-device fencing and production migration remain
 > distinct release gates.
 
+> Native managed object payloads now support stable-ID-bound AEAD,
+> persistent key epochs and resumable rekey of current and historical
+> objects. Old key epochs are retained; metadata encryption, key
+> retirement/revocation and production provisioning are not implemented.
+
 ## 1. Scope and contract
 
 The first production implementation supports atomic, pool-wide read-only

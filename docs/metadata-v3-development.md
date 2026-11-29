@@ -108,10 +108,47 @@ exclusive ownership of the backend for its lifetime, including quiescing
 old asynchronous I/O before reopen. It conservatively requires all
 configured metadata members for data allocation/reclamation and validates
 data regions against those members. It does not acquire a cross-process
-pool lease, implement encryption/key lifecycle,
+pool lease, implement complete production key retirement/provisioning,
 the complete production namespace contract, or automatic maintenance scheduling.
 The native codec is unencrypted; the generic payload decoder is a trusted
 internal callback. These limitations remain production release gates.
+
+## Stable object payload encryption and key epochs
+
+The native managed RS codec supports optional payload encryption. Enable
+it on an empty managed graph, then register successive passphrase-derived
+key epochs. The replicated registry records only Argon2id parameters and
+the authenticated key check; runtime keys are supplied through
+`unlock_epoch` and are not serialized. The active epoch governs all new
+native objects and re-encodings. External plaintext payload entry points
+are refused in encrypted mode.
+
+Compression precedes XChaCha20-Poly1305 encryption, followed by native
+RS coding. The AEAD associated data binds the pool UUID, stable object ID,
+key epoch, logical size, compression codec and content digest, independent
+of the view and physical placement. Every encryption uses a fresh nonce.
+The encoded-length field includes the authentication tag in encrypted
+mode. Reads authenticate the reconstructed ciphertext before bounded
+decompression and content verification. The object ID is allocated before
+encoding, in the same canonical transaction as its mapping and placement.
+Writes, partial truncation, scrub and evacuation use the same native codec.
+
+Key rotation creates a new active epoch without discarding old ones.
+A persistent finite rekey sweep can rewrite intact as well as damaged
+objects (including historical-only objects) using the new epoch and an
+explicit layout. It requires unlocking every registered epoch, and blocks
+further rotation while the sweep is active. A restarted sweep requires
+unlocking again. Completion/counters are not proof of secure key removal:
+old keys remain registered (bounded to 32 epochs) and retired placements
+may still need recovery protection. A complete retained-root key removal
+protocol, key wrapping/revocation, locked-memory/explicit key zeroization,
+and production key provisioning remain release gates.
+
+This is payload encryption only. Names, metadata, logical sizes and
+plaintext content digests remain visible; enabling encryption on an
+empty previously used graph does not securely erase old media. Metadata
+Merkle integrity is not a keyed authentication of the entire pool
+against a malicious disk writer. No production format/CLI is enabled.
 
 ## Degraded object operations and resumable maintenance
 
@@ -252,7 +289,7 @@ block accounting, complete POSIX access and locking semantics, and
 concurrent optimized I/O remain release gates. The local lease is
 cooperative and covers ordinary image files, not direct uncooperative
 I/O, raw-device aliases or multiple hosts. There is no production CLI
-or superblock entry. Automatic degraded layout selection, encrypted object identity and
+or superblock entry. Automatic degraded layout selection, complete key retirement/provisioning and
 production topology/migration integration still require implementation.
 The prototype format remains unfrozen.
 

@@ -1330,3 +1330,153 @@ fn managed_member_evacuation_persists_exclusion_and_moves_historical_data() {
     fs.write_at("live", id, 0, b"back", &old).unwrap();
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_encrypted_snapshot_epochs_and_rekey_survive_reopen() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    assert_eq!(fs.add_key_epoch("test-old-passphrase").unwrap(), 1);
+    let id = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let old = b"historical plaintext content";
+    fs.write_at("live", id, 0, old, &layout).unwrap();
+    let healthy = fs
+        .create("live", 1, b"healthy", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", healthy, 0, b"intact old epoch", &layout)
+        .unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    let old_id = objects[0].id;
+    let block = &objects[0].placement.encoding;
+    assert!(block.encrypted);
+    assert_eq!(block.stripe_id, "managed-rs-enc-v1:1");
+    let Some(ShardLocation::RawExtent(extent)) = &block.shards[0].location else {
+        panic!("missing encrypted extent");
+    };
+    let mut cipher = vec![0; block.shards[0].size];
+    backend
+        .read_at(&extent.disk_id, extent.offset, &mut cipher)
+        .unwrap();
+    assert!(!cipher.windows(old.len()).any(|w| w == old));
+    assert_eq!(fs.add_key_epoch("test-new-passphrase").unwrap(), 2);
+    fs.write_at("live", id, 0, b"current encrypted content", &layout)
+        .unwrap();
+    fs.write_at(
+        "live",
+        id,
+        65530,
+        b"cross boundary encrypted write",
+        &layout,
+    )
+    .unwrap();
+    assert_eq!(fs.read_at("saved", id, 0, 128).unwrap(), old);
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs = ManagedFilesystem::open(
+        TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs.active_key_epoch().unwrap(), Some(2));
+    assert!(fs.read_at("live", id, 0, 128).is_err());
+    assert!(fs.unlock_epoch(2, "incorrect").is_err());
+    fs.unlock_epoch(2, "test-new-passphrase").unwrap();
+    assert_eq!(
+        fs.read_at("live", id, 0, 25).unwrap(),
+        b"current encrypted content"
+    );
+    assert!(fs.read_at("saved", id, 0, 128).is_err());
+    fs.unlock_epoch(1, "test-old-passphrase").unwrap();
+    assert_eq!(fs.read_at("saved", id, 0, 128).unwrap(), old);
+    // Corrupt one old ciphertext shard. Reconstruct and rekey the
+    // historical object with the new epoch and a different codec/layout.
+    backend
+        .write_at(&extent.disk_id, extent.offset, b"X")
+        .unwrap();
+    backend.flush_device(&extent.disk_id).unwrap();
+    let new_layout = ObjectLayout {
+        devices: vec!["disk-0001".into(), "disk-0002".into()],
+        compression: Compression::Zstd,
+        ..layout
+    };
+    let report = fs.scrub_page(None, 16, Some(&new_layout)).unwrap();
+    assert_eq!(report.damaged, 1);
+    assert_eq!(report.repaired, 1);
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    let historical = objects.iter().find(|o| o.id == old_id).unwrap();
+    assert_eq!(historical.placement.revision, 2);
+    assert_eq!(
+        historical.placement.encoding.stripe_id,
+        "managed-rs-enc-v1:2"
+    );
+    assert_eq!(fs.read_at("saved", id, 0, 128).unwrap(), old);
+    fs.start_rekey(new_layout.clone()).unwrap();
+    assert!(fs.add_key_epoch("third").is_err());
+    let (progress, _) = fs.scrub_step(1).unwrap();
+    assert!(!progress.complete);
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    fs.unlock_epoch(2, "test-new-passphrase").unwrap();
+    assert!(fs.scrub_step(1).is_err());
+    fs.unlock_epoch(1, "test-old-passphrase").unwrap();
+    let (progress, _) = fs.scrub_step(16).unwrap();
+    assert!(progress.complete);
+    assert_eq!(progress.rekeyed, 1);
+    assert_eq!(progress.failed, 0);
+    assert_eq!(
+        fs.read_at("saved", healthy, 0, 128).unwrap(),
+        b"intact old epoch"
+    );
+    assert!(fs
+        .objects_page(None, 16)
+        .unwrap()
+        .0
+        .iter()
+        .all(|o| o.placement.encoding.stripe_id == "managed-rs-enc-v1:2"));
+
+    assert_eq!(fs.read_at("saved", id, 0, 128).unwrap(), old);
+    assert_eq!(
+        fs.read_at("live", id, 65530, 30).unwrap(),
+        b"cross boundary encrypted write"
+    );
+    fs.truncate("live", id, 4, &new_layout).unwrap();
+    assert_eq!(fs.read_at("live", id, 0, 128).unwrap(), b"curr");
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_encryption_rejects_external_plaintext_and_nonempty_enable() {
+    use super::super::objects::ManagedObjectGraph;
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 32);
+    let mut graph = ManagedObjectGraph::initialize(
+        TypedMetadata::format(backend, POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let data = vec![9; 4096];
+    put(&mut graph, "live", 0, &data, "disk-0000").unwrap();
+    assert!(graph.add_key_epoch("test-passphrase").is_err());
+    graph.unmap("live", key(0)).unwrap();
+    settle(&mut graph);
+    graph.add_key_epoch("test-passphrase").unwrap();
+    let txid = graph.txid();
+    assert!(put(&mut graph, "live", 0, &data, "disk-0000").is_err());
+    assert_eq!(graph.txid(), txid);
+    graph.audit().unwrap();
+}

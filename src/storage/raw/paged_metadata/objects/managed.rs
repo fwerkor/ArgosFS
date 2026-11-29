@@ -3,7 +3,7 @@
 //! A caller must exclusively own the pool/backend for the handle lifetime,
 //! including quiescing old asynchronous I/O before reopen. The Rust borrow
 //! prevents a same-handle reader from racing reclamation. Production process
-//! leases and encrypted object AAD remain production release gates.
+//! raw-device leases and production format integration remain release gates.
 use super::*;
 use crate::types::DiskStatus;
 
@@ -12,6 +12,8 @@ mod filesystem;
 pub(super) use filesystem::BLOCK_SIZE as NAMESPACE_BLOCK_SIZE;
 pub use filesystem::{InodeUpdate, ManagedFilesystem};
 mod free;
+mod keys;
+pub(super) use keys::{encoding_epoch, registry_key, KeyRegistry};
 mod maintenance;
 pub use codec::ObjectLayout;
 pub(super) use free::audit_free;
@@ -135,6 +137,7 @@ pub struct ManagedObjectGraph {
     graph: ObjectGraph,
     regions: BTreeMap<String, DataRegion>,
     degraded: bool,
+    keys: BTreeMap<u64, [u8; 32]>,
 }
 
 impl ManagedObjectGraph {
@@ -172,6 +175,7 @@ impl ManagedObjectGraph {
         Ok(Self {
             graph,
             degraded: false,
+            keys: BTreeMap::new(),
             regions: regions
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
@@ -201,6 +205,9 @@ impl ManagedObjectGraph {
     }
     fn open_inner_mode(tree: TypedMetadata, degraded: bool) -> Result<Self> {
         let graph = ObjectGraph::open_with(tree, true)?;
+        if let Some(registry) = read::<KeyRegistry>(&graph.tree, registry_key())? {
+            registry.validate()?;
+        }
         // Geometry is replicated, including absent members. Bound startup
         // by the configured member count; no data extent or inode scan.
         let limit = graph
@@ -237,6 +244,7 @@ impl ManagedObjectGraph {
         Ok(Self {
             graph,
             degraded,
+            keys: BTreeMap::new(),
             regions: regions
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
@@ -353,15 +361,12 @@ impl ManagedObjectGraph {
         mut encoding: FileBlock,
         payloads: &[Vec<u8>],
     ) -> Result<FileBlock> {
-        if encoding.encrypted
-            || encoding.shards.is_empty()
+        if encoding.shards.is_empty()
             || encoding.shards.len() > MAX_SHARDS
             || encoding.shards.len() != payloads.len()
             || encoding.raw_size > MAX_PAYLOAD
         {
-            return Err(invalid(
-                "unsupported managed encoding geometry or encryption",
-            ));
+            return Err(invalid("unsupported managed encoding geometry"));
         }
         encoding.raw_offset = 0;
         let mut total = 0usize;
@@ -452,6 +457,10 @@ impl ManagedObjectGraph {
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
         namespace_edit: impl FnOnce(&mut edit::Edit<'_>) -> Result<()>,
     ) -> Result<u64> {
+        self.require_unencrypted_api()?;
+        if encoding.encrypted {
+            return Err(invalid("external encrypted payload unsupported"));
+        }
         self.ensure_data_barrier()?;
         self.ensure_layout_available(&encoding)?;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
@@ -482,9 +491,23 @@ impl ManagedObjectGraph {
         payloads: &[Vec<u8>],
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
     ) -> Result<Object> {
+        let id = tx.id()?;
+        Self::stage_object_with_id(regions, tx, view, key, id, encoding, payloads, decode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_object_with_id(
+        regions: &BTreeMap<String, DataRegion>,
+        tx: &mut edit::Edit<'_>,
+        view: &str,
+        key: BlockKey,
+        id: u64,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<Object> {
         let encoding = Self::prepare_encoding(regions, tx, encoding, payloads)?;
         verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
-        let id = tx.id()?;
         let object = Object {
             id,
             length: encoding.raw_size as u64,
@@ -509,6 +532,20 @@ impl ManagedObjectGraph {
     }
 
     pub fn relocate(
+        &mut self,
+        id: u64,
+        expected_revision: u64,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.require_unencrypted_api()?;
+        if encoding.encrypted {
+            return Err(invalid("external encrypted payload unsupported"));
+        }
+        self.relocate_inner(id, expected_revision, encoding, payloads, decode)
+    }
+    fn relocate_inner(
         &mut self,
         id: u64,
         expected_revision: u64,
@@ -599,6 +636,7 @@ impl ManagedObjectGraph {
         key: BlockKey,
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>> {
+        self.require_unencrypted_api()?;
         self.graph.read_verified(view, key, |encoding| {
             let payloads = self
                 .read_shards(encoding)?
