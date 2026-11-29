@@ -975,3 +975,49 @@ fn v3_runtime_cache_retains_unchanged_keys_and_invalidates_mutations() {
     assert_eq!(tree.point_cache_info().entries, 0);
     assert!(tree.audit_allocators().values().all(Result::is_ok));
 }
+
+#[test]
+fn v3_repair_current_root_with_abandoned_alternate_preserves_identity() {
+    use super::typed::Domain;
+    let (_dir, backend, arenas) = fixture(3, 256);
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    let key = Domain::Inode.inode_prefix(7);
+    tree.commit(&TypedChanges::from([(
+        key.clone(),
+        Some(b"committed".to_vec()),
+    )]))
+    .unwrap();
+    let identity = tree.current;
+    let slot = tree.members[0].root_slot(identity).unwrap();
+    // Persist a valid newer root on just one voter, but never certify it.
+    let plan = tree.members[0]
+        .prepare(
+            &*backend,
+            slot,
+            identity.0 + 1,
+            &TypedChanges::from([(key.clone(), Some(b"abandoned".to_vec()))]),
+            None,
+        )
+        .unwrap();
+    tree.members[0].write_body(&*backend, &plan).unwrap();
+    tree.members[0]
+        .publish(&*backend, tree.namespace, plan)
+        .unwrap();
+    drop(tree);
+    let mut tree = TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap();
+    assert_eq!(tree.current, identity);
+    assert!(tree.audit_allocators()["disk-0000"].is_err());
+    let reports = tree.repair_stale().unwrap();
+    assert!(reports["disk-0000"].is_ok());
+    assert_eq!(tree.current, identity);
+    assert_eq!(tree.get(key.clone()).unwrap().unwrap(), b"committed");
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    drop(tree);
+    let mut tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    assert_eq!(tree.current, identity);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    tree.commit(&TypedChanges::from([(key.clone(), Some(b"next".to_vec()))]))
+        .unwrap();
+    assert_eq!(tree.get(key).unwrap().unwrap(), b"next");
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}

@@ -725,17 +725,37 @@ impl<K: TreeKey> MetadataTree<K> {
             .iter()
             .position(|member| member.root_slot(self.current).is_some())
             .ok_or_else(|| unavailable(self.quorum, 0))?;
-        let source_slot = self.members[source_index].root_slot(self.current).unwrap();
         for index in 0..self.members.len() {
-            if self.members[index].root_slot(self.current).is_some() {
+            let current_slot = self.members[index].root_slot(self.current);
+            if current_slot
+                .is_some_and(|slot| !K::PERSISTENT_ALLOCATOR || self.members[index].paired(slot))
+            {
                 continue;
             }
             let disk = self.members[index].arena.disk_id.clone();
-            let prepared = self.members[index].prepare_repair(
-                &*self.backend,
-                &self.members[source_index],
-                source_slot,
-            );
+            let prepared = if let Some(slot) = current_slot {
+                // The logical root is current but a torn/abandoned newer
+                // publication changed its alternate. Rebuild the physical
+                // reference map and publish the SAME logical identity in
+                // the other slot. Never treat this as an already repaired
+                // member merely because its transaction ID matches.
+                self.members[index].prepare(
+                    &*self.backend,
+                    slot,
+                    self.current.0,
+                    &TreeChanges::new(),
+                    None,
+                )
+            } else {
+                let source_slot = self.members[source_index]
+                    .root_slot(self.current)
+                    .ok_or_else(|| unavailable(self.quorum, 0))?;
+                self.members[index].prepare_repair(
+                    &*self.backend,
+                    &self.members[source_index],
+                    source_slot,
+                )
+            };
             let plan = match prepared {
                 Ok(plan) => plan,
                 Err(err) => {
@@ -743,6 +763,10 @@ impl<K: TreeKey> MetadataTree<K> {
                     continue;
                 }
             };
+            if plan.root.identity() != self.current {
+                report.insert(disk, Err("repair changed logical root identity".into()));
+                continue;
+            }
             if let Err(err) = self.members[index].write_body(&*self.backend, &plan) {
                 report.insert(disk, Err(err.to_string()));
                 continue;

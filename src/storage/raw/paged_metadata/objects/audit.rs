@@ -357,8 +357,12 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
         }
         previous = Some(extent);
     }
-    if tree.audit_allocators().values().any(Result::is_err) {
-        return Err(corrupt("member-local physical allocator audit failed"));
+    for (disk, result) in tree.audit_allocators() {
+        if let Err(err) = result {
+            return Err(corrupt(&format!(
+                "member-local physical allocator audit failed on {disk}: {err}"
+            )));
+        }
     }
     let (free_extents, free_bytes) = if state.managed {
         super::managed::audit_free(tree, &allocator_records, &placement)?

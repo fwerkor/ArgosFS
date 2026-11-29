@@ -826,7 +826,7 @@ impl<K: TreeKey> Member<K> {
             .map_or_else(AllocatorRoot::default, |state| state.allocator)
     }
 
-    fn paired(&self, keep: usize) -> bool {
+    pub(super) fn paired(&self, keep: usize) -> bool {
         if !self.headers_complete || self.roots != self.headers {
             return false;
         }
@@ -891,9 +891,15 @@ impl<K: TreeKey> Member<K> {
 
     pub(super) fn root_slot(&self, identity: (u64, Hash)) -> Option<usize> {
         let matches = |slot: usize| self.roots[slot].is_some_and(|r| r.identity() == identity);
-        (0..2)
-            .find(|&slot| matches(slot) && self.is_certified(slot))
-            .or_else(|| (0..2).find(|&slot| matches(slot)))
+        // A local recovery may publish the same logical identity in both
+        // slots. The new paired allocator is authoritative for allocation;
+        // prefer it even if its certificate still needs to be restored.
+        (0..2).filter(|&slot| matches(slot)).max_by_key(|&slot| {
+            (
+                K::PERSISTENT_ALLOCATOR && self.paired(slot),
+                self.is_certified(slot),
+            )
+        })
     }
 
     pub(super) fn prepare_repair(

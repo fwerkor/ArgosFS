@@ -1729,3 +1729,158 @@ fn managed_parallel_payload_batch_failure_does_not_publish() {
     assert_eq!(fs.read_at("live", file, 0, 20).unwrap(), b"old");
     fs.audit().unwrap();
 }
+
+#[test]
+#[ignore = "bounded randomized managed namespace fault workload"]
+fn managed_randomized_snapshot_fault_recovery_workload() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct Model {
+        live: Vec<u8>,
+        views: BTreeMap<String, Vec<u8>>,
+    }
+    fn matches_model(fs: &ManagedFilesystem, file: u64, model: &Model) -> bool {
+        if fs.read_at("live", file, 0, 16384).ok().as_ref() != Some(&model.live) {
+            return false;
+        }
+        for i in 0..4 {
+            let name = format!("snap-{i}");
+            match model.views.get(&name) {
+                Some(expected) => {
+                    if fs.read_at(&name, file, 0, 16384).ok().as_ref() != Some(expected) {
+                        return false;
+                    }
+                }
+                None => {
+                    if !matches!(fs.stat(&name, file), Err(ArgosError::NotFound(_))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    fs.set_metadata_cache_budget(1024 * 1024);
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::Lz4,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let file = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let mut model = Model {
+        live: Vec::new(),
+        views: BTreeMap::new(),
+    };
+    let mut random = 0x83a91ef207d2c649u64;
+    let mut next = || {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random
+    };
+    let mut injections = 0;
+    let mut ambiguous = 0;
+    for step in 0..512 {
+        let op = next() % 8;
+        let name = format!("snap-{}", next() % 4);
+        let mut candidate = model.clone();
+        let phase = match next() % 9 {
+            0 => Some(Phase::Body),
+            1 => Some(Phase::Root),
+            2 => Some(Phase::Certificate),
+            _ => None,
+        };
+        let inject = phase.is_some() && op != 7;
+        if let Some(phase) = phase.filter(|_| inject) {
+            let count = if next() % 3 == 0 { 1 } else { 3 };
+            *faults.failures.lock() = arenas
+                .iter()
+                .take(count)
+                .map(|a| (a.disk_id.clone(), phase))
+                .collect();
+            injections += count;
+        }
+        let result = match op {
+            0..=2 => {
+                let offset = (next() % 8192) as usize;
+                let size = (next() % 128 + 1) as usize;
+                let data = (0..size).map(|_| next() as u8).collect::<Vec<_>>();
+                candidate
+                    .live
+                    .resize(candidate.live.len().max(offset + size), 0);
+                candidate.live[offset..offset + size].copy_from_slice(&data);
+                fs.write_at("live", file, offset as u64, &data, &layout)
+                    .map(|_| ())
+            }
+            3 => {
+                let size = (next() % 8192) as usize;
+                candidate.live.resize(size, 0);
+                fs.truncate("live", file, size as u64, &layout)
+            }
+            4 if !model.views.contains_key(&name) => {
+                candidate.views.insert(name.clone(), model.live.clone());
+                fs.fork_view("live", &name, false).map(|_| ())
+            }
+            5 if model.views.contains_key(&name) => {
+                candidate.views.remove(&name);
+                fs.delete_view(&name)
+            }
+            6 if model.views.contains_key(&name) => {
+                candidate.live = model.views[&name].clone();
+                fs.rollback("live", &name)
+            }
+            _ => Ok(()),
+        };
+        faults.failures.lock().clear();
+        let reopen = inject || step % 17 == 0 || result.is_err();
+        if reopen {
+            drop(fs);
+            fs = ManagedFilesystem::open(
+                TypedMetadata::open(faults.clone(), POOL, arenas.clone()).unwrap(),
+            )
+            .unwrap();
+            fs.set_metadata_cache_budget(1024 * 1024);
+            for (_, repair) in fs.repair_metadata_members().unwrap() {
+                repair.unwrap();
+            }
+        }
+        if result.is_ok() {
+            assert!(
+                matches_model(&fs, file, &candidate),
+                "successful transaction differs from model at step {step}"
+            );
+            model = candidate;
+        } else {
+            ambiguous += 1;
+            if matches_model(&fs, file, &candidate) {
+                model = candidate;
+            } else {
+                assert!(
+                    matches_model(&fs, file, &model),
+                    "partial publication at step {step}: {result:?}"
+                );
+            }
+        }
+        // Retire unreachable graph edges between operations and verify
+        // independently. GC is never counted as a user-visible mutation.
+        fs.maintenance_step().unwrap();
+        if step % 16 == 0 {
+            fs.audit().unwrap_or_else(|err|panic!("audit at step {step}, op {op}, phase {phase:?}, injected={inject}, result={result:?}: {err}"));
+        }
+    }
+    fs.audit().unwrap();
+    assert!(matches_model(&fs, file, &model));
+    eprintln!("managed randomized workload: 512 steps, {injections} configured member fault injections, {ambiguous} failed/ambiguous operations");
+}
