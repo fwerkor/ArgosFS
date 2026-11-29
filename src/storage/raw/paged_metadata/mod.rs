@@ -56,6 +56,7 @@ pub struct PagedMetadata {
     members: Vec<Member>,
     current: (u64, Hash),
     fenced: bool,
+    capacity_alerted: bool,
 }
 
 fn validate_members(arenas: &[Arena]) -> Result<usize> {
@@ -284,7 +285,16 @@ impl PagedMetadata {
             members,
             current,
             fenced: false,
+            capacity_alerted: false,
         })
+    }
+
+    #[cfg(test)]
+    pub fn test_live_pages(&self) -> Vec<(String, usize, u64)> {
+        self.members
+            .iter()
+            .map(|m| (m.arena.disk_id.clone(), m.diag().0, m.diag().1))
+            .collect()
     }
 
     pub fn txid(&self) -> u64 {
@@ -316,23 +326,34 @@ impl PagedMetadata {
             .0
             .checked_add(1)
             .ok_or_else(|| ArgosError::Invalid("metadata transaction ID exhausted".into()))?;
+        let eligible = self
+            .members
+            .iter()
+            .filter(|member| allowed.is_none_or(|ids| ids.contains(&member.arena.disk_id)))
+            .count();
+        let allow_reserve = self.current.1 == [0; 32] || changes.values().any(Option::is_none);
         let mut failures = BTreeMap::new();
+        let mut capacity_failures = 0usize;
+        let mut capacity_error = None;
         let plans: Vec<(usize, Prepared)> = std::thread::scope(|scope| {
-            let jobs =
-                self.members
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, member)| {
-                        if allowed.is_some_and(|ids| !ids.contains(&member.arena.disk_id)) {
-                            return None;
-                        }
-                        let slot = member.root_slot(self.current)?;
-                        let backend = &self.backend;
-                        Some(scope.spawn(move || {
-                            (index, member.prepare(&**backend, slot, txid, changes))
-                        }))
-                    })
-                    .collect::<Vec<_>>();
+            let jobs = self
+                .members
+                .iter()
+                .enumerate()
+                .filter_map(|(index, member)| {
+                    if allowed.is_some_and(|ids| !ids.contains(&member.arena.disk_id)) {
+                        return None;
+                    }
+                    let slot = member.root_slot(self.current)?;
+                    let backend = &self.backend;
+                    Some(scope.spawn(move || {
+                        (
+                            index,
+                            member.prepare(&**backend, slot, txid, changes, allow_reserve),
+                        )
+                    }))
+                })
+                .collect::<Vec<_>>();
             jobs.into_iter()
                 .filter_map(|job| {
                     let (index, plan) = job.join().expect("metadata plan panicked");
@@ -341,6 +362,10 @@ impl PagedMetadata {
                         Err(err) => {
                             failures
                                 .insert(self.members[index].arena.disk_id.clone(), err.to_string());
+                            if matches!(err, ArgosError::DiskFull { .. }) {
+                                capacity_failures += 1;
+                                capacity_error.get_or_insert(err);
+                            }
                             None
                         }
                     }
@@ -348,6 +373,22 @@ impl PagedMetadata {
                 .collect()
         });
         if plans.len() < self.quorum {
+            // Every voting member ran out of arena pages. That is local
+            // capacity exhaustion, not a lost metadata quorum: report ENOSPC
+            // so the mount stays writable and callers can free space.
+            if eligible >= self.quorum && capacity_failures == eligible {
+                if let Some(err) = capacity_error {
+                    if !self.capacity_alerted {
+                        eprintln!(
+                            "argosfs: paged metadata arena is full on every voting member; \
+                             writes fail with ENOSPC until space is reclaimed or the \
+                             metadata reserve is enlarged"
+                        );
+                        self.capacity_alerted = true;
+                    }
+                    return Err(err);
+                }
+            }
             return Err(unavailable(self.quorum, plans.len()));
         }
         let identity = plans[0].1.root.identity();
@@ -483,6 +524,7 @@ impl PagedMetadata {
             )));
         }
         self.current = identity;
+        self.capacity_alerted = false;
         Ok(CommitReport {
             txid,
             root_hash: identity.1,

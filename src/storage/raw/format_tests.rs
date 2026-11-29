@@ -474,3 +474,51 @@ fn codec_identifier_does_not_change_existing_superblock_geometry() {
     old_bytes[224..256].copy_from_slice(&new_bytes[224..256]);
     assert_eq!(old_bytes, new_bytes);
 }
+
+#[test]
+fn paged_layout_reserves_metadata_for_record_pages() {
+    let capacity = 32 * 1024 * 1024 * 1024u64;
+    let legacy = RawSuperblock::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "disk-0000".to_string(),
+        0,
+        4,
+        4,
+        262_144,
+        capacity,
+        "pool".to_string(),
+    )
+    .unwrap();
+    let paged = RawSuperblock::new_with_layout(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "disk-0000".to_string(),
+        0,
+        4,
+        4,
+        262_144,
+        capacity,
+        "pool".to_string(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(legacy.metadata.length, capacity / 64);
+    assert_eq!(paged.metadata.length, (capacity / 12) & !4095);
+    assert!(paged.data.length < legacy.data.length);
+    // Very large members keep the reserve bounded.
+    let huge = RawSuperblock::new_with_layout(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "disk-0000".to_string(),
+        0,
+        4,
+        4,
+        262_144,
+        1024 * 1024 * 1024 * 1024,
+        "pool".to_string(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(huge.metadata.length, 4 * 1024 * 1024 * 1024);
+}

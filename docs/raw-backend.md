@@ -28,17 +28,19 @@ end - 1 MiB       backup superblock and backup label
 ```
 
 Devices of at least 128 MiB use a larger layout: an 8 MiB journal and a
-metadata region of `clamp(capacity / 64, 64 MiB, 1 GiB)`.  The metadata region
-is split into two checkpoint slots, so the larger layout reserves between
-32 MiB and 512 MiB for the live inode table.  The metadata is JSON, so a pool
-with a very large number of small files can still exhaust the checkpoint slot;
-when that happens writes fail with `ENOSPC` rather than retrying forever.
-This capacity-based allocation applies only when formatting a **new** pool.
+size-scaled metadata region. Legacy checkpoint pools reserve
+`clamp(capacity / 64, 64 MiB, 1 GiB)` and split it into two checkpoint slots.
+Paged pools store one authenticated COW page record per inode, directory
+entry, extended attribute and block mapping, so their default reserve is
+`clamp(capacity / 12, 64 MiB, 4 GiB)`; a 32 GiB member reserves about 2.7 GiB. This
+capacity-based allocation applies only when formatting a **new** pool.
 Existing devices retain the region descriptors stored in their superblocks;
 mounting with a newer binary does not resize or move their metadata, journal,
-or data regions. Existing pools with full checkpoints need an offline backup and
+or data regions. Existing pools with full metadata need an offline backup and
 reformat to gain a larger metadata area. Do not rewrite superblock offsets in
-place on a pool containing data.
+place on a pool containing data. A paged arena keeps a small reclamation
+reserve; if it still fills completely, writes fail with `ENOSPC` and the mount
+stays writable so files can be deleted.
 
 The superblock records magic, format version, minimum compatible version,
 endianness marker, pool UUID, device UUID, logical disk id, `k/m`, chunk size,

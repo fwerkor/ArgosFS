@@ -572,3 +572,30 @@ fn cold_open_reads_shared_cow_pages_only_once_per_member() {
     assert_eq!(tree.get(100).unwrap(), Some(b"changed".to_vec()));
     assert_eq!(tree.get(113).unwrap().unwrap().len(), 9000);
 }
+
+#[test]
+fn arena_exhaustion_is_capacity_not_a_lost_quorum() {
+    let (_dir, backend, arenas) = fixture(3, 64);
+    let mut tree = PagedMetadata::format(backend, POOL, arenas).unwrap();
+    let value = vec![0x5a; 1_500];
+    let mut key = 0;
+    let err = loop {
+        match tree.commit(&BTreeMap::from([(key, Some(value.clone()))])) {
+            Ok(_) => key += 1,
+            Err(err) => break err,
+        }
+        assert!(key < 10_000, "arena unexpectedly large");
+    };
+    assert!(matches!(err, ArgosError::DiskFull { .. }), "{err:?}");
+    assert_eq!(err.errno(), libc::ENOSPC);
+    assert!(
+        tree.test_live_pages()[0].2 > 0,
+        "no pages left for reclamation"
+    );
+    // A deletion transaction may use the reclamation reserve, and enough
+    // reclaimed records make ordinary insertions possible again.
+    for reclaimed in 0..8 {
+        tree.commit(&BTreeMap::from([(reclaimed, None)])).unwrap();
+    }
+    tree.commit(&BTreeMap::from([(key, Some(value))])).unwrap();
+}

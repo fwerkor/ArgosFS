@@ -134,11 +134,20 @@ events. Retention is bounded to 512 events and 256 KiB; details exceeding
 
 ## Offline migration protocol
 
-Fresh pools use the original metadata region as a page arena. Conversion of
-an existing pool stages a new arena in the never-allocated tail of each
-member's data region; both legacy checkpoint slots and journal remain
-untouched. The initial full membership/geometry manifest is stored in the
-previously unused allocator region and independently checksummed. Every
+Fresh pools use the original metadata region as a page arena, sized at
+`clamp(capacity / 12, 64 MiB, 4 GiB)` per member because a record page is
+needed for each inode, directory entry, extended attribute and block mapping.
+The arena keeps a small reclamation reserve. A transaction that deletes
+records may use that reserve. An insertion may use it only when replacing the
+older root releases at least as many pages as the insertion stages, which is
+the commit that repays a preceding deletion; so a full arena always remains
+shrinkable without an unmount. If every voting member still runs out of pages,
+the commit fails with `ENOSPC` (`DiskFull`) and the mount stays writable
+instead of being write-fenced. Conversion of an existing pool stages a new
+arena in the never-allocated tail of each member's data region; both legacy
+checkpoint slots and journal remain untouched. The initial full
+membership/geometry manifest is stored in the previously unused allocator
+region and independently checksummed. Every
 configured member identity and arena boundary is checked against the
 superblocks and recovered allocation state.
 
