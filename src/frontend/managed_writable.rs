@@ -102,15 +102,25 @@ impl State {
             .lookup(&self.view, parent, name.as_bytes())?
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))
     }
+    fn metadata_headroom(&mut self) -> Result<()> {
+        if let MountedFilesystem::Pool(pool) = &mut self.fs {
+            pool.ensure_metadata_headroom(512)?;
+        }
+        Ok(())
+    }
     fn maintenance(&mut self) {
         self.ops = self.ops.wrapping_add(1);
         if self.ops.is_multiple_of(8) {
-            if let Err(e) = self.fs.maintenance_step() {
+            if let Err(e) = self
+                .metadata_headroom()
+                .and_then(|_| self.fs.maintenance_step())
+            {
                 eprintln!("metadata maintenance: {e}");
             }
         }
     }
     fn remove(&mut self, parent: u64, name: &OsStr, dir: bool) -> Result<()> {
+        self.metadata_headroom()?;
         let id = self.child(parent, name)?;
         let node = self.stat(id)?;
         if dir && node.kind != NamespaceKind::Directory {
@@ -266,6 +276,7 @@ impl Filesystem for ManagedWritable {
     ) {
         let mut s = self.state.write();
         let result = (|| {
+            s.metadata_headroom()?;
             let n = s.stat(ino.0)?;
             if req.uid() != 0 {
                 if (mode.is_some()
@@ -326,6 +337,7 @@ impl Filesystem for ManagedWritable {
                 return Err(ArgosError::IsDirectory(ino.0.to_string()));
             }
             if flags.0 & libc::O_TRUNC != 0 && flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
+                s.metadata_headroom()?;
                 let State {
                     fs, view, layout, ..
                 } = &mut *s;
@@ -357,6 +369,10 @@ impl Filesystem for ManagedWritable {
             .is_none_or(|h| h.flags & libc::O_ACCMODE == libc::O_RDONLY)
         {
             reply.error(Errno::EBADF);
+            return;
+        }
+        if let Err(e) = s.metadata_headroom() {
+            reply.error(errno(&e));
             return;
         }
         let State {
@@ -516,6 +532,7 @@ impl Filesystem for ManagedWritable {
     ) {
         let mut s = self.state.write();
         let result = (|| {
+            s.metadata_headroom()?;
             if matches!(mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK) && req.uid() != 0 {
                 return Err(ArgosError::PermissionDenied(
                     "device creation requires root".into(),
@@ -567,6 +584,7 @@ impl Filesystem for ManagedWritable {
     ) {
         let mut s = self.state.write();
         let result = (|| {
+            s.metadata_headroom()?;
             let State { fs, view, .. } = &mut *s;
             let id = fs.create_with_umask(
                 view,
@@ -607,6 +625,7 @@ impl Filesystem for ManagedWritable {
     ) {
         let mut s = self.state.write();
         let result = (|| {
+            s.metadata_headroom()?;
             if !flags.is_empty() && flags != RenameFlags::RENAME_NOREPLACE {
                 return Err(ArgosError::Unsupported("rename flags".into()));
             }
@@ -648,6 +667,7 @@ impl Filesystem for ManagedWritable {
     ) {
         let mut s = self.state.write();
         let result = (|| {
+            s.metadata_headroom()?;
             let State { fs, view, .. } = &mut *s;
             fs.link(view, ino.0, newparent.0, newname.as_bytes())?;
             s.stat(ino.0)
@@ -671,6 +691,7 @@ impl Filesystem for ManagedWritable {
     ) {
         let mut s = self.state.write();
         let result = (|| {
+            s.metadata_headroom()?;
             let State { fs, view, .. } = &mut *s;
             let id = fs.symlink(
                 view,
@@ -855,6 +876,7 @@ impl Filesystem for ManagedWritable {
     ) {
         let mut s = self.state.write();
         let result = (|| {
+            s.metadata_headroom()?;
             let n = s.stat(ino.0)?;
             if req.uid() != 0 && req.uid() != n.uid {
                 return Err(ArgosError::PermissionDenied("xattr owner required".into()));
@@ -885,6 +907,7 @@ impl Filesystem for ManagedWritable {
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let mut s = self.state.write();
         let result = (|| {
+            s.metadata_headroom()?;
             let n = s.stat(ino.0)?;
             if req.uid() != 0 && req.uid() != n.uid {
                 return Err(ArgosError::PermissionDenied("xattr owner required".into()));

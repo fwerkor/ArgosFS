@@ -421,6 +421,21 @@ impl ManagedFilesystem {
         self.inner.graph.tree.backend.clone()
     }
 
+    pub fn minimum_backed_free_pages(&self) -> Result<Option<u64>> {
+        self.inner.graph.tree.minimum_backed_free_pages()
+    }
+    pub(in crate::storage::raw) fn minimum_free_data_tail(&self) -> Result<u64> {
+        let tx = self.edit()?;
+        let mut min = u64::MAX;
+        for region in self.inner.regions.values() {
+            let tail = free::free_tail(&tx, region)?;
+            // Keep at least one data page in each member.
+            min = min
+                .min(tail)
+                .min(region.end - region.start - region.block_size);
+        }
+        Ok(min)
+    }
     pub fn compression_policy(&self) -> Result<(crate::types::Compression, i32)> {
         Ok(read(
             &self.inner.graph.tree,

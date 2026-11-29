@@ -410,6 +410,7 @@ fn managed_large_actual_namespace_cold_open_and_snapshot() {
         let names = (first..(first + 128).min(count))
             .map(|i| format!("file-{i:08}").into_bytes())
             .collect::<Vec<_>>();
+        pool.ensure_metadata_headroom(1024).unwrap();
         pool.fs
             .create_empty_files("live", dir, &names, 0o600, 0, 0)
             .unwrap();

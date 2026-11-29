@@ -219,6 +219,7 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
         .sort_by_file_name()
     {
         let entry = entry?;
+        pool.ensure_metadata_headroom(512)?;
         let path = entry.path();
         if path == source {
             continue;
@@ -284,6 +285,7 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
                 if n == 0 {
                     break;
                 }
+                pool.ensure_metadata_headroom(512)?;
                 if buf[..n].iter().any(|&b| b != 0) {
                     pool.fs
                         .write_at("live", id, offset, &buf[..n], &pool.layout)?;
@@ -328,6 +330,7 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
         pool.fs.maintenance_step()?;
     }
     for (path, id) in attributes.into_iter().rev() {
+        pool.ensure_metadata_headroom(512)?;
         import_attributes(pool, &path, id)?;
         pool.fs.maintenance_step()?;
     }

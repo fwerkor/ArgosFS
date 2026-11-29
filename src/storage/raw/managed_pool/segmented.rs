@@ -482,6 +482,60 @@ impl ManagedPool {
             .map(SegmentLayout::backed_bytes)
             .collect()
     }
+    /// Grow before foreground metadata transactions run out of COW reserve.
+    /// A missing or fragmented data tail is not itself a fencing condition.
+    /// An ambiguous reserve/publication failure still fences the handle.
+    pub fn ensure_metadata_headroom(&mut self, pages: u64) -> Result<bool> {
+        if self.available.len() != self.epoch.members.len() {
+            return Ok(false);
+        }
+        let actual = self.fs.data_regions();
+        if actual != self.epoch.regions {
+            let bytes = self.epoch.regions[0]
+                .end
+                .checked_sub(actual[0].end)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| bad("invalid pending metadata extension"))?;
+            self.extend_metadata_mounted(bytes)?;
+            return Ok(true);
+        }
+        let Some(free) = self.fs.minimum_backed_free_pages()? else {
+            return Ok(false);
+        };
+        if free >= pages {
+            return Ok(false);
+        }
+        let max_append = self
+            .epoch
+            .segments
+            .iter()
+            .map(|l| {
+                if l.segments.len() >= MAX_SEGMENTS {
+                    0
+                } else {
+                    l.max_pages * PAGE - l.backed_bytes()
+                }
+            })
+            .min()
+            .unwrap_or(0)
+            .min(self.fs.minimum_free_data_tail()?);
+        let wanted = self
+            .epoch
+            .segments
+            .iter()
+            .map(SegmentLayout::backed_bytes)
+            .min()
+            .unwrap_or(0)
+            .max(pages.saturating_mul(PAGE))
+            .max(2 * 1024 * 1024);
+        let bytes = wanted.min(max_append) / PAGE * PAGE;
+        if bytes == 0 {
+            return Ok(false);
+        }
+        self.extend_metadata_mounted(bytes)?;
+        Ok(true)
+    }
+
     pub fn extend_metadata(mut self, bytes: u64) -> Result<Self> {
         self.extend_metadata_mounted(bytes)?;
         Ok(self)
@@ -576,6 +630,31 @@ mod tests {
             .collect::<Vec<_>>();
         let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "segments").unwrap();
         (dir, paths, pool)
+    }
+    #[test]
+    fn automatic_headroom_grows_and_preserves_existing_addresses() {
+        let (_dir, paths, mut pool) = fixture();
+        let original = pool.metadata_arenas().to_vec();
+        let before = pool.metadata_backed_bytes();
+        let free = pool.fs.minimum_backed_free_pages().unwrap().unwrap();
+        assert!(!pool.ensure_metadata_headroom(free).unwrap());
+        let id = pool
+            .fs
+            .create("live", 1, b"data", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"data", &pool.layout)
+            .unwrap();
+        assert!(pool.ensure_metadata_headroom(free + 1).unwrap());
+        assert_eq!(pool.metadata_arenas(), original);
+        assert!(pool.metadata_backed_bytes()[0] > before[0]);
+        assert_eq!(pool.fs.read_at("live", id, 0, 4).unwrap(), b"data");
+        assert!(pool.fs.minimum_backed_free_pages().unwrap().unwrap() > free);
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.metadata_arenas(), original);
+        assert_eq!(pool.fs.read_at("live", id, 0, 4).unwrap(), b"data");
+        pool.fs.audit().unwrap();
     }
     #[test]
     fn allocation_uses_appended_segment_without_moving_old_pages() {

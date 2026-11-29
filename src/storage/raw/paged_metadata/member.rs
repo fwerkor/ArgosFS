@@ -826,6 +826,23 @@ impl<K: TreeKey> Member<K> {
             .map_or_else(AllocatorRoot::default, |state| state.allocator)
     }
 
+    pub(super) fn backed_free(
+        &self,
+        backend: &dyn StorageBackend,
+        identity: (u64, Hash),
+    ) -> Result<Option<u64>> {
+        let Some(map) = &self.allocation else {
+            return Ok(None);
+        };
+        let Some(slot) = self.root_slot(identity) else {
+            return Ok(None);
+        };
+        if !self.paired(slot) {
+            return Ok(None);
+        }
+        Ok(Some(map.backed_free(backend, self.allocator_root(slot))?))
+    }
+
     pub(super) fn paired(&self, keep: usize) -> bool {
         if !self.headers_complete || self.roots != self.headers {
             return false;

@@ -328,6 +328,23 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
 // The current free ledger must own the entire tail before it can be used
 // as a disjoint metadata staging arena. A staging-only edit removes it
 // from the new data geometry; the old configuration stays untouched.
+/// Largest contiguous free suffix of this member's data region.
+pub(super) fn free_tail(tx: &edit::Edit<'_>, region: &DataRegion) -> Result<u64> {
+    let lower = Bound::Included(offset_key(&region.disk_id, region.start)?);
+    let upper = Bound::Excluded(offset_key(&region.disk_id, region.end)?);
+    let Some((key, value)) = tx.seek(lower, upper, ScanOrder::Descending)? else {
+        return Ok(0);
+    };
+    let range = checked_range(tx, region, &key, &value)?;
+    Ok(
+        if range.offset.checked_add(range.length) == Some(region.end) {
+            range.length
+        } else {
+            0
+        },
+    )
+}
+
 pub(super) fn shrink_tail(
     tx: &mut edit::Edit<'_>,
     region: &DataRegion,

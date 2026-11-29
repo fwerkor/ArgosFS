@@ -117,6 +117,12 @@ fn individual(state: &mut State, job: Job, offset: u64) {
     let _ = job.reply.send(result.map_err(|e| errno(&e)));
 }
 fn execute(state: &mut State, group: Vec<Job>) {
+    if let Err(err) = state.metadata_headroom() {
+        for job in group {
+            let _ = job.reply.send(Err(errno(&err)));
+        }
+        return;
+    }
     let mut valid = Vec::new();
     for job in group {
         match offset(state, &job) {

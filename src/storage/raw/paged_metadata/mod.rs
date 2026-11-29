@@ -1051,6 +1051,22 @@ impl MetadataTree<TypedKey> {
         Ok((records, page.more))
     }
 
+    /// Minimum backed free pages across healthy current member allocators.
+    /// None means a member needs repair or the tree lacks persistent allocation.
+    pub fn minimum_backed_free_pages(&self) -> Result<Option<u64>> {
+        if self.members.len() != self.configured_members {
+            return Ok(None);
+        }
+        let mut min = u64::MAX;
+        for member in &self.members {
+            let Some(free) = member.backed_free(&*self.backend, self.current)? else {
+                return Ok(None);
+            };
+            min = min.min(free);
+        }
+        Ok(Some(min))
+    }
+
     /// Full physical/semantic allocator audit; does not run on fast mount.
     /// Results are per member, including stale or corrupt members.
     pub fn audit_allocators(&self) -> BTreeMap<String, Result<()>> {

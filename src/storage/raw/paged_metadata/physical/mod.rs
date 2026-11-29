@@ -424,6 +424,28 @@ impl AllocationMap {
         Ok(())
     }
 
+    /// Conservative free-page count from the authenticated root aggregate.
+    /// Unbacked logical pages and the fixed header slots are not allocatable.
+    pub(super) fn backed_free(
+        &self,
+        backend: &dyn StorageBackend,
+        root: AllocatorRoot,
+    ) -> Result<u64> {
+        let free = root.0.map_or(self.pages, |r| r.free);
+        let used = self
+            .pages
+            .checked_sub(free)
+            .ok_or_else(|| corrupt("invalid allocator free aggregate"))?;
+        let backed = backend
+            .metadata_page_limit(&self.arena.disk_id, self.arena.offset)
+            .unwrap_or(self.pages)
+            .min(self.pages);
+        let available = backed
+            .checked_sub(used)
+            .ok_or_else(|| corrupt("allocated pages exceed backed capacity"))?;
+        Ok(available.saturating_sub(4))
+    }
+
     /// Collect a bounded window of free pages in ascending order. A whole
     /// empty subtree costs no body I/O, and a full subtree can be skipped.
     pub fn free_window(
