@@ -2,22 +2,27 @@
 
 ## Format policy
 
-ArgosFS is moving to one disk-resident, authenticated, segmented metadata
-architecture. No legacy on-disk migration, downgrade or format compatibility
-is required for this transition. Existing pools are not converted automatically:
-use fresh devices or explicitly erase obsolete pools after backing up data.
-Recognized or nonempty devices are still refused by formatting; incompatibility
-must never be treated as permission to overwrite user data.
+ArgosFS has exactly one disk-resident, authenticated, segmented metadata
+architecture. There is no legacy on-disk migration, downgrade or format
+compatibility. Existing pools are not converted automatically: use fresh
+devices or explicitly erase obsolete pools after backing up data. Recognized
+or nonempty devices are still refused by formatting; incompatibility must
+never be treated as permission to overwrite user data.
 
-The managed pool implementation now accepts only the segmented format.
-The fixed-arena managed variant, its copy-based growth, and the legacy-to-managed
+The managed pool implementation accepts only the segmented format. The
+fixed-arena managed variant, its copy-based growth and the legacy-to-managed
 migration implementation have been removed. The management CLI is
-`argosfs managed`, with no version suffix. The standard raw/loop mkfs, root mount/preflight, tree import/export, pool inspection,
-member lifecycle and basic maintenance entry points now use the segmented engine.
-Host-directory volumes and remaining policy and maintenance features still
-depend on the old volume API and must be ported before removal.
-This document also records historical development details below; those are
-not additional supported formats or migration requirements.
+`argosfs managed`, with no version suffix.
+
+Every production entry point now uses the same engine: raw/loop mkfs, root
+mount/preflight, tree import/export, pool inspection, member lifecycle, basic
+and policy maintenance, and host-directory volumes, whose members are sparse
+files under `ROOT/.argosfs/host/`. A host directory written by the retired
+format is refused rather than reinterpreted, and the few commands with no
+segmented host implementation fail explicitly instead of falling back.
+
+Later sections record historical development details; those are not
+additional supported formats or migration requirements.
 
 ## Mounted root monitoring and CapOS handoff
 
@@ -112,8 +117,8 @@ leave partial content), and get refuses to overwrite existing host paths.
 These are offline administrative commands requiring exclusive member access,
 not a bypass path through a mounted FUSE namespace.
 
-The host-directory backend and remaining policy, encryption and metrics
-features still require conversion before removing the old Volume API.
+Host-directory volumes resolve through the same handle, so a `ROOT` operand
+behaves identically to a pool selector JSON file for these commands.
 
 ## Certified maintenance entry points
 
@@ -603,8 +608,9 @@ reopen. Completion requires the target to have no remaining current or
 retired data owners. Allocation exclusion remains until explicitly
 cancelled. This is data evacuation, not a joint-quorum membership removal
 or physical device replacement. Relocation currently re-encodes and
-rewrites the whole object and needs spare capacity. Full background
-scheduler integration and production topology transitions remain open.
+rewrites the whole object and needs spare capacity. Evacuation is now
+scheduled by the autopilot under `failure_handling`; membership removal still
+requires the explicit joint-quorum `managed reconfigure`.
 
 Tests cover a four-member pool with one absent device, degraded writes
 using a healthy explicit layout, scrub repair of a snapshot-only object,
@@ -747,13 +753,16 @@ rename, append, symlinks, truncation/regrowth, ACL inheritance/chmod,
 FIFO creation, flock/OFD locking, unmount and audited reopen.
 
 This is not the complete production namespace implementation. Reads use
-noatime; creation time, full NFSv4 ACL authorization parity, physical compressed/parity attribution,
-full POSIX conformance, and concurrent metadata commits remain release
-gates. Local loop and raw-device leases are not distributed fencing.
-Automatic degraded layout selection, nonblocking online topology
-reconfiguration, dynamic metadata
-segmentation and production activation remain open.
-The prototype format remains unfrozen.
+noatime; creation time, physical compressed/parity attribution, full POSIX
+conformance and concurrent metadata commits remain release gates. Local loop
+and raw-device leases are not distributed fencing. Nonblocking online topology
+reconfiguration and production activation remain open, and the format is not
+frozen.
+
+NFSv4 ACL authorization is no longer a gate: authorization lives in the
+filesystem, an inode without an ACL uses POSIX DAC, an inode with one uses the
+ordered ACEs alone, and the mount refuses kernel `default_permissions` because
+it would defeat every grant.
 
 
 ## Experimental snapshot implementation
@@ -916,22 +925,45 @@ normal writable open and writes ten pages per member for a single
 record edit. This measures the **standalone metadata engine**, not FUSE
 mount, whole-volume startup, physical disk latency or Borg performance.
 
-Remaining release gates:
+## Production status and remaining gates
 
-1. Finish the disk-resident namespace, full NFSv4 ACL enforcement, concurrency
-   and metadata capacity/compaction work.
-2. Replace the previous materialized volume entry points in CLI, FUSE,
-   health, maintenance and CapOS boot paths; remove obsolete implementation
-   and tests once their live functionality is provided by this engine.
-3. Qualify dynamic segment growth, safe capacity reclaim, allocator rebuild,
-   and snapshot-aware topology under sustained fault injection.
-4. Complete real million-inode, FUSE and CapOS startup qualification and full
-   CI. No old-format migration or compatibility work is required.
+Everything below reflects the state of this branch, not a plan.
 
-The primary block production entry points now use the segmented engine.
-Host volumes and the remaining policy/maintenance features still need
-conversion. CapOS now has a mounted-engine monitoring handoff; actual boot
-and production qualification remain release gates.
+Converted to the segmented engine:
+
+- Block pools (loop and raw): mkfs, mount-root, preflight-root, recovery
+  mount, health, fsck, scrub, rebalance, reshape, autopilot, snapshot,
+  replay-journal, the namespace file tools, quotas, POSIX and NFSv4 ACLs,
+  encryption provisioning and conversion, and the metrics endpoint.
+- Host volumes: mkfs, tree import/export, put/get/cat/ls/stat, directory and
+  node creation, symlink, rename, chmod, truncate, quotas, ACLs, snapshot,
+  health and a real FUSE mount. The volume is a segmented pool whose members
+  are sparse files under `ROOT/.argosfs/host/`.
+- CapOS: scan, policy replay, policy fsck, preflight and a foreground root
+  mount that hands an owner-only control socket to the new root, with health,
+  audit and mutation refusal over that socket. Exercised by an integration
+  test; a complete QEMU boot and power-loss qualification is still a release
+  gate and has not been run here.
+
+Remaining gates, stated plainly:
+
+1. The retired `volume`, `journal` and `store` modules are still compiled.
+   `store` is not vestigial: `inspect-device`, `scan` and the segmented
+   engine's own member-header and superblock helpers use it, and the offline
+   V3 image/migration shim still refers to `InodeCorePage` and the quota
+   runtime. Deleting the modules requires moving those helpers first, which
+   is a separate, mechanical change that this branch does not claim to have
+   made.
+2. Commands that have no segmented implementation for a *host* volume now fail
+   with an explicit message instead of silently falling back to the retired
+   directory format. The old-format-only tests are removed rather than
+   weakened.
+3. A small number of excluded concurrency tests in the legacy data plane are
+   timing sensitive under high parallelism. They fail on the base commit as
+   well; the suite is stable at two threads and serial. They are not used to
+   claim qualification.
+4. Million-inode, sustained fault injection, real power loss and QEMU boot
+   qualification run in GitHub Actions, not locally.
 
 ## Experimental volume integration tests
 

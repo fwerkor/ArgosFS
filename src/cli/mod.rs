@@ -1564,14 +1564,21 @@ fn cache_storage(storage: &BackendArgs) -> Result<(BackendKind, Vec<PathBuf>)> {
 }
 
 fn open_backend(
-    root: Option<PathBuf>,
+    _root: Option<PathBuf>,
     backend: BackendKind,
     images: Vec<PathBuf>,
     devices: Vec<PathBuf>,
     write: bool,
 ) -> Result<ArgosFs> {
     Ok(match backend {
-        BackendKind::Host => ArgosFs::open(root.context("host backend requires ROOT")?)?,
+        BackendKind::Host => {
+            // host volumes are segmented pools now; a directory that this
+            // function can open is one the retired format wrote
+            bail!(
+                "this command has no segmented implementation for host volumes; \
+                 use the managed pool commands or supply --backend loop/raw"
+            )
+        }
         BackendKind::LoopBlock => ArgosFs::open_loop(
             &require_paths(images, "loop backend requires --images")?,
             write,

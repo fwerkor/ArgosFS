@@ -307,15 +307,17 @@ fn backend_open_pool_validation_and_root_options_cover_errors_and_defaults() {
     assert!(open_backend(None, BackendKind::Host, vec![], vec![], false).is_err());
     assert!(open_backend(None, BackendKind::LoopBlock, vec![], vec![], false).is_err());
     assert!(open_backend(None, BackendKind::RawBlock, vec![], vec![], false).is_err());
-    let opened = open_backend(
+    // A host directory can no longer be opened as the retired format: the
+    // segmented engine reaches it through `production::open_location`, and
+    // this fallback must fail rather than reinterpret the directory.
+    let refused = open_backend(
         Some(temp.path().to_path_buf()),
         BackendKind::Host,
         vec![],
         vec![],
         false,
-    )
-    .unwrap();
-    assert_eq!(opened.root(), temp.path());
+    );
+    assert!(refused.is_err());
 
     let expected = |mut values: Vec<&str>| {
         if unsafe { libc::geteuid() } == 0 {
