@@ -580,21 +580,34 @@ impl ArgosFs {
                 }
                 return Err(precommit_err);
             }
-            // A rollback snapshot can already include live, uncommitted
-            // changes (e.g. tier classification before a rebalance rewrite).
-            // Its stored hash alone does not certify it as a replay base.
-            // Legacy deltas must also start from the journal-durable image.
-            let replay_previous = {
-                let state = self.deferred_commit.lock();
-                (!state.raw_checkpoint_required && !state.raw_uncommitted_metadata_dirty)
-                    .then(|| state.durable_metadata.clone())
-                    .flatten()
-                    .filter(|base| {
-                        base.txid == previous_txid
+            // A rollback snapshot may already contain uncommitted maintenance
+            // changes (for example tier classification before a rewrite). It
+            // is never a reliable journal base, even if its stored hash still
+            // names the previous transaction. Use the committed image only.
+            let replay_previous = if raw_uncommitted_metadata_dirty
+                || self.paged_metadata.is_some()
+                || v2_base.is_some()
+            {
+                None
+            } else {
+                let base = {
+                    let state = self.deferred_commit.lock();
+                    (!state.raw_checkpoint_required && !state.raw_uncommitted_metadata_dirty)
+                        .then(|| state.durable_metadata.clone())
+                        .flatten()
+                };
+                match base {
+                    Some(base)
+                        if base.txid == previous_txid
                             && base.integrity.meta_hash == previous_meta_hash
                             && base.integrity.hash_scheme.is_none()
                             && previous_meta_hash.len() == 64
-                    })
+                            && journal::canonical_metadata_hash(&base)? == previous_meta_hash =>
+                    {
+                        Some(base)
+                    }
+                    _ => None,
+                }
             };
             let details = json!({"txid": meta.txid, "previous_meta_hash": previous_meta_hash, "details": details});
             let commit_backend = if self.open_backend_covers_superblocks(&superblocks) {
@@ -627,12 +640,14 @@ impl ArgosFs {
                         details.clone(),
                     );
                 }
+                // The legacy base was revalidated above. If discovery or
+                // normalization changed it, emit a full snapshot instead.
                 match replay_previous.as_deref() {
-                    Some(previous) => raw_store::append_transaction_with_trusted_integrity_quorum(
+                    Some(base) => raw_store::append_transaction_with_trusted_integrity_quorum(
                         backend,
                         &superblocks,
                         meta,
-                        Some(previous),
+                        Some(base),
                         action,
                         details.clone(),
                     ),

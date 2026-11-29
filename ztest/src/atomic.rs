@@ -53,11 +53,20 @@ impl Mutation {
     ];
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum WorkerAction {
+    Namespace(Mutation),
+    Reshape { k: usize, m: usize },
+    RebalanceMember { id: String },
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MutationConfig {
     images: Vec<PathBuf>,
-    operation: Mutation,
+    operation: WorkerAction,
     cut: u64,
+    #[serde(default)]
+    eio: bool,
     events: PathBuf,
     synced: PathBuf,
 }
@@ -67,12 +76,12 @@ pub fn worker(config: MutationConfig) -> Result<()> {
         FaultBackend::new(
             FaultConfig::default(),
             Arc::new(FaultStats::default()),
-            Some(File::create(config.events)?),
+            Some(File::create(&config.events)?),
         )
         .with_deferred_boundary(RecoveryFault {
             after_io: config.cut,
             mutations_only: true,
-            eio: false,
+            eio: config.eio,
         }),
     );
     let handle = backend.clone();
@@ -81,37 +90,161 @@ pub fn worker(config: MutationConfig) -> Result<()> {
         handle.clone() as Arc<dyn StorageBackend>
     })?;
     backend.enable_boundary();
-    match config.operation {
-        Mutation::Rename => fs.rename_path(SOURCE, TARGET)?,
-        Mutation::Delete => fs.unlink_path(SOURCE)?,
-        Mutation::Overwrite => fs.write_file(SOURCE, &payload(), 0o644)?,
-        Mutation::Range => {
-            let ino = fs.resolve_path(SOURCE, true)?;
-            ensure!(
-                fs.write_inode_range(ino, 32760, REPLACEMENT)? == REPLACEMENT.len(),
-                "short range mutation"
+    let result = (|| -> argosfs::Result<()> {
+        match config.operation {
+            WorkerAction::Namespace(Mutation::Rename) => fs.rename_path(SOURCE, TARGET)?,
+            WorkerAction::Namespace(Mutation::Delete) => fs.unlink_path(SOURCE)?,
+            WorkerAction::Namespace(Mutation::Overwrite) => {
+                fs.write_file(SOURCE, &payload(), 0o644)?
+            }
+            WorkerAction::Namespace(Mutation::Range) => {
+                let ino = fs.resolve_path(SOURCE, true)?;
+                if fs.write_inode_range(ino, 32760, REPLACEMENT)? != REPLACEMENT.len() {
+                    return Err(ArgosError::Invalid("short range mutation".into()));
+                }
+            }
+            WorkerAction::Namespace(Mutation::Truncate) => fs.truncate_path(SOURCE, 17000)?,
+            WorkerAction::Namespace(Mutation::Link) => {
+                fs.link_at(
+                    fs.resolve_path(SOURCE, true)?,
+                    fs.resolve_path("/", true)?,
+                    OsStr::new("atomic-extra"),
+                )?;
+            }
+            WorkerAction::Namespace(Mutation::Quota) => {
+                fs.set_directory_quota("/atomic-dir", 65536)?
+            }
+            WorkerAction::Namespace(Mutation::Xattr) => {
+                fs.setxattr_inode(fs.resolve_path(SOURCE, true)?, "user.atomic", REPLACEMENT)?
+            }
+            WorkerAction::Reshape { k, m } => {
+                fs.reshape_layout(k, m, Some(1))?;
+            }
+            WorkerAction::RebalanceMember { id } => {
+                fs.rebalance_member(&id, 8)?;
+            }
+        }
+        fs.sync()?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        // Only a recorded injected EIO plus an explicit device/durability
+        // failure can explain an unsuccessful maintenance request. Corruption,
+        // checksum failures, invalid arguments and panics remain fatal.
+        let device_failure = matches!(&err, ArgosError::Io(io) if io.raw_os_error() == Some(libc::EIO))
+            || matches!(
+                &err,
+                ArgosError::DeviceFailed { .. }
+                    | ArgosError::QuorumUnavailable { .. }
+                    | ArgosError::RetryableQuorumUnavailable { .. }
+                    | ArgosError::IndeterminateCommit(_)
+                    | ArgosError::CommittedDurabilityLoss(_)
+                    | ArgosError::ReadonlyRequired(_)
             );
+        if config.eio && device_failure && event_present(&config.events, "recovery_eio")? {
+            eprintln!("maintenance rejected after injected EIO: {err}");
+            return Ok(());
         }
-        Mutation::Truncate => fs.truncate_path(SOURCE, 17000)?,
-        Mutation::Link => {
-            fs.link_at(
-                fs.resolve_path(SOURCE, true)?,
-                fs.resolve_path("/", true)?,
-                OsStr::new("atomic-extra"),
-            )?;
-        }
-        Mutation::Quota => fs.set_directory_quota("/atomic-dir", 65536)?,
-        Mutation::Xattr => {
-            fs.setxattr_inode(fs.resolve_path(SOURCE, true)?, "user.atomic", REPLACEMENT)?
-        }
+        return Err(err.into());
     }
-    fs.sync()?;
-    let count = backend.finish_boundary();
-    use std::io::Write;
-    let mut marker = File::create(config.synced)?;
-    writeln!(marker, "{count}")?;
-    marker.sync_all()?;
+    // Publish the exact acknowledged transaction only after sync. A process
+    // kill while constructing the marker must not look like a durable ack.
+    let tmp = config.synced.with_extension("sync-tmp");
+    let boundaries = backend.finish_boundary();
+    let ack = SyncAck {
+        txid: fs.metadata_snapshot().txid,
+        boundaries,
+    };
+    let mut file = File::create(&tmp)?;
+    serde_json::to_writer(&mut file, &ack)?;
+    file.sync_all()?;
+    fs::rename(tmp, &config.synced)?;
     Ok(())
+}
+
+fn event_present(path: &Path, kind: &str) -> Result<bool> {
+    Ok(fs::read_to_string(path)?.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v["kind"] == kind)
+    }))
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct SyncAck {
+    txid: u64,
+    boundaries: u64,
+}
+
+/// Run a single bounded mutating operation in a disposable subprocess. The
+/// boundary marker distinguishes deliberate interruption from an unrelated exit.
+pub(crate) fn run_interrupted(
+    images: &[PathBuf],
+    dir: &Path,
+    prefix: &str,
+    operation: WorkerAction,
+    cut: u64,
+    eio: bool,
+) -> Result<(bool, Option<u64>)> {
+    let (injected, ack) = run_observed(images, dir, prefix, operation, cut, eio)?;
+    Ok((injected, ack.map(|a| a.txid)))
+}
+
+fn run_observed(
+    images: &[PathBuf],
+    dir: &Path,
+    prefix: &str,
+    operation: WorkerAction,
+    cut: u64,
+    eio: bool,
+) -> Result<(bool, Option<SyncAck>)> {
+    let config = MutationConfig {
+        images: images.to_vec(),
+        operation: operation.clone(),
+        cut,
+        eio,
+        events: dir.join(format!("{prefix}.events")),
+        synced: dir.join(format!("{prefix}.synced")),
+    };
+    let config_file = dir.join(format!("{prefix}.json"));
+    fs::write(&config_file, serde_json::to_vec_pretty(&config)?)?;
+    let log = File::create(dir.join(format!("{prefix}.log")))?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("mutation-worker")
+        .arg("--config")
+        .arg(config_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("mutation worker timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let synced = if config.synced.exists() {
+        Some(serde_json::from_slice::<SyncAck>(&fs::read(
+            &config.synced,
+        )?)?)
+    } else {
+        None
+    };
+    let kind = if eio { "recovery_eio" } else { "recovery_cut" };
+    let injected = event_present(&config.events, kind)?;
+    let acceptable = if eio {
+        status.success() && (injected || synced.is_some())
+    } else {
+        (status.success() && synced.is_some() && !injected)
+            || (status.signal() == Some(libc::SIGKILL) && injected)
+    };
+    ensure!(acceptable, "unexpected mutation exit {status}");
+    eprintln!("ztest model: {prefix} {operation:?} cut={cut}, eio={eio}, injected={injected}, sync_ack={synced:?}");
+    Ok((injected, synced))
 }
 
 fn present(fs: &ArgosFs, path: &str) -> Result<Option<(u64, Vec<u8>)>> {
@@ -167,54 +300,16 @@ fn exercise_observed(
     let before_txid = fs.metadata_snapshot().txid;
     drop(fs);
 
-    let prefix = format!("mutation-{index:05}");
-    let config = MutationConfig {
-        images: images.to_vec(),
-        operation,
+    let (cut_observed, ack) = run_observed(
+        images,
+        dir,
+        &format!("mutation-{index:05}"),
+        WorkerAction::Namespace(operation),
         cut,
-        events: dir.join(format!("{prefix}.events")),
-        synced: dir.join(format!("{prefix}.synced")),
-    };
-    let config_file = dir.join(format!("{prefix}.json"));
-    fs::write(&config_file, serde_json::to_vec_pretty(&config)?)?;
-    let log = File::create(dir.join(format!("{prefix}.log")))?;
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("mutation-worker")
-        .arg("--config")
-        .arg(config_file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            anyhow::bail!("mutation worker timed out");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let boundaries = if config.synced.exists() {
-        Some(fs::read_to_string(&config.synced)?.trim().parse::<u64>()?)
-    } else {
-        None
-    };
-    let synced = boundaries.is_some();
-    let events = fs::read_to_string(&config.events)?;
-    let cut_observed = events.lines().any(|line| {
-        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v["kind"] == "recovery_cut")
-    });
-    ensure!(
-        (status.success() && synced && !cut_observed)
-            || (status.signal() == Some(libc::SIGKILL) && cut_observed),
-        "unexpected mutation exit {status}"
-    );
-
-    eprintln!("ztest model: mutation {index} {operation:?} cut={cut}, interrupted={cut_observed}, synced={synced}");
+        false,
+    )?;
+    let synced = ack.map(|a| a.txid);
+    let boundaries = ack.map(|a| a.boundaries);
     let fs = ArgosFs::open_loop(images, true)?;
     let old_source = Some((source, initial.clone()));
     let old_target = Some((target, OLD.to_vec()));
@@ -273,11 +368,11 @@ fn exercise_observed(
             new_source, new_target, new_anchor, new_extra, new_quota, new_xattr,
         );
     ensure!(
-        after || (!synced && before),
+        after || (synced.is_none() && before),
         "mixed or rolled-back transaction: {operation:?} cut {cut}"
     );
     ensure!(
-        fs.metadata_snapshot().txid >= before_txid,
+        fs.metadata_snapshot().txid >= synced.unwrap_or(before_txid).max(before_txid),
         "durable transaction ID regressed"
     );
 
