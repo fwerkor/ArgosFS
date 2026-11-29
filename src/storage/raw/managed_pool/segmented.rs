@@ -20,14 +20,45 @@ pub(super) struct SegmentLayout {
     pub segments: Vec<RawRegion>,
 }
 impl SegmentLayout {
+    /// Provision the authenticated radix map for every page the member could
+    /// physically back, not an arbitrary multiple of the starting segment.
+    /// The reserved map is sparse on disk: formatting writes only live nodes.
+    pub(super) fn provision(sb: &mut RawSuperblock) -> Result<()> {
+        let pages = Self::address_capacity(sb)?;
+        let map = AllocationMap::required_bytes(pages)?;
+        let min_backed = sb.metadata.length.min(8 * 1024 * 1024);
+        let required = map
+            .checked_add(min_backed)
+            .ok_or_else(|| bad("metadata reserve overflow"))?;
+        if required > sb.metadata.length {
+            let delta = required - sb.metadata.length;
+            if sb.data.length <= delta + PAGE {
+                return Err(bad("member too small for full-address allocator"));
+            }
+            sb.metadata.length = required;
+            sb.allocator.offset = sb
+                .allocator
+                .offset
+                .checked_add(delta)
+                .ok_or_else(|| bad("allocator offset overflow"))?;
+            sb.data.offset = sb
+                .data
+                .offset
+                .checked_add(delta)
+                .ok_or_else(|| bad("data offset overflow"))?;
+            sb.data.length -= delta;
+        }
+        Ok(())
+    }
+    fn address_capacity(sb: &RawSuperblock) -> Result<u64> {
+        sb.metadata
+            .length
+            .checked_add(sb.data.length)
+            .map(|n| n / PAGE)
+            .ok_or_else(|| bad("segment capacity overflow"))
+    }
     fn initial(sb: &RawSuperblock) -> Result<Self> {
-        // Limit the allocator reservation to a bounded fraction of genesis
-        // metadata capacity. A larger pool may have a larger initial arena.
-        let primary = sb.metadata.length / PAGE;
-        let max_pages = primary
-            .checked_mul(16)
-            .ok_or_else(|| bad("segment capacity overflow"))?
-            .min((sb.metadata.length + sb.data.length) / PAGE);
+        let max_pages = Self::address_capacity(sb)?;
         let map_len = AllocationMap::required_bytes(max_pages)?;
         let initial = sb
             .metadata
@@ -165,6 +196,9 @@ impl SegmentLayout {
     }
 }
 
+pub(super) fn provision_header(sb: &mut RawSuperblock) -> Result<()> {
+    SegmentLayout::provision(sb)
+}
 pub(super) fn initial(headers: &[RawSuperblock]) -> Result<Vec<SegmentLayout>> {
     headers.iter().map(SegmentLayout::initial).collect()
 }
@@ -277,6 +311,13 @@ pub(super) fn plan_stage(
             .max()
             .unwrap_or(0),
     );
+    plan_stage_minimum(old, next, minimum)
+}
+pub(super) fn plan_stage_minimum(
+    old: &epochs::Epoch,
+    next: &mut epochs::Epoch,
+    minimum: u64,
+) -> Result<()> {
     if minimum < 8 * PAGE || !minimum.is_multiple_of(PAGE) {
         return Err(bad("invalid segmented staging size"));
     }
@@ -482,6 +523,13 @@ impl ManagedPool {
             .map(SegmentLayout::backed_bytes)
             .collect()
     }
+    pub fn metadata_address_bytes(&self) -> Vec<u64> {
+        self.epoch
+            .segments
+            .iter()
+            .map(|l| l.max_pages * PAGE)
+            .collect()
+    }
     /// Grow before foreground metadata transactions run out of COW reserve.
     /// A missing or fragmented data tail is not itself a fencing condition.
     /// An ambiguous reserve/publication failure still fences the handle.
@@ -556,27 +604,84 @@ impl ManagedPool {
         let highest = self.fs.highest_referenced_pages()?;
         let mut next = self.epoch.clone();
         let mut released = 0u64;
+        let mut drop_spares = BTreeSet::new();
         for (layout, region) in next.segments.iter_mut().zip(&mut next.regions) {
             let used = (highest[&layout.disk_id] + 1) * PAGE;
-            while layout.segments.len() > 1 {
-                let last = *layout.segments.last().unwrap();
-                // Only the physical suffix bordering the data allocator
-                // can be released without fragmenting its address region.
-                if last.offset != region.end
-                    || layout.backed_bytes() - last.length < used.saturating_add(512 * PAGE)
-                {
+            let sb = next
+                .members
+                .iter()
+                .find(|sb| sb.disk_id == layout.disk_id)
+                .ok_or_else(|| bad("missing member header"))?;
+            let base = SegmentLayout::initial(sb)?;
+            let active_genesis = layout.bank(&base)? == 0;
+            let mut spare = next
+                .spare_segments
+                .iter_mut()
+                .find(|s| s.disk_id == layout.disk_id);
+            loop {
+                let mut progress = false;
+                if layout.segments.len() > 1 {
+                    let last = *layout.segments.last().unwrap();
+                    if last.offset == region.end
+                        && layout.backed_bytes() - last.length >= used.saturating_add(512 * PAGE)
+                    {
+                        layout.segments.pop();
+                        region.end += last.length;
+                        released = released
+                            .checked_add(last.length)
+                            .ok_or_else(|| bad("reclaim total overflow"))?;
+                        progress = true;
+                    }
+                }
+                if let Some(other) = spare.as_deref_mut() {
+                    if other.segments.len() > 1 {
+                        let last = *other.segments.last().unwrap();
+                        if last.offset == region.end {
+                            other.segments.pop();
+                            region.end += last.length;
+                            released = released
+                                .checked_add(last.length)
+                                .ok_or_else(|| bad("reclaim total overflow"))?;
+                            progress = true;
+                        }
+                    }
+                    // A whole secondary spare bank can be released, but the
+                    // fixed genesis bank must always remain reserved.
+                    if active_genesis {
+                        let mut extents = other.segments.clone();
+                        extents.push(other.map);
+                        extents.sort_by_key(|e| e.offset);
+                        let mut cursor = region.end;
+                        for extent in extents {
+                            if extent.offset != cursor {
+                                break;
+                            }
+                            cursor = cursor
+                                .checked_add(extent.length)
+                                .ok_or_else(|| bad("reclaim bank overflow"))?;
+                        }
+                        let bytes = other
+                            .backed_bytes()
+                            .checked_add(other.map.length)
+                            .ok_or_else(|| bad("reclaim bank overflow"))?;
+                        if cursor - region.end == bytes {
+                            region.end = cursor;
+                            released = released
+                                .checked_add(bytes)
+                                .ok_or_else(|| bad("reclaim total overflow"))?;
+                            drop_spares.insert(layout.disk_id.clone());
+                            spare = None;
+                            progress = true;
+                        }
+                    }
+                }
+                if !progress {
                     break;
                 }
-                layout.segments.pop();
-                region.end = region
-                    .end
-                    .checked_add(last.length)
-                    .ok_or_else(|| bad("reclaim overflow"))?;
-                released = released
-                    .checked_add(last.length)
-                    .ok_or_else(|| bad("reclaim total overflow"))?;
             }
         }
+        next.spare_segments
+            .retain(|s| !drop_spares.contains(&s.disk_id));
         if released == 0 {
             return Ok(0);
         }
@@ -710,6 +815,71 @@ mod tests {
             .collect::<Vec<_>>();
         let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "segments").unwrap();
         (dir, paths, pool)
+    }
+    #[test]
+    fn full_member_address_space_does_not_depend_on_initial_segment() {
+        for capacity in [
+            96 * 1024 * 1024,
+            65 * 1024 * 1024 * 1024u64,
+            16 * 1024 * 1024 * 1024 * 1024u64,
+        ] {
+            let mut sb = RawSuperblock::new(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "disk-0000".into(),
+                0,
+                1,
+                0,
+                65536,
+                capacity,
+                "capacity".into(),
+            )
+            .unwrap();
+            let bytes = sb.metadata.length + sb.data.length;
+            provision_header(&mut sb).unwrap();
+            let layout = SegmentLayout::initial(&sb).unwrap();
+            assert_eq!(layout.max_pages * PAGE, bytes);
+            assert_eq!(
+                layout.map.length,
+                AllocationMap::required_bytes(layout.max_pages).unwrap()
+            );
+            assert!(layout.backed_bytes() >= 8 * PAGE);
+            assert_eq!(sb.metadata.offset + sb.metadata.length, sb.allocator.offset);
+            assert_eq!(sb.allocator.offset + sb.allocator.length, sb.data.offset);
+            assert_eq!(sb.data.offset + sb.data.length, sb.backup_superblock_offset);
+            sb.validate_device_capacity(capacity).unwrap();
+        }
+    }
+    #[test]
+    fn compaction_and_reclaim_preserve_snapshot_graph_and_release_spare() {
+        let (_dir, paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"original", &pool.layout)
+            .unwrap();
+        pool.fs.fork_view("live", "saved", false).unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"updated!", &pool.layout)
+            .unwrap();
+        let initial = pool.metadata_backed_bytes();
+        pool = pool.extend_metadata(2 * 1024 * 1024).unwrap();
+        let mut pool = pool.compact_metadata().unwrap();
+        assert!(!pool.epoch.spare_segments.is_empty());
+        assert_eq!(pool.fs.read_at("saved", id, 0, 8).unwrap(), b"original");
+        assert_eq!(pool.fs.read_at("live", id, 0, 8).unwrap(), b"updated!");
+        pool.compact_metadata_mounted().unwrap();
+        assert!(pool.epoch.spare_segments.is_empty());
+        assert_eq!(pool.metadata_backed_bytes(), initial);
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert!(pool.epoch.spare_segments.is_empty());
+        assert_eq!(pool.fs.read_at("saved", id, 0, 8).unwrap(), b"original");
+        assert_eq!(pool.fs.read_at("live", id, 0, 8).unwrap(), b"updated!");
+        pool.fs.audit().unwrap();
     }
     #[test]
     fn reclaim_unused_segments_returns_capacity_without_relocating_roots() {

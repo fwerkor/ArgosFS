@@ -25,6 +25,7 @@ pub enum ControlRequest {
         bytes: u64,
     },
     ReclaimMetadata,
+    CompactMetadata,
     Reconfigure {
         #[arg(long, value_delimiter = ',')]
         add: Vec<PathBuf>,
@@ -91,6 +92,10 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
         ControlRequest::ExtendMetadata { bytes } => {
             pool.extend_metadata_mounted(bytes)?;
             json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
+        }
+        ControlRequest::CompactMetadata => {
+            let bytes = pool.compact_metadata_mounted()?;
+            json!({"epoch":pool.metadata_epoch(),"released_bytes":bytes,"backed_metadata_bytes":pool.metadata_backed_bytes()})
         }
         ControlRequest::ReclaimMetadata => {
             let bytes = pool.reclaim_metadata_mounted()?;

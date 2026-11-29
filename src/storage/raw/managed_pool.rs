@@ -172,6 +172,7 @@ impl ManagedPool {
                 label.into(),
             )?;
             sb.required_feature_flags = epochs::FLAGS | segmented::FLAG;
+            segmented::provision_header(&mut sb)?;
             headers.push(sb);
         }
         let epoch = epochs::Epoch::initial(&headers)?;

@@ -17,7 +17,7 @@ impl ManagedPool {
         m: u32,
         metadata_bytes: Option<u64>,
     ) -> Result<Self> {
-        self.reconfigure_inner(add, remove, k, m, metadata_bytes)?;
+        self.reconfigure_inner(add, remove, k, m, metadata_bytes, false)?;
         Ok(self)
     }
     pub(crate) fn reconfigure_mounted(
@@ -28,11 +28,48 @@ impl ManagedPool {
         m: u32,
         metadata_bytes: Option<u64>,
     ) -> Result<()> {
-        let result = self.reconfigure_inner(add, remove, k, m, metadata_bytes);
+        let result = self.reconfigure_inner(add, remove, k, m, metadata_bytes, false);
         if result.is_err() {
             self.fs.fence_configuration();
         }
         result
+    }
+    /// Compact the certified graph into a disjoint physical bank. Existing
+    /// logical object and namespace identities are unchanged.
+    pub fn compact_metadata(mut self) -> Result<Self> {
+        self.compact_metadata_mounted()?;
+        Ok(self)
+    }
+    pub(crate) fn compact_metadata_mounted(&mut self) -> Result<u64> {
+        if self.available.len() != self.epoch.members.len()
+            || self.fs.data_regions() != self.epoch.regions
+        {
+            return Err(bad("compaction requires a complete stable pool"));
+        }
+        self.fs.rotate()?;
+        self.fs.sync()?;
+        let free = self
+            .fs
+            .minimum_backed_free_pages()?
+            .ok_or_else(|| bad("repair metadata allocators before compaction"))?;
+        // The minimum free count is conservative across members. Include
+        // both retained trees and reserve for the staged geometry edit.
+        let backed = self
+            .metadata_backed_bytes()
+            .into_iter()
+            .max()
+            .ok_or_else(|| bad("missing metadata layout"))?;
+        let needed = backed
+            .saturating_sub(free.saturating_mul(4096))
+            .saturating_add(1024 * 4096)
+            .max(2 * 1024 * 1024);
+        let result =
+            self.reconfigure_inner(&[], &[], self.epoch.k, self.epoch.m, Some(needed), true);
+        if let Err(e) = result {
+            self.fs.fence_configuration();
+            return Err(e);
+        }
+        self.reclaim_metadata_mounted()
     }
     fn reconfigure_inner(
         &mut self,
@@ -41,6 +78,7 @@ impl ManagedPool {
         k: u32,
         m: u32,
         metadata_bytes: Option<u64>,
+        compact: bool,
     ) -> Result<()> {
         if self.fs.data_regions() != self.epoch.regions {
             return Err(bad(
@@ -117,13 +155,22 @@ impl ManagedPool {
                     self.headers[0].label.clone(),
                 )?;
                 sb.required_feature_flags = self.headers[0].required_feature_flags;
+                super::segmented::provision_header(&mut sb)?;
                 fresh.push(sb);
             }
             store::preflight_devices_empty(added, &fresh, false)?;
         }
         next.members.extend(fresh.iter().cloned());
         next.members.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
-        super::segmented::plan_stage(&self.epoch, &mut next, metadata_bytes)?;
+        if compact {
+            super::segmented::plan_stage_minimum(
+                &self.epoch,
+                &mut next,
+                metadata_bytes.ok_or_else(|| bad("missing compaction budget"))?,
+            )?;
+        } else {
+            super::segmented::plan_stage(&self.epoch, &mut next, metadata_bytes)?;
+        }
         epochs::encode(&next, &self.headers)?;
         // Confirm removed devices have no live or retired ownership before
         // initializing any new device. The full audit runs again in staging.

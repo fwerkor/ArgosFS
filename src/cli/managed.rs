@@ -124,6 +124,11 @@ pub(super) enum ManagedCommand {
         #[arg(long)]
         bytes: u64,
     },
+    /// Pack live metadata into a disjoint bank and reclaim eligible reserves.
+    CompactMetadata {
+        #[command(flatten)]
+        storage: Selector,
+    },
     /// Return unused appended metadata segments to the data allocator.
     ReclaimMetadata {
         #[command(flatten)]
@@ -357,6 +362,13 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
+            );
+        }
+        ManagedCommand::CompactMetadata { storage } => {
+            let pool = storage.open()?.compact_metadata()?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"address_metadata_bytes":pool.metadata_address_bytes(),"capacity":pool.fs.capacity_usage()?})
             );
         }
         ManagedCommand::ReclaimMetadata { storage } => {

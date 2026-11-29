@@ -47,10 +47,26 @@ retained roots without a full scan. A durable intent precedes an epoch
 publication. The allocator's data free index is enlarged only after the new
 mapping is certified. A full-pool reopen completes a certified pending intent
 before returning a writer. A degraded reopen never releases that space.
-The operation retains at least 512 pages of metadata headroom; it does not
-move referenced pages or release interleaved/spare bank ranges. Full
-compaction, broader reserve reclamation and lifting genesis limits remain
-separate development work.
+The operation retains at least 512 pages of metadata headroom. It can also
+trim physically adjacent spare-bank segments, or release an entire contiguous
+secondary spare bank when the genesis bank is active. Interleaved extents
+that are not adjacent to the data boundary remain reserved.
+
+`argosfs managed compact-metadata` (also available through mounted control)
+packs the certified graph into a disjoint bank, with a target sized from the
+authenticated free-page count and staging headroom. The logical object IDs,
+namespace roots and snapshot contents are unchanged. After publishing the
+new configuration, reclaim returns eligible old-bank reservations. Switching
+back into the genesis bank can release the secondary bank entirely. This is
+a bounded-by-live-metadata maintenance operation, not foreground compaction.
+
+Newly formatted members reserve a sparse radix map for the full physical
+metadata/data address space, removing the prior sixteen-times-initial-size
+ceiling. The format feature bit makes the geometry mandatory. The reserve
+grows with device capacity (approximately 0.6% for the three-slot radix map),
+with no need to write every radix slot at format time. Physical capacity,
+the contiguous data boundary and the per-epoch segment count still bound
+growth; compaction requires enough staging capacity.
 
 ## Final-format snapshot architecture
 
