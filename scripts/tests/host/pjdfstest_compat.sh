@@ -44,7 +44,9 @@ else
   sudo sh -c 'grep -qxF user_allow_other /etc/fuse.conf 2>/dev/null || printf "%s\n" user_allow_other >>/etc/fuse.conf'
 fi
 
-export ARGOSFS_COMPAT_MOUNT_OPTIONS="allow_other,default_permissions"
+# Authorization lives in the filesystem; kernel `default_permissions` is
+# refused because it would apply POSIX DAC before any ACL is consulted.
+export ARGOSFS_COMPAT_MOUNT_OPTIONS="allow_other"
 export ARGOSFS_PJDFSTEST_REQUIRE=1
 export ARGOSFS_PJDFSTEST_RUN_AS_ROOT=1
 

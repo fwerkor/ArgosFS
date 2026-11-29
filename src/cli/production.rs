@@ -117,7 +117,17 @@ pub(super) fn mount_root(
         bail!("privileged root mount options require root");
     }
     let mut config = Config::default();
-    config.n_threads = Some(8);
+    // A certified commit runs synchronously on the requesting worker, so a
+    // worker blocked in a commit cannot serve a concurrent statfs. Keep a
+    // floor of four workers: enough to answer management requests while
+    // writers commit, without pretending the mount can run on one or two.
+    config.n_threads = Some(
+        std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(4, 64))
+            .unwrap_or(8),
+    );
     // The filesystem performs all authorization itself: POSIX DAC for inodes
     // without an NFSv4 ACL, and the ordered ACL alone for inodes that have one.
     // Kernel `default_permissions` would apply POSIX DAC first and make every

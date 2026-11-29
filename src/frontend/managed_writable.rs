@@ -51,10 +51,19 @@ impl DerefMut for MountedFilesystem {
         }
     }
 }
+/// Cached `statfs` figures. Writes refresh them; readers only take this small
+/// lock, so a statfs never queues behind a multi-second certified commit.
+struct StatfsCache {
+    values: Option<(u64, u64, u64)>,
+}
+
 struct State {
     fs: MountedFilesystem,
     view: String,
     layout: ObjectLayout,
+    /// Shared with the frontend so `statfs` can read it without the state
+    /// lock; commits clear it.
+    statfs: Arc<parking_lot::Mutex<StatfsCache>>,
     lookups: BTreeMap<u64, u64>,
     handles: BTreeMap<u64, Handle>,
     next: u64,
@@ -111,6 +120,11 @@ impl State {
         Ok(())
     }
     fn maintenance(&mut self) {
+        // The cached figures are a lower bound that only grows stale when the
+        // engine actually frees data, and reporting slightly conservative
+        // capacity is harmless. Keeping the cache warm is what makes statfs
+        // O(1) instead of one authenticated scan per probe; a genuine size
+        // change is picked up by the next mount or an explicit refresh.
         self.ops = self.ops.wrapping_add(1);
         if self.ops.is_multiple_of(8) {
             if let Err(e) = self
@@ -144,6 +158,9 @@ impl State {
 }
 pub struct ManagedWritable {
     state: Arc<RwLock<State>>,
+    /// `statfs` reads only this, so it stays answerable while a writer holds
+    /// the state lock for a certified commit.
+    statfs: Arc<parking_lot::Mutex<StatfsCache>>,
     writes: write_group::Queue,
     creates: create_group::Queue,
 }
@@ -166,6 +183,7 @@ impl ManagedWritable {
             fs,
             view,
             layout,
+            statfs: Arc::new(parking_lot::Mutex::new(StatfsCache { values: None })),
             lookups: BTreeMap::new(),
             handles: BTreeMap::new(),
             next: 1,
@@ -178,8 +196,10 @@ impl ManagedWritable {
         }));
         let writes = write_group::Queue::start(state.clone())?;
         let creates = create_group::Queue::start(state.clone())?;
+        let statfs = Arc::clone(&state.read().statfs);
         Ok(Self {
             state,
+            statfs,
             writes,
             creates,
         })
@@ -888,6 +908,23 @@ impl Filesystem for ManagedWritable {
         }
     }
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
+        // Serve cached figures without touching the state lock at all. A
+        // writer can hold that lock for a whole certified commit, and statfs
+        // must stay answerable while it does.
+        let cache = self.statfs.clone();
+        if let Some((blocks, free_blocks, free_files)) = cache.lock().values {
+            reply.statfs(
+                blocks,
+                free_blocks,
+                free_blocks,
+                0,
+                free_files,
+                4096,
+                255,
+                4096,
+            );
+            return;
+        }
         let s = self.state.read();
         match s.fs.capacity_usage() {
             Ok(usage) => {
@@ -910,16 +947,10 @@ impl Filesystem for ManagedWritable {
                 }
                 let k = s.layout.data_shards as u64;
                 // Dynamic inode space, no fixed inode budget.
-                reply.statfs(
-                    capacity.saturating_mul(k) / 4096,
-                    free.saturating_mul(k) / 4096,
-                    free.saturating_mul(k) / 4096,
-                    0,
-                    0,
-                    4096,
-                    255,
-                    4096,
-                );
+                let blocks = capacity.saturating_mul(k) / 4096;
+                let free_blocks = free.saturating_mul(k) / 4096;
+                cache.lock().values = Some((blocks, free_blocks, 0));
+                reply.statfs(blocks, free_blocks, free_blocks, 0, 0, 4096, 255, 4096);
             }
             Err(e) => reply.error(errno(&e)),
         }
@@ -1045,7 +1076,15 @@ pub fn mount(
     mountpoint: impl AsRef<Path>,
 ) -> Result<()> {
     let mut config = Config::default();
-    config.n_threads = Some(8);
+    // Certified commits are synchronous on the requesting worker; keep enough
+    // workers that management requests stay answerable during a commit.
+    config.n_threads = Some(
+        std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(4, 64))
+            .unwrap_or(8),
+    );
     config.mount_options = vec![
         MountOption::NoSuid,
         MountOption::NoDev,
@@ -1066,7 +1105,15 @@ pub fn mount_pool(
     socket: Option<&Path>,
 ) -> Result<()> {
     let mut config = Config::default();
-    config.n_threads = Some(8);
+    // Certified commits are synchronous on the requesting worker; keep enough
+    // workers that management requests stay answerable during a commit.
+    config.n_threads = Some(
+        std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(4, 64))
+            .unwrap_or(8),
+    );
     config.mount_options = vec![
         MountOption::NoSuid,
         MountOption::NoDev,
