@@ -9,7 +9,7 @@ use crate::storage::raw::paged_metadata::objects::{
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
-    Request,
+    ReplyXattr, Request,
 };
 use std::{
     ffi::OsStr,
@@ -39,22 +39,22 @@ fn kind(node: &NamespaceInode) -> FileType {
     match node.kind {
         NamespaceKind::Directory => FileType::Directory,
         NamespaceKind::File => FileType::RegularFile,
+        NamespaceKind::Symlink => FileType::Symlink,
     }
 }
 
 fn attr(node: &NamespaceInode) -> FileAttr {
-    // Prototype does not yet persist timestamps or POSIX directory nlink.
     FileAttr {
         ino: INodeNo(node.id),
         size: node.size,
         blocks: node.size.div_ceil(512),
-        atime: UNIX_EPOCH,
-        mtime: UNIX_EPOCH,
-        ctime: UNIX_EPOCH,
+        atime: UNIX_EPOCH + Duration::from_nanos(node.atime_ns),
+        mtime: UNIX_EPOCH + Duration::from_nanos(node.mtime_ns),
+        ctime: UNIX_EPOCH + Duration::from_nanos(node.ctime_ns),
         crtime: UNIX_EPOCH,
         kind: kind(node),
         perm: (node.mode & 0o7777) as u16,
-        nlink: node.links.min(u32::MAX as u64) as u32,
+        nlink: node.nlink().min(u32::MAX as u64) as u32,
         uid: node.uid,
         gid: node.gid,
         rdev: 0,
@@ -88,6 +88,43 @@ impl Filesystem for V3Readonly {
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         match self.fs.stat(&self.view, ino.0) {
             Ok(node) => reply.attr(&TTL, &attr(&node)),
+            Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+        match self.fs.readlink(&self.view, ino.0) {
+            Ok(data) => reply.data(&data),
+            Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn getxattr(&self, _: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let result = name
+            .to_str()
+            .ok_or_else(|| ArgosError::NoData("invalid xattr name".into()))
+            .and_then(|name| self.fs.getxattr(&self.view, ino.0, name));
+        match result {
+            Ok(data) if size == 0 => reply.size(data.len() as u32),
+            Ok(data) if data.len() <= size as usize => reply.data(&data),
+            Ok(_) => reply.error(Errno::ERANGE),
+            Err(ArgosError::NoData(_)) => reply.error(Errno::NO_XATTR),
+            Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn listxattr(&self, _: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        match self.fs.listxattr(&self.view, ino.0) {
+            Ok(names) => {
+                let data = names
+                    .into_iter()
+                    .flat_map(|name| name.into_bytes().into_iter().chain([0]))
+                    .collect::<Vec<_>>();
+                if size == 0 {
+                    reply.size(data.len() as u32);
+                } else if data.len() <= size as usize {
+                    reply.data(&data);
+                } else {
+                    reply.error(Errno::ERANGE);
+                }
+            }
             Err(err) => reply.error(errno(&err)),
         }
     }

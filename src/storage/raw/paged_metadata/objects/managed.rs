@@ -306,7 +306,34 @@ impl ManagedObjectGraph {
     ) -> Result<u64> {
         self.ensure_data_barrier()?;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
-        let encoding = Self::prepare_encoding(&self.regions, &mut tx, encoding, payloads)?;
+        let object = Self::stage_object(
+            &self.regions,
+            &mut tx,
+            view,
+            key,
+            encoding,
+            payloads,
+            decode,
+        )?;
+        let id = object.id;
+        namespace_edit(&mut tx)?;
+        let changes = tx.finish()?;
+        self.persist_payloads(&object.placement.encoding, payloads)?;
+        self.graph.tree.commit(&changes)?;
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_object(
+        regions: &BTreeMap<String, DataRegion>,
+        tx: &mut edit::Edit<'_>,
+        view: &str,
+        key: BlockKey,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<Object> {
+        let encoding = Self::prepare_encoding(regions, tx, encoding, payloads)?;
         verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
         let id = tx.id()?;
         let object = Object {
@@ -329,11 +356,7 @@ impl ManagedObjectGraph {
                 length: object.length,
             }),
         )?;
-        namespace_edit(&mut tx)?;
-        let changes = tx.finish()?;
-        self.persist_payloads(&object.placement.encoding, payloads)?;
-        self.graph.tree.commit(&changes)?;
-        Ok(id)
+        Ok(object)
     }
 
     pub fn relocate(

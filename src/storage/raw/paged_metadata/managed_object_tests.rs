@@ -680,6 +680,8 @@ fn managed_namespace_readonly_fuse_snapshot_mount() {
     }
     fs.create("live", 1, b"\xff", NamespaceKind::File, 0o644, 0, 0)
         .unwrap();
+    fs.symlink("live", 1, b"sym", b"file", 0, 0).unwrap();
+    fs.setxattr("live", ino, "user.tag", b"saved").unwrap();
     fs.fork_view("live", "saved", false).unwrap();
     fs.write_at("live", ino, 0, b"modified", &layout).unwrap();
     fs.rename("live", 1, b"file", 1, b"changed").unwrap();
@@ -708,8 +710,144 @@ fn managed_namespace_readonly_fuse_snapshot_mount() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect::<Vec<_>>();
-    assert_eq!(names.len(), 43);
+    assert_eq!(names.len(), 44);
+    assert_eq!(
+        std::fs::read_link(mountpoint.join("sym")).unwrap(),
+        std::path::PathBuf::from("file")
+    );
+    assert_eq!(std::fs::read(mountpoint.join("sym")).unwrap(), b"original");
     assert!(names.iter().any(|name| name.as_bytes() == b"\xff"));
     assert!(std::fs::write(mountpoint.join("file"), b"bad").is_err());
     session.umount_and_join().unwrap();
+}
+
+#[test]
+fn managed_namespace_metadata_symlinks_and_directory_links_are_snapshot_scoped() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 32);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let a = fs
+        .create("live", 1, b"a", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let b = fs
+        .create("live", a, b"b", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let link = fs
+        .symlink("live", b, b"link", b"../target", 1000, 1000)
+        .unwrap();
+    assert_eq!(fs.stat("live", 1).unwrap().nlink(), 3);
+    assert_eq!(fs.stat("live", a).unwrap().nlink(), 3);
+    assert_eq!(fs.stat("live", b).unwrap().nlink(), 2);
+    fs.setxattr("live", link, "user.tag", b"old").unwrap();
+    fs.set_attributes("live", link, Some(0o755), None, Some((123, 456)))
+        .unwrap();
+    fs.fork_view("live", "old", false).unwrap();
+    fs.setxattr("live", link, "user.tag", b"new").unwrap();
+    fs.rename("live", a, b"b", 1, b"b").unwrap();
+    assert_eq!(fs.stat("live", 1).unwrap().nlink(), 4);
+    assert_eq!(fs.stat("live", a).unwrap().nlink(), 2);
+    assert_eq!(fs.stat("old", 1).unwrap().nlink(), 3);
+    assert_eq!(fs.readlink("old", link).unwrap(), b"../target");
+    assert_eq!(fs.getxattr("old", link, "user.tag").unwrap(), b"old");
+    assert_eq!(fs.getxattr("live", link, "user.tag").unwrap(), b"new");
+    assert_eq!(fs.stat("old", link).unwrap().mtime_ns, 456);
+    assert!(fs
+        .setxattr("live", link, "security.capability", b"no")
+        .is_err());
+    assert!(fs.setxattr("old", link, "user.tag", b"bad").is_err());
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.stat("old", a).unwrap().nlink(), 3);
+    fs.unlink("live", b, b"link").unwrap();
+    fs.unlink("live", 1, b"b").unwrap();
+    assert_eq!(fs.stat("live", 1).unwrap().nlink(), 3);
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_exclusive_loop_lease_blocks_legacy_opens_and_aliases() {
+    use super::super::objects::ManagedFilesystem;
+    let (dir, backend, arenas, regions) = fixture_managed(2, 16);
+    let devices = backend
+        .list_devices()
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.device_id, d.path))
+        .collect::<Vec<_>>();
+    let paths = devices.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>();
+    let alias = dir.path().join("alias.img");
+    std::fs::hard_link(&paths[0], &alias).unwrap();
+    assert!(ManagedFilesystem::format_exclusive_loop(
+        devices.clone(),
+        POOL,
+        arenas.clone(),
+        regions.clone()
+    )
+    .is_err());
+    drop(backend);
+    let fs =
+        ManagedFilesystem::format_exclusive_loop(devices.clone(), POOL, arenas.clone(), regions)
+            .unwrap();
+    assert!(fs.has_exclusive_loop_lease());
+    assert!(FileBlockBackend::open_loop(&paths, false).is_err());
+    assert!(FileBlockBackend::open_loop(&[alias], true).is_err());
+    assert!(ManagedFilesystem::open_exclusive_loop(devices.clone(), POOL, arenas.clone()).is_err());
+    drop(fs);
+    let fs = ManagedFilesystem::open_exclusive_loop(devices, POOL, arenas).unwrap();
+    assert!(fs.has_exclusive_loop_lease());
+    drop(fs);
+    assert!(FileBlockBackend::open_loop(&paths, true).is_ok());
+}
+
+#[test]
+fn managed_namespace_multiblock_write_is_atomic_and_preserves_snapshot() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 64);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let first = vec![17; 65540];
+    let txid = fs.txid();
+    fs.write_at("live", ino, 0, &first, &layout).unwrap();
+    assert_eq!(fs.txid(), txid + 1);
+    fs.fork_view("live", "saved", false).unwrap();
+    let changed = vec![93; 16];
+    let txid = fs.txid();
+    fs.write_at("live", ino, 65530, &changed, &layout).unwrap();
+    assert_eq!(fs.txid(), txid + 1);
+    assert_eq!(fs.read_at("saved", ino, 65530, 16).unwrap(), vec![17; 10]);
+    assert_eq!(fs.read_at("live", ino, 65530, 16).unwrap(), changed);
+    let before = fs.audit().unwrap();
+    let txid = fs.txid();
+    assert!(matches!(
+        fs.write_at("live", ino, 131072, &vec![5; 262144], &layout),
+        Err(ArgosError::DiskFull { .. })
+    ));
+    assert_eq!(fs.txid(), txid);
+    assert_eq!(fs.audit().unwrap(), before);
+    assert_eq!(fs.stat("live", ino).unwrap().size, 65546);
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("live", ino, 65530, 16).unwrap(), changed);
+    assert_eq!(fs.read_at("saved", ino, 0, first.len()).unwrap(), first);
+    fs.audit().unwrap();
 }

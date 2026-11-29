@@ -150,12 +150,25 @@ materializing the namespace. The block-only API refuses namespace arenas.
   calls and rejects writes. The environment emitted a libfuse compatibility
   warning, but the tested operations succeeded.
 
-This is not the complete production namespace implementation. The
-experimental model still lacks persistent timestamps, POSIX directory
-nlink, symlinks, xattrs, ACLs, quotas, full statfs semantics, arbitrary
-multi-block write transactions, open-unlink lifetime, concurrent mount
-leases and writable FUSE. It has no CLI or production superblock entry.
-The read-only adapter currently reports epoch timestamps and approximate
+The namespace now also persists nanosecond atime/mtime/ctime, directory
+subdirectory counts (POSIX nlink), binary symlink targets and bounded
+user.* xattrs. Explicit attribute changes, hard links and cross-directory
+rename update these records transactionally. A write of up to 1 MiB,
+including an unaligned multi-block write, stages all payloads and namespace
+changes before publishing one certified transaction. The read-only FUSE
+adapter exposes symlink and user xattr reads. Local regular-file pool
+leases are obtained before opening or formatting roots via
+`ManagedFilesystem::{format,open}_exclusive_loop`; all normal
+FileBlockBackend regular-file opens take a shared advisory lock.
+The exclusive lease therefore also conflicts with legacy backend opens
+and hard-link/symlink aliases. Locks are tied to open file descriptions.
+
+This is not the complete production namespace implementation. Reads use
+noatime semantics; creation time, ACLs, quotas, full statfs, larger I/O
+requests, open-unlink lifetime and writable FUSE remain unfinished. The
+local lease is cooperative and covers ordinary image files, not direct
+uncooperative I/O, raw-device aliases or multiple hosts. It has no CLI
+or production superblock entry. The read-only adapter reports approximate
 allocated block counts. It does not imply production V3 boot/mount
 performance has been qualified. The format and API are still experimental.
 

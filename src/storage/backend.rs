@@ -180,11 +180,30 @@ impl FileBlockBackend {
         devices: Vec<(DeviceId, PathBuf)>,
         write: bool,
     ) -> Result<Self> {
+        Self::open_with_ids_mode(kind, devices, write, false)
+    }
+
+    /// Local regular-file pool lease. All ordinary FileBlockBackend
+    /// opens of those files hold a shared lock, so this exclusive open
+    /// conflicts even with a legacy reader. Do not use for raw devices:
+    /// device aliases and other hosts require stronger fencing.
+    pub fn open_loop_exclusive(devices: Vec<(DeviceId, PathBuf)>) -> Result<Self> {
+        Self::open_with_ids_mode(BackendKind::LoopBlock, devices, true, true)
+    }
+
+    fn open_with_ids_mode(
+        kind: BackendKind,
+        devices: Vec<(DeviceId, PathBuf)>,
+        write: bool,
+        exclusive: bool,
+    ) -> Result<Self> {
         let random_data_reads = kind == BackendKind::RawBlock;
         let mut map = BTreeMap::new();
         for (device_id, path) in devices {
-            let device = open_block_device(&path, write, random_data_reads)?;
-            map.insert(device_id, device);
+            let device = open_block_device(&path, write, random_data_reads, exclusive)?;
+            if map.insert(device_id, device).is_some() {
+                return Err(ArgosError::Invalid("duplicate device ID".into()));
+            }
         }
         Ok(Self {
             kind,
@@ -197,7 +216,7 @@ impl FileBlockBackend {
         let mut map = BTreeMap::new();
         for (index, path) in paths.iter().enumerate() {
             let id = format!("disk-{index:04}");
-            let device = open_block_device(path, write, random_data_reads)?;
+            let device = open_block_device(path, write, random_data_reads, false)?;
             map.insert(id, device);
         }
         Ok(Self {
@@ -485,11 +504,34 @@ fn same_open_device(first: &File, second: &File) -> Result<bool> {
     Ok(a.dev() == b.dev() && a.ino() == b.ino() && a.rdev() == b.rdev())
 }
 
-fn open_block_device(path: &Path, write: bool, random_data_reads: bool) -> Result<BlockDevice> {
+fn open_block_device(
+    path: &Path,
+    write: bool,
+    random_data_reads: bool,
+    exclusive: bool,
+) -> Result<BlockDevice> {
     let mut file = OpenOptions::new().read(true).write(write).open(path)?;
     // Independent open descriptions preserve sequential metadata readahead.
     // If the path changes or a second open fails, keep the original handle
     // and its default policy rather than reading from a different device.
+    let regular = file.metadata()?.is_file();
+    if exclusive && !regular {
+        return Err(ArgosError::Unsupported(
+            "exclusive loop lease requires a regular file".into(),
+        ));
+    }
+    if regular {
+        let mode = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        // The primary open file description retains the advisory lock
+        // until its last backend/worker reference is dropped.
+        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
+            return Err(ArgosError::Io(std::io::Error::last_os_error()));
+        }
+    }
     let shard_file = if random_data_reads {
         match File::open(path) {
             Ok(shard) if same_open_device(&file, &shard).unwrap_or(false) => {

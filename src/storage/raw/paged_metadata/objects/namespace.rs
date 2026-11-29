@@ -13,6 +13,7 @@ const NS_HEIGHT: u8 = 16;
 pub enum NamespaceKind {
     Directory,
     File,
+    Symlink,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,6 +26,66 @@ pub struct NamespaceInode {
     pub size: u64,
     pub links: u64,
     pub parent: u64,
+    pub subdirs: u64,
+    pub atime_ns: u64,
+    pub mtime_ns: u64,
+    pub ctime_ns: u64,
+    pub symlink: Option<Vec<u8>>,
+    pub xattrs: BTreeMap<String, Vec<u8>>,
+}
+
+pub(super) fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+impl NamespaceInode {
+    pub fn nlink(&self) -> u64 {
+        if self.kind == NamespaceKind::Directory {
+            2u64.saturating_add(self.subdirs)
+        } else {
+            self.links
+        }
+    }
+    fn valid(&self) -> bool {
+        self.id != 0
+            && self.links > 0
+            && self.parent != 0
+            && match self.kind {
+                NamespaceKind::Directory => {
+                    self.size == 0 && self.symlink.is_none() && self.links == 1
+                }
+                NamespaceKind::File => self.subdirs == 0 && self.symlink.is_none(),
+                NamespaceKind::Symlink => {
+                    self.subdirs == 0
+                        && self.symlink.as_ref().is_some_and(|v| {
+                            !v.is_empty()
+                                && v.len() <= 4096
+                                && !v.contains(&0)
+                                && self.size == v.len() as u64
+                        })
+                }
+            }
+            && self.xattrs.len() <= 32
+            && self
+                .xattrs
+                .iter()
+                .all(|(k, v)| valid_xattr(k) && v.len() <= 4096)
+            && self
+                .xattrs
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+                <= 16384
+    }
+}
+pub(super) fn valid_xattr(name: &str) -> bool {
+    name.starts_with("user.")
+        && name.len() > 5
+        && name.len() <= 255
+        && !name.contains(char::from(0))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -102,11 +163,7 @@ impl NsBody {
                 for (key, value) in entries {
                     match (key, value) {
                         (NsKey::Inode(id), NsValue::Inode(inode))
-                            if *id != 0
-                                && *id == inode.id
-                                && inode.links > 0
-                                && inode.parent != 0
-                                && (inode.kind == NamespaceKind::File || inode.size == 0) => {}
+                            if *id == inode.id && inode.valid() => {}
                         (NsKey::Entry(parent, name), NsValue::Entry(child))
                             if *parent != 0 && *child != 0 && name_valid(name) => {}
                         _ => return Err(corrupt("invalid namespace key/value")),
@@ -169,6 +226,12 @@ pub(super) fn initial_root() -> Result<(NsRef, NsNode)> {
         size: 0,
         links: 1,
         parent: 1,
+        subdirs: 0,
+        atime_ns: now_ns(),
+        mtime_ns: now_ns(),
+        ctime_ns: now_ns(),
+        symlink: None,
+        xattrs: BTreeMap::new(),
     };
     let body = NsBody::Leaf(vec![(NsKey::Inode(1), NsValue::Inode(inode))]);
     let ptr = body.descriptor(2)?;
@@ -578,6 +641,7 @@ pub(super) fn audit_view(
         return Err(corrupt("missing valid namespace root inode"));
     }
     let mut links = BTreeMap::<u64, u64>::new();
+    let mut subdirs = BTreeMap::<u64, u64>::new();
     let mut children = BTreeMap::<u64, Vec<u64>>::new();
     for (parent, child) in entries {
         if !inodes
@@ -594,6 +658,9 @@ pub(super) fn audit_view(
         if child == 1 || (inode.kind == NamespaceKind::Directory && inode.parent != parent) {
             return Err(corrupt("invalid directory parent edge"));
         }
+        if inode.kind == NamespaceKind::Directory {
+            *subdirs.entry(parent).or_default() += 1;
+        }
         let count = links.entry(child).or_default();
         *count = count
             .checked_add(1)
@@ -601,6 +668,9 @@ pub(super) fn audit_view(
         children.entry(parent).or_default().push(child);
     }
     for (&id, inode) in &inodes {
+        if inode.subdirs != subdirs.get(&id).copied().unwrap_or(0) {
+            return Err(corrupt("directory subdirectory ledger mismatch"));
+        }
         if id != 1
             && (links.get(&id) != Some(&inode.links)
                 || inode.kind == NamespaceKind::Directory && inode.links != 1)

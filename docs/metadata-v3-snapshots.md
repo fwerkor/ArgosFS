@@ -36,6 +36,12 @@ snapshot. It must not be advertised or silently imported as one.
 > writable FUSE, pool leases, production migration or final feature
 > negotiation. See the development document.
 
+> The managed namespace additionally retains timestamps, symlink targets,
+> directory link counts and bounded user xattrs in the same shared roots.
+> Bounded multi-block writes are atomic. Local regular-file leases now
+> prevent conflicting cooperative backend opens before accessing roots.
+> Raw-device/cluster fencing and writable mount semantics remain gates.
+
 ## 1. Scope and contract
 
 The first production implementation supports atomic, pool-wide read-only

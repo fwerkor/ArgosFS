@@ -3,21 +3,25 @@
 //! namespace. Fixed block size and bounded compound operations are part of
 //! this prototype, not a final POSIX contract.
 use super::*;
+use crate::storage::backend::FileBlockBackend;
 use crate::storage::raw::paged_metadata::objects::namespace::{
     self as ns, DirectoryPage, NamespaceInode, NamespaceKind, NsKey,
 };
+use std::{path::PathBuf, sync::Arc};
 
 pub const BLOCK_SIZE: u64 = 64 * 1024;
 const MAX_DEPTH: usize = 1024;
 
 pub struct ManagedFilesystem {
     inner: ManagedObjectGraph,
+    leased: bool,
 }
 
 impl ManagedFilesystem {
     pub fn initialize(tree: TypedMetadata, regions: Vec<DataRegion>) -> Result<Self> {
         Ok(Self {
             inner: ManagedObjectGraph::initialize_inner(tree, regions, true)?,
+            leased: false,
         })
     }
     pub fn open(tree: TypedMetadata) -> Result<Self> {
@@ -27,7 +31,36 @@ impl ManagedFilesystem {
         if root.kind != NamespaceKind::Directory || root.parent != 1 {
             return Err(corrupt("invalid root directory"));
         }
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            leased: false,
+        })
+    }
+    /// Acquire all local image locks before reading or formatting any root.
+    /// An alias (hard link or symlink) to a locked image also conflicts.
+    pub fn format_exclusive_loop(
+        devices: Vec<(String, PathBuf)>,
+        pool: [u8; 16],
+        arenas: Vec<super::super::super::Arena>,
+        regions: Vec<DataRegion>,
+    ) -> Result<Self> {
+        let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
+        let mut fs = Self::initialize(TypedMetadata::format(backend, pool, arenas)?, regions)?;
+        fs.leased = true;
+        Ok(fs)
+    }
+    pub fn open_exclusive_loop(
+        devices: Vec<(String, PathBuf)>,
+        pool: [u8; 16],
+        arenas: Vec<super::super::super::Arena>,
+    ) -> Result<Self> {
+        let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
+        let mut fs = Self::open(TypedMetadata::open(backend, pool, arenas)?)?;
+        fs.leased = true;
+        Ok(fs)
+    }
+    pub fn has_exclusive_loop_lease(&self) -> bool {
+        self.leased
     }
     fn edit(&self) -> Result<edit::Edit<'_>> {
         edit::Edit::new(&self.inner.graph.tree)
@@ -81,11 +114,52 @@ impl ManagedFilesystem {
         uid: u32,
         gid: u32,
     ) -> Result<u64> {
+        if kind == NamespaceKind::Symlink {
+            return Err(invalid("use symlink creation API"));
+        }
+        self.create_node(view, parent, name, kind, mode, (uid, gid), None)
+    }
+
+    pub fn symlink(
+        &mut self,
+        view: &str,
+        parent: u64,
+        name: &[u8],
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+    ) -> Result<u64> {
+        if target.is_empty() || target.len() > 4096 || target.contains(&0) {
+            return Err(invalid("invalid symlink target"));
+        }
+        self.create_node(
+            view,
+            parent,
+            name,
+            NamespaceKind::Symlink,
+            0o777,
+            (uid, gid),
+            Some(target.to_vec()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_node(
+        &mut self,
+        view: &str,
+        parent: u64,
+        name: &[u8],
+        kind: NamespaceKind,
+        mode: u32,
+        owner: (u32, u32),
+        target: Option<Vec<u8>>,
+    ) -> Result<u64> {
         let mut tx = self.edit()?;
         if ns::child(&tx, view, parent, name)?.is_some() {
             return Err(ArgosError::AlreadyExists("directory entry".into()));
         }
         let id = tx.id()?;
+        let now = ns::now_ns();
         ns::set_inode(
             &mut tx,
             view,
@@ -93,22 +167,128 @@ impl ManagedFilesystem {
                 id,
                 kind,
                 mode,
-                uid,
-                gid,
-                size: 0,
+                uid: owner.0,
+                gid: owner.1,
+                size: target.as_ref().map_or(0, |v| v.len() as u64),
                 links: 1,
                 parent,
+                subdirs: 0,
+                atime_ns: now,
+                mtime_ns: now,
+                ctime_ns: now,
+                symlink: target,
+                xattrs: BTreeMap::new(),
             },
         )?;
         ns::set_child(&mut tx, view, parent, name, Some(id))?;
+        Self::touch_dir(
+            &mut tx,
+            view,
+            parent,
+            if kind == NamespaceKind::Directory {
+                1
+            } else {
+                0
+            },
+        )?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
         Ok(id)
     }
+    fn touch_dir(tx: &mut edit::Edit<'_>, view: &str, id: u64, delta: i64) -> Result<()> {
+        let mut node = ns::inode(tx, view, id)?;
+        if node.kind != NamespaceKind::Directory {
+            return Err(corrupt("parent is not directory"));
+        }
+        node.subdirs = node
+            .subdirs
+            .checked_add_signed(delta)
+            .ok_or_else(|| corrupt("subdirectory count overflow"))?;
+        node.mtime_ns = ns::now_ns();
+        node.ctime_ns = node.mtime_ns;
+        ns::set_inode(tx, view, node)
+    }
+    pub fn readlink(&self, view: &str, id: u64) -> Result<Vec<u8>> {
+        self.stat(view, id)?
+            .symlink
+            .ok_or_else(|| invalid("inode is not symlink"))
+    }
+    pub fn getxattr(&self, view: &str, id: u64, name: &str) -> Result<Vec<u8>> {
+        self.stat(view, id)?
+            .xattrs
+            .remove(name)
+            .ok_or_else(|| ArgosError::NoData(name.into()))
+    }
+    pub fn listxattr(&self, view: &str, id: u64) -> Result<Vec<String>> {
+        Ok(self.stat(view, id)?.xattrs.into_keys().collect())
+    }
+    pub fn setxattr(&mut self, view: &str, id: u64, name: &str, value: &[u8]) -> Result<()> {
+        if !ns::valid_xattr(name) || value.len() > 4096 {
+            return Err(invalid("unsupported or oversized user xattr"));
+        }
+        let mut tx = self.edit()?;
+        let mut inode = ns::inode(&tx, view, id)?;
+        inode.xattrs.insert(name.into(), value.to_vec());
+        if inode.xattrs.len() > 32
+            || inode
+                .xattrs
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+                > 16384
+        {
+            return Err(invalid("inode xattr budget exceeded"));
+        }
+        inode.ctime_ns = ns::now_ns();
+        ns::set_inode(&mut tx, view, inode)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+    pub fn removexattr(&mut self, view: &str, id: u64, name: &str) -> Result<()> {
+        let mut tx = self.edit()?;
+        let mut inode = ns::inode(&tx, view, id)?;
+        if inode.xattrs.remove(name).is_none() {
+            return Err(ArgosError::NoData(name.into()));
+        }
+        inode.ctime_ns = ns::now_ns();
+        ns::set_inode(&mut tx, view, inode)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+    pub fn set_attributes(
+        &mut self,
+        view: &str,
+        id: u64,
+        mode: Option<u32>,
+        owner: Option<(u32, u32)>,
+        times: Option<(u64, u64)>,
+    ) -> Result<()> {
+        let mut tx = self.edit()?;
+        let mut inode = ns::inode(&tx, view, id)?;
+        if let Some(mode) = mode {
+            inode.mode = mode & 0o7777;
+        }
+        if let Some((uid, gid)) = owner {
+            inode.uid = uid;
+            inode.gid = gid;
+            inode.mode &= !0o6000;
+        }
+        if let Some((atime, mtime)) = times {
+            inode.atime_ns = atime;
+            inode.mtime_ns = mtime;
+        }
+        inode.ctime_ns = ns::now_ns();
+        ns::set_inode(&mut tx, view, inode)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
     pub fn link(&mut self, view: &str, ino: u64, parent: u64, name: &[u8]) -> Result<()> {
         let mut tx = self.edit()?;
         let mut node = ns::inode(&tx, view, ino)?;
-        if node.kind != NamespaceKind::File {
+        if node.kind == NamespaceKind::Directory {
             return Err(invalid("directory hard links are forbidden"));
         }
         if ns::child(&tx, view, parent, name)?.is_some() {
@@ -118,8 +298,10 @@ impl ManagedFilesystem {
             .links
             .checked_add(1)
             .ok_or_else(|| invalid("inode link count overflow"))?;
+        node.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, node)?;
         ns::set_child(&mut tx, view, parent, name, Some(ino))?;
+        Self::touch_dir(&mut tx, view, parent, 0)?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
         Ok(())
@@ -136,6 +318,17 @@ impl ManagedFilesystem {
             return Err(ArgosError::DirectoryNotEmpty(id.to_string()));
         }
         ns::set_child(tx, view, parent, name, None)?;
+        Self::touch_dir(
+            tx,
+            view,
+            parent,
+            if node.kind == NamespaceKind::Directory {
+                -1
+            } else {
+                0
+            },
+        )?;
+        node.ctime_ns = ns::now_ns();
         node.links = node
             .links
             .checked_sub(1)
@@ -182,24 +375,34 @@ impl ManagedFilesystem {
             }
         }
         if let Some(target) = target {
-            if ns::inode(&tx, view, target)?.kind != node.kind {
+            if (ns::inode(&tx, view, target)?.kind == NamespaceKind::Directory)
+                != (node.kind == NamespaceKind::Directory)
+            {
                 return Err(invalid("rename type mismatch"));
             }
             Self::remove_link(&mut tx, view, to, new, target)?;
         }
         ns::set_child(&mut tx, view, from, old, None)?;
         ns::set_child(&mut tx, view, to, new, Some(id))?;
-        if node.kind == NamespaceKind::Directory {
-            node.parent = to;
-            ns::set_inode(&mut tx, view, node)?;
+        let is_dir = node.kind == NamespaceKind::Directory;
+        if from != to {
+            Self::touch_dir(&mut tx, view, from, if is_dir { -1 } else { 0 })?;
+            Self::touch_dir(&mut tx, view, to, if is_dir { 1 } else { 0 })?;
+        } else {
+            Self::touch_dir(&mut tx, view, from, 0)?;
         }
+        if is_dir {
+            node.parent = to;
+        }
+        node.ctime_ns = ns::now_ns();
+        ns::set_inode(&mut tx, view, node)?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
         Ok(())
     }
-    /// One aligned logical block per transaction. Short writes preserve
-    /// the previous block tail; holes read as zero. Caller handles splitting
-    /// arbitrary write requests into bounded blocks.
+    /// A bounded arbitrary-offset write is one certified transaction,
+    /// including all new Block mappings and the inode size. All allocation
+    /// and namespace preflight completes before writing any payload.
     pub fn write_at(
         &mut self,
         view: &str,
@@ -215,28 +418,62 @@ impl ManagedFilesystem {
         if data.is_empty() {
             return Ok(0);
         }
-        let start = offset / BLOCK_SIZE * BLOCK_SIZE;
-        let within = (offset - start) as usize;
-        let end = within
-            .checked_add(data.len())
-            .filter(|end| *end <= BLOCK_SIZE as usize)
-            .ok_or_else(|| invalid("write crosses object boundary"))?;
+        if data.len() > 1024 * 1024 {
+            return Err(invalid("compound write exceeds 1 MiB budget"));
+        }
         let logical_end = offset
             .checked_add(data.len() as u64)
             .ok_or_else(|| invalid("file offset overflow"))?;
-        let key = BlockKey {
-            inode: ino,
-            offset: start,
-        };
-        let mut bytes = self.inner.read_plain(view, key)?.unwrap_or_default();
-        bytes.resize(bytes.len().max(end), 0);
-        bytes[within..end].copy_from_slice(data);
-        let (encoding, payloads) = codec::encode(&bytes, layout)?;
+        self.inner.ensure_data_barrier()?;
+        let mut tx = self.edit()?;
+        let mut staged = Vec::new();
+        let mut total_payload = 0usize;
+        let mut done = 0;
+        while done < data.len() {
+            let current = offset + done as u64;
+            let start = current / BLOCK_SIZE * BLOCK_SIZE;
+            let within = (current - start) as usize;
+            let amount = (BLOCK_SIZE as usize - within).min(data.len() - done);
+            let key = BlockKey {
+                inode: ino,
+                offset: start,
+            };
+            let mut bytes = if within == 0 && amount == BLOCK_SIZE as usize {
+                Vec::new()
+            } else {
+                self.inner.read_plain(view, key)?.unwrap_or_default()
+            };
+            bytes.resize(bytes.len().max(within + amount), 0);
+            bytes[within..within + amount].copy_from_slice(&data[done..done + amount]);
+            let (encoding, payloads) = codec::encode(&bytes, layout)?;
+            for payload in &payloads {
+                total_payload = total_payload
+                    .checked_add(payload.len())
+                    .filter(|n| *n <= MAX_PAYLOAD)
+                    .ok_or_else(|| invalid("compound encoded payload budget exceeded"))?;
+            }
+            let object = ManagedObjectGraph::stage_object(
+                &self.inner.regions,
+                &mut tx,
+                view,
+                key,
+                encoding,
+                &payloads,
+                codec::decode_full,
+            )?;
+            staged.push((object.placement.encoding, payloads));
+            done += amount;
+        }
         node.size = node.size.max(logical_end);
-        self.inner
-            .write_with_edit(view, key, encoding, &payloads, codec::decode_full, |tx| {
-                ns::set_inode(tx, view, node)
-            })?;
+        node.mtime_ns = ns::now_ns();
+        node.ctime_ns = node.mtime_ns;
+        node.mode &= !0o6000;
+        ns::set_inode(&mut tx, view, node)?;
+        let changes = tx.finish()?;
+        for (encoding, payloads) in &staged {
+            self.inner.persist_payloads(encoding, payloads)?;
+        }
+        self.inner.graph.tree.commit(&changes)?;
         Ok(data.len())
     }
     /// Shrink removes whole covered Block subtrees without enumerating
@@ -259,6 +496,9 @@ impl ManagedFilesystem {
         }
         let shrink = size < inode.size;
         inode.size = size;
+        inode.mtime_ns = ns::now_ns();
+        inode.ctime_ns = inode.mtime_ns;
+        inode.mode &= !0o6000;
         let start = size / BLOCK_SIZE * BLOCK_SIZE;
         let within = (size - start) as usize;
         let remove_from = if within == 0 {
