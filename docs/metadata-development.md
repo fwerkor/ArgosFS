@@ -58,10 +58,23 @@ key material is read into zeroizing buffers. The metadata-only status query
 reports registered and locked epoch IDs. Ordinary root preflight and mount
 refuse encrypted pools until all registered epochs are unlocked; no historical
 object can silently become unreadable due to missing key provisioning.
-`enable-encryption ROOT --key-file PATH` supports a certified pool selector
-and initializes encryption on an empty object graph; explicit rotation uses
-`managed add-key-epoch`. Enabling encryption on a populated plaintext pool
-is deliberately unsupported, rather than an insecure partial conversion.
+`enable-encryption ROOT --key-file PATH` supports a certified pool selector.
+On an empty object graph it registers the first epoch. On a populated
+plaintext pool it converts in place: the epoch is registered together with
+the transaction that marks the boundary, and every object written before
+that boundary is rewritten under the new epoch by the ordinary resumable
+rekey sweep. `managed convert-plaintext` exposes the same conversion with an
+explicit encoding layout, and `convert_with_layout` resumes an interrupted
+sweep from its durable cursor instead of restarting. Mid-sweep the graph
+legitimately contains both plaintext and ciphertext placements; the full
+audit accepts a plaintext placement only when it was written before the
+registration boundary, and the conversion flag on the sweep cursor keeps the
+audit consistent while the sweep is in flight. Repeating `enable-encryption`
+is refused; explicit rotation still uses `managed add-key-epoch`.
+
+The conversion is content encryption, not a secure erase: plaintext bytes
+remain on media until the old root and every retired placement have aged
+out, and a plaintext object's digest stays visible in metadata.
 CapOS can specify `ARGOSFS_ROOT_POOL_CONFIG` in the trusted initramfs
 configuration; operators must provision the referenced key files separately.
 

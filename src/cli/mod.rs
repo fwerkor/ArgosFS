@@ -1116,10 +1116,21 @@ pub fn run() -> Result<()> {
                     bail!("encryption is already enabled; use managed add-key-epoch for explicit rotation");
                 }
                 pool.ensure_metadata_headroom(512)?;
-                let epoch = pool.fs.add_key_epoch(&passphrase)?;
+                // A populated plaintext pool is converted in place by the
+                // ordinary resumable rekey sweep; an empty one simply gains
+                // its first epoch.
+                let layout = pool.layout.clone();
+                let report = pool.fs.convert_plaintext(&passphrase, layout)?;
+                pool.fs.sync()?;
                 println!(
                     "{}",
-                    json!({"encryption_enabled":true,"active_key_epoch":epoch,"rewritten_objects":0})
+                    json!({
+                        "encryption_enabled": true,
+                        "active_key_epoch": report.epoch,
+                        "rewritten_objects": if reencrypt { report.rekeyed } else { 0 },
+                        "scanned_objects": report.scanned,
+                        "damaged_objects": report.damaged
+                    })
                 );
                 return Ok(());
             }

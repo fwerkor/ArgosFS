@@ -285,6 +285,17 @@ pub(super) enum ManagedCommand {
         storage: Selector,
         passphrase_file: PathBuf,
     },
+    /// Encrypt a pool that already holds plaintext objects.
+    ///
+    /// Registers the first key epoch and rewrites every existing object under
+    /// it. Resumable: an interrupted sweep keeps its durable cursor.
+    ConvertPlaintext {
+        #[command(flatten)]
+        storage: Selector,
+        passphrase_file: PathBuf,
+        #[command(flatten)]
+        layout: LayoutArgs,
+    },
     /// Remove an unused, non-active epoch after the recovery-root barrier.
     RetireKeyEpoch {
         #[command(flatten)]
@@ -563,6 +574,20 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
         }
         ManagedCommand::RetireKeyEpoch { storage, epoch } => {
             storage.open()?.fs.retire_key_epoch(epoch)?
+        }
+        ManagedCommand::ConvertPlaintext {
+            storage,
+            passphrase_file,
+            layout,
+        } => {
+            let pass = zeroize::Zeroizing::new(std::fs::read_to_string(passphrase_file)?);
+            let mut pool = storage.open()?;
+            let layout = layout.resolve(&pool)?;
+            let report = pool
+                .fs
+                .convert_plaintext(pass.trim_end_matches(['\r', '\n']), layout)?;
+            pool.fs.sync()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         ManagedCommand::StartRekey { storage, layout } => {
             let mut pool = storage.open()?;

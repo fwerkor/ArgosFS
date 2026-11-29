@@ -234,8 +234,21 @@ impl ManagedObjectGraph {
         encoding: &FileBlock,
         shards: Vec<Option<Vec<u8>>>,
     ) -> Result<Vec<u8>> {
+        self.decode_object_mode(id, encoding, shards, false)
+    }
+    /// `converting` accepts a plaintext object even though the graph already
+    /// has an active epoch. Only the conversion sweep may do that: it is
+    /// rewriting exactly those objects, and refusing them would make a
+    /// populated pool impossible to encrypt.
+    pub(super) fn decode_object_mode(
+        &self,
+        id: u64,
+        encoding: &FileBlock,
+        shards: Vec<Option<Vec<u8>>>,
+        converting: bool,
+    ) -> Result<Vec<u8>> {
         let epoch = encoding_epoch(encoding)?;
-        if epoch.is_none() && self.active_key_epoch()?.is_some() {
+        if epoch.is_none() && !converting && self.active_key_epoch()?.is_some() {
             return Err(corrupt("plaintext object in encrypted graph"));
         }
         let cipher = epoch.map(|epoch| self.cipher(id, epoch)).transpose()?;

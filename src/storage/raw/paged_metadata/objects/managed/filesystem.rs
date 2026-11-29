@@ -201,6 +201,21 @@ impl ManagedFilesystem {
     pub fn add_key_epoch(&mut self, passphrase: &str) -> Result<u64> {
         self.inner.add_key_epoch(passphrase)
     }
+    /// Register the first key epoch. Only an empty graph can take this path;
+    /// use `convert_plaintext` for a pool that already holds objects.
+    pub fn enable_encryption(&mut self, passphrase: &str) -> Result<u64> {
+        self.inner.enable_encryption(passphrase)
+    }
+    /// Register a key epoch and rewrite every plaintext object into `layout`
+    /// so a populated pool becomes encrypted. Resumable: an interrupted sweep
+    /// keeps its durable cursor and a later call continues from it.
+    pub fn convert_plaintext(
+        &mut self,
+        passphrase: &str,
+        layout: ObjectLayout,
+    ) -> Result<ConversionReport> {
+        self.inner.convert_plaintext(passphrase, layout)
+    }
     pub fn retire_key_epoch(&mut self, epoch: u64) -> Result<()> {
         self.inner.retire_key_epoch(epoch)
     }

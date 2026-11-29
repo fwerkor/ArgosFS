@@ -5,10 +5,25 @@ use super::*;
 use crate::{data::crypto, types::EncryptionConfig};
 
 const MAX_EPOCHS: usize = 32;
+
+/// Result of converting a plaintext pool, or of resuming an interrupted one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ConversionReport {
+    pub epoch: u64,
+    pub scanned: u64,
+    pub rekeyed: u64,
+    pub damaged: u64,
+    pub failures: u64,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(in crate::storage::raw::paged_metadata::objects) struct KeyRegistry {
     pub active: u64,
     pub slots: BTreeMap<u64, EncryptionConfig>,
+    /// Transaction that registered the first epoch. Every placement older
+    /// than this may legitimately still be plaintext while a conversion is
+    /// in flight; nothing newer ever can be.
+    #[serde(default)]
+    pub registered_txid: Option<u64>,
 }
 pub(in crate::storage::raw::paged_metadata::objects) fn registry_key() -> TypedKey {
     key(LIFECYCLE, b"managed-keys/v1")
@@ -98,6 +113,97 @@ impl ManagedObjectGraph {
         }
         Ok(registry)
     }
+    /// Start encrypting a pool that already holds plaintext objects.
+    ///
+    /// Registering a key epoch is what flips the graph to encrypted mode, so
+    /// objects written before that would become unreadable and every new
+    /// write would be refused as "plaintext object in encrypted graph". The
+    /// conversion therefore registers the epoch and returns the layout the
+    /// object set must be rewritten into; the caller runs the ordinary
+    /// resumable rekey sweep, which re-encodes each object under the new
+    /// active epoch and is safe to interrupt and resume.
+    ///
+    /// This is a content conversion, not a secure erase: plaintext remains on
+    /// media until the old root and every retired placement have aged out.
+    pub fn enable_encryption(&mut self, passphrase: &str) -> Result<u64> {
+        if self
+            .scrub_progress()?
+            .is_some_and(|p| !p.complete || p.rekey_epoch.is_some())
+        {
+            return Err(ArgosError::Conflict(
+                "finish the active sweep before converting the pool".into(),
+            ));
+        }
+        if self.active_key_epoch()?.is_some() {
+            return Err(invalid(
+                "encryption is already enabled; add a key epoch to rotate",
+            ));
+        }
+        self.register_epoch(passphrase, true)
+    }
+
+    /// Convert a nonempty plaintext pool in place: register the epoch, then
+    /// drive the resumable sweep to completion. `layout` selects the encoding
+    /// used for every rewritten object and must span configured members that
+    /// are currently available. Interrupting the sweep leaves a durable
+    /// cursor, so a later call resumes instead of restarting.
+    pub fn convert_plaintext(
+        &mut self,
+        passphrase: &str,
+        layout: ObjectLayout,
+    ) -> Result<ConversionReport> {
+        let epoch = self.enable_encryption(passphrase)?;
+        self.convert_with_layout(epoch, layout)
+    }
+
+    /// Resume an incomplete conversion, or finish one whose registry entry
+    /// is already present but whose rekey sweep never completed.
+    pub fn convert_with_layout(
+        &mut self,
+        epoch: u64,
+        layout: ObjectLayout,
+    ) -> Result<ConversionReport> {
+        if self.active_key_epoch()? != Some(epoch) {
+            return Err(ArgosError::Conflict("conversion epoch is not active".into()));
+        }
+        self.require_rekey_keys(epoch)?;
+        // Resume an interrupted conversion instead of refusing it: the durable
+        // cursor is exactly what makes the operation restartable.
+        let active = self
+            .scrub_progress()?
+            .filter(|p| !p.complete && p.rekey_epoch == Some(epoch));
+        let mut progress = match active {
+            Some(progress) => progress,
+            None => {
+                if self.scrub_progress()?.is_some_and(|p| !p.complete) {
+                    return Err(ArgosError::Conflict(
+                        "finish the active sweep before converting the pool".into(),
+                    ));
+                }
+                self.start_rekey_mode(layout, true)?
+            }
+        };
+        // Bounded pages, resumable at any object boundary. Each step commits
+        // its rewritten objects before advancing the persisted cursor.
+        while !progress.complete {
+            let (next, _page) = self.scrub_step(48)?;
+            progress = next;
+            if progress.failed != 0 {
+                return Err(ArgosError::Message(format!(
+                    "conversion stopped after {} failures",
+                    progress.failed
+                )));
+            }
+        }
+        Ok(ConversionReport {
+            epoch,
+            scanned: progress.scanned,
+            rekeyed: progress.rekeyed,
+            damaged: progress.damaged,
+            failures: progress.failed,
+        })
+    }
+
     pub fn active_key_epoch(&self) -> Result<Option<u64>> {
         Ok(self.key_registry()?.map(|r| r.active))
     }
@@ -133,6 +239,12 @@ impl ManagedObjectGraph {
     /// write epoch. Old keys are never discarded or silently overwritten.
     /// This is not a secure erase of any historical plaintext on media.
     pub fn add_key_epoch(&mut self, passphrase: &str) -> Result<u64> {
+        self.register_epoch(passphrase, false)
+    }
+    /// Register the first epoch for a graph that may already hold plaintext
+    /// objects. Only the conversion path may bypass the empty-graph rule,
+    /// because it immediately rewrites every existing object.
+    fn register_epoch(&mut self, passphrase: &str, converting: bool) -> Result<u64> {
         if self
             .scrub_progress()?
             .is_some_and(|p| !p.complete && p.rekey_epoch.is_some())
@@ -154,14 +266,16 @@ impl ManagedObjectGraph {
                 r
             }
             None => {
-                if !self.objects_page(None, 1)?.0.is_empty()
-                    || !self.graph.retired_placements(None, 1)?.0.is_empty()
+                if !converting
+                    && (!self.objects_page(None, 1)?.0.is_empty()
+                        || !self.graph.retired_placements(None, 1)?.0.is_empty())
                 {
                     return Err(invalid("enable encryption only on an empty managed graph"));
                 }
                 KeyRegistry {
                     active: 0,
                     slots: BTreeMap::new(),
+                    registered_txid: None,
                 }
             }
         };
@@ -177,6 +291,11 @@ impl ManagedObjectGraph {
         let derived = crypto::derive_key_for_config(&config, passphrase, &aad)?;
         registry.active = epoch;
         registry.slots.insert(epoch, config);
+        if registry.registered_txid.is_none() {
+            // The transaction that publishes this write is the boundary: any
+            // placement older than it may still be plaintext.
+            registry.registered_txid = Some(self.graph.tree.txid().saturating_add(1));
+        }
         registry.validate()?;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
         tx.put(registry_key(), &registry)?;

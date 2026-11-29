@@ -88,12 +88,19 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     if let Some(registry) = &registry {
         registry.validate()?;
     }
-    let verify_epoch = |encoding: &FileBlock| -> Result<()> {
+    // The first epoch's registration transaction is the boundary: a placement
+    // written before it can still be plaintext, because the conversion sweep
+    // (or a retained recovery root) may not have rewritten it yet. A plaintext
+    // placement written at or after it is illegal - every write path encrypts
+    // once an epoch is active.
+    let plaintext_before = registry.as_ref().and_then(|r| r.registered_txid);
+    let verify_epoch = |encoding: &FileBlock, written: u64| -> Result<()> {
         if !state.managed {
             return Ok(());
         }
         match (managed::encoding_epoch(encoding)?, &registry) {
             (None, None) => Ok(()),
+            (None, Some(_)) if plaintext_before.is_some_and(|txid| written < txid) => Ok(()),
             (Some(epoch), Some(registry)) if registry.slots.contains_key(&epoch) => Ok(()),
             _ => Err(corrupt(
                 "object refers to unavailable key epoch or violates encryption policy",
@@ -355,12 +362,12 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     let mut expected = BTreeMap::new();
     let mut versions = BTreeSet::new();
     for object in objects.values() {
-        verify_epoch(&object.placement.encoding)?;
+        verify_epoch(&object.placement.encoding, object.placement.written_txid)?;
         versions.insert((object.id, object.placement.revision));
         expected_placement(&mut expected, object.id, &object.placement)?;
     }
     for record in &retired {
-        verify_epoch(&record.placement.encoding)?;
+        verify_epoch(&record.placement.encoding, record.placement.written_txid)?;
         if !versions.insert((record.object, record.placement.revision)) {
             return Err(corrupt("duplicate placement revision"));
         }

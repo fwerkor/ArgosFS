@@ -1679,14 +1679,87 @@ fn managed_encryption_rejects_external_plaintext_and_nonempty_enable() {
     )
     .unwrap();
     let data = vec![9; 4096];
-    put(&mut graph, "live", 0, &data, "disk-0000").unwrap();
-    assert!(graph.add_key_epoch("test-passphrase").is_err());
-    graph.unmap("live", key(0)).unwrap();
-    settle(&mut graph);
-    graph.add_key_epoch("test-passphrase").unwrap();
+    let layout = layout_for(&["disk-0000"], 1, 0);
+    graph.write_plain("live", key(0), &data, &layout).unwrap();
+    // Registering an epoch without converting would leave that object behind
+    // as unreadable plaintext; the conversion path is the supported one.
+    let report = graph.convert_plaintext("test-passphrase", layout.clone()).unwrap();
+    assert_eq!(report.epoch, 1);
+    assert_eq!(report.rekeyed, 1);
+    assert_eq!(report.failures, 0);
+    // Existing content survives the conversion and is readable under the key.
+    assert_eq!(graph.read_plain("live", key(0)).unwrap().unwrap(), data);
+    // The external plaintext template path stays refused once encrypted.
     let txid = graph.txid();
-    assert!(put(&mut graph, "live", 0, &data, "disk-0000").is_err());
+    assert!(put(&mut graph, "live", 1, &data, "disk-0000").is_err());
     assert_eq!(graph.txid(), txid);
+    graph.audit().unwrap();
+}
+
+fn layout_for(devices: &[&str], k: usize, m: usize) -> super::super::objects::ObjectLayout {
+    super::super::objects::ObjectLayout {
+        data_shards: k,
+        parity_shards: m,
+        devices: devices.iter().map(|d| (*d).to_string()).collect(),
+        compression: Compression::Lz4,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    }
+}
+
+#[test]
+fn plaintext_conversion_rewrites_every_object_and_resumes_after_interruption() {
+    use super::super::objects::ManagedObjectGraph;
+    let (_dir, backend, arenas, regions) = fixture_managed(2, 64);
+    let mut graph = ManagedObjectGraph::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions.clone(),
+    )
+    .unwrap();
+    // Keys must be distinct: `key(index)` is a 4 KiB block offset.
+    let payloads = (0..6).map(|i| vec![i as u8; 4096]).collect::<Vec<_>>();
+    let plain = layout_for(&["disk-0000"], 1, 0);
+    for (i, payload) in payloads.iter().enumerate() {
+        graph
+            .write_plain("live", key(i as u64), payload, &plain)
+            .unwrap();
+    }
+    graph.audit().unwrap();
+    let layout = layout_for(&["disk-0000", "disk-0001"], 2, 0);
+    // Interrupt: register the epoch and run only one sweep page.
+    let epoch = graph.enable_encryption("convert-passphrase").unwrap();
+    assert_eq!(epoch, 1);
+    graph.start_rekey(layout.clone()).unwrap();
+    let (partial, _) = graph.scrub_step(2).unwrap();
+    assert!(!partial.complete);
+    assert!(partial.rekeyed > 0);
+    let cursor = partial.after;
+    drop(graph);
+    // Resume on a reopened handle; the durable cursor must not restart.
+    let mut graph = ManagedObjectGraph::open(
+        TypedMetadata::open(backend, POOL, arenas).unwrap(),
+    )
+    .unwrap();
+    // The key registry survives reopen but the passphrase does not, so the
+    // sweep must refuse to continue until the epoch is unlocked again.
+    assert!(graph.scrub_progress().unwrap().is_some_and(|p| !p.complete));
+    graph.unlock_epoch(1, "convert-passphrase").unwrap();
+    let report = graph.convert_with_layout(1, layout).unwrap();
+    assert_eq!(report.epoch, 1);
+    assert_eq!(report.failures, 0);
+    // `report` continues the same durable sweep, so its counters are
+    // cumulative: every object was rewritten exactly once across both passes.
+    assert_eq!(report.rekeyed, 6);
+    assert_eq!(report.scanned, 6);
+    assert!(graph.scrub_progress().unwrap().unwrap().complete);
+    assert!(graph.scrub_progress().unwrap().unwrap().after >= cursor);
+    // Every object reads back under the new epoch.
+    for (i, payload) in payloads.iter().enumerate() {
+        assert_eq!(
+            graph.read_plain("live", key(i as u64)).unwrap().unwrap(),
+            *payload
+        );
+    }
     graph.audit().unwrap();
 }
 

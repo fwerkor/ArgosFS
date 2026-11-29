@@ -34,6 +34,10 @@ pub struct ScrubProgress {
     pub rekeyed: u64,
     #[serde(default)]
     pub rekey_epoch: Option<u64>,
+    /// True when this sweep is regisering the pool's first key epoch and is
+    /// therefore allowed to encounter not-yet-rewritten plaintext objects.
+    #[serde(default)]
+    pub converting: bool,
     pub failed: u64,
     pub complete: bool,
     pub repair_layout: Option<ObjectLayout>,
@@ -151,7 +155,7 @@ impl ManagedObjectGraph {
             if damaged {
                 report.damaged += 1;
             }
-            match self.decode_object(object.id, encoding, shards) {
+            match self.decode_object_mode(object.id, encoding, shards, rekey_epoch.is_some()) {
                 Ok(data) => {
                     if let Some(layout) = repair_layout.filter(|_| damaged || rekey) {
                         let result = self.reencode_data(&object, &data, layout);
@@ -198,16 +202,31 @@ impl ManagedObjectGraph {
     /// finite resumable sweep. Old keys remain registered; this operation
     /// never claims that an old recovery root has ceased to need them.
     pub fn start_rekey(&mut self, layout: ObjectLayout) -> Result<ScrubProgress> {
+        self.start_rekey_mode(layout, false)
+    }
+    pub(super) fn start_rekey_mode(
+        &mut self,
+        layout: ObjectLayout,
+        converting: bool,
+    ) -> Result<ScrubProgress> {
         let epoch = self
             .active_key_epoch()?
             .ok_or_else(|| invalid("rekey requires an encrypted graph"))?;
         self.require_rekey_keys(epoch)?;
-        self.start_sweep(Some(layout), Some(epoch))
+        self.start_sweep_mode(Some(layout), Some(epoch), converting)
     }
     fn start_sweep(
         &mut self,
         repair_layout: Option<ObjectLayout>,
         rekey_epoch: Option<u64>,
+    ) -> Result<ScrubProgress> {
+        self.start_sweep_mode(repair_layout, rekey_epoch, false)
+    }
+    fn start_sweep_mode(
+        &mut self,
+        repair_layout: Option<ObjectLayout>,
+        rekey_epoch: Option<u64>,
+        converting: bool,
     ) -> Result<ScrubProgress> {
         if self.scrub_progress()?.is_some_and(|p| !p.complete) {
             return Err(ArgosError::Conflict("scrub already active".into()));
@@ -233,6 +252,7 @@ impl ManagedObjectGraph {
             repaired: 0,
             rekeyed: 0,
             rekey_epoch,
+            converting: converting && rekey_epoch.is_some(),
             failed: 0,
             complete: false,
             repair_layout,

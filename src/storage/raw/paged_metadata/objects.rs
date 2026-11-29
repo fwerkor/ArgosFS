@@ -22,8 +22,9 @@ mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
 pub use managed::{
-    DataRegion, DataUsage, EvacuationProgress, FileCreate, InodeUpdate, ManagedFilesystem,
-    ManagedObjectGraph, ObjectLayout, ReplacementReport, ScrubFailure, ScrubPage, ScrubProgress,
+    ConversionReport, DataRegion, DataUsage, EvacuationProgress, FileCreate, InodeUpdate,
+    ManagedFilesystem, ManagedObjectGraph, ObjectLayout, ReplacementReport, ScrubFailure,
+    ScrubPage, ScrubProgress,
 };
 
 const VIEW: u16 = 17;
@@ -115,6 +116,11 @@ pub struct Mapping {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Placement {
     pub revision: u64,
+    /// Transaction that published this encoding. Records exactly when the
+    /// bytes became durable, which is what an audit needs to tell a
+    /// pre-encryption placement from an illegal new plaintext one.
+    #[serde(default)]
+    pub written_txid: u64,
     /// Existing stripe encoding, normalized to raw_offset=0. Placement is
     /// independent of a view/mapping; encryption identity is not rewritten.
     pub encoding: FileBlock,
@@ -743,6 +749,7 @@ impl ObjectGraph {
             digest: encoding.raw_sha256.clone(),
             placement: Placement {
                 revision: 1,
+                written_txid: self.tree.txid() + 1,
                 encoding,
             },
         };
@@ -815,7 +822,11 @@ impl ObjectGraph {
         let revision = expected_revision
             .checked_add(1)
             .ok_or_else(|| corrupt("object placement revision exhausted"))?;
-        let next = Placement { revision, encoding };
+        let next = Placement {
+            revision,
+            written_txid: self.tree.txid() + 1,
+            encoding,
+        };
         tx.index_placement(id, &next)?;
         tx.retire_placement(id, object.placement)?;
         object.placement = next;

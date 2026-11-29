@@ -15,6 +15,7 @@ pub use filesystem::{FileCreate, InodeUpdate, ManagedFilesystem};
 mod free;
 mod keys;
 pub(super) use keys::{encoding_epoch, registry_key, KeyRegistry};
+pub use keys::ConversionReport;
 mod maintenance;
 mod replacement;
 pub use codec::ObjectLayout;
@@ -684,6 +685,7 @@ impl ManagedObjectGraph {
             digest: encoding.raw_sha256.clone(),
             placement: Placement {
                 revision: 1,
+                written_txid: tx.tree.txid() + 1,
                 encoding,
             },
         };
@@ -743,7 +745,11 @@ impl ManagedObjectGraph {
         let revision = expected_revision
             .checked_add(1)
             .ok_or_else(|| corrupt("placement revision exhausted"))?;
-        let next = Placement { revision, encoding };
+        let next = Placement {
+            revision,
+            written_txid: self.graph.tree.txid() + 1,
+            encoding,
+        };
         tx.index_placement(id, &next)?;
         tx.retire_placement(id, object.placement)?;
         object.placement = next;
