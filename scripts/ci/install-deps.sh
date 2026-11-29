@@ -51,9 +51,27 @@ apt_get() {
 	done
 }
 
+case "${1:-}" in
+	""|--benchmark) ;;
+	*) echo "usage: $0 [--benchmark]" >&2; exit 2 ;;
+esac
+
 disable_unused_microsoft_feed
 prefer_stable_ubuntu_mirrors
 apt_get update
+if [[ ${1:-} == --benchmark ]]; then
+	# A failed archive can otherwise consume several minutes per package
+	# before the outer retry even starts. Download separately, so retries
+	# never interrupt dpkg while it is configuring installed packages.
+	packages=(
+		build-essential e2fsprogs xfsprogs btrfs-progs f2fs-tools
+		zfsutils-linux fuse3 libfuse3-dev libssl-dev pkg-config
+	)
+	apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"
+	apt_get install -y --no-download --no-install-recommends "${packages[@]}"
+	exit 0
+fi
+
 apt_get install -y --no-install-recommends \
 	acl \
 	attr \
