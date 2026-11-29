@@ -280,6 +280,18 @@ fn exercise_observed(
     operation: Mutation,
     cut: u64,
 ) -> Result<Observation> {
+    let fixture = prepare_fixture(fs, operation)?;
+    exercise_fixture(&fixture, images, dir, index, operation, cut)
+}
+
+struct MutationFixture {
+    initial: Vec<u8>,
+    source: u64,
+    target: u64,
+    before_txid: u64,
+}
+
+fn prepare_fixture(fs: ArgosFs, operation: Mutation) -> Result<MutationFixture> {
     let initial = if matches!(operation, Mutation::Range | Mutation::Truncate) {
         payload()
     } else {
@@ -299,6 +311,30 @@ fn exercise_observed(
     fs.sync()?;
     let before_txid = fs.metadata_snapshot().txid;
     drop(fs);
+
+    Ok(MutationFixture {
+        initial,
+        source,
+        target,
+        before_txid,
+    })
+}
+
+fn exercise_fixture(
+    fixture: &MutationFixture,
+    images: &[PathBuf],
+    dir: &Path,
+    index: usize,
+    operation: Mutation,
+    cut: u64,
+) -> Result<Observation> {
+    let MutationFixture {
+        initial,
+        source,
+        target,
+        before_txid,
+    } = fixture;
+    let (source, target, before_txid) = (*source, *target, *before_txid);
 
     let (cut_observed, ack) = run_observed(
         images,
@@ -408,7 +444,9 @@ fn exercise_observed(
     })
 }
 
-/// Each trial uses a newly formatted pool, avoiding state left by earlier cuts.
+/// Replay every cut from the same synchronized on-disk fixture. Formatting
+/// independent pools changes record sizes and page allocation/batching, so a
+/// boundary observed on one layout need not exist on another.
 pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutation]) -> Result<()> {
     use argosfs::types::{Compression, VolumeConfig};
     fs::create_dir(dir)?;
@@ -417,37 +455,59 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
     for &operation in operations {
         let phase = dir.join(format!("{operation:?}"));
         fs::create_dir(&phase)?;
+        let images: Vec<_> = (0..3).map(|i| phase.join(format!("disk{i}.img"))).collect();
+        let config = VolumeConfig {
+            k: 2,
+            m: 1,
+            chunk_size: 32768,
+            compression: Compression::None,
+            l2_cache_bytes: 0,
+            ..VolumeConfig::default()
+        };
+        let create = if paged {
+            ArgosFs::create_loop_paged
+        } else {
+            ArgosFs::create_loop_legacy
+        };
+        let fs = create(&images, config, 64 * 1024 * 1024, "ztest-sweep", false)?;
+        let fixture = prepare_fixture(fs, operation)?;
+        let originals: Vec<_> = images
+            .iter()
+            .map(|image| image.with_extension("fixture"))
+            .collect();
+        for (image, original) in images.iter().zip(&originals) {
+            fs::rename(image, original)?;
+        }
         let trial = |cut: u64, name: &str| -> Result<(bool, Option<u64>)> {
             let root = phase.join(name);
             fs::create_dir(&root)?;
-            let images: Vec<_> = (0..3).map(|i| root.join(format!("disk{i}.img"))).collect();
-            let config = VolumeConfig {
-                k: 2,
-                m: 1,
-                chunk_size: 32768,
-                compression: Compression::None,
-                l2_cache_bytes: 0,
-                ..VolumeConfig::default()
-            };
-            let create = if paged {
-                ArgosFs::create_loop_paged
-            } else {
-                ArgosFs::create_loop_legacy
-            };
-            let fs = create(&images, config, 64 * 1024 * 1024, "ztest-sweep", false)?;
-            let outcome = exercise_observed(fs, &images, &root, 0, operation, cut)
+            // Restore at the original paths: changing member paths can
+            // introduce mount-time metadata updates unrelated to the cut.
+            for (image, original) in images.iter().zip(&originals) {
+                let status = Command::new("cp")
+                    .args(["--reflink=auto", "--sparse=always", "--"])
+                    .arg(original)
+                    .arg(image)
+                    .status()
+                    .context("copy sweep fixture")?;
+                ensure!(status.success(), "could not restore sweep fixture");
+            }
+            let outcome = exercise_fixture(&fixture, &images, &root, 0, operation, cut)
                 .with_context(|| format!("sweep {operation:?} cut={cut}"))?;
             verify_clean(&outcome.fs)?;
             drop(outcome.fs);
-            for image in images {
-                std::fs::remove_file(image)?;
+            for image in &images {
+                fs::remove_file(image)?;
             }
             Ok((outcome.interrupted, outcome.boundaries))
         };
-        // Paged checkpoints may take a different number of writes depending
-        // on batching and tree layout. Count multiple complete executions,
-        // cover their maximum, then probe the next boundary. A short complete
-        // execution is not a crash and must not count as covered.
+        // Even with the same fixture, runtime metadata (timestamps and
+        // telemetry) can affect serialization and page batching. Count
+        // multiple complete executions, cover their maximum, then probe
+        // the next boundary. A short complete execution never counts.
+        // Rare longer paths need more than a handful of independent trials;
+        // the bounded retry budget still fails on any uncovered ordinal.
+        const MAX_CUT_ATTEMPTS: usize = 64;
         let mut count = 0;
         for sample in 0..3 {
             let (_, measured) = trial(u64::MAX, &format!("baseline-{sample}"))?;
@@ -462,7 +522,7 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
             );
             if cut < count {
                 let mut reached = false;
-                for attempt in 0..8 {
+                for attempt in 0..MAX_CUT_ATTEMPTS {
                     let (interrupted, measured) = trial(cut, &format!("cut-{cut:05}-{attempt}"))?;
                     if interrupted {
                         reached = true;
@@ -474,7 +534,7 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
                         "missed reachable boundary {cut}"
                     );
                 }
-                ensure!(reached, "{operation:?}: boundary {cut} observed in a baseline but not reached in eight attempts");
+                ensure!(reached, "{operation:?}: boundary {cut} observed in a baseline but not reached in {MAX_CUT_ATTEMPTS} attempts");
                 cut += 1;
                 continue;
             }
@@ -496,6 +556,9 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
             if !extended {
                 break;
             }
+        }
+        for original in originals {
+            fs::remove_file(original)?;
         }
         eprintln!("ztest sweep: {operation:?}: {count} cut points passed");
     }
