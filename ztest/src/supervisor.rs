@@ -513,15 +513,21 @@ fn with_cleanup_retries<T>(
 }
 
 fn is_recoverable_cleanup_error(err: &anyhow::Error) -> bool {
-    matches!(
-        err.downcast_ref::<ArgosError>(),
+    match err.downcast_ref::<ArgosError>() {
         Some(
             ArgosError::ReadonlyRequired(_)
-                | ArgosError::QuorumUnavailable { .. }
-                | ArgosError::RetryableQuorumUnavailable { .. }
-                | ArgosError::IndeterminateCommit(_)
-        )
-    )
+            | ArgosError::QuorumUnavailable { .. }
+            | ArgosError::RetryableQuorumUnavailable { .. }
+            | ArgosError::IndeterminateCommit(_),
+        ) => true,
+        // A crash can leave a newer, unquorate checkpoint whose rollover is
+        // refused by the metadata guard.  The first writable open may have
+        // already replayed the journal and advanced the checkpoint state;
+        // reopening makes the same cleanup safe.  Retry only this rollover
+        // refusal, not every metadata conflict.
+        Some(ArgosError::Conflict(message)) => message.starts_with("refusing journal rollover:"),
+        _ => false,
+    }
 }
 
 fn verify_recovery(
@@ -1293,6 +1299,33 @@ mod tests {
         assert_eq!(value, 3);
         assert_eq!(opens, 3);
         assert_eq!(cleans, 3);
+    }
+
+    #[test]
+    fn cleanup_retries_a_rollover_conflict_after_a_fresh_open() {
+        let mut opens = 0;
+        let mut cleans = 0;
+        let value = with_cleanup_retries(
+            3,
+            |_| {
+                opens += 1;
+                Ok(opens)
+            },
+            |_| {
+                cleans += 1;
+                if cleans == 1 {
+                    return Err(ArgosError::Conflict(
+                        "refusing journal rollover: a newer valid checkpoint lacks a quorum".into(),
+                    ))
+                    .context("cleanup");
+                }
+                Ok(())
+            },
+        )
+        .expect("second attempt should succeed");
+        assert_eq!(value, 2);
+        assert_eq!(opens, 2);
+        assert_eq!(cleans, 2);
     }
 
     #[test]
