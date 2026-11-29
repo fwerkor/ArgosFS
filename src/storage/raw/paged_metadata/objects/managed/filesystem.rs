@@ -268,6 +268,49 @@ impl ManagedFilesystem {
             read(&self.inner.graph.tree, Self::segment_reservation_key())?;
         Ok(pending.is_some_and(|(old, new)| old == previous && new == self.data_regions()))
     }
+    /// Exact physical intervals of a durable, not yet published extension.
+    /// Recovery republishes these instead of re-deriving them from the tail.
+    pub(in crate::storage::raw) fn pending_segment_intervals(
+        &self,
+        previous: &[DataRegion],
+    ) -> Result<Option<Vec<(String, u64, u64)>>> {
+        let pending: Option<(Vec<DataRegion>, Vec<DataRegion>)> =
+            read(&self.inner.graph.tree, Self::segment_reservation_key())?;
+        let Some((old, new)) = pending.filter(|(old, new)| {
+            old == previous && new == &self.data_regions()
+        }) else {
+            return Ok(None);
+        };
+        let mut intervals = Vec::with_capacity(new.len());
+        for (short, full) in old.iter().zip(&new) {
+            if short.disk_id != full.disk_id || !short.contains_region(full) {
+                return Err(corrupt("invalid pending metadata extension"));
+            }
+            // The reserved range is the set difference `old \ new`. Exactly
+            // one contiguous interval may be pending per member.
+            let mut removed = Vec::new();
+            for (start, end) in short.spans() {
+                let mut cursor = start;
+                for (a, b) in full.spans().filter(|(a, b)| *a < end && start < *b) {
+                    if cursor < a {
+                        removed.push((cursor, a));
+                    }
+                    cursor = cursor.max(b);
+                }
+                if cursor < end {
+                    removed.push((cursor, end));
+                }
+            }
+            let [(start, end)] = removed.as_slice() else {
+                return Err(corrupt("pending extension is not one interval"));
+            };
+            if end <= start {
+                return Err(corrupt("empty pending extension interval"));
+            }
+            intervals.push((full.disk_id.clone(), *start, end - start));
+        }
+        Ok(Some(intervals))
+    }
     fn segment_reclaim_key() -> TypedKey {
         key(LIFECYCLE, b"segment-reclaim/v1")
     }
@@ -335,6 +378,7 @@ impl ManagedFilesystem {
             .collect();
         self.sync()
     }
+    #[cfg(test)]
     pub(in crate::storage::raw) fn reserve_segment_tail(
         &mut self,
         regions: &[DataRegion],
@@ -370,6 +414,72 @@ impl ManagedFilesystem {
             .collect();
         Ok(())
     }
+    /// Pick one aligned free interval per member for a metadata extension of
+    /// `bytes`. Prefer the tail adjacent to the current data end so the usual
+    /// case stays a simple downward truncation; otherwise take the largest
+    /// free run fully below the data end and clip it to `bytes`. Returns
+    /// `(start, length)` per member, all of exactly `bytes` unless a member
+    /// cannot provide it.
+    pub(in crate::storage::raw) fn plan_metadata_intervals(
+        &self,
+        bytes: u64,
+    ) -> Result<BTreeMap<String, (u64, u64)>> {
+        let mut planned = BTreeMap::new();
+        let tails = self.minimum_free_data_tail()?;
+        let runs = if tails < bytes {
+            Some(self.largest_free_run_below(u64::MAX)?)
+        } else {
+            None
+        };
+        for region in self.inner.regions.values() {
+            let top = region.data_end();
+            let choice = match (&runs, tails >= bytes) {
+                (_, true) => (top - bytes, bytes),
+                (Some(runs), false) => {
+                    let (offset, length) = runs[&region.disk_id];
+                    (offset + length - bytes.min(length), bytes.min(length))
+                }
+                (None, false) => (0, 0),
+            };
+            planned.insert(region.disk_id.clone(), choice);
+        }
+        Ok(planned)
+    }
+
+    /// Reserve one aligned free interval per member and return the new
+    /// geometry. Each member may reserve a different physical range, so this
+    /// is what makes non-contiguous metadata growth possible.
+    pub(in crate::storage::raw) fn reserve_metadata_intervals(
+        &mut self,
+        planned: &BTreeMap<String, (u64, u64)>,
+    ) -> Result<Vec<DataRegion>> {
+        if !self.leased || self.inner.degraded {
+            return Err(invalid("metadata reserve requires complete pool"));
+        }
+        let mut tx = self.edit()?;
+        let mut next = Vec::with_capacity(self.inner.regions.len());
+        for region in self.inner.regions.values() {
+            let (start, length) = planned
+                .get(&region.disk_id)
+                .copied()
+                .ok_or_else(|| invalid("missing planned metadata interval"))?;
+            if length == 0 {
+                return Err(invalid("empty planned metadata interval"));
+            }
+            next.push(free::reserve_tail_interval(&mut tx, region, start, length)?);
+        }
+        next.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
+        tx.put(Self::segment_reservation_key(), &(self.data_regions(), next.clone()))?;
+        tx.remove(Self::segment_reclaim_key());
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        self.inner.regions = next
+            .iter()
+            .map(|r| (r.disk_id.clone(), r.clone()))
+            .collect();
+        Ok(next)
+    }
+
     pub(in crate::storage::raw) fn stage_configuration(
         &mut self,
         arenas: Vec<super::super::super::Arena>,
@@ -543,6 +653,21 @@ impl ManagedFilesystem {
                 .min(region.end - region.start - region.block_size);
         }
         Ok(min)
+    }
+
+    /// Largest free data interval on each member that ends at or below
+    /// `limit`, with its exact start. Non-contiguous metadata growth uses
+    /// this instead of only accepting the tail adjacent to the data end.
+    pub(in crate::storage::raw) fn largest_free_run_below(
+        &self,
+        limit: u64,
+    ) -> Result<BTreeMap<String, (u64, u64)>> {
+        let tx = self.edit()?;
+        self.inner
+            .regions
+            .values()
+            .map(|region| Ok((region.disk_id.clone(), free::largest_run_below(&tx, region, limit)?)))
+            .collect()
     }
     pub fn compression_policy(&self) -> Result<(crate::types::Compression, i32)> {
         Ok(read(

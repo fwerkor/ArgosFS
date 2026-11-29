@@ -42,6 +42,11 @@ impl DataRegion {
     pub(crate) fn spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         std::iter::once((self.start, self.end)).chain(self.additional.iter().copied())
     }
+    /// Exclusive end of the highest data span. This is the physical data end
+    /// even after a metadata interval is carved out of the middle.
+    pub(crate) fn data_end(&self) -> u64 {
+        self.additional.last().map_or(self.end, |(_, end)| *end)
+    }
     pub(crate) fn validate_geometry(&self) -> Result<()> {
         if !(4096..=65536).contains(&self.block_size)
             || !self.block_size.is_power_of_two()
@@ -81,6 +86,46 @@ impl DataRegion {
         i.checked_sub(1)
             .is_some_and(|i| end <= self.additional[i].1)
     }
+    /// Remove an interval from the region's own spans, splitting whichever
+    /// span contains it. Unlike `reclaim_extent` this hollows the region out;
+    /// the interval becomes reserved metadata, not data space.
+    pub(crate) fn carve_extent(&mut self, offset: u64, length: u64) -> Result<()> {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| invalid("carved interval overflow"))?;
+        self.validate_geometry()?;
+        if offset >= end
+            || !offset.is_multiple_of(self.block_size)
+            || !end.is_multiple_of(self.block_size)
+        {
+            return Err(invalid("invalid carved interval"));
+        }
+        let mut result = Vec::with_capacity(self.additional.len() + 2);
+        let mut carved = false;
+        for (start, span_end) in self.spans() {
+            if end <= start || offset >= span_end {
+                result.push((start, span_end));
+                continue;
+            }
+            if offset < start || end > span_end {
+                return Err(invalid("carved interval crosses a data span"));
+            }
+            carved = true;
+            if start < offset {
+                result.push((start, offset));
+            }
+            if end < span_end {
+                result.push((end, span_end));
+            }
+        }
+        if !carved || result.is_empty() {
+            return Err(invalid("carved interval is not within the data region"));
+        }
+        self.start = result[0].0;
+        self.end = result[0].1;
+        self.additional = result.split_off(1);
+        self.validate_geometry()
+    }
     pub(crate) fn contains_region(&self, other: &Self) -> bool {
         self.disk_id == other.disk_id
             && self.start == other.start
@@ -115,6 +160,7 @@ impl DataRegion {
             }
             merged.push((a, b));
         }
+        self.start = merged[0].0;
         self.end = merged[0].1;
         self.additional = merged.split_off(1);
         self.validate_geometry()

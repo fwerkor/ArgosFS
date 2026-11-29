@@ -35,8 +35,7 @@ pub(super) fn range_keys(disk: &str, range: Range) -> Result<[TypedKey; 2]> {
     ])
 }
 
-pub(super) fn validate_range(region: &DataRegion, range: Range) -> Result<()> {
-    if region.block_size == 0
+pub(super) fn validate_range(region: &DataRegion, range: Range) -> Result<()> {    if region.block_size == 0
         || range.length == 0
         || !range.offset.is_multiple_of(region.block_size)
         || !range.length.is_multiple_of(region.block_size)
@@ -360,6 +359,42 @@ pub(super) fn free_tail(tx: &edit::Edit<'_>, region: &DataRegion) -> Result<u64>
     )
 }
 
+/// Largest free interval starting below `limit`, clipped to `limit`.
+/// Walks the best-fit (length, offset) index from the largest downward and
+/// stops after a bounded number of candidates, so a long free list cannot
+/// turn a single metadata growth decision into a full scan.
+pub(super) fn largest_run_below(
+    tx: &edit::Edit<'_>,
+    region: &DataRegion,
+    limit: u64,
+) -> Result<(u64, u64)> {
+    const CANDIDATES: usize = 64;
+    if limit <= region.start {
+        return Ok((0, 0));
+    }
+    let prefix = prefix(&region.disk_id, b'S')?;
+    let mut cursor = Bound::Included(prefix.clone());
+    let upper = prefix
+        .prefix_end()
+        .map_or(Bound::Unbounded, Bound::Excluded);
+    let mut best = (0u64, 0u64);
+    for _ in 0..CANDIDATES {
+        let Some((key, value)) = tx.seek(cursor, upper.clone(), ScanOrder::Descending)? else {
+            break;
+        };
+        let range = checked_range(tx, region, &key, &value)?;
+        let end = range.offset + range.length;
+        if range.offset < limit && end > region.start {
+            let clipped = end.min(limit) - range.offset;
+            if clipped > best.1 {
+                best = (range.offset, clipped);
+            }
+        }
+        cursor = Bound::Excluded(key);
+    }
+    Ok(best)
+}
+
 pub(super) fn shrink_tail(
     tx: &mut edit::Edit<'_>,
     region: &DataRegion,
@@ -408,6 +443,93 @@ pub(super) fn shrink_tail(
         .ok_or_else(|| corrupt("reserve free capacity underflow"))?;
     tx.put(usage_key(&region.disk_id)?, &usage)?;
     tx.put(region_key(&region.disk_id)?, &next)
+}
+
+/// Carve `[start, start+length)` out of one exactly-free interval. The
+/// remainder on either side is re-inserted, so the metadata segment may sit
+/// strictly inside the data region rather than only at its end.
+pub(super) fn carve_interval(
+    tx: &mut edit::Edit<'_>,
+    region: &DataRegion,
+    start: u64,
+    length: u64,
+) -> Result<()> {
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| invalid("metadata reserve interval overflow"))?;
+    if length == 0
+        || !start.is_multiple_of(region.block_size)
+        || !length.is_multiple_of(region.block_size)
+        || start < region.start
+        || end > region.data_end()
+    {
+        return Err(invalid("invalid metadata reserve interval"));
+    }
+    let prefix = prefix(&region.disk_id, b'O')?;
+    // Predecessor-or-equal locates the free interval that must contain `start`.
+    let Some((found, bytes)) = tx.seek(
+        Bound::Included(prefix),
+        Bound::Included(offset_key(&region.disk_id, start)?),
+        ScanOrder::Descending,
+    )?
+    else {
+        return Err(invalid("metadata reserve requires an exactly free interval"));
+    };
+    let range = checked_range(tx, region, &found, &bytes)?;
+    let range_end = range
+        .offset
+        .checked_add(range.length)
+        .ok_or_else(|| corrupt("free range overflow"))?;
+    if range.offset > start || range_end < end {
+        return Err(invalid("metadata reserve requires an exactly free interval"));
+    }
+    remove(tx, &region.disk_id, range)?;
+    if range.offset < start {
+        insert(
+            tx,
+            region,
+            Range {
+                offset: range.offset,
+                length: start - range.offset,
+            },
+        )?;
+    }
+    if end < range_end {
+        insert(
+            tx,
+            region,
+            Range {
+                offset: end,
+                length: range_end - end,
+            },
+        )?;
+    }
+    let mut usage: DataUsage = tx.require(usage_key(&region.disk_id)?)?;
+    usage.capacity = usage
+        .capacity
+        .checked_sub(length)
+        .ok_or_else(|| corrupt("reserve capacity underflow"))?;
+    usage.free = usage
+        .free
+        .checked_sub(length)
+        .ok_or_else(|| corrupt("reserve free capacity underflow"))?;
+    tx.put(usage_key(&region.disk_id)?, &usage)
+}
+
+/// Reserve a metadata interval anywhere in the data region. The resulting
+/// `DataRegion` carries it as an extra disjoint span, so a later reclaim can
+/// hand back precisely this range.
+pub(super) fn reserve_tail_interval(
+    tx: &mut edit::Edit<'_>,
+    region: &DataRegion,
+    start: u64,
+    length: u64,
+) -> Result<DataRegion> {
+    carve_interval(tx, region, start, length)?;
+    let mut next = region.clone();
+    next.carve_extent(start, length)?;
+    tx.put(region_key(&region.disk_id)?, &next)?;
+    Ok(next)
 }
 
 pub(super) fn add_region(tx: &mut edit::Edit<'_>, region: &DataRegion) -> Result<()> {

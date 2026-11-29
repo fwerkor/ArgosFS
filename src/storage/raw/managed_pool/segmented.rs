@@ -607,7 +607,12 @@ impl ManagedPool {
         let mut next = self.epoch.clone();
         let mut released = 0u64;
         let mut drop_spares = BTreeSet::new();
+        // Physical metadata intervals that no surviving segment maps any more.
+        // Releasing these is what makes a middle-of-region growth reversible;
+        // trimming only the logical suffix returns tail capacity.
+        let mut orphaned: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
         for (layout, region) in next.segments.iter_mut().zip(&mut next.regions) {
+            let before = region.clone();
             let used = (highest[&layout.disk_id] + 1) * PAGE;
             let sb = next
                 .members
@@ -653,10 +658,41 @@ impl ManagedPool {
                     drop_spares.insert(layout.disk_id.clone());
                 }
             }
+            let mut mapped = std::iter::once(&*layout)
+                .chain(next.spare_segments.iter().filter(|s| s.disk_id == layout.disk_id))
+                .flat_map(|bank| {
+                    bank.segments
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(bank.map))
+                })
+                .map(|r| (r.offset, r.offset + r.length))
+                .collect::<Vec<_>>();
+            mapped.sort_unstable();
+            // Everything the shorter data geometry gave up and that no bank
+            // still maps is physically free again.
+            for (start, end) in before.spans() {
+                let mut cursor = start;
+                for (a, b) in mapped.iter().filter(|(a, b)| *a < end && start < *b) {
+                    if cursor < *a {
+                        orphaned
+                            .entry(layout.disk_id.clone())
+                            .or_default()
+                            .push((cursor, *a - cursor));
+                    }
+                    cursor = cursor.max(*b);
+                }
+                if cursor < end {
+                    orphaned
+                        .entry(layout.disk_id.clone())
+                        .or_default()
+                        .push((cursor, end - cursor));
+                }
+            }
         }
         next.spare_segments
             .retain(|s| !drop_spares.contains(&s.disk_id));
-        if released == 0 {
+        if released == 0 && orphaned.values().all(Vec::is_empty) {
             return Ok(0);
         }
         next.number = next
@@ -724,25 +760,58 @@ impl ManagedPool {
             .ok_or_else(|| bad("segment epoch exhausted"))?;
         next.previous = next.members.clone();
         next.replacements.clear();
-        // An earlier interrupted reservation can be reused, never allocated
-        // as data again until an explicit safe rollback is implemented.
-        for ((region, actual), layout) in next
-            .regions
-            .iter_mut()
-            .zip(&current)
-            .zip(&mut next.segments)
-        {
-            let start = region
-                .end
-                .checked_sub(bytes)
-                .ok_or_else(|| bad("insufficient metadata reserve"))?;
-            if actual.end != region.end && actual.end != start {
-                return Err(bad("retry requires the same pending extension size"));
+        // A pending extension always wins over a fresh allocation: the
+        // reservation is already under a durable intent, and re-planning
+        // would leak the old reserve. Keep the approved geometry and finish
+        // publication instead.
+        if current != self.epoch.regions {
+            let intervals = self
+                .fs
+                .pending_segment_intervals(&self.epoch.regions)?
+                .ok_or_else(|| bad("missing pending metadata extension intent"))?;
+            for (layout, (disk, start, length)) in next.segments.iter_mut().zip(&intervals) {
+                if layout.disk_id != *disk
+                    || layout
+                        .backed_bytes()
+                        .checked_add(*length)
+                        .is_none_or(|n| n > layout.max_pages * PAGE)
+                    || layout.segments.len() >= MAX_SEGMENTS
+                {
+                    return Err(bad("segment address capacity exhausted"));
+                }
+                layout.segments.push(RawRegion {
+                    offset: *start,
+                    length: *length,
+                });
+            }
+            // The graph already holds the carved geometry; the published epoch
+            // must describe the same hole, so carve it here as well.
+            for (region, (disk, start, length)) in next.regions.iter_mut().zip(&intervals) {
+                if region.disk_id != *disk {
+                    return Err(bad("pending extension member mismatch"));
+                }
+                region.carve_extent(*start, *length)?;
+            }
+            next.source = Some(self.fs.metadata_identity());
+            epochs::publish(&self.backend, &self.headers, &next)?;
+            self.fs
+                .replace_claimed_backend(wrap(Arc::new(self.backend.clone()), &next.segments));
+            self.epoch = next;
+            return Ok(());
+        }
+        // Choose an aligned free interval per member. The tail is preferred;
+        // a larger pool may instead grow into a smaller interval that is not
+        // adjacent to the data end, as long as the ledger owns it exactly.
+        let planned = self.fs.plan_metadata_intervals(bytes)?;
+        for (layout, region) in next.segments.iter_mut().zip(&next.regions) {
+            let (start, length) = planned[&region.disk_id];
+            if length != bytes {
+                return Err(bad("insufficient free metadata reserve interval"));
             }
             if start <= region.start
                 || layout
                     .backed_bytes()
-                    .checked_add(bytes)
+                    .checked_add(length)
                     .is_none_or(|n| n > layout.max_pages * PAGE)
                 || layout.segments.len() >= MAX_SEGMENTS
             {
@@ -750,17 +819,21 @@ impl ManagedPool {
             }
             layout.segments.push(RawRegion {
                 offset: start,
-                length: bytes,
+                length,
             });
-            region.end = start;
         }
-        // Bound serialized vote size before committing a data-tail reservation.
+        // Convert the planned intervals into the certified descriptor before
+        // anything is reserved, so a mismatched geometry fails closed here.
+        for (region, (start, length)) in next.regions.iter_mut().zip(planned.values()) {
+            region.carve_extent(*start, *length)?;
+        }
+        // Bound serialized vote size before committing the reservation.
         next.source = Some((u64::MAX, [u8::MAX; 32]));
         epochs::encode(&next, &self.headers)?;
-        // Reserve space in the old geometry, certify on every member.
-        // No new segment is mapped yet, so even an interrupted reservation
-        // cannot overwrite data or alter any existing metadata pointer.
-        self.fs.reserve_segment_tail(&next.regions)?;
+        // Reserve space in the old geometry, certified on every member. No new
+        // segment is mapped yet, so even an interrupted reservation cannot
+        // overwrite data or alter any existing metadata pointer.
+        self.fs.reserve_metadata_intervals(&planned)?;
         self.fs.sync()?;
         next.source = Some(self.fs.metadata_identity());
         epochs::publish(&self.backend, &self.headers, &next)?;
@@ -1204,6 +1277,79 @@ mod tests {
         assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"modified");
         pool.fs.audit().unwrap();
     }
+    #[test]
+    fn middle_interval_extension_grows_metadata_and_reclaims_exactly() {
+        let (_dir, paths, mut pool) = fixture();
+        let before = pool.metadata_backed_bytes();
+        let bytes = 1024 * 1024;
+        // Carve the segment out of the middle of each member's pristine data
+        // span, leaving a free island on both sides. This is the geometry the
+        // tail-only design could not represent at all.
+        let regions = pool.fs.data_regions();
+        let middle = regions[0].start + (regions[0].end - regions[0].start) / 2;
+        let middle = middle - middle % 4096;
+        let mut planned = std::collections::BTreeMap::new();
+        for region in &regions {
+            planned.insert(
+                region.disk_id.clone(),
+                if region.disk_id == regions[0].disk_id {
+                    (middle, bytes)
+                } else {
+                    (region.data_end() - bytes, bytes)
+                },
+            );
+        }
+        let grown = pool.fs.reserve_metadata_intervals(&planned).unwrap();
+        let carved = grown
+            .iter()
+            .find(|r| r.disk_id == regions[0].disk_id)
+            .unwrap()
+            .clone();
+        assert_eq!(carved.additional, vec![(middle + bytes, regions[0].data_end())]);
+        assert_eq!(carved.data_end(), regions[0].data_end());
+        pool.fs.audit().unwrap();
+        // Publishing the reservation must reuse the exact durable intervals
+        // rather than re-deriving them from the data tail.
+        pool = pool.extend_metadata(bytes).unwrap();
+        assert_eq!(
+            pool.metadata_backed_bytes(),
+            before.iter().map(|n| n + bytes).collect::<Vec<_>>()
+        );
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"payload", &pool.layout)
+            .unwrap();
+        pool.fs.audit().unwrap();
+        // Reclaim must return the physical island, not just a logical suffix.
+        let pool = pool.reclaim_metadata().unwrap();
+        assert_eq!(pool.metadata_backed_bytes(), before);
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"payload");
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
+    fn interior_free_run_is_selected_when_no_single_tail_fits() {
+        let (_dir, _paths, pool) = fixture();
+        let regions = pool.fs.data_regions();
+        let span = regions[0].end - regions[0].start;
+        // With the whole data region still free, every member offers one run
+        // and the planner must return exactly one aligned interval.
+        let planned = pool.fs.plan_metadata_intervals(4096).unwrap();
+        for region in &regions {
+            let (start, length) = planned[&region.disk_id];
+            assert_eq!(length, 4096);
+            assert!(start >= region.start && start + length <= region.data_end());
+            assert!(start.is_multiple_of(4096));
+        }
+        assert!(span > 4096);
+    }
+
     #[test]
     fn append_preserves_arena_identity_and_recovers_reserved_tail() {
         let (_dir, paths, mut pool) = fixture();

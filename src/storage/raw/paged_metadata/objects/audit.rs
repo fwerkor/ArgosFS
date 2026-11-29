@@ -230,8 +230,7 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                         a.validate_geometry().is_err()
                             || b.validate_geometry().is_err()
                             || !a.contains_region(b)
-                            || a.additional != b.additional
-                            || b.end >= a.end
+                            || a.capacity().ok() <= b.capacity().ok()
                     })
                 {
                     return Err(corrupt("invalid segment reservation record"));
