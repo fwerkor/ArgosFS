@@ -1,0 +1,74 @@
+name: Metadata qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/storage/**'
+      - 'src/frontend/**'
+      - 'src/cli/**'
+      - 'src/security/**'
+      - 'tests/managed_pool.rs'
+      - '.github/workflows/metadata-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: metadata-qualification-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  namespace:
+    name: Million actual inodes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/ci/install-deps.sh
+      - run: scripts/ci/install-rust.sh stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: metadata-qualification-release
+      - name: Create, snapshot, reopen and audit one million files
+        env:
+          ARGOSFS_MANAGED_NAMESPACE_FILES: '1000000'
+        run: cargo test --release --locked --test managed_pool managed_large_actual_namespace_cold_open_and_snapshot -- --ignored --exact --nocapture
+  faults:
+    name: Certified fault recovery (${{ matrix.seed }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 67890, 314159]
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/ci/install-deps.sh
+      - run: scripts/ci/install-rust.sh stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: metadata-qualification-release
+      - name: Long randomized namespace and snapshot fault workload
+        env:
+          ARGOSFS_MANAGED_ZTEST_STEPS: '16384'
+          ARGOSFS_MANAGED_ZTEST_SEED: ${{ matrix.seed }}
+        run: cargo test --release --locked --lib managed_randomized_snapshot_fault_recovery_workload -- --ignored --nocapture
+  fuse-topology:
+    name: Real FUSE and topology
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/ci/install-deps.sh
+      - run: scripts/ci/install-rust.sh stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: metadata-qualification-release
+      - name: Require usable FUSE
+        run: |
+          sudo modprobe fuse
+          test -c /dev/fuse
+          sudo chmod a+rw /dev/fuse
+      - run: cargo test --release --locked --lib managed_pool -- --nocapture
+      - run: cargo test --release --locked --test managed_pool -- --nocapture
+      - run: cargo test --release --locked --lib managed_namespace_readonly_fuse_snapshot_mount -- --ignored --nocapture
+      - run: cargo test --release --locked --lib managed_namespace_writable_fuse_open_unlink_and_reopen -- --ignored --nocapture
+      - run: cargo test --release --locked --lib mounted_configuration_preserves_open_handles_and_history -- --ignored --nocapture

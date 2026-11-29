@@ -421,6 +421,27 @@ impl ManagedFilesystem {
         self.inner.graph.tree.backend.clone()
     }
 
+    pub fn compression_policy(&self) -> Result<(crate::types::Compression, i32)> {
+        Ok(read(
+            &self.inner.graph.tree,
+            key(LIFECYCLE, b"compression-policy"),
+        )?
+        .unwrap_or((crate::types::Compression::Lz4, 3)))
+    }
+    pub fn set_compression_policy(
+        &mut self,
+        codec: crate::types::Compression,
+        level: i32,
+    ) -> Result<()> {
+        if !(-7..=22).contains(&level) {
+            return Err(invalid("compression level out of range"));
+        }
+        let mut tx = self.edit()?;
+        tx.put(key(LIFECYCLE, b"compression-policy"), &(codec, level))?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
     pub fn capacity_usage(&self) -> Result<Vec<DataUsage>> {
         self.inner.capacity_usage()
     }

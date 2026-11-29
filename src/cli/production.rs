@@ -1,0 +1,536 @@
+//! Production block-pool operations using the certified namespace directly.
+use super::*;
+use crate::storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::NamespaceKind};
+use fuser::{Config, MountOption, SessionACL};
+
+pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Result<ManagedPool> {
+    let paths = match storage.backend {
+        BackendKind::LoopBlock => storage.images,
+        BackendKind::RawBlock => storage.devices,
+        BackendKind::Host => bail!("block operation requires images or devices"),
+    };
+    let pool = ManagedPool::open(storage.backend, &paths, degraded)?;
+    if let Some(requested) = storage.pool {
+        if pool.pool_uuid.to_string() != requested && pool.label() != requested {
+            bail!("pool identity mismatch: expected {requested}");
+        }
+    }
+    Ok(pool)
+}
+
+pub(super) fn report(
+    pool: &ManagedPool,
+    backend: BackendKind,
+    mode: RootMountMode,
+) -> rootfs::RootPreflightReport {
+    let total = pool.layout.devices.len();
+    let available = pool.available.len();
+    let degraded = available < total;
+    let readonly = !matches!(
+        mode,
+        RootMountMode::ReadWrite | RootMountMode::DegradedReadWrite
+    );
+    let can_mount_readonly = available >= pool.layout.data_shards;
+    // A degraded writable root must have an explicitly selected viable
+    // encoding layout; the normal root entry point never drops parity silently.
+    let can_mount_readwrite = !degraded && pool.fs.view_writable("live").unwrap_or(false);
+    let mut errors = Vec::new();
+    if !can_mount_readonly || (!readonly && !can_mount_readwrite) {
+        errors.push(
+            "requested root mode lacks a complete writable layout or sufficient members".into(),
+        );
+    }
+    if degraded && matches!(mode, RootMountMode::ReadOnly) {
+        errors.push("degraded root requires an explicit degraded or recovery mode".into());
+    }
+    rootfs::RootPreflightReport {
+        ok: errors.is_empty(),
+        backend,
+        mode: mode.as_str().into(),
+        total_devices: total,
+        available_devices: available,
+        missing_devices: total - available,
+        redundancy: pool.layout.parity_shards,
+        degraded,
+        readonly,
+        can_mount_readonly,
+        can_mount_readwrite,
+        recommended_mode: if can_mount_readwrite {
+            "rw"
+        } else {
+            "degraded-ro"
+        }
+        .into(),
+        replayed: false,
+        invalid_journal_entries: 0,
+        issues: vec![],
+        errors,
+    }
+}
+
+pub(super) fn mount_root(
+    pool: ManagedPool,
+    mode: RootMountMode,
+    target: &Path,
+    options: &[String],
+) -> Result<()> {
+    let readonly = !matches!(
+        mode,
+        RootMountMode::ReadWrite | RootMountMode::DegradedReadWrite
+    );
+    if unsafe { libc::geteuid() } != 0
+        && options
+            .iter()
+            .any(|s| s.split(',').any(|v| matches!(v, "dev" | "suid")))
+    {
+        bail!("privileged root mount options require root");
+    }
+    let mut config = Config::default();
+    config.n_threads = Some(8);
+    config.mount_options = vec![
+        MountOption::DefaultPermissions,
+        MountOption::FSName("argosfs".into()),
+    ];
+    if readonly {
+        config.mount_options.push(MountOption::RO);
+    }
+    // A root mount is only initiated by the administrator. Kernel DAC is
+    // mandatory and ordinary users must be able to access the mounted root.
+
+    for option in options.iter().flat_map(|s| s.split(',')) {
+        match option {
+            "" | "default_permissions" => {}
+            "allow_other" => config.acl = SessionACL::All,
+            "allow_root" if config.acl != SessionACL::All => config.acl = SessionACL::RootAndOwner,
+            "allow_root" => {}
+            "rw" if !readonly => {}
+            "ro" if readonly => {}
+            "dev" => config.mount_options.push(MountOption::Dev),
+            "nodev" => config.mount_options.push(MountOption::NoDev),
+            "suid" => config.mount_options.push(MountOption::Suid),
+            "nosuid" => config.mount_options.push(MountOption::NoSuid),
+            "exec" => config.mount_options.push(MountOption::Exec),
+            "noexec" => config.mount_options.push(MountOption::NoExec),
+            "noatime" => config.mount_options.push(MountOption::NoAtime),
+            "atime" => config.mount_options.push(MountOption::Atime),
+            "sync" => config.mount_options.push(MountOption::Sync),
+            "async" => config.mount_options.push(MountOption::Async),
+            "dirsync" => config.mount_options.push(MountOption::DirSync),
+            _ => bail!("unsupported or conflicting root mount option: {option}"),
+        }
+    }
+    if readonly {
+        crate::frontend::managed_readonly::mount_with_config(
+            pool.fs,
+            "live".into(),
+            target,
+            config,
+        )?;
+    } else {
+        let layout = pool.layout.clone();
+        crate::frontend::managed_writable::mount_pool_with_config(
+            pool,
+            "live".into(),
+            layout,
+            target,
+            None,
+            config,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn mkfs(
+    storage: commands::ResolvedBackendArgs,
+    k: usize,
+    m: usize,
+    image_size: Option<u64>,
+    label: &str,
+    compression: Compression,
+    compression_level: i32,
+) -> Result<()> {
+    let kind = storage.backend;
+    let paths = match kind {
+        BackendKind::LoopBlock => storage.images,
+        BackendKind::RawBlock => storage.devices,
+        BackendKind::Host => bail!("not a block backend"),
+    };
+    if !(-7..=22).contains(&compression_level) {
+        bail!("compression level out of range");
+    }
+    if k == 0 || k.checked_add(m) != Some(paths.len()) || paths.len() > 32 {
+        bail!("layout must use every supplied member (1..32)");
+    }
+    if kind == BackendKind::LoopBlock {
+        let size = block_image_size(kind, image_size)?;
+        for path in &paths {
+            if !path.exists() {
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)?;
+                file.set_len(size)?;
+            }
+        }
+    } else if image_size.is_some() {
+        bail!("--image-size is only valid for loop images");
+    }
+    let mut pool = ManagedPool::format(kind, &paths, u32::try_from(k)?, u32::try_from(m)?, label)?;
+    pool.fs
+        .set_compression_policy(compression, compression_level)?;
+    pool.fs.sync()?;
+    println!(
+        "{}",
+        json!({"pool_uuid":pool.pool_uuid,"pool_name":pool.label(),"format":"segmented","capacity":pool.fs.capacity_usage()?})
+    );
+    Ok(())
+}
+
+pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> Result<()> {
+    if !source.is_dir() {
+        bail!("source must be a directory");
+    }
+    let mut base = 1;
+    for part in dest.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if part == ".." {
+            bail!("invalid destination path");
+        }
+        base = match pool.fs.lookup("live", base, part.as_bytes())? {
+            Some(id) => id,
+            None => pool.fs.create(
+                "live",
+                base,
+                part.as_bytes(),
+                NamespaceKind::Directory,
+                0o755,
+                0,
+                0,
+            )?,
+        };
+        if pool.fs.stat("live", base)?.kind != NamespaceKind::Directory {
+            bail!("destination is not a directory");
+        }
+    }
+    let mut dirs = BTreeMap::from([(PathBuf::new(), base)]);
+    let mut files = BTreeMap::<(u64, u64), u64>::new();
+    let mut attributes = vec![(source.to_path_buf(), base)];
+    for entry in walkdir::WalkDir::new(source)
+        .follow_links(false)
+        .sort_by_file_name()
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path == source {
+            continue;
+        }
+        let rel = path.strip_prefix(source)?;
+        let parent = *dirs
+            .get(rel.parent().unwrap_or_else(|| Path::new("")))
+            .context("missing import parent")?;
+        let name = rel.file_name().context("missing import name")?.as_bytes();
+        let meta = fs::symlink_metadata(path)?;
+        let ft = meta.file_type();
+        let mode = meta.mode();
+        let existing = pool.fs.lookup("live", parent, name)?;
+        let id = if ft.is_dir() {
+            let id = match existing {
+                Some(id) if pool.fs.stat("live", id)?.kind == NamespaceKind::Directory => id,
+                Some(_) => bail!("import directory conflicts with an existing inode"),
+                None => pool.fs.create(
+                    "live",
+                    parent,
+                    name,
+                    NamespaceKind::Directory,
+                    mode,
+                    meta.uid(),
+                    meta.gid(),
+                )?,
+            };
+            dirs.insert(rel.to_path_buf(), id);
+            attributes.push((path.to_path_buf(), id));
+            continue;
+        } else if ft.is_file() {
+            let key = (meta.dev(), meta.ino());
+            if let Some(&id) = files.get(&key) {
+                if existing != Some(id) {
+                    if existing.is_some() {
+                        bail!("import hardlink conflicts with existing inode");
+                    }
+                    pool.fs.link("live", id, parent, name)?;
+                }
+                continue;
+            }
+            let id = match existing {
+                Some(id) if pool.fs.stat("live", id)?.kind == NamespaceKind::File => {
+                    pool.fs.truncate("live", id, 0, &pool.layout)?;
+                    id
+                }
+                Some(_) => bail!("import regular file conflicts with existing inode"),
+                None => pool.fs.create(
+                    "live",
+                    parent,
+                    name,
+                    NamespaceKind::File,
+                    mode,
+                    meta.uid(),
+                    meta.gid(),
+                )?,
+            };
+            let mut file = fs::File::open(path)?;
+            let mut buf = vec![0; 64 * 1024];
+            let mut offset = 0;
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if buf[..n].iter().any(|&b| b != 0) {
+                    pool.fs
+                        .write_at("live", id, offset, &buf[..n], &pool.layout)?;
+                }
+                offset += n as u64;
+            }
+            pool.fs.truncate("live", id, offset, &pool.layout)?;
+            if meta.nlink() > 1 {
+                files.insert(key, id);
+            }
+            id
+        } else if ft.is_symlink() {
+            if existing.is_some() {
+                bail!("import symlink conflicts with existing inode");
+            }
+            pool.fs.symlink(
+                "live",
+                parent,
+                name,
+                fs::read_link(path)?.as_os_str().as_bytes(),
+                meta.uid(),
+                meta.gid(),
+            )?
+        } else if ft.is_char_device() || ft.is_block_device() || ft.is_fifo() || ft.is_socket() {
+            if existing.is_some() {
+                bail!("import special file conflicts with existing inode");
+            }
+            pool.fs.mknod(
+                "live",
+                parent,
+                name,
+                mode,
+                0,
+                u32::try_from(meta.rdev())?,
+                meta.uid(),
+                meta.gid(),
+            )?
+        } else {
+            bail!("unsupported source inode type");
+        };
+        import_attributes(pool, path, id)?;
+        pool.fs.maintenance_step()?;
+    }
+    for (path, id) in attributes.into_iter().rev() {
+        import_attributes(pool, &path, id)?;
+        pool.fs.maintenance_step()?;
+    }
+    pool.fs.sync()?;
+    Ok(())
+}
+
+fn import_attributes(pool: &mut ManagedPool, path: &Path, id: u64) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    let ns = |sec: i64, nano: i64| -> Result<u64> {
+        u64::try_from(sec)?
+            .checked_mul(1_000_000_000)
+            .and_then(|n| n.checked_add(u64::try_from(nano).ok()?))
+            .context("timestamp out of range")
+    };
+    pool.fs.set_attributes(
+        "live",
+        id,
+        None,
+        Some((meta.uid(), meta.gid())),
+        Some((
+            ns(meta.atime(), meta.atime_nsec())?,
+            ns(meta.mtime(), meta.mtime_nsec())?,
+        )),
+    )?;
+    if !meta.file_type().is_symlink() {
+        pool.fs
+            .set_attributes("live", id, Some(meta.mode()), None, None)?;
+    }
+    for (name, value) in tree::read_xattrs(path)? {
+        pool.fs
+            .setxattr("live", id, &name, &value)
+            .with_context(|| format!("import xattr {name} from {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Export only to an empty directory. Never traverse a pre-existing
+/// destination symlink or replace unrelated files.
+pub(super) fn export_tree(pool: &ManagedPool, dest: &Path) -> Result<()> {
+    if !dest.exists() {
+        fs::create_dir(dest)?;
+    }
+    if !fs::symlink_metadata(dest)?.is_dir() || fs::read_dir(dest)?.next().is_some() {
+        bail!("export destination must be a real empty directory");
+    }
+    let mut files = BTreeMap::new();
+    export_node(pool, 1, dest, &mut files, 0)
+}
+
+fn export_node(
+    pool: &ManagedPool,
+    id: u64,
+    path: &Path,
+    files: &mut BTreeMap<u64, PathBuf>,
+    depth: usize,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    if depth > 1024 {
+        bail!("export directory depth exceeds namespace limit");
+    }
+    let n = pool.fs.stat("live", id)?;
+    match n.kind {
+        NamespaceKind::Directory => {
+            if depth > 0 {
+                fs::create_dir(path)?;
+            }
+            let mut index = 0;
+            loop {
+                let (entries, more) = pool.fs.readdir_at("live", id, index, 64)?;
+                index += entries.len() as u64;
+                for (name, child) in entries {
+                    export_node(
+                        pool,
+                        child,
+                        &path.join(std::ffi::OsStr::from_bytes(&name)),
+                        files,
+                        depth + 1,
+                    )?;
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+        _ if n.links > 1 && files.contains_key(&id) => {
+            fs::hard_link(&files[&id], path)?;
+            return Ok(());
+        }
+        NamespaceKind::File => {
+            let mut f = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)?;
+            let mut offset = 0;
+            while offset < n.size {
+                let bytes =
+                    pool.fs
+                        .read_at("live", id, offset, (n.size - offset).min(65536) as usize)?;
+                if bytes.is_empty() {
+                    bail!("short certified file read");
+                }
+                if bytes.iter().any(|&b| b != 0) {
+                    f.seek(SeekFrom::Start(offset))?;
+                    f.write_all(&bytes)?;
+                }
+                offset += bytes.len() as u64;
+            }
+            f.set_len(n.size)?;
+        }
+        NamespaceKind::Symlink => std::os::unix::fs::symlink(
+            std::ffi::OsStr::from_bytes(&pool.fs.readlink("live", id)?),
+            path,
+        )?,
+        kind => {
+            let typ = match kind {
+                NamespaceKind::Fifo => libc::S_IFIFO,
+                NamespaceKind::CharDevice => libc::S_IFCHR,
+                NamespaceKind::BlockDevice => libc::S_IFBLK,
+                NamespaceKind::Socket => libc::S_IFSOCK,
+                _ => unreachable!(),
+            };
+            let cpath = CString::new(path.as_os_str().as_bytes())?;
+            if unsafe { libc::mknod(cpath.as_ptr(), typ | n.mode, n.rdev.into()) } != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+    }
+    if n.kind != NamespaceKind::Directory && n.links > 1 {
+        files.insert(id, path.to_owned());
+    }
+    tree::lchown_path(path, n.uid, n.gid)?;
+    if n.kind != NamespaceKind::Symlink {
+        fs::set_permissions(path, fs::Permissions::from_mode(n.mode))?;
+    }
+    for name in pool.fs.listxattr("live", id)? {
+        tree::write_xattr_nofollow(path, &name, &pool.fs.getxattr("live", id, &name)?)?;
+    }
+    let times = [n.atime_ns, n.mtime_ns].map(|ns| libc::timespec {
+        tv_sec: (ns / 1_000_000_000) as _,
+        tv_nsec: (ns % 1_000_000_000) as _,
+    });
+    let cpath = CString::new(path.as_os_str().as_bytes())?;
+    if unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            cpath.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub(super) fn new_member(kind: BackendKind, path: &Path, image_size: Option<u64>) -> Result<()> {
+    if kind == BackendKind::LoopBlock && !path.exists() {
+        let f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)?;
+        f.set_len(block_image_size(kind, image_size)?)?;
+    } else if kind == BackendKind::RawBlock && image_size.is_some() {
+        bail!("--image-size requires loop backend");
+    }
+    Ok(())
+}
+
+pub(super) fn evacuation_layout(
+    pool: &ManagedPool,
+    disk: &str,
+) -> Result<crate::storage::raw::paged_metadata::objects::ObjectLayout> {
+    let mut layout = pool.layout.clone();
+    if !layout.devices.iter().any(|d| d == disk) {
+        bail!("unknown member {disk}");
+    }
+    layout.devices.retain(|d| d != disk);
+    if layout.devices.is_empty() {
+        bail!("cannot remove the last member");
+    }
+    if layout.data_shards > 1 {
+        layout.data_shards -= 1;
+    } else {
+        layout.parity_shards -= 1;
+    }
+    Ok(layout)
+}
+
+pub(super) fn evacuate(pool: &mut ManagedPool, disk: &str) -> Result<u64> {
+    let layout = evacuation_layout(pool, disk)?;
+    match pool.fs.evacuation_progress()? {
+        None => {
+            pool.fs.start_evacuation(disk, layout)?;
+        }
+        Some(p) if p.disk == disk && p.layout == layout => {}
+        Some(_) => bail!("another evacuation is configured"),
+    }
+    loop {
+        let p = pool.fs.evacuation_step(64)?;
+        if p.complete {
+            return Ok(p.migrated);
+        }
+    }
+}

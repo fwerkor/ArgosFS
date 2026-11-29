@@ -12,9 +12,10 @@ must never be treated as permission to overwrite user data.
 The managed pool implementation now accepts only the segmented format.
 The fixed-arena managed variant, its copy-based growth, and the legacy-to-managed
 migration implementation have been removed. The management CLI is
-`argosfs managed`, with no version suffix. The normal block and host volume
-entry points still use the previous volume implementation; replacing them,
-including CapOS root mounting and tree import, remains a release blocker.
+`argosfs managed`, with no version suffix. The standard raw/loop mkfs, root mount/preflight, tree import/export, pool inspection,
+member lifecycle and basic maintenance entry points now use the segmented engine.
+Host-directory volumes and remaining maintenance/policy commands still depend on
+the old volume API and must be ported before removal.
 This document also records historical development details below; those are
 not additional supported formats or migration requirements.
 
@@ -739,8 +740,9 @@ Remaining release gates:
 4. Complete real million-inode, FUSE and CapOS startup qualification and full
    CI. No old-format migration or compatibility work is required.
 
-The normal production entry points have not yet been switched. Do not infer
-production readiness from the completed managed-only format consolidation.
+The primary block production entry points now use the segmented engine.
+The remaining host, policy and maintenance entry points still need conversion;
+CapOS boot integration and production qualification remain release gates.
 
 ## Experimental volume integration tests
 

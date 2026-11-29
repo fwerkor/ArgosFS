@@ -462,3 +462,69 @@ fn managed_large_actual_namespace_cold_open_and_snapshot() {
     let report = pool.fs.audit().unwrap();
     eprintln!("actual namespace {count} files: build={build:?}, snapshot={snapshot:?}, cold_open={cold:?}, lookup={lookup:?}, tail_seek={seek:?}, namespace_nodes={}, retired_edges={}",report.namespace_nodes,report.retired_edges);
 }
+
+#[test]
+fn production_cli_formats_imports_exports_and_preflights_segmented_pool() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("pool.img");
+    let source = dir.path().join("source");
+    let output = dir.path().join("output");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("regular"), b"metadata cutover").unwrap();
+    std::fs::hard_link(source.join("regular"), source.join("hard")).unwrap();
+    symlink("regular", source.join("symlink")).unwrap();
+    let image = image.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    run(&[
+        "mkfs",
+        "--images",
+        image,
+        "--k",
+        "1",
+        "--m",
+        "0",
+        "--image-size",
+        "96MiB",
+        "--compression",
+        "zstd",
+    ]);
+    run(&[
+        "import-tree",
+        "--images",
+        image,
+        source.to_str().unwrap(),
+        "/",
+    ]);
+    run(&["preflight-root", "--images", image, "--mode", "rw"]);
+    run(&["inspect-pool", "--images", image]);
+    run(&["verify-journal", "--images", image]);
+    run(&["export-tree", "--images", image, output.to_str().unwrap()]);
+    assert_eq!(
+        std::fs::read(output.join("regular")).unwrap(),
+        b"metadata cutover"
+    );
+    assert_eq!(
+        std::fs::read_link(output.join("symlink")).unwrap(),
+        PathBuf::from("regular")
+    );
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        std::fs::metadata(output.join("regular")).unwrap().ino(),
+        std::fs::metadata(output.join("hard")).unwrap().ino()
+    );
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &[PathBuf::from(image)], false).unwrap();
+    assert_eq!(pool.layout.compression, argosfs::Compression::Zstd);
+    pool.fs.audit().unwrap();
+}

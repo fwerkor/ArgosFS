@@ -253,8 +253,8 @@ pub(super) enum Command {
         /// Number of parity shards available for failure tolerance.
         #[arg(long, default_value_t = 2)]
         m: usize,
-        /// Logical stripe chunk size (for example 256KiB or 1MiB).
-        #[arg(long, default_value = "256KiB", value_name = "SIZE", value_parser = parse_byte_size_usize)]
+        /// Data block size (64KiB for segmented block pools).
+        #[arg(long, default_value = "64KiB", value_name = "SIZE", value_parser = parse_byte_size_usize)]
         chunk_size: usize,
         /// Per-stripe compression codec: none, lz4, or zstd.
         #[arg(long, default_value = "zstd")]

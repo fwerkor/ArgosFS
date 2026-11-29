@@ -341,7 +341,7 @@ fn c_path(path: &Path) -> Result<CString> {
 
 const XATTR_READ_RETRIES: usize = 4;
 
-fn read_xattrs(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+pub(super) fn read_xattrs(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let c_path = c_path(path)?;
     let mut names = Vec::new();
     for _ in 0..XATTR_READ_RETRIES {
@@ -419,7 +419,7 @@ fn read_xattr(path: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(value)
 }
 
-fn write_xattr_nofollow(path: &Path, name: &str, value: &[u8]) -> Result<()> {
+pub(super) fn write_xattr_nofollow(path: &Path, name: &str, value: &[u8]) -> Result<()> {
     let c_path = c_path(path)?;
     let c_name = CString::new(name)?;
     let rc = unsafe {
@@ -441,7 +441,7 @@ fn is_internal_export_xattr(name: &str) -> bool {
     name.starts_with("system.argosfs.")
 }
 
-fn lchown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
+pub(super) fn lchown_path(path: &Path, uid: u32, gid: u32) -> Result<()> {
     let c_path = c_path(path)?;
     let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
     if rc != 0 {

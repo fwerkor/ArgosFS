@@ -11,7 +11,7 @@ use super::{
 use crate::{
     backend::{FileBlockBackend, StorageBackend},
     error::{ArgosError, Result},
-    types::{BackendKind, Compression, StorageTier},
+    types::{BackendKind, StorageTier},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -191,13 +191,13 @@ impl ManagedPool {
             epoch.active.clone(),
         )?;
         let fs = ManagedFilesystem::initialize_leased(tree, epoch.regions.clone())?;
-        Ok(Self::finish(
+        Self::finish(
             fs,
             &headers,
             headers.iter().map(|s| s.disk_id.clone()).collect(),
             epoch,
             backend,
-        ))
+        )
     }
 
     pub fn open(kind: BackendKind, paths: &[PathBuf], degraded: bool) -> Result<Self> {
@@ -296,37 +296,36 @@ impl ManagedPool {
             epochs::reconcile(&union, &headers, &epoch, &votes)?;
         }
         epochs::certify(&union, &headers, &epoch, &current)?;
-        Ok(Self::finish(
-            fs,
-            &headers,
-            present.into_iter().collect(),
-            epoch,
-            backend,
-        ))
+        Self::finish(fs, &headers, present.into_iter().collect(), epoch, backend)
     }
+    pub fn label(&self) -> &str {
+        &self.headers[0].label
+    }
+
     fn finish(
         fs: ManagedFilesystem,
         headers: &[RawSuperblock],
         available: Vec<String>,
         epoch: epochs::Epoch,
         backend: FileBlockBackend,
-    ) -> Self {
+    ) -> Result<Self> {
         let first = &headers[0];
-        Self {
+        let (compression, compression_level) = fs.compression_policy()?;
+        Ok(Self {
             fs,
             pool_uuid: first.pool_uuid,
             layout: ObjectLayout {
                 data_shards: epoch.k as usize,
                 parity_shards: epoch.m as usize,
                 devices: epoch.members.iter().map(|s| s.disk_id.clone()).collect(),
-                compression: Compression::Lz4,
-                compression_level: 3,
+                compression,
+                compression_level,
                 tier: StorageTier::Warm,
             },
             available,
             headers: headers.to_vec(),
             epoch,
             backend,
-        }
+        })
     }
 }

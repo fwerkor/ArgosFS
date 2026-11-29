@@ -31,6 +31,7 @@ const DEFAULT_LOOP_IMAGE_SIZE: u64 = 64 * 1024 * 1024;
 
 mod commands;
 mod managed;
+mod production;
 mod tree;
 
 use commands::{BackendArgs, CacheCommand, Command};
@@ -102,6 +103,39 @@ pub fn run() -> Result<()> {
         } => {
             let storage = storage.resolve(BackendKind::Host)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
+            if storage.backend != BackendKind::Host {
+                if legacy_metadata || paged_metadata {
+                    bail!(
+                        "obsolete metadata format selector; only segmented metadata is supported"
+                    );
+                }
+                if disks.is_some()
+                    || defer_journal_flush
+                    || defer_metadata_commit
+                    || defer_data_flush
+                {
+                    bail!("host disk count and obsolete journal deferral options are not valid for block pools");
+                }
+                let label = pool_name
+                    .or_else(|| storage.pool.clone())
+                    .unwrap_or_else(|| "argosfs-root".into());
+                if chunk_size != 65536 {
+                    bail!("the segmented engine uses fixed 64 KiB data blocks");
+                }
+                if force {
+                    eprintln!("--force does not erase existing pools; use empty devices");
+                }
+                production::mkfs(
+                    storage,
+                    k,
+                    m,
+                    image_size,
+                    &label,
+                    compression,
+                    compression_level,
+                )?;
+                return Ok(());
+            }
             let (defer_journal_flush, defer_metadata_commit, defer_data_flush) = mkfs_commit_policy(
                 storage.backend,
                 strict_durability,
@@ -122,140 +156,24 @@ pub fn run() -> Result<()> {
                 deferred_commit_max_transactions,
                 ..VolumeConfig::default()
             };
-            let fs = match storage.backend {
-                BackendKind::Host => {
-                    reject_option(paged_metadata, "--paged-metadata", BackendKind::Host)?;
-                    reject_option(legacy_metadata, "--legacy-metadata", BackendKind::Host)?;
-                    reject_option(image_size.is_some(), "--image-size", BackendKind::Host)?;
-                    reject_option(
-                        pool_name.is_some() || storage.pool.is_some(),
-                        "--pool-name/pool config identity",
-                        BackendKind::Host,
-                    )?;
-                    let root = root.context("host mkfs requires ROOT")?;
-                    ArgosFs::create(root, config, disks.unwrap_or(6), force)?
-                }
-                BackendKind::LoopBlock => {
-                    reject_option(disks.is_some(), "--disks", BackendKind::LoopBlock)?;
-                    let paths = require_paths(
-                        storage.images,
-                        "loop mkfs requires --images or --pool-config",
-                    )?;
-                    let pool_name = pool_name
-                        .or(storage.pool)
-                        .unwrap_or_else(|| "argosfs-root".to_string());
-                    let create = if legacy_metadata {
-                        ArgosFs::create_loop_legacy
-                    } else {
-                        ArgosFs::create_loop
-                    };
-                    create(
-                        &paths,
-                        config,
-                        image_size.unwrap_or(DEFAULT_LOOP_IMAGE_SIZE),
-                        &pool_name,
-                        force,
-                    )?
-                }
-                BackendKind::RawBlock => {
-                    reject_option(disks.is_some(), "--disks", BackendKind::RawBlock)?;
-                    reject_option(image_size.is_some(), "--image-size", BackendKind::RawBlock)?;
-                    let paths = require_paths(
-                        storage.devices,
-                        "raw mkfs requires --devices or --pool-config",
-                    )?;
-                    let pool_name = pool_name
-                        .or(storage.pool)
-                        .unwrap_or_else(|| "argosfs-root".to_string());
-                    if legacy_metadata {
-                        ArgosFs::create_raw_legacy(&paths, config, &pool_name, force)?
-                    } else {
-                        ArgosFs::create_raw(&paths, config, &pool_name, force)?
-                    }
-                }
-            };
+            reject_option(paged_metadata, "--paged-metadata", BackendKind::Host)?;
+            reject_option(legacy_metadata, "--legacy-metadata", BackendKind::Host)?;
+            reject_option(image_size.is_some(), "--image-size", BackendKind::Host)?;
+            reject_option(
+                pool_name.is_some() || storage.pool.is_some(),
+                "--pool-name/pool config identity",
+                BackendKind::Host,
+            )?;
+            let fs = ArgosFs::create(
+                root.context("host mkfs requires ROOT")?,
+                config,
+                disks.unwrap_or(6),
+                force,
+            )?;
             print_health_report(&fs.health_report(), json, true)?;
         }
-        Command::UpgradeIntegrity {
-            storage,
-            offline_confirmed,
-        } => {
-            if !offline_confirmed {
-                bail!("unmount all other users of this pool, then pass --offline-confirmed");
-            }
-            let storage = storage.resolve(BackendKind::LoopBlock)?;
-            if storage.backend == BackendKind::Host {
-                bail!("upgrade-integrity requires a raw or loop backend");
-            }
-            let mut fs =
-                open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let metadata = fs.metadata_snapshot();
-            if metadata.integrity.hash_scheme
-                == Some(crate::storage::raw::paged_metadata::V3_INTEGRITY_SCHEME)
-            {
-                bail!("experimental V3 cannot use legacy integrity upgrade");
-            }
-            if metadata.integrity.hash_scheme
-                == Some(crate::storage::raw::paged_metadata::PAGED_INTEGRITY_SCHEME)
-            {
-                fs.mark_clean_unmount()?;
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "upgraded": false,
-                        "already_paged": true,
-                        "required_feature": "raw-paged-metadata-v1",
-                        "pool_uuid": metadata.uuid
-                    })
-                );
-                return Ok(());
-            }
-            fs.upgrade_delta_integrity()?;
-            fs.mark_clean_unmount()?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "upgraded": true,
-                    // Keep the original field for existing consumers.
-                    "required_feature": "raw-delta-integrity-v2",
-                    "required_features": [
-                        "raw-delta-integrity-v2",
-                        "raw-journal-array-splice",
-                        "raw-journal-lz4"
-                    ],
-                    "pool_uuid": fs.metadata_snapshot().uuid
-                })
-            );
-        }
-        Command::UpgradePagedMetadata {
-            storage,
-            offline_confirmed,
-            arena_size,
-        } => {
-            if !offline_confirmed {
-                bail!("unmount all other writers, supply all active members, then pass --offline-confirmed");
-            }
-            let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let paths = match storage.backend {
-                BackendKind::LoopBlock => {
-                    require_paths(storage.images, "upgrade requires all loop images")?
-                }
-                BackendKind::RawBlock => {
-                    require_paths(storage.devices, "upgrade requires all raw devices")?
-                }
-                BackendKind::Host => bail!("upgrade-paged-metadata requires raw or loop backend"),
-            };
-            let meta = crate::raw_store::upgrade_paged_metadata(
-                storage.backend,
-                &paths,
-                storage.pool.as_deref(),
-                arena_size,
-            )?;
-            println!(
-                "{}",
-                serde_json::json!({"upgraded": true, "pool_uuid": meta.uuid, "txid": meta.txid, "required_feature": "raw-paged-metadata-v1"})
-            );
+        Command::UpgradeIntegrity { .. } | Command::UpgradePagedMetadata { .. } => {
+            bail!("old-format upgrades have been removed; format a fresh segmented pool");
         }
         Command::Scan { storage } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
@@ -327,53 +245,25 @@ pub fn run() -> Result<()> {
         }
         Command::InspectPool { storage } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(
-                None,
-                storage.backend,
-                storage.images,
-                storage.devices,
-                false,
-            )?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let report = fs.health_report();
-            let (cache_files, cache_bytes) = fs.cache_disk_footprint()?;
-            if structured_json_requested(json) {
-                let mut value = serde_json::to_value(&report)?;
-                if let Some(object) = value.as_object_mut() {
-                    object.insert(
-                        "cache_disk".to_string(),
-                        json!({
-                            "path": fs.cache_dir(),
-                            "files": cache_files,
-                            "bytes": cache_bytes,
-                        }),
-                    );
-                }
-                println!("{}", serde_json::to_string_pretty(&value)?);
-            } else {
-                print_health_report(&report, false, false)?;
-                println!(
-                    "  L2 cache on disk: {} files, {} bytes at {}",
-                    cache_files,
-                    cache_bytes,
-                    fs.cache_dir().display()
-                );
-            }
+            let pool = production::open(storage, true)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "pool_uuid":pool.pool_uuid,"pool_name":pool.label(),"layout":pool.layout,
+                    "available":pool.available,"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?,
+                    "metadata_backed_bytes":pool.metadata_backed_bytes()
+                }))?
+            );
         }
         Command::Cache { command } => run_cache_command(command, json)?,
         Command::ListDevices { storage } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(
-                None,
-                storage.backend,
-                storage.images,
-                storage.devices,
-                false,
-            )?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
+            let pool = production::open(storage, true)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&fs.metadata_snapshot().disks)?
+                serde_json::to_string_pretty(
+                    &json!({"members":pool.layout.devices,"available":pool.available,"capacity":pool.fs.capacity_usage()?})
+                )?
             );
         }
         Command::AddDevice {
@@ -383,28 +273,26 @@ pub fn run() -> Result<()> {
             force,
         } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let image_size = block_image_size(storage.backend, image_size)?;
-            let fs = open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let disk_id = fs.add_block_device(device, image_size, force)?;
-            fs.sync()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({"disk_id": disk_id}))?
-            );
+            let backend = storage.backend;
+            let _ = force;
+            let pool = production::open(storage, false)?;
+            production::new_member(backend, &device, image_size)?;
+            let before = pool.available.clone();
+            let k = u32::try_from(pool.layout.data_shards + 1)?;
+            let m = u32::try_from(pool.layout.parity_shards)?;
+            let pool = pool.reconfigure(&[device], &[], k, m, None)?;
+            let id = pool
+                .available
+                .iter()
+                .find(|d| !before.contains(d))
+                .context("new member missing")?;
+            println!("{}", json!({"disk_id":id,"epoch":pool.metadata_epoch()}));
         }
         Command::DrainDevice { storage, device } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let rewritten = fs.drain_disk(&device)?;
-            fs.sync()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"disk_id": device, "rewritten_files": rewritten})
-                )?
-            );
+            let mut pool = production::open(storage, false)?;
+            let migrated = production::evacuate(&mut pool, &device)?;
+            println!("{}", json!({"disk_id":device,"migrated_objects":migrated}));
         }
         Command::ReplaceDevice {
             storage,
@@ -415,44 +303,34 @@ pub fn run() -> Result<()> {
         } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
             let backend = storage.backend;
-            let pool = storage.pool;
-            let mut images = storage.images;
-            let mut devices = storage.devices;
-            let image_size = block_image_size(backend, image_size)?;
-            let fs = open_backend(None, backend, images.clone(), devices.clone(), true)?;
-            validate_requested_pool(&fs, pool.as_deref())?;
-            let new_id = fs.add_block_device(new.clone(), image_size, force)?;
-            fs.sync()?;
-            drop(fs);
-            match backend {
-                BackendKind::LoopBlock => images.push(new),
-                BackendKind::RawBlock => devices.push(new),
-                BackendKind::Host => bail!("replace-device is only supported for loop/raw pools"),
+            let _ = force;
+            let pool = production::open(storage, true)?;
+            production::new_member(backend, &new, image_size)?;
+            if !pool.available.contains(&old) {
+                let (pool, report) = pool.replace_missing(&old, new)?;
+                println!(
+                    "{}",
+                    json!({"disk_id":old,"epoch":pool.metadata_epoch(),"objects":report.objects})
+                );
+            } else {
+                bail!("online member replacement requires add-device, drain-device, and remove-device; replace-device reconstructs a missing slot");
             }
-            let fs = open_backend(None, backend, images, devices, true)?;
-            validate_requested_pool(&fs, pool.as_deref())?;
-            let rewritten = fs.remove_disk(&old)?;
-            fs.sync()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "old_disk_id": old,
-                    "new_disk_id": new_id,
-                    "rewritten_files": rewritten
-                }))?
-            );
         }
         Command::RemoveDevice { storage, device } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let rewritten = fs.remove_disk(&device)?;
-            fs.sync()?;
+            let mut pool = production::open(storage, false)?;
+            let target = production::evacuation_layout(&pool, &device)?;
+            let migrated = production::evacuate(&mut pool, &device)?;
+            let pool = pool.reconfigure(
+                &[],
+                std::slice::from_ref(&device),
+                u32::try_from(target.data_shards)?,
+                u32::try_from(target.parity_shards)?,
+                None,
+            )?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"disk_id": device, "rewritten_files": rewritten})
-                )?
+                json!({"disk_id":device,"migrated_objects":migrated,"epoch":pool.metadata_epoch()})
             );
         }
         Command::Mount {
@@ -478,52 +356,24 @@ pub fn run() -> Result<()> {
             option,
             metrics_listen,
         } => {
+            let _ = foreground;
+            if metrics_listen.is_some() {
+                bail!("managed root metrics are not yet available");
+            }
             let storage = storage.resolve(BackendKind::LoopBlock)?;
             let backend = storage.backend;
-            let images = storage.images;
-            let devices = storage.devices;
-            let pool = storage.pool;
-            let write = matches!(
-                mode,
-                RootMountMode::ReadWrite | RootMountMode::DegradedReadWrite
-            );
-            if write {
-                let (preflight_fs, report) =
-                    open_backend_for_preflight(backend, images.clone(), devices.clone())?;
-                validate_requested_pool(&preflight_fs, pool.as_deref())?;
-                rootfs::preflight_volume_from_open(&preflight_fs, mode, report)?;
-                // The writable open builds its own recovery snapshot. Keeping
-                // the read-only preflight handle alive across the blocking
-                // FUSE mount would pin two independent inode tables.
-                drop(preflight_fs);
-                let fs = open_backend(None, backend, images, devices, true)?;
-                validate_requested_pool(&fs, pool.as_deref())?;
-                fusefs::mount_volume_with_metrics(
-                    fs,
-                    target,
-                    foreground,
-                    root_mount_options(option),
-                    metrics_listen.as_deref(),
-                )?;
-            } else {
-                let (fs, report) = open_backend_for_preflight(backend, images, devices)?;
-                validate_requested_pool(&fs, pool.as_deref())?;
-                rootfs::preflight_volume_from_open(&fs, mode, report)?;
-                fusefs::mount_volume_with_metrics(
-                    fs,
-                    target,
-                    foreground,
-                    root_mount_options(option),
-                    metrics_listen.as_deref(),
-                )?;
+            let pool = production::open(storage, true)?;
+            let report = production::report(&pool, backend, mode);
+            if !report.ok {
+                bail!("root preflight failed: {}", report.errors.join("; "));
             }
+            production::mount_root(pool, mode, &target, &root_mount_options(option))?;
         }
         Command::PreflightRoot { storage, mode } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let (fs, open_report) =
-                open_backend_for_preflight(storage.backend, storage.images, storage.devices)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let report = rootfs::preflight_report_from_open(&fs, mode, open_report);
+            let backend = storage.backend;
+            let pool = production::open(storage, true)?;
+            let report = production::report(&pool, backend, mode);
             print_preflight_report(&report, json)?;
             if !report.ok {
                 bail!("root preflight failed: {}", report.errors.join("; "));
@@ -531,23 +381,27 @@ pub fn run() -> Result<()> {
         }
         Command::ReplayJournal { storage } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            fs.sync()?;
-            let reset = fs.reset_stale_journals()?;
-            if reset > 0 {
-                eprintln!("reset {reset} stale journal region(s)");
-            }
-            let report = fs.transaction_report()?;
-            print_transaction_report(&report, json)?;
+            let mut pool = production::open(storage, false)?;
+            pool.fs.sync()?;
+            println!(
+                "{}",
+                json!({"metadata_source":"certified-root","last_valid_txid":pool.fs.txid(),"invalid_entries":0,"replayed":false})
+            );
         }
         Command::MountRecovery { storage, target } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let (fs, report) =
-                open_backend_for_preflight(storage.backend, storage.images, storage.devices)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            rootfs::preflight_volume_from_open(&fs, RootMountMode::Recovery, report)?;
-            fusefs::mount_volume(fs, target, true, root_mount_options(vec!["ro".to_string()]))?;
+            let backend = storage.backend;
+            let pool = production::open(storage, true)?;
+            let report = production::report(&pool, backend, RootMountMode::Recovery);
+            if !report.ok {
+                bail!("root preflight failed: {}", report.errors.join("; "));
+            }
+            production::mount_root(
+                pool,
+                RootMountMode::Recovery,
+                &target,
+                &["ro".into(), "nosuid".into(), "nodev".into()],
+            )?;
         }
         Command::Put { root, local, path } => {
             let fs = ArgosFs::open(root)?;
@@ -661,31 +515,29 @@ pub fn run() -> Result<()> {
         Command::ImportTree { storage, args } => {
             let storage = storage.resolve(BackendKind::Host)?;
             let backend = storage.backend;
-            let pool = storage.pool;
             let (root, source, dest) = import_args(backend, args)?;
             validate_root_backend(root.as_deref(), backend)?;
-            let fs = open_backend(root, backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, pool.as_deref())?;
-            let _bulk_import =
-                (backend != BackendKind::Host).then(|| crate::volume::bulk_import_scope(true));
-            let import_result = import_tree(&fs, &source, &dest);
-            let sync_result = if import_result.is_ok() {
-                fs.sync()
+            if backend != BackendKind::Host {
+                let mut pool = production::open(storage, false)?;
+                production::import_tree(&mut pool, &source, &dest)?;
             } else {
-                Ok(())
-            };
-            import_result?;
-            sync_result?;
+                let fs = open_backend(root, backend, storage.images, storage.devices, true)?;
+                import_tree(&fs, &source, &dest)?;
+                fs.sync()?;
+            }
         }
         Command::ExportTree { storage, args } => {
             let storage = storage.resolve(BackendKind::Host)?;
             let backend = storage.backend;
-            let pool = storage.pool;
             let (root, dest) = export_args(backend, args)?;
             validate_root_backend(root.as_deref(), backend)?;
-            let fs = open_backend(root, backend, storage.images, storage.devices, false)?;
-            validate_requested_pool(&fs, pool.as_deref())?;
-            export_tree(&fs, &dest)?;
+            if backend != BackendKind::Host {
+                let pool = production::open(storage, true)?;
+                production::export_tree(&pool, &dest)?;
+            } else {
+                let fs = open_backend(root, backend, storage.images, storage.devices, false)?;
+                export_tree(&fs, &dest)?;
+            }
         }
         Command::AddDisk {
             root,
@@ -790,6 +642,20 @@ pub fn run() -> Result<()> {
             };
             let storage = storage.resolve(default_backend)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
+            if storage.backend != BackendKind::Host {
+                let mut pool = production::open(storage, true)?;
+                if repair {
+                    for (_, result) in pool.fs.repair_metadata_members()? {
+                        result.map_err(anyhow::Error::msg)?;
+                    }
+                }
+                if remove_orphans {
+                    while pool.fs.recover_orphans("live", 128)? != 0 {}
+                }
+                let audit = pool.fs.audit()?;
+                println!("{audit:#?}");
+                return Ok(());
+            }
             let fs = open_backend(
                 root,
                 storage.backend,
@@ -818,6 +684,28 @@ pub fn run() -> Result<()> {
             };
             let storage = storage.resolve(default_backend)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
+            if storage.backend != BackendKind::Host {
+                let mut pool = production::open(storage, true)?;
+                if member.is_some() {
+                    bail!("use managed replace-members for missing members; targeted scrub is not yet exposed");
+                }
+                if pool.fs.scrub_progress()?.is_none_or(|p| p.complete) {
+                    let layout = (pool.available.len() == pool.layout.devices.len())
+                        .then(|| pool.layout.clone());
+                    pool.fs.start_scrub(layout)?;
+                }
+                loop {
+                    let (progress, _) = pool.fs.scrub_step(64)?;
+                    if progress.complete {
+                        println!("{}", serde_json::to_string_pretty(&progress)?);
+                        if progress.failed != 0 {
+                            bail!("scrub detected unrecoverable objects");
+                        }
+                        break;
+                    }
+                }
+                return Ok(());
+            }
             let fs = open_backend(root, storage.backend, storage.images, storage.devices, true)?;
             validate_requested_pool(&fs, storage.pool.as_deref())?;
             let mut report = if let Some(member_id) = member {
@@ -1067,6 +955,15 @@ pub fn run() -> Result<()> {
             };
             let storage = storage.resolve(default_backend)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
+            if storage.backend != BackendKind::Host {
+                let pool = production::open(storage, true)?;
+                pool.fs.audit()?;
+                println!(
+                    "{}",
+                    json!({"metadata_source":"certified-root","last_valid_txid":pool.fs.txid(),"invalid_entries":0,"verified":true})
+                );
+                return Ok(());
+            }
             let fs = open_backend(
                 root,
                 storage.backend,
@@ -1330,23 +1227,6 @@ fn open_backend(
     })
 }
 
-fn open_backend_for_preflight(
-    backend: BackendKind,
-    images: Vec<PathBuf>,
-    devices: Vec<PathBuf>,
-) -> Result<(ArgosFs, Option<TransactionReport>)> {
-    let paths = match backend {
-        BackendKind::LoopBlock => require_paths(images, "loop backend requires --images")?,
-        BackendKind::RawBlock => require_paths(devices, "raw backend requires --devices")?,
-        BackendKind::Host => {
-            return open_backend(None, backend, images, devices, false).map(|fs| (fs, None))
-        }
-    };
-    Ok(ArgosFs::open_block_backend_with_report(
-        backend, &paths, false,
-    )?)
-}
-
 fn import_args(
     backend: BackendKind,
     args: Vec<PathBuf>,
@@ -1425,7 +1305,7 @@ fn root_mount_options(mut options: Vec<String>) -> Vec<String> {
     let has_suid_policy = options
         .iter()
         .any(|option| option == "suid" || option == "nosuid");
-    if !has_suid_policy {
+    if !has_suid_policy && unsafe { libc::geteuid() } == 0 {
         options.push("suid".to_string());
     }
     options

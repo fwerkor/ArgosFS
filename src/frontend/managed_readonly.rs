@@ -287,5 +287,13 @@ pub fn mount(fs: ManagedFilesystem, view: String, mountpoint: impl AsRef<Path>) 
         MountOption::NoDev,
         MountOption::FSName("argosfs".into()),
     ];
+    mount_with_config(fs, view, mountpoint, config)
+}
+pub(crate) fn mount_with_config(
+    fs: ManagedFilesystem,
+    view: String,
+    mountpoint: impl AsRef<Path>,
+    config: Config,
+) -> Result<()> {
     fuser::mount2(ManagedReadonly::new(fs, view)?, mountpoint, &config).map_err(ArgosError::Io)
 }

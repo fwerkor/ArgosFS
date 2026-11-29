@@ -931,12 +931,6 @@ pub fn mount_pool(
     mountpoint: impl AsRef<Path>,
     socket: Option<&Path>,
 ) -> Result<()> {
-    let filesystem = ManagedWritable::new_pool(pool, view, layout)?;
-    let _control = socket
-        .map(|path| {
-            control::Server::start(path, filesystem.state.clone(), Some(mountpoint.as_ref()))
-        })
-        .transpose()?;
     let mut config = Config::default();
     config.n_threads = Some(8);
     config.mount_options = vec![
@@ -945,5 +939,22 @@ pub fn mount_pool(
         MountOption::NoDev,
         MountOption::FSName("argosfs".into()),
     ];
+    mount_pool_with_config(pool, view, layout, mountpoint, socket, config)
+}
+
+pub(crate) fn mount_pool_with_config(
+    pool: ManagedPool,
+    view: String,
+    layout: ObjectLayout,
+    mountpoint: impl AsRef<Path>,
+    socket: Option<&Path>,
+    config: Config,
+) -> Result<()> {
+    let filesystem = ManagedWritable::new_pool(pool, view, layout)?;
+    let _control = socket
+        .map(|path| {
+            control::Server::start(path, filesystem.state.clone(), Some(mountpoint.as_ref()))
+        })
+        .transpose()?;
     fuser::mount2(filesystem, mountpoint, &config).map_err(ArgosError::Io)
 }

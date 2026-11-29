@@ -207,6 +207,13 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 None
             }
             LIFECYCLE if key == lifecycle_key() => None,
+            LIFECYCLE if state.managed && key == super::key(LIFECYCLE, b"compression-policy") => {
+                let (_, level): (crate::types::Compression, i32) = decode_record(&value)?;
+                if !(-7..=22).contains(&level) {
+                    return Err(corrupt("invalid compression policy"));
+                }
+                None
+            }
             LIFECYCLE if state.managed && key == managed::registry_key() => None,
             LIFECYCLE if state.managed && key == managed::evacuation_key() => {
                 decode_record::<managed::EvacuationProgress>(&value)?.validate()?;
