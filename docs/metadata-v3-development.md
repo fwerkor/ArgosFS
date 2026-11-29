@@ -113,6 +113,59 @@ the complete production namespace contract, or automatic maintenance scheduling.
 The native codec is unencrypted; the generic payload decoder is a trusted
 internal callback. These limitations remain production release gates.
 
+## Opt-in managed pool envelope and command family
+
+The canonical managed graph now has its own experimental raw superblock
+required feature bit (bit 7), distinct from the previous materialized V3
+adapter. The legacy volume open path explicitly rejects these pools.
+The existing mkfs default is unchanged. A replicated fixed membership
+catalog contains each member's exact superblock identity and geometry,
+with a checksum, and is read under local exclusive leases. The metadata
+root binds the pool UUID and configured arena geometry; the authenticated
+data-region catalog is cross-checked against the envelope. Reopen accepts
+arbitrary device ordering and a strict majority in explicit degraded mode.
+
+The new `argosfs managed-v3` family provides mkfs, mount, info, audit,
+snapshot, clone, rollback, delete-view, collect, metadata repair,
+persistent scrub/evacuation/rekey controls and key epoch management.
+It uses existing images or explicit devices; mkfs does not accept force
+or overwrite existing recognized pools. On Linux raw block-device
+opens request a kernel O_EXCL claim; loop images use flock. The leases
+cover local cooperative access, not arbitrary raw writes or cross-host
+fencing. Raw hardware qualification is still required.
+
+The offline `managed-v3 migrate` command copies a complete verified
+legacy raw/loop source into a separate, already formatted empty managed
+destination. Source devices are opened read-only with exclusive local
+claims, and member identities are checked again under those claims.
+An isolated named staging view is populated with directory entries,
+hardlinks, symlinks, sparse data windows, permissions, ownership,
+timestamps, user xattrs and retained storage-class/boot-critical flags.
+The importer restores attributes after namespace/data writes and
+independently checks inode metadata, directory identities and decoded
+data. Only then does one paired-root rollback publish the staging view
+as live. The source is never overwritten. Failure leaves any staging
+view for inspection/deletion; automatic copy resume is not implemented.
+The target's inode numbers can differ from the source. Historical source
+snapshots, special inodes, ACLs, quota and unsupported xattrs are refused,
+not discarded. An encrypted source requires an encrypted target.
+Storage policy flags are preserved as metadata; boot-aware placement
+policy is not yet implemented in the managed engine.
+
+Example for pre-created disposable images:
+
+```sh
+argosfs managed-v3 mkfs --images new.img --data-shards 1 --parity-shards 0
+argosfs managed-v3 migrate --images new.img --source-images old.img --offline-confirmed
+argosfs managed-v3 audit --images new.img
+argosfs managed-v3 mount --images new.img --write /mnt/new
+```
+
+The command family is opt-in and experimental. This envelope's member
+catalog is immutable; actual in-place topology changes and dynamic
+metadata-segment growth are still release gates. Earlier unshipped
+managed prototypes are not a supported on-disk upgrade source.
+
 ## Stable object payload encryption and key epochs
 
 The native managed RS codec supports optional payload encryption. Enable
@@ -148,7 +201,7 @@ This is payload encryption only. Names, metadata, logical sizes and
 plaintext content digests remain visible; enabling encryption on an
 empty previously used graph does not securely erase old media. Metadata
 Merkle integrity is not a keyed authentication of the entire pool
-against a malicious disk writer. No production format/CLI is enabled.
+against a malicious disk writer. The separate experimental managed-v3 CLI is opt-in; default mkfs and existing volume paths remain unchanged.
 
 ## Degraded object operations and resumable maintenance
 
@@ -288,8 +341,7 @@ use noatime semantics; creation time, ACLs, quotas, exact allocated
 block accounting, complete POSIX access and locking semantics, and
 concurrent optimized I/O remain release gates. The local lease is
 cooperative and covers ordinary image files, not direct uncooperative
-I/O, raw-device aliases or multiple hosts. There is no production CLI
-or superblock entry. Automatic degraded layout selection, complete key retirement/provisioning and
+I/O, raw-device aliases or multiple hosts. The opt-in managed-v3 envelope and CLI above are separate from the default production volume path. Automatic degraded layout selection, complete key retirement/provisioning and
 production topology/migration integration still require implementation.
 The prototype format remains unfrozen.
 

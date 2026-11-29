@@ -61,6 +61,12 @@ snapshot. It must not be advertised or silently imported as one.
 > objects. Old key epochs are retained; metadata encryption, key
 > retirement/revocation and production provisioning are not implemented.
 
+> Managed V3 now has an independent experimental superblock envelope and
+> CLI, including an offline verified legacy-to-new-pool copy via a staging
+> view. Native source snapshot migration and online membership changes
+> remain gates. Unused key epochs can be removed after full ownership and
+> retained-root checks; this is not secure media erase.
+
 ## 1. Scope and contract
 
 The first production implementation supports atomic, pool-wide read-only

@@ -258,6 +258,21 @@ pub fn open_pool_with_backend<F>(
 where
     F: FnOnce(Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend>,
 {
+    open_pool_mode(kind, paths, write, false, wrap)
+}
+pub(crate) fn open_pool_exclusive_read(kind: BackendKind, paths: &[PathBuf]) -> Result<RawOpen> {
+    open_pool_mode(kind, paths, false, true, |backend| backend)
+}
+fn open_pool_mode<F>(
+    kind: BackendKind,
+    paths: &[PathBuf],
+    write: bool,
+    exclusive: bool,
+    wrap: F,
+) -> Result<RawOpen>
+where
+    F: FnOnce(Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend>,
+{
     let scanned = scan_paths(kind, paths);
     let mut devices = Vec::new();
     let mut superblocks = Vec::new();
@@ -330,13 +345,42 @@ where
         )));
     }
 
+    if superblocks
+        .iter()
+        .any(|sb| sb.required_feature_flags & crate::raw_format::REQUIRED_FEATURE_MANAGED_V3 != 0)
+    {
+        return Err(ArgosError::IncompatibleFormat(
+            "managed V3 pool requires the managed-v3 command family".into(),
+        ));
+    }
     let present_paths = devices
         .iter()
         .cloned()
         .collect::<std::collections::BTreeMap<_, _>>();
-    let backend: Arc<dyn StorageBackend> = Arc::new(GuardedBackend::new(wrap(Arc::new(
-        FileBlockBackend::open_with_ids(kind, devices, write)?,
-    ))));
+    let backend = if exclusive {
+        if devices.len() != paths.len() {
+            return Err(ArgosError::UnsafeMount(
+                "exclusive migration source requires all supplied devices readable".into(),
+            ));
+        }
+        let backend = FileBlockBackend::open_exclusive_read(kind, devices)?;
+        for sb in &superblocks {
+            let (current, _) = device::read_superblock_with_backup(
+                &backend,
+                &sb.disk_id,
+                backend.capacity(&sb.disk_id)?,
+            )?;
+            if current != *sb {
+                return Err(ArgosError::Conflict(
+                    "source member changed during lock acquisition".into(),
+                ));
+            }
+        }
+        backend
+    } else {
+        FileBlockBackend::open_with_ids(kind, devices, write)?
+    };
+    let backend: Arc<dyn StorageBackend> = Arc::new(GuardedBackend::new(wrap(Arc::new(backend))));
     let paged_metadata = if paged::uses_paged(&superblocks) {
         Some(Arc::new(parking_lot::Mutex::new(paged::open(
             backend.clone(),
@@ -1217,3 +1261,11 @@ fn get_fixed_hex(bytes: &[u8], offset: usize, len: usize) -> Result<String> {
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
+
+pub(super) fn read_managed_superblock(
+    backend: &dyn StorageBackend,
+    id: &str,
+    capacity: u64,
+) -> Result<(RawSuperblock, &'static str)> {
+    device::read_superblock_with_backup(backend, id, capacity)
+}

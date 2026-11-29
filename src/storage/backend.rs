@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -191,6 +191,46 @@ impl FileBlockBackend {
         Self::open_with_ids_mode(BackendKind::LoopBlock, devices, true, true)
     }
 
+    /// Linux kernel exclusive block-device claim, held for the complete
+    /// handle lifetime. This is local exclusion, not distributed fencing.
+    pub fn open_raw_exclusive(devices: Vec<(DeviceId, PathBuf)>) -> Result<Self> {
+        Self::open_with_ids_mode(BackendKind::RawBlock, devices, true, true)
+    }
+    pub(crate) fn open_exclusive_read(
+        kind: BackendKind,
+        devices: Vec<(DeviceId, PathBuf)>,
+    ) -> Result<Self> {
+        if !matches!(kind, BackendKind::LoopBlock | BackendKind::RawBlock) {
+            return Err(ArgosError::Unsupported(
+                "exclusive source requires block backend".into(),
+            ));
+        }
+        Self::open_with_ids_mode(kind, devices, false, true)
+    }
+    /// Remap already locked file descriptions to their verified disk IDs.
+    /// Never release/reopen between identity discovery and metadata open.
+    pub(crate) fn relabel(self, ids: BTreeMap<DeviceId, DeviceId>) -> Result<Self> {
+        let devices = Arc::try_unwrap(self.devices)
+            .map_err(|_| ArgosError::Invalid("cannot relabel shared backend".into()))?;
+        if ids.len() != devices.len() {
+            return Err(ArgosError::Invalid(
+                "backend identity count mismatch".into(),
+            ));
+        }
+        let mut result = BTreeMap::new();
+        for (old, device) in devices {
+            let id = ids
+                .get(&old)
+                .ok_or_else(|| ArgosError::Invalid("missing backend identity".into()))?;
+            if result.insert(id.clone(), device).is_some() {
+                return Err(ArgosError::Invalid("duplicate backend identity".into()));
+            }
+        }
+        Ok(Self {
+            kind: self.kind,
+            devices: Arc::new(result),
+        })
+    }
     fn open_with_ids_mode(
         kind: BackendKind,
         devices: Vec<(DeviceId, PathBuf)>,
@@ -510,29 +550,38 @@ fn open_block_device(
     random_data_reads: bool,
     exclusive: bool,
 ) -> Result<BlockDevice> {
-    let mut file = OpenOptions::new().read(true).write(write).open(path)?;
-    // Independent open descriptions preserve sequential metadata readahead.
-    // If the path changes or a second open fails, keep the original handle
-    // and its default policy rather than reading from a different device.
-    let regular = file.metadata()?.is_file();
-    if exclusive && !regular {
+    let mut options = OpenOptions::new();
+    options.read(true).write(write);
+    if exclusive && random_data_reads {
+        #[cfg(target_os = "linux")]
+        options.custom_flags(libc::O_EXCL);
+        #[cfg(not(target_os = "linux"))]
         return Err(ArgosError::Unsupported(
-            "exclusive loop lease requires a regular file".into(),
+            "raw exclusive lease requires Linux".into(),
         ));
     }
-    if regular {
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    let regular = metadata.is_file();
+    if exclusive
+        && ((!random_data_reads && !regular)
+            || (random_data_reads && !metadata.file_type().is_block_device()))
+    {
+        return Err(ArgosError::Unsupported(
+            "exclusive backend device type mismatch".into(),
+        ));
+    }
+    if regular || metadata.file_type().is_block_device() {
         let mode = if exclusive {
             libc::LOCK_EX
         } else {
             libc::LOCK_SH
         };
-        // The primary open file description retains the advisory lock
-        // until its last backend/worker reference is dropped.
         if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
             return Err(ArgosError::Io(std::io::Error::last_os_error()));
         }
     }
-    let shard_file = if random_data_reads {
+    let shard_file = if random_data_reads && !exclusive {
         match File::open(path) {
             Ok(shard) if same_open_device(&file, &shard).unwrap_or(false) => {
                 advise_random_access(&shard);

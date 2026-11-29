@@ -512,6 +512,33 @@ impl ArgosFs {
         F: FnOnce(Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend>,
     {
         let opened = raw_store::open_pool_with_backend(kind, paths, write, wrap)?;
+        Self::from_opened_block(paths, write, opened)
+    }
+
+    /// Offline migration source. A read-only backend holds the exclusive
+    /// local device claims until the returned volume is dropped.
+    pub fn open_exclusive_migration_source(kind: BackendKind, paths: &[PathBuf]) -> Result<Self> {
+        let opened = raw_store::open_pool_exclusive_read(kind, paths)?;
+        if !opened.recovery_verified
+            || opened
+                .metadata
+                .disks
+                .values()
+                .any(|disk| disk.status != DiskStatus::Online)
+            || opened.superblocks.len() != opened.metadata.disks.len()
+        {
+            return Err(ArgosError::UnsafeMount(
+                "migration requires a complete verified source pool".into(),
+            ));
+        }
+        Self::from_opened_block(paths, false, opened).map(|(fs, _)| fs)
+    }
+
+    fn from_opened_block(
+        paths: &[PathBuf],
+        write: bool,
+        opened: raw_store::RawOpen,
+    ) -> Result<(Self, Option<TransactionReport>)> {
         // Removed devices may have been examined during discovery but are
         // excluded by a normal transaction audit. Do not reuse that report.
         let report = (!write

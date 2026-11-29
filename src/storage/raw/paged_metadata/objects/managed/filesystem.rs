@@ -110,6 +110,25 @@ impl ManagedFilesystem {
         fs.leased = true;
         Ok(fs)
     }
+    pub(in crate::storage::raw) fn initialize_leased(
+        tree: TypedMetadata,
+        regions: Vec<DataRegion>,
+    ) -> Result<Self> {
+        let mut fs = Self::initialize(tree, regions)?;
+        fs.leased = true;
+        Ok(fs)
+    }
+    pub(in crate::storage::raw) fn open_leased(
+        tree: TypedMetadata,
+        degraded: bool,
+    ) -> Result<Self> {
+        let mut fs = Self::open_mode(tree, degraded)?;
+        fs.leased = true;
+        Ok(fs)
+    }
+    pub fn has_exclusive_lease(&self) -> bool {
+        self.leased
+    }
     pub fn has_exclusive_loop_lease(&self) -> bool {
         self.leased
     }
@@ -123,6 +142,9 @@ impl ManagedFilesystem {
     }
     pub fn add_key_epoch(&mut self, passphrase: &str) -> Result<u64> {
         self.inner.add_key_epoch(passphrase)
+    }
+    pub fn retire_key_epoch(&mut self, epoch: u64) -> Result<()> {
+        self.inner.retire_key_epoch(epoch)
     }
     pub fn unlock_epoch(&mut self, epoch: u64, passphrase: &str) -> Result<()> {
         self.inner.unlock_epoch(epoch, passphrase)
@@ -173,6 +195,9 @@ impl ManagedFilesystem {
         &mut self,
     ) -> Result<BTreeMap<String, std::result::Result<super::super::super::CommitIo, String>>> {
         self.inner.repair_metadata_members()
+    }
+    pub(in crate::storage::raw) fn data_regions(&self) -> Vec<DataRegion> {
+        self.inner.regions.values().cloned().collect()
     }
     pub fn capacity_usage(&self) -> Result<Vec<DataUsage>> {
         self.inner.capacity_usage()
@@ -315,6 +340,8 @@ impl ManagedFilesystem {
                 ctime_ns: now,
                 symlink: target,
                 xattrs: BTreeMap::new(),
+                boot_critical: false,
+                storage_class: crate::types::StorageTier::Warm,
             },
         )?;
         ns::set_child(&mut tx, view, parent, name, Some(id))?;
@@ -389,6 +416,35 @@ impl ManagedFilesystem {
             return Err(ArgosError::NoData(name.into()));
         }
         inode.ctime_ns = ns::now_ns();
+        ns::set_inode(&mut tx, view, inode)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+    /// Offline import restores source metadata after all namespace/data
+    /// operations have completed. No caller-controlled structural fields.
+    pub(crate) fn restore_import_attributes(
+        &mut self,
+        view: &str,
+        id: u64,
+        source: &crate::types::Inode,
+    ) -> Result<()> {
+        let mut tx = self.edit()?;
+        let mut inode = ns::inode(&tx, view, id)?;
+        inode.mode = source.mode & 0o7777;
+        inode.uid = source.uid;
+        inode.gid = source.gid;
+        inode.boot_critical = source.boot_critical;
+        inode.storage_class = source.storage_class;
+        fn ns_time(value: f64) -> Result<u64> {
+            if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 / 1e9 {
+                return Err(invalid("source timestamp cannot be represented"));
+            }
+            Ok((value * 1e9).round() as u64)
+        }
+        inode.atime_ns = ns_time(source.atime)?;
+        inode.mtime_ns = ns_time(source.mtime)?;
+        inode.ctime_ns = ns_time(source.ctime)?;
         ns::set_inode(&mut tx, view, inode)?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;

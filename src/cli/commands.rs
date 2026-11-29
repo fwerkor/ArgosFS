@@ -227,6 +227,11 @@ fn validate_backend_selector(
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Experimental managed object format (explicit opt-in).
+    ManagedV3 {
+        #[command(subcommand)]
+        command: super::managed_v3::ManagedCommand,
+    },
     #[command(about = "Create a new host, loop-image, or raw-device ArgosFS volume")]
     Mkfs {
         /// Host-backend volume directory. Omit for loop/raw pools.

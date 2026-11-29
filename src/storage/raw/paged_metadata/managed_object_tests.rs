@@ -1374,6 +1374,7 @@ fn managed_encrypted_snapshot_epochs_and_rekey_survive_reopen() {
         .unwrap();
     assert!(!cipher.windows(old.len()).any(|w| w == old));
     assert_eq!(fs.add_key_epoch("test-new-passphrase").unwrap(), 2);
+    assert!(fs.retire_key_epoch(1).is_err());
     fs.write_at("live", id, 0, b"current encrypted content", &layout)
         .unwrap();
     fs.write_at(
@@ -1457,6 +1458,19 @@ fn managed_encrypted_snapshot_epochs_and_rekey_survive_reopen() {
     );
     fs.truncate("live", id, 4, &new_layout).unwrap();
     assert_eq!(fs.read_at("live", id, 0, 128).unwrap(), b"curr");
+    assert!(fs.retire_key_epoch(1).is_err()); // old retired placements
+    for _ in 0..128 {
+        fs.maintenance_step().unwrap();
+        let report = fs.audit().unwrap();
+        if report.retired_edges == 0 && report.retired_placements == 0 {
+            break;
+        }
+    }
+    fs.retire_key_epoch(1).unwrap();
+    assert!(fs.unlock_epoch(1, "test-old-passphrase").is_err());
+    assert!(fs.retire_key_epoch(2).is_err());
+    assert_eq!(fs.read_at("saved", id, 0, 128).unwrap(), old);
+    assert_eq!(fs.active_key_epoch().unwrap(), Some(2));
     fs.audit().unwrap();
 }
 

@@ -1,6 +1,6 @@
 //! Persistent key epochs. Only KDF parameters and an authenticated key check
 //! are stored on disk. Old epochs remain available for historical roots;
-//! deleting an epoch requires a future retained-root/key-retirement protocol.
+//! removing an epoch requires a complete ownership scan and all-member root barrier.
 use super::*;
 use crate::{data::crypto, types::EncryptionConfig};
 
@@ -17,8 +17,8 @@ impl KeyRegistry {
     pub(in crate::storage::raw::paged_metadata::objects) fn validate(&self) -> Result<()> {
         if self.active == 0
             || self.slots.len() > MAX_EPOCHS
-            || self.slots.len() != self.active as usize
-            || self.slots.keys().copied().ne(1..=self.active)
+            || !self.slots.contains_key(&self.active)
+            || self.slots.keys().any(|id| *id == 0 || *id > self.active)
             || self.slots.values().any(|c| {
                 !c.enabled
                     || c.kdf != "argon2id"
@@ -114,7 +114,7 @@ impl ManagedObjectGraph {
             passphrase,
             &key_aad(self.graph.tree.pool, epoch),
         )?;
-        self.keys.insert(epoch, derived);
+        self.keys.insert(epoch, zeroize::Zeroizing::new(derived));
         Ok(())
     }
     /// Enable encryption for a currently empty graph, or rotate the active
@@ -156,7 +156,10 @@ impl ManagedObjectGraph {
         if registry.slots.len() >= MAX_EPOCHS {
             return Err(invalid("key epoch registry full"));
         }
-        let epoch = registry.active + 1;
+        let epoch = registry
+            .active
+            .checked_add(1)
+            .ok_or_else(|| invalid("key epoch exhausted"))?;
         let aad = key_aad(self.graph.tree.pool, epoch);
         let config = crypto::new_encryption_config(passphrase, &aad)?;
         let derived = crypto::derive_key_for_config(&config, passphrase, &aad)?;
@@ -167,9 +170,98 @@ impl ManagedObjectGraph {
         tx.put(registry_key(), &registry)?;
         let changes = tx.finish()?;
         self.graph.tree.commit(&changes)?;
-        self.keys.insert(epoch, derived);
+        self.keys.insert(epoch, zeroize::Zeroizing::new(derived));
         Ok(epoch)
     }
+    /// Retire a registered non-active epoch only after a complete check
+    /// of all live and retired placements and a certified all-member
+    /// recovery-root rotation. This removes a registry entry, not old
+    /// ciphertext or passphrase-derived secrets from physical media.
+    pub fn retire_key_epoch(&mut self, epoch: u64) -> Result<()> {
+        let mut registry = self
+            .key_registry()?
+            .ok_or_else(|| invalid("missing key registry"))?;
+        if epoch == registry.active || !registry.slots.contains_key(&epoch) {
+            return Err(invalid("cannot retire active or unknown key epoch"));
+        }
+        if !self.keys.contains_key(&registry.active) {
+            return Err(ArgosError::PermissionDenied(
+                "unlock active key epoch first".into(),
+            ));
+        }
+        if self
+            .scrub_progress()?
+            .is_some_and(|p| !p.complete && p.rekey_epoch.is_some())
+        {
+            return Err(ArgosError::Conflict(
+                "finish rekey before retiring epoch".into(),
+            ));
+        }
+        if !self.can_collect_placements() {
+            return Err(ArgosError::Conflict(
+                "key retirement requires all current metadata members".into(),
+            ));
+        }
+        self.graph
+            .tree
+            .confirm_all(self.graph.tree.configured_members)?;
+        let checked = self.txid();
+        let mut after = None;
+        loop {
+            let (objects, more) = self.objects_page(after, 64)?;
+            for object in objects {
+                if encoding_epoch(&object.placement.encoding)? == Some(epoch) {
+                    return Err(ArgosError::Conflict(
+                        "key epoch still has live or historical object references".into(),
+                    ));
+                }
+                after = Some(object.id);
+            }
+            if !more {
+                break;
+            }
+        }
+        let mut after = None;
+        loop {
+            let (placements, more) = self.graph.retired_placements(after, 64)?;
+            for (id, record) in placements {
+                if encoding_epoch(&record.placement.encoding)? == Some(epoch) {
+                    return Err(ArgosError::Conflict(
+                        "key epoch still has retired placement references".into(),
+                    ));
+                }
+                after = Some(id);
+            }
+            if !more {
+                break;
+            }
+        }
+        self.rotate()?;
+        self.graph
+            .tree
+            .confirm_all(self.graph.tree.configured_members)?;
+        if self
+            .graph
+            .tree
+            .members
+            .iter()
+            .flat_map(|m| m.roots.iter().flatten())
+            .any(|root| root.txid < checked)
+        {
+            return Err(ArgosError::Conflict(
+                "older recovery root still retained".into(),
+            ));
+        }
+        registry.slots.remove(&epoch);
+        registry.validate()?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        tx.put(registry_key(), &registry)?;
+        let changes = tx.finish()?;
+        self.graph.tree.commit(&changes)?;
+        self.keys.remove(&epoch);
+        Ok(())
+    }
+
     pub(super) fn cipher(&self, id: u64, epoch: u64) -> Result<ObjectCipher<'_>> {
         let key = self
             .keys

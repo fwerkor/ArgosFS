@@ -102,9 +102,9 @@ pub struct V3Writable {
 }
 impl V3Writable {
     pub fn new(mut fs: ManagedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
-        if !fs.has_exclusive_loop_lease() || !fs.view_writable(&view)? {
+        if !fs.has_exclusive_lease() || !fs.view_writable(&view)? {
             return Err(ArgosError::UnsafeMount(
-                "writable V3 requires an exclusive loop lease and writable view".into(),
+                "writable V3 requires an exclusive local lease and writable view".into(),
             ));
         }
         // No old mount handles can survive exclusive acquisition.

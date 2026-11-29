@@ -32,6 +32,8 @@ pub struct NamespaceInode {
     pub ctime_ns: u64,
     pub symlink: Option<Vec<u8>>,
     pub xattrs: BTreeMap<String, Vec<u8>>,
+    pub boot_critical: bool,
+    pub storage_class: crate::types::StorageTier,
 }
 
 pub(super) fn now_ns() -> u64 {
@@ -240,6 +242,8 @@ pub(super) fn initial_root() -> Result<(NsRef, NsNode)> {
         ctime_ns: now_ns(),
         symlink: None,
         xattrs: BTreeMap::new(),
+        boot_critical: true,
+        storage_class: crate::types::StorageTier::Warm,
     };
     let body = NsBody::Leaf(vec![(NsKey::Inode(1), NsValue::Inode(inode))]);
     let ptr = body.descriptor(2)?;

@@ -1,0 +1,417 @@
+//! Explicit opt-in CLI for the managed object engine. Never routes a
+//! managed pool through the legacy materialized-volume adapter.
+use super::*;
+use crate::storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::ObjectLayout};
+
+#[derive(Args)]
+pub(super) struct Selector {
+    #[arg(
+        long,
+        value_delimiter = ',',
+        required_unless_present = "devices",
+        conflicts_with = "devices"
+    )]
+    images: Vec<PathBuf>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        required_unless_present = "images",
+        conflicts_with = "images"
+    )]
+    devices: Vec<PathBuf>,
+    #[arg(long)]
+    degraded: bool,
+    /// EPOCH=PATH, read passphrases from files, never process arguments.
+    #[arg(long = "key-file", value_name = "EPOCH=PATH")]
+    key_files: Vec<String>,
+}
+impl Selector {
+    fn paths(&self) -> (BackendKind, &[PathBuf]) {
+        if self.devices.is_empty() {
+            (BackendKind::LoopBlock, &self.images)
+        } else {
+            (BackendKind::RawBlock, &self.devices)
+        }
+    }
+    fn open(&self) -> Result<ManagedPool> {
+        let (kind, paths) = self.paths();
+        let mut pool = ManagedPool::open(kind, paths, self.degraded)?;
+        for entry in &self.key_files {
+            let (epoch, path) = entry
+                .split_once('=')
+                .context("key file must be EPOCH=PATH")?;
+            let pass = zeroize::Zeroizing::new(std::fs::read_to_string(path)?);
+            pool.fs
+                .unlock_epoch(epoch.parse()?, pass.trim_end_matches(['\r', '\n']))?;
+        }
+        Ok(pool)
+    }
+}
+
+#[derive(Args, Default)]
+pub(super) struct LayoutArgs {
+    /// Explicit data and parity shard counts for a degraded/maintenance layout.
+    #[arg(long, requires = "parity_shards")]
+    data_shards: Option<usize>,
+    #[arg(long, requires = "data_shards")]
+    parity_shards: Option<usize>,
+    #[arg(long, value_delimiter = ',', requires = "data_shards")]
+    members: Vec<String>,
+}
+impl LayoutArgs {
+    fn resolve(&self, pool: &ManagedPool) -> Result<ObjectLayout> {
+        let mut layout = pool.layout.clone();
+        if let (Some(k), Some(m)) = (self.data_shards, self.parity_shards) {
+            layout.data_shards = k;
+            layout.parity_shards = m;
+            layout.devices = if self.members.is_empty() {
+                pool.available.clone()
+            } else {
+                self.members.clone()
+            };
+        }
+        if layout.data_shards == 0
+            || layout.data_shards.checked_add(layout.parity_shards) != Some(layout.devices.len())
+            || layout.devices.iter().collect::<BTreeSet<_>>().len() != layout.devices.len()
+            || layout.devices.iter().any(|id| !pool.available.contains(id))
+        {
+            bail!("explicit layout must select distinct available members matching k+m; degraded writes never silently reduce redundancy");
+        }
+        Ok(layout)
+    }
+}
+
+#[derive(Subcommand)]
+pub(super) enum ManagedCommand {
+    /// Format fresh, empty devices; existing pools are never overwritten.
+    Mkfs {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long)]
+        data_shards: u32,
+        #[arg(long)]
+        parity_shards: u32,
+        #[arg(long, default_value = "argosfs-v3")]
+        label: String,
+        #[arg(long)]
+        encrypt_key_file: Option<PathBuf>,
+    },
+    /// Offline, verified copy from an existing legacy pool to a fresh managed pool.
+    Migrate {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required_unless_present = "source_devices",
+            conflicts_with = "source_devices"
+        )]
+        source_images: Vec<PathBuf>,
+        #[arg(
+            long,
+            value_delimiter = ',',
+            required_unless_present = "source_images",
+            conflicts_with = "source_images"
+        )]
+        source_devices: Vec<PathBuf>,
+        #[arg(long, default_value = "migration-staging")]
+        staging: String,
+        #[arg(long)]
+        offline_confirmed: bool,
+    },
+    /// Mount a selected managed view (read-only unless --write is supplied).
+    Mount {
+        #[command(flatten)]
+        storage: Selector,
+        #[command(flatten)]
+        layout: LayoutArgs,
+        mountpoint: PathBuf,
+        #[arg(long, default_value = "live")]
+        view: String,
+        #[arg(long)]
+        write: bool,
+    },
+    /// Read the pool identity and authenticated capacity counters.
+    Info {
+        #[command(flatten)]
+        storage: Selector,
+    },
+    /// Full independent namespace, object and allocator audit.
+    Audit {
+        #[command(flatten)]
+        storage: Selector,
+    },
+    Snapshot {
+        #[command(flatten)]
+        storage: Selector,
+        name: String,
+        #[arg(long, default_value = "live")]
+        source: String,
+    },
+    Clone {
+        #[command(flatten)]
+        storage: Selector,
+        source: String,
+        name: String,
+    },
+    Rollback {
+        #[command(flatten)]
+        storage: Selector,
+        source: String,
+        #[arg(long, default_value = "live")]
+        destination: String,
+    },
+    DeleteView {
+        #[command(flatten)]
+        storage: Selector,
+        name: String,
+    },
+    /// One bounded persistent GC step.
+    Collect {
+        #[command(flatten)]
+        storage: Selector,
+    },
+    /// Repair stale metadata replicas; does not alter membership.
+    RepairMetadata {
+        #[command(flatten)]
+        storage: Selector,
+    },
+    StartScrub {
+        #[command(flatten)]
+        storage: Selector,
+        #[command(flatten)]
+        layout: LayoutArgs,
+        #[arg(long)]
+        repair: bool,
+    },
+    ScrubStep {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long, default_value_t = 16)]
+        budget: usize,
+    },
+    ScrubStatus {
+        #[command(flatten)]
+        storage: Selector,
+    },
+    StartEvacuation {
+        #[command(flatten)]
+        storage: Selector,
+        #[command(flatten)]
+        layout: LayoutArgs,
+        disk: String,
+    },
+    EvacuationStep {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long, default_value_t = 16)]
+        budget: usize,
+    },
+    EvacuationStatus {
+        #[command(flatten)]
+        storage: Selector,
+    },
+    CancelEvacuation {
+        #[command(flatten)]
+        storage: Selector,
+    },
+    AddKeyEpoch {
+        #[command(flatten)]
+        storage: Selector,
+        passphrase_file: PathBuf,
+    },
+    /// Remove an unused, non-active epoch after the recovery-root barrier.
+    RetireKeyEpoch {
+        #[command(flatten)]
+        storage: Selector,
+        epoch: u64,
+    },
+    StartRekey {
+        #[command(flatten)]
+        storage: Selector,
+        #[command(flatten)]
+        layout: LayoutArgs,
+    },
+}
+pub(super) fn run(command: ManagedCommand) -> Result<()> {
+    match command {
+        ManagedCommand::Mkfs {
+            storage,
+            data_shards,
+            parity_shards,
+            label,
+            encrypt_key_file,
+        } => {
+            if storage.degraded || !storage.key_files.is_empty() {
+                bail!("mkfs does not accept degraded or existing key epochs");
+            }
+            let passphrase = encrypt_key_file
+                .map(std::fs::read_to_string)
+                .transpose()?
+                .map(zeroize::Zeroizing::new);
+            if passphrase
+                .as_ref()
+                .is_some_and(|p| p.trim_end_matches(['\r', '\n']).is_empty())
+            {
+                bail!("empty encryption passphrase");
+            }
+            let (kind, paths) = storage.paths();
+            let mut pool = ManagedPool::format(kind, paths, data_shards, parity_shards, &label)?;
+            if let Some(pass) = passphrase {
+                pool.fs.add_key_epoch(pass.trim_end_matches(['\r', '\n']))?;
+            }
+            pool.fs.sync()?;
+            println!(
+                "{}",
+                json!({"pool_uuid":pool.pool_uuid,"format":"managed-v3-experimental"})
+            );
+        }
+        ManagedCommand::Migrate {
+            storage,
+            source_images,
+            source_devices,
+            staging,
+            offline_confirmed,
+        } => {
+            if !offline_confirmed {
+                bail!("migration requires --offline-confirmed and an unmounted source");
+            }
+            let mut pool = storage.open()?;
+            let (kind, paths) = if source_devices.is_empty() {
+                (BackendKind::LoopBlock, source_images)
+            } else {
+                (BackendKind::RawBlock, source_devices)
+            };
+            let report=pool.migrate_from(kind,&paths,&staging).with_context(||format!("migration failed; any staging view {staging:?} is retained, source was not overwritten"))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        ManagedCommand::Mount {
+            storage,
+            layout,
+            mountpoint,
+            view,
+            write,
+        } => {
+            let pool = storage.open()?;
+            if write {
+                let layout = layout.resolve(&pool)?;
+                crate::frontend::v3_writable::mount(pool.fs, view, layout, mountpoint)?;
+            } else {
+                crate::frontend::v3_readonly::mount(pool.fs, view, mountpoint)?;
+            }
+        }
+        ManagedCommand::Info { storage } => {
+            let pool = storage.open()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &json!({"pool_uuid":pool.pool_uuid,"available":pool.available,"layout":pool.layout,"txid":pool.fs.txid(),"active_key_epoch":pool.fs.active_key_epoch()?,"capacity":pool.fs.capacity_usage()?})
+                )?
+            );
+        }
+        ManagedCommand::Audit { storage } => println!("{:#?}", storage.open()?.fs.audit()?),
+        ManagedCommand::Snapshot {
+            storage,
+            name,
+            source,
+        } => {
+            storage.open()?.fs.fork_view(&source, &name, false)?;
+        }
+        ManagedCommand::Clone {
+            storage,
+            source,
+            name,
+        } => {
+            storage.open()?.fs.fork_view(&source, &name, true)?;
+        }
+        ManagedCommand::Rollback {
+            storage,
+            source,
+            destination,
+        } => storage.open()?.fs.rollback(&destination, &source)?,
+        ManagedCommand::DeleteView { storage, name } => storage.open()?.fs.delete_view(&name)?,
+        ManagedCommand::Collect { storage } => {
+            println!("{}", storage.open()?.fs.maintenance_step()?)
+        }
+        ManagedCommand::RepairMetadata { storage } => {
+            let result = storage.open()?.fs.repair_metadata_members()?;
+            println!("{result:#?}");
+            if result.values().any(std::result::Result::is_err) {
+                bail!("one or more metadata repairs failed");
+            }
+        }
+        ManagedCommand::StartScrub {
+            storage,
+            layout,
+            repair,
+        } => {
+            let mut pool = storage.open()?;
+            let layout = if repair {
+                Some(layout.resolve(&pool)?)
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&pool.fs.start_scrub(layout)?)?
+            );
+        }
+        ManagedCommand::ScrubStep { storage, budget } => {
+            let (progress, page) = storage.open()?.fs.scrub_step(budget)?;
+            println!("{}", serde_json::to_string_pretty(&progress)?);
+            if !page.failures.is_empty() {
+                bail!("scrub found object failures: {:?}", page.failures);
+            }
+        }
+        ManagedCommand::ScrubStatus { storage } => println!(
+            "{}",
+            serde_json::to_string_pretty(&storage.open()?.fs.scrub_progress()?)?
+        ),
+        ManagedCommand::StartEvacuation {
+            storage,
+            layout,
+            disk,
+        } => {
+            let mut pool = storage.open()?;
+            let layout = layout.resolve(&pool)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&pool.fs.start_evacuation(&disk, layout)?)?
+            );
+        }
+        ManagedCommand::EvacuationStep { storage, budget } => println!(
+            "{}",
+            serde_json::to_string_pretty(&storage.open()?.fs.evacuation_step(budget)?)?
+        ),
+        ManagedCommand::EvacuationStatus { storage } => println!(
+            "{}",
+            serde_json::to_string_pretty(&storage.open()?.fs.evacuation_progress()?)?
+        ),
+        ManagedCommand::CancelEvacuation { storage } => storage.open()?.fs.cancel_evacuation()?,
+        ManagedCommand::AddKeyEpoch {
+            storage,
+            passphrase_file,
+        } => {
+            let pass = zeroize::Zeroizing::new(std::fs::read_to_string(passphrase_file)?);
+            println!(
+                "{}",
+                storage
+                    .open()?
+                    .fs
+                    .add_key_epoch(pass.trim_end_matches(['\r', '\n']))?
+            );
+        }
+        ManagedCommand::RetireKeyEpoch { storage, epoch } => {
+            storage.open()?.fs.retire_key_epoch(epoch)?
+        }
+        ManagedCommand::StartRekey { storage, layout } => {
+            let mut pool = storage.open()?;
+            let layout = layout.resolve(&pool)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&pool.fs.start_rekey(layout)?)?
+            );
+        }
+    }
+    Ok(())
+}

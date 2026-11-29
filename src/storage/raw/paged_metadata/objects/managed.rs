@@ -137,7 +137,7 @@ pub struct ManagedObjectGraph {
     graph: ObjectGraph,
     regions: BTreeMap<String, DataRegion>,
     degraded: bool,
-    keys: BTreeMap<u64, [u8; 32]>,
+    keys: BTreeMap<u64, zeroize::Zeroizing<[u8; 32]>>,
 }
 
 impl ManagedObjectGraph {
