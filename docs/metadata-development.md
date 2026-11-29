@@ -918,7 +918,9 @@ This is explicitly a **prototype**, not the final format described below:
 The unit tests exercise sparse billion-page allocator geometry, COW
 retention, exact randomized reference counts, reopen/reclaim, torn
 body/root/certificate phases, returned-member repair, damage refusal,
-variable-length keys, non-UTF8 name conversion and bounded scans.
+variable-length keys, non-UTF8 name conversion, non-contiguous metadata
+growth, plaintext conversion with an interrupted resume, ACL authorization
+in both directions and bounded scans.
 
 The synthetic 50,000-record, three-member fixture uses 24 read requests on
 normal writable open and writes ten pages per member for a single
