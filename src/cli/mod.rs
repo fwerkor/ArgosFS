@@ -386,7 +386,7 @@ pub fn run() -> Result<()> {
                 {
                     options.push("nosuid".into());
                 }
-                return production::mount_root(pool, mode, &mountpoint, &options);
+                return production::mount_root(pool, mode, &mountpoint, &options, None);
             }
             fusefs::mount_with_metrics(
                 root,
@@ -403,6 +403,7 @@ pub fn run() -> Result<()> {
             foreground,
             option,
             metrics_listen,
+            control_socket,
         } => {
             let _ = foreground;
             if metrics_listen.is_some() {
@@ -415,7 +416,13 @@ pub fn run() -> Result<()> {
             if !report.ok {
                 bail!("root preflight failed: {}", report.errors.join("; "));
             }
-            production::mount_root(pool, mode, &target, &root_mount_options(option))?;
+            production::mount_root(
+                pool,
+                mode,
+                &target,
+                &root_mount_options(option),
+                control_socket.as_deref(),
+            )?;
         }
         Command::PreflightRoot { storage, mode } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
@@ -449,6 +456,7 @@ pub fn run() -> Result<()> {
                 RootMountMode::Recovery,
                 &target,
                 &["ro".into(), "nosuid".into(), "nodev".into()],
+                None,
             )?;
         }
         Command::Put { root, local, path } => {

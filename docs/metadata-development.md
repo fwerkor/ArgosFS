@@ -19,6 +19,25 @@ the old volume API and must be ported before removal.
 This document also records historical development details below; those are
 not additional supported formats or migration requirements.
 
+## Mounted root monitoring and CapOS handoff
+
+`mount-root --control-socket PATH` exposes owner-only `health`, `info` and
+`audit` requests on both writable and read-only mounts. These use the existing
+leased certified graph, never a second device open. Health checks the root
+and authenticated capacity counters and refuses fenced state; audit checks the
+full metadata graph and is explicitly invoked by an administrator. Neither
+is a payload scrub. Root-monitor sockets refuse all mutations; unlike the
+regular administration socket, their safety does not depend on the original
+mountpoint remaining reachable after `switch_root`.
+
+The CapOS initramfs creates `/run/argosfs-control/root.sock` before mounting,
+checks that the root is actually mounted and contains executable `/sbin/init`,
+and hands the socket to the new root with the `/run` tmpfs. Read-only,
+degraded-read-only and recovery modes preserve their policy across the handoff.
+The post-switch systemd verification, health and watchdog units query the
+mount owner instead of attempting a conflicting exclusive open. A complete
+QEMU boot and power-loss qualification remains a release gate.
+
 ## Direct administration of the certified namespace
 
 Standard file-oriented commands accept a pool selector JSON file in place of

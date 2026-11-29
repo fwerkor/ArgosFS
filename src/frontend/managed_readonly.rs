@@ -20,7 +20,7 @@ use std::{
 const TTL: Duration = Duration::ZERO;
 
 pub struct ManagedReadonly {
-    fs: ManagedFilesystem,
+    fs: std::sync::Arc<ManagedFilesystem>,
     view: String,
 }
 
@@ -32,7 +32,10 @@ impl ManagedReadonly {
                 "invalid managed FUSE root".into(),
             ));
         }
-        Ok(Self { fs, view })
+        Ok(Self {
+            fs: std::sync::Arc::new(fs),
+            view,
+        })
     }
 }
 
@@ -346,5 +349,24 @@ pub(crate) fn mount_with_config(
     mountpoint: impl AsRef<Path>,
     config: Config,
 ) -> Result<()> {
-    fuser::mount2(ManagedReadonly::new(fs, view)?, mountpoint, &config).map_err(ArgosError::Io)
+    mount_with_monitor(fs, view, mountpoint, config, None)
+}
+pub(crate) fn mount_with_monitor(
+    fs: ManagedFilesystem,
+    view: String,
+    mountpoint: impl AsRef<Path>,
+    config: Config,
+    socket: Option<&Path>,
+) -> Result<()> {
+    let filesystem = ManagedReadonly::new(fs, view)?;
+    let _control = socket
+        .map(|path| {
+            let fs = filesystem.fs.clone();
+            let view = filesystem.view.clone();
+            super::managed_writable::control::Server::start_handler(path, move |request| {
+                super::managed_writable::control::monitor(&fs, &view, request)
+            })
+        })
+        .transpose()?;
+    fuser::mount2(filesystem, mountpoint, &config).map_err(ArgosError::Io)
 }

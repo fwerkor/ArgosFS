@@ -73,6 +73,7 @@ pub(super) fn mount_root(
     mode: RootMountMode,
     target: &Path,
     options: &[String],
+    control_socket: Option<&Path>,
 ) -> Result<()> {
     let readonly = !matches!(
         mode,
@@ -120,11 +121,12 @@ pub(super) fn mount_root(
         }
     }
     if readonly {
-        crate::frontend::managed_readonly::mount_with_config(
+        crate::frontend::managed_readonly::mount_with_monitor(
             pool.fs,
             "live".into(),
             target,
             config,
+            control_socket,
         )?;
     } else {
         let layout = pool.layout.clone();
@@ -133,8 +135,9 @@ pub(super) fn mount_root(
             "live".into(),
             layout,
             target,
-            None,
+            control_socket,
             config,
+            true,
         )?;
     }
     Ok(())

@@ -20,6 +20,10 @@ const MAX_MESSAGE: usize = 128 * 1024;
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ControlRequest {
     Info,
+    /// Check the mounted certified namespace without reacquiring device leases.
+    Health,
+    /// Audit the complete mounted metadata graph (can pause foreground writes).
+    Audit,
     ExtendMetadata {
         #[arg(long)]
         bytes: u64,
@@ -68,9 +72,41 @@ pub enum ControlRequest {
         name: String,
     },
 }
+pub(crate) fn health(fs: &ManagedFilesystem, view: &str) -> Result<Value> {
+    if fs.configuration_fenced() {
+        return Err(ArgosError::IndeterminateCommit(
+            "configuration outcome requires unmount and reopen".into(),
+        ));
+    }
+    let root = fs.stat(view, 1)?;
+    if root.kind != NamespaceKind::Directory {
+        return Err(ArgosError::CorruptedMetadata("invalid mounted root".into()));
+    }
+    Ok(
+        json!({"healthy":true,"view":view,"txid":fs.txid(),"capacity":fs.capacity_usage()?,"active_key_epoch":fs.active_key_epoch()?}),
+    )
+}
+
+pub(crate) fn monitor(
+    fs: &ManagedFilesystem,
+    view: &str,
+    request: ControlRequest,
+) -> Result<Value> {
+    match request {
+        ControlRequest::Health | ControlRequest::Info => health(fs, view),
+        ControlRequest::Audit => Ok(json!(fs.audit()?)),
+        _ => Err(ArgosError::PermissionDenied(
+            "monitor socket permits only info, health and audit".into(),
+        )),
+    }
+}
+
 fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
     if state.shutting_down {
         return Err(ArgosError::Conflict("mount is shutting down".into()));
+    }
+    if matches!(request, ControlRequest::Health | ControlRequest::Audit) {
+        return monitor(&state.fs, &state.view, request);
     }
     let MountedFilesystem::Pool(pool) = &mut state.fs else {
         return Err(ArgosError::Unsupported(
@@ -88,7 +124,7 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
         ));
     }
     let value = match request {
-        ControlRequest::Info => unreachable!(),
+        ControlRequest::Info | ControlRequest::Health | ControlRequest::Audit => unreachable!(),
         ControlRequest::ExtendMetadata { bytes } => {
             pool.extend_metadata_mounted(bytes)?;
             json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
@@ -268,7 +304,7 @@ fn validate_device_paths(request: &mut ControlRequest, mountpoint: Option<&Path>
     }
     Ok(())
 }
-pub(super) struct Server {
+pub(crate) struct Server {
     path: PathBuf,
     inode: (u64, u64),
     stopped: Arc<AtomicBool>,
@@ -281,6 +317,15 @@ impl Server {
         mountpoint: Option<&Path>,
     ) -> Result<Self> {
         let mountpoint = mountpoint.map(std::fs::canonicalize).transpose()?;
+        Self::start_handler(path, move |mut request| {
+            validate_device_paths(&mut request, mountpoint.as_deref())?;
+            execute(&mut state.write(), request)
+        })
+    }
+    pub(crate) fn start_handler(
+        path: &Path,
+        handler: impl Fn(ControlRequest) -> Result<Value> + Send + 'static,
+    ) -> Result<Self> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -319,16 +364,13 @@ impl Server {
                                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                                 let reply = (|| -> Result<Value> {
                                     let bytes = read_frame(&mut stream)?;
-                                    let mut request: ControlRequest =
-                                        serde_json::from_slice(&bytes)?;
-                                    validate_device_paths(&mut request, mountpoint.as_deref())?;
-                                    let mut s = state.write();
+                                    let request: ControlRequest = serde_json::from_slice(&bytes)?;
                                     if stopped.load(Ordering::Acquire) {
                                         return Err(ArgosError::Conflict(
                                             "mount is shutting down".into(),
                                         ));
                                     }
-                                    execute(&mut s, request)
+                                    handler(request)
                                 })();
                                 let message = match reply {
                                     Ok(value) => json!({"ok":true,"result":value}),
@@ -654,6 +696,48 @@ mod tests {
         pool.fs.audit().unwrap();
     }
     #[test]
+    fn mounted_monitor_uses_the_leased_graph_and_denies_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = images(&dir, 1);
+        let (uuid, fs) = {
+            let pool =
+                ManagedPool::format(BackendKind::LoopBlock, &paths, 1, 0, "monitor").unwrap();
+            (pool.pool_uuid, Arc::new(pool.fs))
+        };
+        let observed = fs.clone();
+        let socket = dir.path().join("root.sock");
+        let server =
+            Server::start_handler(&socket, move |request| monitor(&observed, "live", request))
+                .unwrap();
+        assert!(ManagedPool::open(BackendKind::LoopBlock, &paths, false).is_err());
+        assert_eq!(
+            control_request(&socket, &ControlRequest::Health).unwrap()["healthy"],
+            true
+        );
+        assert_eq!(
+            control_request(&socket, &ControlRequest::Audit).unwrap()["views"],
+            1
+        );
+        assert!(control_request(
+            &socket,
+            &ControlRequest::Snapshot {
+                name: "blocked".into()
+            }
+        )
+        .is_err());
+        assert!(fs.stat("blocked", 1).is_err());
+        drop(server);
+        assert!(!socket.exists());
+        drop(fs);
+        assert_eq!(
+            ManagedPool::open(BackendKind::LoopBlock, &paths, false)
+                .unwrap()
+                .pool_uuid,
+            uuid
+        );
+    }
+    #[test]
     fn control_socket_rejects_public_directory_and_fences_failed_transition() {
         let dir = tempfile::tempdir().unwrap();
         let paths = images(&dir, 1);
@@ -672,6 +756,7 @@ mod tests {
             true
         );
         assert!(fs.state.read().fs.stat("live", 1).is_err());
+        assert!(control_request(&socket, &ControlRequest::Health).is_err());
         assert!(control_request(
             &socket,
             &ControlRequest::Snapshot {

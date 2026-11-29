@@ -465,7 +465,7 @@ require_new_root_mountpoint() {
 }
 
 prepare_switch_root_mounts() {
-	if [ "$mount_mode" = "ro" ]; then
+	if [ "$mount_mode" = "ro" ] || [ "$mount_mode" = "degraded-ro" ] || [ "$mount_mode" = "recovery" ]; then
 		require_new_root_mountpoint proc
 		require_new_root_mountpoint sys
 		require_new_root_mountpoint dev
@@ -476,6 +476,7 @@ prepare_switch_root_mounts() {
 	fi
 	prepare_new_root_dev || emergency "failed to prepare /dev"
 	prepare_new_root_run || emergency "failed to hand off writable /run"
+	[ -S "$sysroot/run/argosfs-control/root.sock" ] || emergency "root control socket was not handed off with /run"
 	mark_argosfs_root_active
 	move_mount_or_mount /sys "$sysroot/sys" sysfs sysfs || emergency "failed to hand off /sys"
 	move_mount_or_mount /proc "$sysroot/proc" proc proc || emergency "failed to hand off /proc"
@@ -591,20 +592,28 @@ main() {
 		return 0
 	fi
 	mount_mode="$mode"
-	[ "$mount_mode" = "recovery" ] && mount_mode="ro"
+	# Recovery is itself an explicit degraded-read-only policy. Do not translate it to ro.
+	# Bind before switch_root, on the /run tmpfs that will be moved into the new root.
+	control_dir=/run/argosfs-control
+	(umask 077; mkdir -p "$control_dir") || emergency "cannot create root control directory"
+	chmod 700 "$control_dir" || emergency "cannot protect root control directory"
+	control_socket="$control_dir/root.sock"
+	[ ! -e "$control_socket" ] || emergency "root control socket already exists"
 	mount_log="$run_dir/argosfs-mount.log"
 	rm -f "$mount_log"
 	if command -v setsid >/dev/null 2>&1; then
 		# shellcheck disable=SC2086
-		setsid "$argosfs_bin" mount-root $args $pool_filter --target "$sysroot" --mode "$mount_mode" --foreground -o allow_other >"$mount_log" 2>&1 &
+		setsid "$argosfs_bin" mount-root $args $pool_filter --target "$sysroot" --mode "$mount_mode" --foreground --control-socket "$control_socket" -o allow_other >"$mount_log" 2>&1 &
 	else
 		# shellcheck disable=SC2086
-		"$argosfs_bin" mount-root $args $pool_filter --target "$sysroot" --mode "$mount_mode" --foreground -o allow_other >"$mount_log" 2>&1 &
+		"$argosfs_bin" mount-root $args $pool_filter --target "$sysroot" --mode "$mount_mode" --foreground --control-socket "$control_socket" -o allow_other >"$mount_log" 2>&1 &
 	fi
 	mount_pid="$!"
 	tries=0
 	while [ "$tries" -lt 30 ]; do
-		[ -x "$sysroot/sbin/init" ] || [ -x "$sysroot/init" ] || [ -x "$sysroot/lib/systemd/systemd" ] && break
+		if is_mounted "$sysroot" && [ -S "$control_socket" ] && [ -x "$sysroot/sbin/init" ]; then
+			break
+		fi
 		if ! kill -0 "$mount_pid" 2>/dev/null; then
 			mount_status=0
 			wait "$mount_pid" || mount_status="$?"
@@ -620,7 +629,7 @@ main() {
 		tries=$((tries + 1))
 		sleep 1
 	done
-	if ! [ -x "$sysroot/sbin/init" ] && ! [ -x "$sysroot/init" ] && ! [ -x "$sysroot/lib/systemd/systemd" ]; then
+	if ! is_mounted "$sysroot" || ! [ -S "$control_socket" ] || ! [ -x "$sysroot/sbin/init" ]; then
 		log "mount-root did not expose init before timeout"
 		kill "$mount_pid" 2>/dev/null || true
 		wait "$mount_pid" 2>/dev/null || true
@@ -632,8 +641,9 @@ main() {
 		fi
 		emergency "no init found in $sysroot"
 	fi
+	"$argosfs_bin" managed control --socket "$control_socket" health >"$run_dir/argosfs-mounted-health.json" || emergency "mounted root health failed"
 	log "mounted ArgosFS root at $sysroot pid=$mount_pid"
-	if [ "$mount_mode" = "ro" ]; then
+	if [ "$mount_mode" = "ro" ] || [ "$mount_mode" = "degraded-ro" ] || [ "$mount_mode" = "recovery" ]; then
 		require_new_root_mountpoint run
 	elif ! mkdir -p "$sysroot/run"; then
 		if [ -s "$mount_log" ]; then

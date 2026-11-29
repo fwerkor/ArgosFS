@@ -427,6 +427,9 @@ pub(super) enum Command {
         /// Expose live mount metrics via HTTP (recommend binding to loopback).
         #[arg(long, value_name = "ADDR")]
         metrics_listen: Option<String>,
+        /// Owner-only local socket for mounted root status and metadata audit.
+        #[arg(long)]
+        control_socket: Option<PathBuf>,
     },
     #[command(about = "Validate whether a loop/raw pool is safe to mount as root")]
     PreflightRoot {

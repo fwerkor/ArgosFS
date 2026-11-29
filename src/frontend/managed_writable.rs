@@ -6,7 +6,7 @@ use crate::error::{ArgosError, Result};
 use crate::storage::raw::managed_pool::ManagedPool;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
-mod control;
+pub(crate) mod control;
 mod create_group;
 mod write_group;
 use crate::storage::raw::paged_metadata::objects::{
@@ -1050,7 +1050,7 @@ pub fn mount_pool(
         MountOption::NoDev,
         MountOption::FSName("argosfs".into()),
     ];
-    mount_pool_with_config(pool, view, layout, mountpoint, socket, config)
+    mount_pool_with_config(pool, view, layout, mountpoint, socket, config, false)
 }
 
 pub(crate) fn mount_pool_with_config(
@@ -1060,11 +1060,23 @@ pub(crate) fn mount_pool_with_config(
     mountpoint: impl AsRef<Path>,
     socket: Option<&Path>,
     config: Config,
+    monitor_only: bool,
 ) -> Result<()> {
     let filesystem = ManagedWritable::new_pool(pool, view, layout)?;
     let _control = socket
         .map(|path| {
-            control::Server::start(path, filesystem.state.clone(), Some(mountpoint.as_ref()))
+            if monitor_only {
+                let state = filesystem.state.clone();
+                control::Server::start_handler(path, move |request| {
+                    let state = state.read();
+                    if state.shutting_down {
+                        return Err(ArgosError::Conflict("mount is shutting down".into()));
+                    }
+                    control::monitor(&state.fs, &state.view, request)
+                })
+            } else {
+                control::Server::start(path, filesystem.state.clone(), Some(mountpoint.as_ref()))
+            }
         })
         .transpose()?;
     fuser::mount2(filesystem, mountpoint, &config).map_err(ArgosError::Io)
