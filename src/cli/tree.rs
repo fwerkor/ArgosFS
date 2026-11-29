@@ -84,6 +84,17 @@ fn read_xattr(path: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(value)
 }
 
+/// Namespaces a host filesystem may refuse. The exported tree is a portable
+/// copy, so an ACL the destination cannot represent is reported to stderr and
+/// skipped rather than aborting the whole export half-written.
+fn export_only_xattr(name: &str) -> bool {
+    name.starts_with("security.")
+        || name.starts_with("system.nfs4_acl")
+        || name.starts_with("system.posix_acl")
+        || name.starts_with("trusted.")
+        || name == crate::acl::NFS4_ACL_XATTR
+}
+
 pub(super) fn write_xattr_nofollow(path: &Path, name: &str, value: &[u8]) -> Result<()> {
     let c_path = c_path(path)?;
     let c_name = CString::new(name)?;
@@ -97,7 +108,15 @@ pub(super) fn write_xattr_nofollow(path: &Path, name: &str, value: &[u8]) -> Res
         )
     };
     if rc != 0 {
-        return Err(io::Error::last_os_error().into());
+        let err = io::Error::last_os_error();
+        if export_only_xattr(name) && matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP)) {
+            eprintln!(
+                "export: {} cannot represent {name}; skipped",
+                path.display()
+            );
+            return Ok(());
+        }
+        return Err(err.into());
     }
     Ok(())
 }

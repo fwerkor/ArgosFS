@@ -4,12 +4,23 @@ use crate::storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::Na
 use fuser::{Config, MountOption, SessionACL};
 
 pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Result<ManagedPool> {
-    let paths = match storage.backend {
-        BackendKind::LoopBlock => storage.images,
-        BackendKind::RawBlock => storage.devices,
-        BackendKind::Host => bail!("block operation requires images or devices"),
+    // A host selector names the volume root; its members are derived, so a
+    // selector file works the same way a loop images list does.
+    let (backend, paths) = match storage.backend {
+        BackendKind::LoopBlock => (BackendKind::LoopBlock, storage.images),
+        BackendKind::RawBlock => (BackendKind::RawBlock, storage.devices),
+        BackendKind::Host => {
+            let root = storage
+                .images
+                .first()
+                .or_else(|| storage.devices.first())
+                .context("host selector requires the volume root")?;
+            let paths = host_pool_members(root)?
+                .with_context(|| format!("{} is not a segmented host volume", root.display()))?;
+            (BackendKind::Host, paths)
+        }
     };
-    let mut pool = ManagedPool::open(storage.backend, &paths, degraded)?;
+    let mut pool = ManagedPool::open(backend, &paths, degraded)?;
     if let Some(requested) = storage.pool {
         if pool.pool_uuid.to_string() != requested && pool.label() != requested {
             bail!("pool identity mismatch: expected {requested}");

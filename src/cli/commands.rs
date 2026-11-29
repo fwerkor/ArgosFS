@@ -197,9 +197,7 @@ impl BackendArgs {
             .unwrap_or(default_backend);
 
         validate_backend_selector(backend, &images, &devices)?;
-        if backend == BackendKind::Host && !config.key_files.is_empty() {
-            bail!("epoch key files require the certified block backend");
-        }
+
         Ok(ResolvedBackendArgs {
             backend,
             images,
@@ -267,8 +265,10 @@ fn validate_backend_selector(
     devices: &[PathBuf],
 ) -> Result<()> {
     match backend {
-        BackendKind::Host if !images.is_empty() || !devices.is_empty() => {
-            bail!("host backend uses ROOT and cannot be combined with --images or --devices")
+        // A host selector carries the volume root instead of member images;
+        // a bare `--devices` list would be meaningless and is still refused.
+        BackendKind::Host if images.len() > 1 || !devices.is_empty() => {
+            bail!("host backend takes one volume root and cannot be combined with --devices")
         }
         BackendKind::LoopBlock if !devices.is_empty() => {
             bail!("loop backend requires --images and cannot be combined with --devices")
@@ -496,6 +496,8 @@ pub(super) enum Command {
     },
     #[command(about = "Replay and synchronize a loop/raw pool journal")]
     ReplayJournal {
+        /// Pool selector JSON file or a segmented host volume directory.
+        root: Option<PathBuf>,
         #[command(flatten)]
         storage: PoolArgs,
     },

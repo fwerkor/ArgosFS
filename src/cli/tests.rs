@@ -416,14 +416,6 @@ fn autopilot_action_summary_and_json_print_helpers_cover_missing_fields() {
     )
     .unwrap();
     print_health_report(&fs.health_report(), true, false).unwrap();
-    print_fsck_report(
-        &FsckReport {
-            errors: vec!["example".to_string()],
-            ..FsckReport::default()
-        },
-        true,
-    )
-    .unwrap();
     print_transaction_report(
         &TransactionReport {
             raw_journal_quorum: Some(true),
