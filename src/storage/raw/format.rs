@@ -64,6 +64,8 @@ pub const REQUIRED_FEATURE_MANAGED_MULTI_REPLACEMENT: u64 = 1 << 11;
 pub const REQUIRED_FEATURE_MANAGED_BLOCK_AGGREGATES: u64 = 1 << 12;
 /// Stable logical metadata address space backed by append-only segments.
 pub const REQUIRED_FEATURE_MANAGED_SEGMENTS: u64 = 1 << 13;
+/// Ordered ACLs are enforced by the managed frontend, never ignored by older readers.
+pub const REQUIRED_FEATURE_MANAGED_ORDERED_ACL: u64 = 1 << 14;
 /// Bits 8..15 of optional feature flags identify the erasure-code wire format.
 /// Zero is the implicit legacy ID used by superblocks formatted before #259.
 /// Both IDs currently use byte-identical GF(2^8) systematic Vandermonde parity.
@@ -86,7 +88,8 @@ const SUPPORTED_REQUIRED_FEATURE_FLAGS: u64 = REQUIRED_FEATURE_DELTA_INTEGRITY
     | REQUIRED_FEATURE_MANAGED_REPLACEMENT
     | REQUIRED_FEATURE_MANAGED_MULTI_REPLACEMENT
     | REQUIRED_FEATURE_MANAGED_BLOCK_AGGREGATES
-    | REQUIRED_FEATURE_MANAGED_SEGMENTS;
+    | REQUIRED_FEATURE_MANAGED_SEGMENTS
+    | REQUIRED_FEATURE_MANAGED_ORDERED_ACL;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RawRegion {

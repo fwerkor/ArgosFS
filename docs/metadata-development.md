@@ -19,10 +19,43 @@ the old volume API and must be ported before removal.
 This document also records historical development details below; those are
 not additional supported formats or migration requirements.
 
+## Ordered ACLs and privilege metadata
+
+The namespace persists ordered NFSv4 ALLOW/DENY ACEs, numeric principals and
+inheritance flags. Both single and compound creation inherit ACLs, and
+snapshots retain their own ACL versions. The mandatory feature bit fences
+older readers. The managed FUSE frontends check traversal lookups, opens,
+directory opens, attributes, ACL and named attributes, creation, removal,
+rename and hardlink destination permissions. Queued creates capture
+supplementary groups before the request returns and check under the state
+lock. A failed group lookup denies ACL-protected requests.
+
+The implementation currently applies ordered ACLs **in addition to** kernel
+POSIX DAC. It cannot grant a right that kernel mode/POSIX ACL checks deny;
+kernel-only access checks and execute-only grants are not a complete
+NFSv4 authorization contract. Do not advertise full NFSv4 ACL parity yet.
+File capabilities are validated before storing, only root may set them through
+FUSE, and write/truncate/hole punching/ownership changes clear them in the
+same transaction as the change.
+
+## Reclaiming unused metadata segments
+
+`argosfs managed reclaim-metadata` and mounted control reclaim remove whole
+unreferenced appended segments that physically border the data region. The
+authenticated radix allocator locates the highest referenced page in both
+retained roots without a full scan. A durable intent precedes an epoch
+publication. The allocator's data free index is enlarged only after the new
+mapping is certified. A full-pool reopen completes a certified pending intent
+before returning a writer. A degraded reopen never releases that space.
+The operation retains at least 512 pages of metadata headroom; it does not
+move referenced pages or release interleaved/spare bank ranges. Full
+compaction, broader reserve reclamation and lifting genesis limits remain
+separate development work.
+
 ## Final-format snapshot architecture
 
 The required on-disk ownership model is specified in
-[Metadata V3: durable snapshots and shared data](metadata-snapshots.md).
+[Metadata: durable snapshots and shared data](metadata-snapshots.md).
 It is a format release gate even for pools with no snapshots: immutable
 namespace root sets, typed graph edges, stable data object IDs with current
 placement indirection, a replicated logical ownership ledger separate from
@@ -175,8 +208,7 @@ the prior active bank remains reserved for reuse on the next topology
 change. An ordinary extension never copies the tree. The epoch validates
 the exact physical partition of both banks and their allocator maps,
 including the reserved data tail. Pending extensions must be completed
-before changing membership. Segmented reclaim/compaction remains
-unsupported. Segment limits are 128 per member, the genesis allocator
+before changing membership. Unused active tail segments can be reclaimed without relocation; full compaction remains open. Segment limits are 128 per member, the genesis allocator
 maximum and the encoded epoch slot size.
 
 ## Managed joint-quorum topology changes
@@ -559,7 +591,7 @@ rename, append, symlinks, truncation/regrowth, ACL inheritance/chmod,
 FIFO creation, flock/OFD locking, unmount and audited reopen.
 
 This is not the complete production namespace implementation. Reads use
-noatime; creation time, NFSv4 ACLs, physical compressed/parity attribution,
+noatime; creation time, full NFSv4 ACL authorization parity, physical compressed/parity attribution,
 full POSIX conformance, and concurrent metadata commits remain release
 gates. Local loop and raw-device leases are not distributed fencing.
 Automatic degraded layout selection, nonblocking online topology

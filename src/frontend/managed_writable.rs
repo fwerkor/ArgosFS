@@ -1,5 +1,7 @@
 //! Writable FUSE frontend for certified disk-resident metadata.
+use super::managed_permissions::{access_mask, open_mask, xattr_mask, Identity};
 use super::managed_readonly::{attr, errno, kind};
+use crate::acl::nfs4::*;
 use crate::error::{ArgosError, Result};
 use crate::storage::raw::managed_pool::ManagedPool;
 use std::ops::{Deref, DerefMut};
@@ -119,10 +121,11 @@ impl State {
             }
         }
     }
-    fn remove(&mut self, parent: u64, name: &OsStr, dir: bool) -> Result<()> {
+    fn remove(&mut self, who: &Identity, parent: u64, name: &OsStr, dir: bool) -> Result<()> {
         self.metadata_headroom()?;
         let id = self.child(parent, name)?;
         let node = self.stat(id)?;
+        who.delete(&self.stat(parent)?, &node)?;
         if dir && node.kind != NamespaceKind::Directory {
             return Err(ArgosError::NotDirectory(id.to_string()));
         }
@@ -219,9 +222,10 @@ impl Filesystem for ManagedWritable {
         while matches!(fs.recover_orphans(view,128),Ok(n) if n>0) {}
         let _ = s.fs.sync();
     }
-    fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let mut s = self.state.write();
         let result = (|| {
+            Identity::check_request(req, &s.stat(parent.0)?, EXECUTE)?;
             let id = match name.as_bytes() {
                 b"." => parent.0,
                 b".." => s.stat(parent.0)?.parent,
@@ -249,11 +253,22 @@ impl Filesystem for ManagedWritable {
             eprintln!("metadata orphan reap: {e}");
         }
     }
-    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.state.read().stat(ino.0) {
+    fn getattr(&self, req: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        match self.state.read().stat(ino.0).and_then(|n| {
+            Identity::check_request(req, &n, READ_ATTRIBUTES)?;
+            Ok(n)
+        }) {
             Ok(n) => reply.attr(&TTL, &attr(&n)),
             Err(e) => reply.error(errno(&e)),
         }
+    }
+    fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+        let result = self
+            .state
+            .read()
+            .stat(ino.0)
+            .and_then(|n| Identity::check_request(req, &n, access_mask(mask.bits())));
+        empty(reply, result);
     }
     #[allow(clippy::too_many_arguments)]
     fn setattr(
@@ -278,6 +293,19 @@ impl Filesystem for ManagedWritable {
         let result = (|| {
             s.metadata_headroom()?;
             let n = s.stat(ino.0)?;
+            let who = Identity::request(req);
+            if mode.is_some() {
+                who.check(&n, WRITE_ACL)?;
+            }
+            if uid.is_some() || gid.is_some() {
+                who.check(&n, WRITE_OWNER)?;
+            }
+            if atime.is_some() || mtime.is_some() {
+                who.check(&n, WRITE_ATTRIBUTES)?;
+            }
+            if size.is_some() {
+                who.check(&n, WRITE_DATA)?;
+            }
             if req.uid() != 0 {
                 if (mode.is_some()
                     || uid.is_some()
@@ -330,9 +358,10 @@ impl Filesystem for ManagedWritable {
             Err(e) => reply.error(errno(&e)),
         }
     }
-    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let mut s = self.state.write();
         let result = (|| {
+            Identity::check_request(req, &s.stat(ino.0)?, open_mask(flags.0))?;
             if s.stat(ino.0)?.kind != NamespaceKind::File {
                 return Err(ArgosError::IsDirectory(ino.0.to_string()));
             }
@@ -352,7 +381,7 @@ impl Filesystem for ManagedWritable {
     }
     fn fallocate(
         &self,
-        _: &Request,
+        req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -371,7 +400,11 @@ impl Filesystem for ManagedWritable {
             reply.error(Errno::EBADF);
             return;
         }
-        if let Err(e) = s.metadata_headroom() {
+        if let Err(e) = s
+            .stat(ino.0)
+            .and_then(|n| Identity::check_request(req, &n, WRITE_DATA))
+            .and_then(|_| s.metadata_headroom())
+        {
             reply.error(errno(&e));
             return;
         }
@@ -509,6 +542,7 @@ impl Filesystem for ManagedWritable {
             },
             name.as_bytes(),
             flags,
+            Identity::request(req),
         ) {
             Ok((n, h)) => reply.created(
                 &TTL,
@@ -533,6 +567,7 @@ impl Filesystem for ManagedWritable {
         let mut s = self.state.write();
         let result = (|| {
             s.metadata_headroom()?;
+            Identity::check_request(req, &s.stat(parent.0)?, EXECUTE | WRITE_DATA)?;
             if matches!(mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK) && req.uid() != 0 {
                 return Err(ArgosError::PermissionDenied(
                     "device creation requires root".into(),
@@ -585,6 +620,7 @@ impl Filesystem for ManagedWritable {
         let mut s = self.state.write();
         let result = (|| {
             s.metadata_headroom()?;
+            Identity::check_request(req, &s.stat(parent.0)?, EXECUTE | APPEND_DATA)?;
             let State { fs, view, .. } = &mut *s;
             let id = fs.create_with_umask(
                 view,
@@ -607,15 +643,25 @@ impl Filesystem for ManagedWritable {
             Err(e) => reply.error(errno(&e)),
         }
     }
-    fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        empty(reply, self.state.write().remove(parent.0, name, false));
+    fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        empty(
+            reply,
+            self.state
+                .write()
+                .remove(&Identity::request(req), parent.0, name, false),
+        );
     }
-    fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        empty(reply, self.state.write().remove(parent.0, name, true));
+    fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        empty(
+            reply,
+            self.state
+                .write()
+                .remove(&Identity::request(req), parent.0, name, true),
+        );
     }
     fn rename(
         &self,
-        _: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         newparent: INodeNo,
@@ -629,9 +675,25 @@ impl Filesystem for ManagedWritable {
             if !flags.is_empty() && flags != RenameFlags::RENAME_NOREPLACE {
                 return Err(ArgosError::Unsupported("rename flags".into()));
             }
+            let who = Identity::request(req);
+            let src = s.stat(s.child(parent.0, name)?)?;
+            who.delete(&s.stat(parent.0)?, &src)?;
+            let dest = s.stat(newparent.0)?;
+            who.check(
+                &dest,
+                EXECUTE
+                    | if src.kind == NamespaceKind::Directory {
+                        APPEND_DATA
+                    } else {
+                        WRITE_DATA
+                    },
+            )?;
             let target = s.fs.lookup(&s.view, newparent.0, newname.as_bytes())?;
             if target.is_some() && flags == RenameFlags::RENAME_NOREPLACE {
                 return Err(ArgosError::AlreadyExists("rename destination".into()));
+            }
+            if let Some(id) = target {
+                who.delete(&dest, &s.stat(id)?)?;
             }
             let preserve = target.is_some_and(|id| s.held(id));
             let State { fs, view, .. } = &mut *s;
@@ -659,7 +721,7 @@ impl Filesystem for ManagedWritable {
     }
     fn link(
         &self,
-        _: &Request,
+        req: &Request,
         ino: INodeNo,
         newparent: INodeNo,
         newname: &OsStr,
@@ -668,6 +730,7 @@ impl Filesystem for ManagedWritable {
         let mut s = self.state.write();
         let result = (|| {
             s.metadata_headroom()?;
+            Identity::check_request(req, &s.stat(newparent.0)?, EXECUTE | WRITE_DATA)?;
             let State { fs, view, .. } = &mut *s;
             fs.link(view, ino.0, newparent.0, newname.as_bytes())?;
             s.stat(ino.0)
@@ -692,6 +755,7 @@ impl Filesystem for ManagedWritable {
         let mut s = self.state.write();
         let result = (|| {
             s.metadata_headroom()?;
+            Identity::check_request(req, &s.stat(parent.0)?, EXECUTE | WRITE_DATA)?;
             let State { fs, view, .. } = &mut *s;
             let id = fs.symlink(
                 view,
@@ -712,16 +776,21 @@ impl Filesystem for ManagedWritable {
             Err(e) => reply.error(errno(&e)),
         }
     }
-    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+    fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
         let s = self.state.read();
-        match s.fs.readlink(&s.view, ino.0) {
+        match s
+            .stat(ino.0)
+            .and_then(|n| Identity::check_request(req, &n, READ_DATA))
+            .and_then(|_| s.fs.readlink(&s.view, ino.0))
+        {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(errno(&e)),
         }
     }
-    fn opendir(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let mut s = self.state.write();
         let result = (|| {
+            Identity::check_request(req, &s.stat(ino.0)?, READ_DATA)?;
             if s.stat(ino.0)?.kind != NamespaceKind::Directory {
                 return Err(ArgosError::NotDirectory(ino.0.to_string()));
             }
@@ -831,12 +900,20 @@ impl Filesystem for ManagedWritable {
             Err(e) => reply.error(errno(&e)),
         }
     }
-    fn getxattr(&self, _: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+    fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         let s = self.state.read();
         let result = name
             .to_str()
             .ok_or_else(|| ArgosError::NoData("xattr name".into()))
-            .and_then(|name| s.fs.getxattr(&s.view, ino.0, name));
+            .and_then(|name| {
+                if !matches!(
+                    name,
+                    crate::acl::POSIX_ACL_ACCESS_XATTR | crate::acl::POSIX_ACL_DEFAULT_XATTR
+                ) {
+                    Identity::check_request(req, &s.stat(ino.0)?, xattr_mask(name, false))?;
+                }
+                s.fs.getxattr(&s.view, ino.0, name)
+            });
         match result {
             Ok(data) if size == 0 => reply.size(data.len() as u32),
             Ok(data) if data.len() <= size as usize => reply.data(&data),
@@ -845,9 +922,13 @@ impl Filesystem for ManagedWritable {
             Err(e) => reply.error(errno(&e)),
         }
     }
-    fn listxattr(&self, _: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+    fn listxattr(&self, req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
         let s = self.state.read();
-        match s.fs.listxattr(&s.view, ino.0) {
+        match s
+            .stat(ino.0)
+            .and_then(|n| Identity::check_request(req, &n, READ_NAMED_ATTRS))
+            .and_then(|_| s.fs.listxattr(&s.view, ino.0))
+        {
             Ok(names) => {
                 let data = names
                     .into_iter()
@@ -884,6 +965,12 @@ impl Filesystem for ManagedWritable {
             let name = name
                 .to_str()
                 .ok_or_else(|| ArgosError::Invalid("xattr name".into()))?;
+            if name == "security.capability" && req.uid() != 0 {
+                return Err(ArgosError::PermissionDenied(
+                    "file capability changes require root".into(),
+                ));
+            }
+            Identity::check_request(req, &n, xattr_mask(name, true))?;
             if position != 0 || !matches!(flags, 0 | libc::XATTR_CREATE | libc::XATTR_REPLACE) {
                 return Err(ArgosError::Invalid("xattr flags".into()));
             }
@@ -915,6 +1002,7 @@ impl Filesystem for ManagedWritable {
             let name = name
                 .to_str()
                 .ok_or_else(|| ArgosError::Invalid("xattr name".into()))?;
+            Identity::check_request(req, &n, xattr_mask(name, true))?;
             let State { fs, view, .. } = &mut *s;
             fs.removexattr(view, ino.0, name)?;
             s.maintenance();

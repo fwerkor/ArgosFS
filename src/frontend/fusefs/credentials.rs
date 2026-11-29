@@ -67,7 +67,7 @@ pub(super) fn request_groups(req: &impl Credentials) -> Vec<u32> {
     groups
 }
 
-pub(super) fn read_proc_status(pid: u32) -> Option<String> {
+pub(in crate::frontend) fn read_proc_status(pid: u32) -> Option<String> {
     let proc_dir = std::fs::File::open(format!("/proc/{pid}")).ok()?;
     let name = CString::new("status").ok()?;
     let fd = unsafe {
@@ -86,7 +86,7 @@ pub(super) fn read_proc_status(pid: u32) -> Option<String> {
     Some(status)
 }
 
-pub(super) fn parse_status_groups_for_identity(
+pub(in crate::frontend) fn parse_status_groups_for_identity(
     status: &str,
     uid: u32,
     gid: u32,

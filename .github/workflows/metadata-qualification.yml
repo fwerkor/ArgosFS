@@ -69,6 +69,12 @@ jobs:
           sudo chmod a+rw /dev/fuse
       - run: cargo test --release --locked --lib managed_pool -- --nocapture
       - run: cargo test --release --locked --test managed_pool -- --nocapture
-      - run: cargo test --release --locked --lib managed_namespace_readonly_fuse_snapshot_mount -- --ignored --nocapture
-      - run: cargo test --release --locked --lib managed_namespace_writable_fuse_open_unlink_and_reopen -- --ignored --nocapture
-      - run: cargo test --release --locked --lib mounted_configuration_preserves_open_handles_and_history -- --ignored --nocapture
+      - name: Run privileged real FUSE tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary=$(cargo test --release --locked --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' | tail -n 1)
+          test -x "$binary"
+          sudo "$binary" managed_namespace_readonly_fuse_snapshot_mount --ignored --nocapture
+          sudo "$binary" managed_namespace_writable_fuse_open_unlink_and_reopen --ignored --nocapture
+          sudo "$binary" mounted_configuration_preserves_open_handles_and_history --ignored --nocapture

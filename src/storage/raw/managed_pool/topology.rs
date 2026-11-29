@@ -53,7 +53,11 @@ impl ManagedPool {
         let removed = remove.iter().cloned().collect::<BTreeSet<_>>();
         if removed.len() != remove.len()
             || removed.iter().any(|id| !self.available.contains(id))
-            || add.is_empty() && removed.is_empty()
+            || add.is_empty()
+                && removed.is_empty()
+                && k == self.epoch.k
+                && m == self.epoch.m
+                && metadata_bytes.is_none()
         {
             return Err(bad("invalid topology change set"));
         }

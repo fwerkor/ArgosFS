@@ -280,8 +280,10 @@ impl ManagedPool {
             *pool.as_bytes(),
             epoch.active.clone(),
         )?;
-        let fs = ManagedFilesystem::open_leased(tree, present.len() != epoch.members.len())?;
+        let mut fs = ManagedFilesystem::open_leased(tree, present.len() != epoch.members.len())?;
+        let pending_reclaim = fs.valid_pending_segment_reclaim(epoch.number, &epoch.regions)?;
         if fs.data_regions() != epoch.regions
+            && !pending_reclaim
             && !fs.valid_pending_segment_reservation(&epoch.regions)?
         {
             return Err(bad(
@@ -296,6 +298,9 @@ impl ManagedPool {
             epochs::reconcile(&union, &headers, &epoch, &votes)?;
         }
         epochs::certify(&union, &headers, &epoch, &current)?;
+        if pending_reclaim && present.len() == epoch.members.len() {
+            fs.complete_segment_reclaim(epoch.number, &epoch.regions)?;
+        }
         Self::finish(fs, &headers, present.into_iter().collect(), epoch, backend)
     }
     pub fn label(&self) -> &str {

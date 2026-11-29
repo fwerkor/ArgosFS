@@ -536,6 +536,86 @@ impl ManagedPool {
         Ok(true)
     }
 
+    /// Release entirely unreferenced appended segments at the physical
+    /// data boundary. No active or retained metadata page is relocated.
+    pub fn reclaim_metadata(mut self) -> Result<Self> {
+        self.reclaim_metadata_mounted()?;
+        Ok(self)
+    }
+    pub(crate) fn reclaim_metadata_mounted(&mut self) -> Result<u64> {
+        if self.available.len() != self.epoch.members.len()
+            || self.fs.data_regions() != self.epoch.regions
+        {
+            return Err(bad(
+                "reclaim requires a complete pool without a pending transition",
+            ));
+        }
+        // Refresh the retained root pair before deciding what can be freed.
+        self.fs.rotate()?;
+        self.fs.sync()?;
+        let highest = self.fs.highest_referenced_pages()?;
+        let mut next = self.epoch.clone();
+        let mut released = 0u64;
+        for (layout, region) in next.segments.iter_mut().zip(&mut next.regions) {
+            let used = (highest[&layout.disk_id] + 1) * PAGE;
+            while layout.segments.len() > 1 {
+                let last = *layout.segments.last().unwrap();
+                // Only the physical suffix bordering the data allocator
+                // can be released without fragmenting its address region.
+                if last.offset != region.end
+                    || layout.backed_bytes() - last.length < used.saturating_add(512 * PAGE)
+                {
+                    break;
+                }
+                layout.segments.pop();
+                region.end = region
+                    .end
+                    .checked_add(last.length)
+                    .ok_or_else(|| bad("reclaim overflow"))?;
+                released = released
+                    .checked_add(last.length)
+                    .ok_or_else(|| bad("reclaim total overflow"))?;
+            }
+        }
+        if released == 0 {
+            return Ok(0);
+        }
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("reclaim epoch exhausted"))?;
+        next.previous = next.members.clone();
+        next.replacements.clear();
+        next.source = Some((u64::MAX, [u8::MAX; 32]));
+        epochs::encode(&next, &self.headers)?;
+        // Intent is persisted under the old geometry, then prove that
+        // the intent transaction itself did not allocate a released page.
+        self.fs
+            .prepare_segment_reclaim(next.number, &next.regions)?;
+        let highest = self.fs.highest_referenced_pages()?;
+        if next
+            .segments
+            .iter()
+            .any(|l| (highest[&l.disk_id] + 1) * PAGE > l.backed_bytes())
+        {
+            return Ok(0);
+        }
+        next.source = Some(self.fs.metadata_identity());
+        let result = (|| {
+            epochs::publish(&self.backend, &self.headers, &next)?;
+            self.fs
+                .replace_claimed_backend(wrap(Arc::new(self.backend.clone()), &next.segments));
+            self.fs
+                .complete_segment_reclaim(next.number, &next.regions)?;
+            self.epoch = next;
+            Ok(released)
+        })();
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+
     pub fn extend_metadata(mut self, bytes: u64) -> Result<Self> {
         self.extend_metadata_mounted(bytes)?;
         Ok(self)
@@ -630,6 +710,76 @@ mod tests {
             .collect::<Vec<_>>();
         let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "segments").unwrap();
         (dir, paths, pool)
+    }
+    #[test]
+    fn reclaim_unused_segments_returns_capacity_without_relocating_roots() {
+        let (_dir, paths, mut pool) = fixture();
+        let original = pool.metadata_backed_bytes();
+        let usage = pool.fs.capacity_usage().unwrap();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"history", &pool.layout)
+            .unwrap();
+        pool.fs.fork_view("live", "saved", false).unwrap();
+        let mut pool = pool.extend_metadata(2 * 1024 * 1024).unwrap();
+        assert_eq!(
+            pool.metadata_backed_bytes()[0],
+            original[0] + 2 * 1024 * 1024
+        );
+        assert_eq!(
+            pool.reclaim_metadata_mounted().unwrap(),
+            3 * 2 * 1024 * 1024
+        );
+        assert_eq!(pool.metadata_backed_bytes(), original);
+        assert_eq!(
+            pool.fs
+                .capacity_usage()
+                .unwrap()
+                .iter()
+                .map(|u| u.capacity)
+                .collect::<Vec<_>>(),
+            usage.iter().map(|u| u.capacity).collect::<Vec<_>>()
+        );
+        assert_eq!(pool.fs.read_at("saved", id, 0, 16).unwrap(), b"history");
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.metadata_backed_bytes(), original);
+        assert_eq!(pool.fs.read_at("saved", id, 0, 16).unwrap(), b"history");
+        pool.fs.audit().unwrap();
+    }
+    #[test]
+    fn reclaim_certified_epoch_recovers_before_free_index_publication() {
+        let (_dir, paths, pool) = fixture();
+        let original = pool.metadata_backed_bytes();
+        let mut pool = pool.extend_metadata(2 * 1024 * 1024).unwrap();
+        let mut next = pool.epoch.clone();
+        next.number += 1;
+        next.previous = next.members.clone();
+        for (l, r) in next.segments.iter_mut().zip(&mut next.regions) {
+            let last = l.segments.pop().unwrap();
+            assert_eq!(last.offset, r.end);
+            r.end += last.length;
+        }
+        pool.fs
+            .prepare_segment_reclaim(next.number, &next.regions)
+            .unwrap();
+        let highest = pool.fs.highest_referenced_pages().unwrap();
+        assert!(next
+            .segments
+            .iter()
+            .all(|l| (highest[&l.disk_id] + 1) * PAGE <= l.backed_bytes()));
+        next.source = Some(pool.fs.metadata_identity());
+        epochs::publish(&pool.backend, &pool.headers, &next).unwrap();
+        // Power loss after configuration publication, before free-index update.
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.metadata_backed_bytes(), original);
+        assert_eq!(pool.fs.data_regions(), next.regions);
+        pool.fs.audit().unwrap();
     }
     #[test]
     fn automatic_headroom_grows_and_preserves_existing_addresses() {

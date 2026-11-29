@@ -424,6 +424,42 @@ impl AllocationMap {
         Ok(())
     }
 
+    /// Find the highest referenced logical page using the authenticated radix
+    /// path, rather than walking the entire allocation map.
+    pub(super) fn highest_referenced(
+        &self,
+        backend: &dyn StorageBackend,
+        root: AllocatorRoot,
+    ) -> Result<Option<u64>> {
+        let Some(mut reference) = root.0 else {
+            return Ok(None);
+        };
+        let mut level = self.top();
+        let mut index = 0;
+        loop {
+            match self.read_node(backend, level, index, Some(reference))? {
+                Node::Leaf(counts) => {
+                    let i = counts
+                        .iter()
+                        .rposition(|&count| count != 0)
+                        .ok_or_else(|| corrupt("empty referenced allocation leaf"))?;
+                    return Ok(Some(index * LEAF + i as u64));
+                }
+                Node::Branch(children) => {
+                    let (i, child) = children
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(i, r)| r.map(|r| (i, r)))
+                        .ok_or_else(|| corrupt("empty referenced allocation branch"))?;
+                    index = index * FANOUT + i as u64;
+                    reference = child;
+                    level -= 1;
+                }
+            }
+        }
+    }
+
     /// Conservative free-page count from the authenticated root aggregate.
     /// Unbacked logical pages and the fixed header slots are not allocatable.
     pub(super) fn backed_free(

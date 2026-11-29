@@ -529,3 +529,126 @@ fn production_cli_formats_imports_exports_and_preflights_segmented_pool() {
     assert_eq!(pool.layout.compression, argosfs::Compression::Zstd);
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn ordered_acl_persists_inherits_and_is_snapshot_scoped() {
+    use argosfs::storage::raw::paged_metadata::objects::{FileCreate, NamespaceKind};
+    use argosfs::types::{Nfs4Ace, Nfs4AceType, Nfs4Acl};
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("acl.img");
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(96 * 1024 * 1024)
+        .unwrap();
+    let mut pool = ManagedPool::format(
+        BackendKind::LoopBlock,
+        std::slice::from_ref(&image),
+        1,
+        0,
+        "acl",
+    )
+    .unwrap();
+    let parent = pool
+        .fs
+        .create(
+            "live",
+            1,
+            b"directory",
+            NamespaceKind::Directory,
+            0o777,
+            1000,
+            1001,
+        )
+        .unwrap();
+    let acl = Nfs4Acl {
+        entries: vec![
+            Nfs4Ace {
+                ace_type: Nfs4AceType::Deny,
+                principal: "uid:1002".into(),
+                flags: vec!["file-inherit".into(), "directory-inherit".into()],
+                permissions: vec!["write-data".into()],
+            },
+            Nfs4Ace {
+                ace_type: Nfs4AceType::Allow,
+                principal: "EVERYONE@".into(),
+                flags: vec!["file-inherit".into(), "directory-inherit".into()],
+                permissions: vec!["all".into()],
+            },
+        ],
+    };
+    let name = "system.argosfs.nfs4_acl";
+    pool.fs
+        .setxattr("live", parent, name, &serde_json::to_vec(&acl).unwrap())
+        .unwrap();
+    let single = pool
+        .fs
+        .create(
+            "live",
+            parent,
+            b"single",
+            NamespaceKind::File,
+            0o666,
+            1000,
+            1001,
+        )
+        .unwrap();
+    let batch = pool
+        .fs
+        .create_files(
+            "live",
+            &[FileCreate {
+                parent,
+                name: b"batch",
+                mode: 0o666,
+                umask: 0,
+                uid: 1000,
+                gid: 1001,
+            }],
+        )
+        .unwrap()[0];
+    let expected = pool.fs.getxattr("live", single, name).unwrap();
+    assert_eq!(pool.fs.getxattr("live", batch, name).unwrap(), expected);
+    assert!(pool
+        .fs
+        .listxattr("live", single)
+        .unwrap()
+        .contains(&name.into()));
+    pool.fs.fork_view("live", "saved", false).unwrap();
+    pool.fs.removexattr("live", single, name).unwrap();
+    assert!(pool.fs.getxattr("live", single, name).is_err());
+    assert_eq!(pool.fs.getxattr("saved", single, name).unwrap(), expected);
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &[image], false).unwrap();
+    assert_eq!(pool.fs.getxattr("saved", single, name).unwrap(), expected);
+    pool.fs.audit().unwrap();
+}
+
+#[test]
+fn file_capability_metadata_is_cleared_by_payload_and_owner_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 1);
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths, 1, 0, "capabilities").unwrap();
+    let id = pool
+        .fs
+        .create("live", 1, b"program", NamespaceKind::File, 0o755, 0, 0)
+        .unwrap();
+    let name = "security.capability";
+    let mut cap = vec![0u8; 20];
+    cap[..4].copy_from_slice(&0x02000001u32.to_le_bytes());
+    cap[4..8].copy_from_slice(&1u32.to_le_bytes());
+    pool.fs.setxattr("live", id, name, &cap).unwrap();
+    assert_eq!(pool.fs.getxattr("live", id, name).unwrap(), cap);
+    pool.fs.fork_view("live", "old", false).unwrap();
+    pool.fs
+        .write_at("live", id, 0, b"changed", &pool.layout)
+        .unwrap();
+    assert!(pool.fs.getxattr("live", id, name).is_err());
+    assert_eq!(pool.fs.getxattr("old", id, name).unwrap(), cap);
+    pool.fs.setxattr("live", id, name, &cap).unwrap();
+    pool.fs
+        .set_attributes("live", id, None, Some((1000, 1000)), None)
+        .unwrap();
+    assert!(pool.fs.getxattr("live", id, name).is_err());
+    pool.fs.audit().unwrap();
+}

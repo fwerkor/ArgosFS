@@ -1067,6 +1067,23 @@ impl MetadataTree<TypedKey> {
         Ok(Some(min))
     }
 
+    pub(crate) fn highest_referenced_pages(&self) -> Result<BTreeMap<String, u64>> {
+        if self.members.len() != self.configured_members {
+            return Err(ArgosError::Invalid(
+                "reclaim requires complete membership".into(),
+            ));
+        }
+        self.members
+            .iter()
+            .map(|m| {
+                Ok((
+                    m.arena.disk_id.clone(),
+                    m.highest_referenced(&*self.backend, self.current)?,
+                ))
+            })
+            .collect()
+    }
+
     /// Full physical/semantic allocator audit; does not run on fast mount.
     /// Results are per member, including stale or corrupt members.
     pub fn audit_allocators(&self) -> BTreeMap<String, Result<()>> {

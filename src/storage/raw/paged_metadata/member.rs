@@ -843,6 +843,28 @@ impl<K: TreeKey> Member<K> {
         Ok(Some(map.backed_free(backend, self.allocator_root(slot))?))
     }
 
+    pub(super) fn highest_referenced(
+        &self,
+        backend: &dyn StorageBackend,
+        identity: (u64, Hash),
+    ) -> Result<u64> {
+        let map = self
+            .allocation
+            .as_ref()
+            .ok_or_else(|| corrupt("missing persistent allocator"))?;
+        let slot = self
+            .root_slot(identity)
+            .ok_or_else(|| corrupt("member lacks selected root"))?;
+        if !self.paired(slot) {
+            return Err(corrupt("allocator must be paired before metadata reclaim"));
+        }
+        // The selected allocation map covers both retained logical roots.
+        Ok(map
+            .highest_referenced(backend, self.allocator_root(slot))?
+            .unwrap_or(3)
+            .max(3))
+    }
+
     pub(super) fn paired(&self, keep: usize) -> bool {
         if !self.headers_complete || self.roots != self.headers {
             return false;

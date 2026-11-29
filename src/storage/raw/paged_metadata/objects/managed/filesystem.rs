@@ -39,6 +39,7 @@ impl InodeUpdate {
             inode.uid = uid;
             inode.gid = gid;
             inode.mode &= !0o6000;
+            inode.xattrs.remove(ns::SECURITY_CAPABILITY);
         }
         if let Some(atime) = self.atime {
             inode.atime_ns = atime;
@@ -47,6 +48,33 @@ impl InodeUpdate {
             inode.mtime_ns = mtime;
         }
         inode.ctime_ns = ns::now_ns();
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(in crate::storage::raw::paged_metadata::objects) struct MetadataReclaim {
+    pub epoch: u64,
+    pub old: Vec<DataRegion>,
+    pub new: Vec<DataRegion>,
+}
+impl MetadataReclaim {
+    pub fn validate(&self) -> Result<()> {
+        if self.epoch == 0
+            || self.old.is_empty()
+            || self.old.len() != self.new.len()
+            || self.old.iter().zip(&self.new).any(|(a, b)| {
+                a.disk_id != b.disk_id
+                    || a.start != b.start
+                    || a.block_size != b.block_size
+                    || b.end < a.end
+                    || b.block_size == 0
+                    || !b.end.is_multiple_of(b.block_size)
+            })
+            || self.old == self.new
+        {
+            return Err(corrupt("invalid metadata reclaim intent"));
+        }
+        Ok(())
     }
 }
 
@@ -237,6 +265,75 @@ impl ManagedFilesystem {
             read(&self.inner.graph.tree, Self::segment_reservation_key())?;
         Ok(pending.is_some_and(|(old, new)| old == previous && new == self.data_regions()))
     }
+    fn segment_reclaim_key() -> TypedKey {
+        key(LIFECYCLE, b"segment-reclaim/v1")
+    }
+    pub(in crate::storage::raw) fn highest_referenced_pages(
+        &self,
+    ) -> Result<BTreeMap<String, u64>> {
+        self.inner.graph.tree.highest_referenced_pages()
+    }
+    pub(in crate::storage::raw) fn prepare_segment_reclaim(
+        &mut self,
+        epoch: u64,
+        new: &[DataRegion],
+    ) -> Result<()> {
+        if !self.leased || self.inner.degraded {
+            return Err(invalid("reclaim requires a complete exclusive pool"));
+        }
+        let intent = MetadataReclaim {
+            epoch,
+            old: self.data_regions(),
+            new: new.to_vec(),
+        };
+        intent.validate()?;
+        let mut tx = self.edit()?;
+        tx.put(Self::segment_reclaim_key(), &intent)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        self.sync()
+    }
+    pub(in crate::storage::raw) fn valid_pending_segment_reclaim(
+        &self,
+        epoch: u64,
+        regions: &[DataRegion],
+    ) -> Result<bool> {
+        let pending: Option<MetadataReclaim> =
+            read(&self.inner.graph.tree, Self::segment_reclaim_key())?;
+        if let Some(p) = pending {
+            p.validate()?;
+            Ok(p.epoch == epoch && p.old == self.data_regions() && p.new == regions)
+        } else {
+            Ok(false)
+        }
+    }
+    /// Call only after the shorter mapping is durably certified. Until
+    /// this commit the released range is not visible to data allocation.
+    pub(in crate::storage::raw) fn complete_segment_reclaim(
+        &mut self,
+        epoch: u64,
+        regions: &[DataRegion],
+    ) -> Result<()> {
+        if !self.valid_pending_segment_reclaim(epoch, regions)? || self.inner.degraded {
+            return Err(invalid("no certified complete reclaim intent"));
+        }
+        let old = self.data_regions();
+        let mut tx = self.edit()?;
+        for (a, b) in old.iter().zip(regions) {
+            if b.end > a.end {
+                free::grow_tail(&mut tx, a, b.end)?;
+            }
+        }
+        tx.remove(Self::segment_reclaim_key());
+        tx.remove(Self::segment_reservation_key());
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        self.inner.regions = regions
+            .iter()
+            .map(|r| (r.disk_id.clone(), r.clone()))
+            .collect();
+        self.sync()
+    }
     pub(in crate::storage::raw) fn reserve_segment_tail(
         &mut self,
         regions: &[DataRegion],
@@ -258,6 +355,7 @@ impl ManagedFilesystem {
             }
             free::shrink_tail(&mut tx, a, b.end)?;
         }
+        tx.remove(Self::segment_reclaim_key());
         tx.put(Self::segment_reservation_key(), &(old, regions))?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
@@ -343,6 +441,7 @@ impl ManagedFilesystem {
             }
             if topology {
                 tx.remove(Self::segment_reservation_key());
+                tx.remove(Self::segment_reclaim_key());
             }
             if topology
                 && tx
@@ -760,6 +859,10 @@ impl ManagedFilesystem {
                 quota_used: 0,
                 posix_acl_access: access.clone(),
                 posix_acl_default: default.clone(),
+                nfs4_acl: directory
+                    .nfs4_acl
+                    .as_ref()
+                    .and_then(|acl| crate::acl::nfs4::inherited(acl, false)),
                 boot_critical: false,
                 storage_class: crate::types::StorageTier::Warm,
             };
@@ -840,6 +943,9 @@ impl ManagedFilesystem {
                 quota_used: 0,
                 posix_acl_access,
                 posix_acl_default,
+                nfs4_acl: parent_node.nfs4_acl.as_ref().and_then(|acl| {
+                    crate::acl::nfs4::inherited(acl, kind == NamespaceKind::Directory)
+                }),
                 boot_critical: false,
                 storage_class: crate::types::StorageTier::Warm,
             },
@@ -878,6 +984,14 @@ impl ManagedFilesystem {
     }
     pub fn getxattr(&self, view: &str, id: u64, name: &str) -> Result<Vec<u8>> {
         let mut inode = self.stat(view, id)?;
+        if name == crate::acl::NFS4_ACL_XATTR {
+            return inode
+                .nfs4_acl
+                .as_ref()
+                .map(serde_json::to_vec)
+                .transpose()?
+                .ok_or_else(|| ArgosError::NoData(name.into()));
+        }
         match name {
             crate::acl::POSIX_ACL_ACCESS_XATTR => inode
                 .posix_acl_access
@@ -900,6 +1014,9 @@ impl ManagedFilesystem {
         if inode.posix_acl_default.is_some() {
             names.push(crate::acl::POSIX_ACL_DEFAULT_XATTR.into());
         }
+        if inode.nfs4_acl.is_some() {
+            names.push(crate::acl::NFS4_ACL_XATTR.into());
+        }
         names.extend(inode.xattrs.into_keys());
         Ok(names)
     }
@@ -907,6 +1024,11 @@ impl ManagedFilesystem {
         let mut tx = self.edit()?;
         let mut inode = ns::inode(&tx, view, id)?;
         match name {
+            crate::acl::NFS4_ACL_XATTR => {
+                let acl = serde_json::from_slice(value)?;
+                crate::acl::nfs4::validate(&acl, inode.kind == NamespaceKind::Directory)?;
+                inode.nfs4_acl = Some(acl);
+            }
             crate::acl::POSIX_ACL_ACCESS_XATTR | crate::acl::POSIX_ACL_DEFAULT_XATTR => {
                 if inode.kind == NamespaceKind::Symlink
                     || name == crate::acl::POSIX_ACL_DEFAULT_XATTR
@@ -933,7 +1055,11 @@ impl ManagedFilesystem {
                 }
             }
             _ => {
-                if !ns::valid_xattr(name) || value.len() > 4096 {
+                if !ns::valid_xattr(name)
+                    || value.len() > 4096
+                    || name == ns::SECURITY_CAPABILITY
+                        && (inode.kind != NamespaceKind::File || !ns::valid_capability(value))
+                {
                     return Err(invalid("unsupported or oversized user xattr"));
                 }
                 inode.xattrs.insert(name.into(), value.to_vec());
@@ -961,6 +1087,7 @@ impl ManagedFilesystem {
         let removed = match name {
             crate::acl::POSIX_ACL_ACCESS_XATTR => inode.posix_acl_access.take().is_some(),
             crate::acl::POSIX_ACL_DEFAULT_XATTR => inode.posix_acl_default.take().is_some(),
+            crate::acl::NFS4_ACL_XATTR => inode.nfs4_acl.take().is_some(),
             _ => inode.xattrs.remove(name).is_some(),
         };
         if !removed {
@@ -989,6 +1116,7 @@ impl ManagedFilesystem {
             inode.uid = uid;
             inode.gid = gid;
             inode.mode &= !0o6000;
+            inode.xattrs.remove(ns::SECURITY_CAPABILITY);
         }
         if let Some((atime, mtime)) = times {
             inode.atime_ns = atime;
@@ -1309,6 +1437,7 @@ impl ManagedFilesystem {
             node.mtime_ns = ns::now_ns();
             node.ctime_ns = node.mtime_ns;
             node.mode &= !0o6000;
+            node.xattrs.remove(ns::SECURITY_CAPABILITY);
             ns::set_inode(&mut tx, view, node)?;
         }
         let changes = tx.finish()?;
@@ -1410,6 +1539,7 @@ impl ManagedFilesystem {
         node.mtime_ns = ns::now_ns();
         node.ctime_ns = node.mtime_ns;
         node.mode &= !0o6000;
+        node.xattrs.remove(ns::SECURITY_CAPABILITY);
         ns::set_inode(&mut tx, view, node)?;
         let changes = tx.finish()?;
         self.inner.persist_payload_batches(
@@ -1470,10 +1600,12 @@ impl ManagedFilesystem {
         if changed {
             inode.mtime_ns = ns::now_ns();
             inode.mode &= !0o6000;
+            inode.xattrs.remove(ns::SECURITY_CAPABILITY);
         }
         update.apply(&mut inode);
         if changed {
             inode.mode &= !0o6000;
+            inode.xattrs.remove(ns::SECURITY_CAPABILITY);
         }
         let start = size / BLOCK_SIZE * BLOCK_SIZE;
         let within = (size - start) as usize;

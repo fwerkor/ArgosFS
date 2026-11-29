@@ -315,14 +315,20 @@ fn backend_open_pool_validation_and_root_options_cover_errors_and_defaults() {
     .unwrap();
     assert_eq!(opened.root(), temp.path());
 
-    assert_eq!(root_mount_options(vec![]), ["allow_other", "suid"]);
+    let expected = |mut values: Vec<&str>| {
+        if unsafe { libc::geteuid() } == 0 {
+            values.push("suid");
+        }
+        values.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(root_mount_options(vec![]), expected(vec!["allow_other"]));
     assert_eq!(
-        root_mount_options(vec!["allow_root".to_string()]),
-        ["allow_root", "suid"]
+        root_mount_options(vec!["allow_root".into()]),
+        expected(vec!["allow_root"])
     );
     assert_eq!(
-        root_mount_options(vec!["allow_other".to_string(), "ro".to_string()]),
-        ["allow_other", "ro", "suid"]
+        root_mount_options(vec!["allow_other".into(), "ro".into()]),
+        expected(vec!["allow_other", "ro"])
     );
     assert_eq!(
         root_mount_options(vec!["nosuid".to_string()]),

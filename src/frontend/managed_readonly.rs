@@ -1,4 +1,6 @@
 //! Read-only mount of a certified disk-resident namespace view.
+use super::managed_permissions::{access_mask, open_mask, xattr_mask, Identity};
+use crate::acl::nfs4::*;
 use crate::error::{ArgosError, Result};
 use crate::storage::raw::paged_metadata::objects::{
     ManagedFilesystem, NamespaceInode, NamespaceKind,
@@ -15,7 +17,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-const TTL: Duration = Duration::from_secs(60);
+const TTL: Duration = Duration::ZERO;
 
 pub struct ManagedReadonly {
     fs: ManagedFilesystem,
@@ -81,8 +83,9 @@ impl Filesystem for ManagedReadonly {
             })?;
         Ok(())
     }
-    fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let result = (|| {
+            Identity::check_request(req, &self.fs.stat(&self.view, parent.0)?, EXECUTE)?;
             let id = match name.as_bytes() {
                 b"." => parent.0,
                 b".." => self.fs.stat(&self.view, parent.0)?.parent,
@@ -98,14 +101,42 @@ impl Filesystem for ManagedReadonly {
             Err(err) => reply.error(errno(&err)),
         }
     }
-    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.fs.stat(&self.view, ino.0) {
+    fn getattr(&self, req: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        match self.fs.stat(&self.view, ino.0).and_then(|n| {
+            Identity::check_request(req, &n, READ_ATTRIBUTES)?;
+            Ok(n)
+        }) {
             Ok(node) => reply.attr(&TTL, &attr(&node)),
             Err(err) => reply.error(errno(&err)),
         }
     }
-    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
-        match self.fs.readlink(&self.view, ino.0) {
+    fn access(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        mask: fuser::AccessFlags,
+        reply: fuser::ReplyEmpty,
+    ) {
+        if mask.bits() & libc::W_OK != 0 {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        match self
+            .fs
+            .stat(&self.view, ino.0)
+            .and_then(|n| Identity::check_request(req, &n, access_mask(mask.bits())))
+        {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
+        match self
+            .fs
+            .stat(&self.view, ino.0)
+            .and_then(|n| Identity::check_request(req, &n, READ_DATA))
+            .and_then(|_| self.fs.readlink(&self.view, ino.0))
+        {
             Ok(data) => reply.data(&data),
             Err(err) => reply.error(errno(&err)),
         }
@@ -121,11 +152,20 @@ impl Filesystem for ManagedReadonly {
             Err(e) => reply.error(errno(&e)),
         }
     }
-    fn getxattr(&self, _: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+    fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         let result = name
             .to_str()
             .ok_or_else(|| ArgosError::NoData("invalid xattr name".into()))
-            .and_then(|name| self.fs.getxattr(&self.view, ino.0, name));
+            .and_then(|name| {
+                if !matches!(
+                    name,
+                    crate::acl::POSIX_ACL_ACCESS_XATTR | crate::acl::POSIX_ACL_DEFAULT_XATTR
+                ) {
+                    Identity::request(req)
+                        .check(&self.fs.stat(&self.view, ino.0)?, xattr_mask(name, false))?;
+                }
+                self.fs.getxattr(&self.view, ino.0, name)
+            });
         match result {
             Ok(data) if size == 0 => reply.size(data.len() as u32),
             Ok(data) if data.len() <= size as usize => reply.data(&data),
@@ -134,8 +174,13 @@ impl Filesystem for ManagedReadonly {
             Err(err) => reply.error(errno(&err)),
         }
     }
-    fn listxattr(&self, _: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        match self.fs.listxattr(&self.view, ino.0) {
+    fn listxattr(&self, req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        match self
+            .fs
+            .stat(&self.view, ino.0)
+            .and_then(|n| Identity::check_request(req, &n, READ_NAMED_ATTRS))
+            .and_then(|_| self.fs.listxattr(&self.view, ino.0))
+        {
             Ok(names) => {
                 let data = names
                     .into_iter()
@@ -152,12 +197,15 @@ impl Filesystem for ManagedReadonly {
             Err(err) => reply.error(errno(&err)),
         }
     }
-    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         if flags.0 & libc::O_ACCMODE != libc::O_RDONLY || flags.0 & libc::O_TRUNC != 0 {
             reply.error(Errno::EROFS);
             return;
         }
-        match self.fs.stat(&self.view, ino.0) {
+        match self.fs.stat(&self.view, ino.0).and_then(|n| {
+            Identity::check_request(req, &n, open_mask(flags.0))?;
+            Ok(n)
+        }) {
             Ok(node) if node.kind == NamespaceKind::File => {
                 reply.opened(FileHandle(ino.0), FopenFlags::FOPEN_KEEP_CACHE)
             }
@@ -213,8 +261,11 @@ impl Filesystem for ManagedReadonly {
             Err(err) => reply.error(errno(&err)),
         }
     }
-    fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
-        match self.fs.stat(&self.view, ino.0) {
+    fn opendir(&self, req: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+        match self.fs.stat(&self.view, ino.0).and_then(|n| {
+            Identity::check_request(req, &n, READ_DATA)?;
+            Ok(n)
+        }) {
             Ok(node) if node.kind == NamespaceKind::Directory => {
                 reply.opened(FileHandle(ino.0), FopenFlags::empty())
             }

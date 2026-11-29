@@ -65,6 +65,8 @@ pub struct NamespaceInode {
     pub quota_used: u64,
     pub posix_acl_access: Option<crate::types::PosixAcl>,
     pub posix_acl_default: Option<crate::types::PosixAcl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs4_acl: Option<crate::types::Nfs4Acl>,
     pub boot_critical: bool,
     pub storage_class: crate::types::StorageTier,
 }
@@ -102,6 +104,9 @@ impl NamespaceInode {
                     && acl.entries.len() <= 128
                     && crate::acl::validate_posix_acl(acl).is_ok()
             })
+            && self.nfs4_acl.as_ref().is_none_or(|acl| {
+                crate::acl::nfs4::validate(acl, self.kind == NamespaceKind::Directory).is_ok()
+            })
             && self.id != 0
             && self.parent != 0
             && match self.kind {
@@ -129,10 +134,12 @@ impl NamespaceInode {
                 }
             }
             && self.xattrs.len() <= 32
-            && self
-                .xattrs
-                .iter()
-                .all(|(k, v)| valid_xattr(k) && v.len() <= 4096)
+            && self.xattrs.iter().all(|(k, v)| {
+                valid_xattr(k)
+                    && v.len() <= 4096
+                    && (k != SECURITY_CAPABILITY
+                        || self.kind == NamespaceKind::File && valid_capability(v))
+            })
             && self
                 .xattrs
                 .iter()
@@ -146,6 +153,7 @@ impl NamespaceInode {
         match name {
             crate::acl::POSIX_ACL_ACCESS_XATTR => self.posix_acl_access.is_some(),
             crate::acl::POSIX_ACL_DEFAULT_XATTR => self.posix_acl_default.is_some(),
+            crate::acl::NFS4_ACL_XATTR => self.nfs4_acl.is_some(),
             _ => self.xattrs.contains_key(name),
         }
     }
@@ -194,11 +202,26 @@ pub(super) fn inherited_acl(
         (kind == NamespaceKind::Directory).then(|| default.clone()),
     )
 }
+pub(super) const SECURITY_CAPABILITY: &str = "security.capability";
+pub(super) fn valid_capability(value: &[u8]) -> bool {
+    let Some(header) = value.get(..4) else {
+        return false;
+    };
+    let magic = u32::from_le_bytes(header.try_into().unwrap());
+    let size = match magic & 0xff00_0000 {
+        0x0100_0000 => 12,
+        0x0200_0000 => 20,
+        0x0300_0000 => 24,
+        _ => return false,
+    };
+    magic & 0x00ff_fffe == 0 && value.len() == size
+}
 pub(super) fn valid_xattr(name: &str) -> bool {
-    name.starts_with("user.")
-        && name.len() > 5
-        && name.len() <= 255
-        && !name.contains(char::from(0))
+    name == SECURITY_CAPABILITY
+        || name.starts_with("user.")
+            && name.len() > 5
+            && name.len() <= 255
+            && !name.contains(char::from(0))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -358,6 +381,7 @@ pub(super) fn initial_root() -> Result<(NsRef, NsNode)> {
         quota_used: 0,
         posix_acl_access: None,
         posix_acl_default: None,
+        nfs4_acl: None,
         boot_critical: true,
         storage_class: crate::types::StorageTier::Warm,
     };

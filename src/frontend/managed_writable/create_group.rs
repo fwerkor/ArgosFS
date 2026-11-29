@@ -20,6 +20,7 @@ struct Job {
     spec: Spec,
     name: Vec<u8>,
     flags: i32,
+    who: Identity,
     reply: mpsc::Sender<Outcome>,
 }
 pub(super) struct Queue {
@@ -37,7 +38,7 @@ impl Queue {
             worker: Some(worker),
         })
     }
-    pub(super) fn submit(&self, spec: Spec, name: &[u8], flags: i32) -> Outcome {
+    pub(super) fn submit(&self, spec: Spec, name: &[u8], flags: i32, who: Identity) -> Outcome {
         let (reply, receive) = mpsc::channel();
         self.sender
             .as_ref()
@@ -46,6 +47,7 @@ impl Queue {
                 spec,
                 name: name.to_vec(),
                 flags,
+                who,
                 reply,
             })
             .map_err(|_| Errno::EIO)?;
@@ -94,6 +96,7 @@ fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
 fn finish(state: &mut State, job: Job, id: u64) {
     let result = (|| {
         let n = state.stat(id)?;
+        job.who.check(&n, open_mask(job.flags))?;
         let h = state.handle(id, job.flags, false)?;
         state.lookup_ref(id);
         Ok((n, h))
@@ -133,6 +136,20 @@ fn execute(state: &mut State, mut group: Vec<Job>) {
         for job in group {
             let _ = job.reply.send(Err(errno(&err)));
         }
+        return;
+    }
+    group.retain_mut(|job| {
+        let result = state
+            .stat(job.spec.parent)
+            .and_then(|n| job.who.check(&n, EXECUTE | WRITE_DATA));
+        if let Err(e) = result {
+            let _ = job.reply.send(Err(errno(&e)));
+            false
+        } else {
+            true
+        }
+    });
+    if group.is_empty() {
         return;
     }
     if group.len() == 1 {
@@ -228,6 +245,10 @@ mod tests {
                 spec,
                 name: name.to_vec(),
                 flags: libc::O_RDWR,
+                who: Identity {
+                    uid: spec.uid,
+                    groups: Some(vec![spec.gid]),
+                },
                 reply,
             });
             results.push(receive);

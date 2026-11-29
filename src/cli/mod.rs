@@ -313,7 +313,25 @@ pub fn run() -> Result<()> {
                     json!({"disk_id":old,"epoch":pool.metadata_epoch(),"objects":report.objects})
                 );
             } else {
-                bail!("online member replacement requires add-device, drain-device, and remove-device; replace-device reconstructs a missing slot");
+                if pool.available.len() != pool.layout.devices.len() {
+                    bail!("replacement of a present member requires complete membership");
+                }
+                let before = pool.available.clone();
+                let k = u32::try_from(pool.layout.data_shards)?;
+                let m = u32::try_from(pool.layout.parity_shards)?;
+                let mut pool = pool.reconfigure(&[new], &[], k + 1, m, None)?;
+                let new_id = pool
+                    .available
+                    .iter()
+                    .find(|id| !before.contains(id))
+                    .context("replacement member missing")?
+                    .clone();
+                let migrated = production::evacuate(&mut pool, &old)?;
+                let pool = pool.reconfigure(&[], std::slice::from_ref(&old), k, m, None)?;
+                println!(
+                    "{}",
+                    json!({"old_disk_id":old,"new_disk_id":new_id,"migrated_objects":migrated,"epoch":pool.metadata_epoch()})
+                );
             }
         }
         Command::RemoveDevice { storage, device } => {
@@ -817,6 +835,42 @@ pub fn run() -> Result<()> {
             };
             let storage = storage.resolve(default_backend)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
+            if storage.backend != BackendKind::Host {
+                if max_files.is_some() {
+                    bail!("segmented reshape does not support a file-count budget");
+                }
+                let mut pool = production::open(storage, false)?;
+                if k.checked_add(m) != Some(pool.layout.devices.len()) || k == 0 {
+                    bail!("reshape must use every current member");
+                }
+                if pool.layout.data_shards != k || pool.layout.parity_shards != m {
+                    pool =
+                        pool.reconfigure(&[], &[], u32::try_from(k)?, u32::try_from(m)?, None)?;
+                }
+                let mut cursor = None;
+                let mut migrated = 0;
+                loop {
+                    let (objects, more) = pool.fs.objects_page(cursor, 32)?;
+                    for object in objects {
+                        cursor = Some(object.id);
+                        // Existing objects may have historical encodings;
+                        // republish only the placement, never namespace roots.
+                        pool.ensure_metadata_headroom(512)?;
+                        pool.fs.reencode_object(object.id, &pool.layout)?;
+                        pool.fs.maintenance_step()?;
+                        migrated += 1;
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+                pool.fs.sync()?;
+                println!(
+                    "{}",
+                    json!({"epoch":pool.metadata_epoch(),"layout":pool.layout,"rewritten_objects":migrated})
+                );
+                return Ok(());
+            }
             let fs = open_backend(root, storage.backend, storage.images, storage.devices, true)?;
             validate_requested_pool(&fs, storage.pool.as_deref())?;
             let report = fs.reshape_layout(k, m, max_files)?;

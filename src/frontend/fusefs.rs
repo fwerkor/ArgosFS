@@ -1,4 +1,4 @@
-mod credentials;
+pub(super) mod credentials;
 mod handles;
 mod writeback;
 use credentials::*;

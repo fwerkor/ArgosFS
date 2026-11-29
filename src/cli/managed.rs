@@ -124,6 +124,11 @@ pub(super) enum ManagedCommand {
         #[arg(long)]
         bytes: u64,
     },
+    /// Return unused appended metadata segments to the data allocator.
+    ReclaimMetadata {
+        #[command(flatten)]
+        storage: Selector,
+    },
     /// Offline joint-quorum add/remove. Removed members must be evacuated.
     Reconfigure {
         #[command(flatten)]
@@ -352,6 +357,13 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
+            );
+        }
+        ManagedCommand::ReclaimMetadata { storage } => {
+            let pool = storage.open()?.reclaim_metadata()?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"capacity":pool.fs.capacity_usage()?})
             );
         }
         ManagedCommand::Reconfigure {

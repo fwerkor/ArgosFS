@@ -238,6 +238,10 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 }
                 None
             }
+            LIFECYCLE if state.managed && key == super::key(LIFECYCLE, b"segment-reclaim/v1") => {
+                decode_record::<managed::MetadataReclaim>(&value)?.validate()?;
+                None
+            }
             LIFECYCLE if state.managed && key == managed::scrub_key() => {
                 decode_record::<managed::ScrubProgress>(&value)?.validate(state.next_id)?;
                 None

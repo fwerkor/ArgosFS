@@ -9,6 +9,7 @@ use crate::types::DiskStatus;
 
 mod codec;
 mod filesystem;
+pub(super) use filesystem::MetadataReclaim;
 pub(super) use filesystem::BLOCK_SIZE as NAMESPACE_BLOCK_SIZE;
 pub use filesystem::{FileCreate, InodeUpdate, ManagedFilesystem};
 mod free;
