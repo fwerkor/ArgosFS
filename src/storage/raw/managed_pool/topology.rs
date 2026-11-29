@@ -17,6 +17,31 @@ impl ManagedPool {
         m: u32,
         metadata_bytes: Option<u64>,
     ) -> Result<Self> {
+        self.reconfigure_inner(add, remove, k, m, metadata_bytes)?;
+        Ok(self)
+    }
+    pub(crate) fn reconfigure_mounted(
+        &mut self,
+        add: &[PathBuf],
+        remove: &[String],
+        k: u32,
+        m: u32,
+        metadata_bytes: Option<u64>,
+    ) -> Result<()> {
+        let result = self.reconfigure_inner(add, remove, k, m, metadata_bytes);
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+    fn reconfigure_inner(
+        &mut self,
+        add: &[PathBuf],
+        remove: &[String],
+        k: u32,
+        m: u32,
+        metadata_bytes: Option<u64>,
+    ) -> Result<()> {
         if self.available.len() != self.epoch.members.len() {
             return Err(bad("topology change requires all current members"));
         }
@@ -191,6 +216,6 @@ impl ManagedPool {
         self.layout.data_shards = k as usize;
         self.layout.parity_shards = m as usize;
         self.layout.devices = self.available.clone();
-        Ok(self)
+        Ok(())
     }
 }

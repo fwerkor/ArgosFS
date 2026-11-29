@@ -233,11 +233,17 @@ placements, then waits for retirement GC. Removing a still-owned device
 is rejected. A healthy replacement can be implemented by adding the
 replacement, evacuating the old member and removing it. The CLI supports
 single or combined changes, but requires all old members accessible.
-Mounted online transitions, automatic
-recovery of torn configuration slots, retrying a partially initialized
+Recovery when both a vote and its certificate are damaged without matching evidence, retrying a partially initialized
 blank-device addition, and dynamic metadata segment allocation remain
 release gates. These are unreleased experimental format bits; previous
 prototype builds cannot open this topology envelope.
+
+A damaged configuration vote is excluded from election. With an
+independently selected quorum and all current devices present, a full
+metadata audit precedes repair of the damaged slot. A damaged certificate
+must have an intact matching vote to bound its epoch; simultaneous
+unbounded damage fails closed. Tests exercise both cases and subsequent
+configuration changes.
 
 ## Missing-member replacement
 
@@ -269,7 +275,55 @@ reserve (or an existing alternate arena). A failed reconstruction
 never publishes the new configuration. A partially written replacement
 device is not automatically reused after failure; the operator must
 provide a fresh blank device. Multiple simultaneous missing-member
-replacement and mounted control-plane integration remain separate gates.
+replacement remains a separate gate.
+
+## Mounted configuration administration
+
+A writable managed mount can expose a local administration socket:
+
+```sh
+mkdir -m 700 /run/user/$(id -u)/argosfs-control
+argosfs managed-v3 mount --images a.img,b.img,c.img --write \
+  --control-socket /run/user/$(id -u)/argosfs-control/pool.sock /mnt/pool
+argosfs managed-v3 control --socket /run/user/$(id -u)/argosfs-control/pool.sock \
+  grow-metadata --bytes 33554432
+```
+
+Control commands include info, snapshot, grow-metadata, reconfigure,
+start-evacuation, evacuation-step, cancel-evacuation and replace-missing.
+Use a separate terminal for control commands. The server retains the
+pool envelope and local device leases. Configuration operations acquire
+the existing request-state lock, so foreground requests pause during
+the full graph transfer and joint configuration publication. Existing
+inode IDs, open handles and lookup counts survive; the mount is not
+unmounted or recreated. Evacuation steps are individually bounded and
+new foreground writes immediately use the selected non-target layout.
+A topology failure conservatively fences the mounted writer, even when
+the error occurred before publication; unmount/reopen resolves authority.
+Control sockets require an owner-only directory, a 0600 socket, bounded
+frames and Linux same-UID peer credentials. They are opt-in and never
+listen on a network. Use device/image paths outside the managed mount.
+
+This is mounted, quiesced reconfiguration, not nonblocking incremental
+metadata segmentation. Large pool transfers can stall foreground I/O.
+A real FUSE test holds an open handle across growth, member addition,
+evacuation and removal, then writes and audits a reopened pool.
+
+## Managed randomized reliability workload
+
+Run the bounded namespace/snapshot reference-model fault workload with
+a configurable step count and seed:
+
+```sh
+ARGOSFS_MANAGED_ZTEST_STEPS=2048 ARGOSFS_MANAGED_ZTEST_SEED=12345 \
+  cargo test --locked --lib managed_randomized_snapshot_fault_recovery_workload -- --ignored --nocapture
+```
+
+The workload compares current and historical contents after writes,
+truncate, snapshot creation/deletion, rollback and injected body,
+root and certificate failures; it reopens and repairs replicas, runs
+GC and independently audits allocator ownership. It is not a substitute
+for physical power loss, million-inode namespace or distributed testing.
 
 ## Stable object payload encryption and key epochs
 
@@ -460,8 +514,15 @@ namespace share the snapshot root.
 Compound writes group payloads by member, issue one ordered write batch
 and one flush per participating device and independently verify every
 shard before the metadata commit. Member workers run concurrently and
-join before return, including on failure. Metadata commits and FUSE
-requests remain serialized. Leased managed handles now enable a bounded
+join before return, including on failure. Metadata publication remains serialized. Writable FUSE mounts use
+eight event-loop workers and a shared read lock for read-only requests.
+A bounded write queue groups at most eight independent inode writes
+(4 MiB total, 1 MiB each) into one metadata transaction, with at most
+500 microseconds of gathering delay. Same-inode writes remain ordered;
+append offsets are resolved under the writer lock. Syscalls wait for
+the certified result. Pre-publication semantic failures are retried
+individually to preserve unrelated writes; ambiguous durability failures
+are never replayed. Multi-inode namespace operations still serialize. Leased managed handles now enable a bounded
 16 MiB point record cache. Successful certified commits invalidate only
 changed keys, negative entries are charged, fenced readers cannot serve
 cache hits, and full audit/range scans bypass the cache.
@@ -474,7 +535,7 @@ This is not the complete production namespace implementation. Reads use
 noatime; creation time, NFSv4 ACLs, exact allocated block accounting,
 full POSIX conformance, and concurrent metadata commits remain release
 gates. Local loop and raw-device leases are not distributed fencing.
-Automatic degraded layout selection, mounted online topology
+Automatic degraded layout selection, nonblocking online topology
 reconfiguration, dynamic metadata
 segmentation and production activation remain open.
 The prototype format remains unfrozen.

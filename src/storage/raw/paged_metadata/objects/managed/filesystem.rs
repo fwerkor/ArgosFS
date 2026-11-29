@@ -131,6 +131,12 @@ impl ManagedFilesystem {
         fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
         Ok(fs)
     }
+    pub(crate) fn fence_configuration(&mut self) {
+        self.inner.graph.tree.fenced = true;
+    }
+    pub(crate) fn configuration_fenced(&self) -> bool {
+        self.inner.graph.tree.fenced
+    }
     pub fn metadata_cache_info(&self) -> super::super::super::CacheInfo {
         self.inner.graph.tree.point_cache_info()
     }
@@ -977,58 +983,96 @@ impl ManagedFilesystem {
         data: &[u8],
         layout: &ObjectLayout,
     ) -> Result<usize> {
-        let mut node = self.stat(view, ino)?;
-        if node.kind != NamespaceKind::File {
-            return Err(ArgosError::IsDirectory(ino.to_string()));
+        self.write_many(view, &[(ino, offset, data)], layout)?;
+        Ok(data.len())
+    }
+
+    /// Group independent inode writes in one certified transaction. All
+    /// data is prepared and checked before the single metadata publication.
+    /// Distinct inodes make partial-block reads from the base generation
+    /// unambiguous. Same-inode operations must be serialized by the caller.
+    pub fn write_many(
+        &mut self,
+        view: &str,
+        writes: &[(u64, u64, &[u8])],
+        layout: &ObjectLayout,
+    ) -> Result<()> {
+        if writes.is_empty() {
+            return Ok(());
         }
-        if data.is_empty() {
-            return Ok(0);
+        if writes.len() > 16
+            || writes.iter().any(|(_, _, data)| data.len() > 1024 * 1024)
+            || writes.iter().map(|(_, _, data)| data.len()).sum::<usize>() > 4 * 1024 * 1024
+            || writes
+                .iter()
+                .map(|(ino, _, _)| ino)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != writes.len()
+        {
+            return Err(invalid(
+                "invalid compound independent-write budget or duplicate inode",
+            ));
         }
-        if data.len() > 1024 * 1024 {
-            return Err(invalid("compound write exceeds 1 MiB budget"));
+        if writes.iter().all(|(_, _, data)| data.is_empty()) {
+            for &(ino, _, _) in writes {
+                if self.stat(view, ino)?.kind != NamespaceKind::File {
+                    return Err(ArgosError::IsDirectory(ino.to_string()));
+                }
+            }
+            return Ok(());
         }
-        let logical_end = offset
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| invalid("file offset overflow"))?;
         self.inner.ensure_data_barrier()?;
         let mut tx = self.edit()?;
-        ns::quota::resize(&mut tx, view, ino, node.size, node.size.max(logical_end))?;
         let mut staged = Vec::new();
         let mut total_payload = 0usize;
-        let mut done = 0;
-        while done < data.len() {
-            let current = offset + done as u64;
-            let start = current / BLOCK_SIZE * BLOCK_SIZE;
-            let within = (current - start) as usize;
-            let amount = (BLOCK_SIZE as usize - within).min(data.len() - done);
-            let key = BlockKey {
-                inode: ino,
-                offset: start,
-            };
-            let mut bytes = if within == 0 && amount == BLOCK_SIZE as usize {
-                Vec::new()
-            } else {
-                self.inner.read_plain(view, key)?.unwrap_or_default()
-            };
-            bytes.resize(bytes.len().max(within + amount), 0);
-            bytes[within..within + amount].copy_from_slice(&data[done..done + amount]);
-            let (object, payloads) = self
-                .inner
-                .stage_native(&mut tx, view, key, &bytes, layout)?;
-            for payload in &payloads {
-                total_payload = total_payload
-                    .checked_add(payload.len())
-                    .filter(|n| *n <= MAX_PAYLOAD)
-                    .ok_or_else(|| invalid("compound encoded payload budget exceeded"))?;
+        for &(ino, offset, data) in writes {
+            let mut node = ns::inode(&tx, view, ino)?;
+            if node.kind != NamespaceKind::File {
+                return Err(ArgosError::IsDirectory(ino.to_string()));
             }
-            staged.push((object.placement.encoding, payloads));
-            done += amount;
+            if data.is_empty() {
+                continue;
+            }
+            let logical_end = offset
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| invalid("file offset overflow"))?;
+            ns::quota::resize(&mut tx, view, ino, node.size, node.size.max(logical_end))?;
+            let mut done = 0;
+            while done < data.len() {
+                let current = offset + done as u64;
+                let start = current / BLOCK_SIZE * BLOCK_SIZE;
+                let within = (current - start) as usize;
+                let amount = (BLOCK_SIZE as usize - within).min(data.len() - done);
+                let key = BlockKey {
+                    inode: ino,
+                    offset: start,
+                };
+                let mut bytes = if within == 0 && amount == BLOCK_SIZE as usize {
+                    Vec::new()
+                } else {
+                    self.inner.read_plain(view, key)?.unwrap_or_default()
+                };
+                bytes.resize(bytes.len().max(within + amount), 0);
+                bytes[within..within + amount].copy_from_slice(&data[done..done + amount]);
+                let (object, payloads) = self
+                    .inner
+                    .stage_native(&mut tx, view, key, &bytes, layout)?;
+                for payload in &payloads {
+                    total_payload = total_payload
+                        .checked_add(payload.len())
+                        .filter(|n| *n <= MAX_PAYLOAD)
+                        .ok_or_else(|| invalid("compound encoded payload budget exceeded"))?;
+                }
+                staged.push((object.placement.encoding, payloads));
+                done += amount;
+            }
+            node.size = node.size.max(logical_end);
+            node.mtime_ns = ns::now_ns();
+            node.ctime_ns = node.mtime_ns;
+            node.mode &= !0o6000;
+            ns::set_inode(&mut tx, view, node)?;
         }
-        node.size = node.size.max(logical_end);
-        node.mtime_ns = ns::now_ns();
-        node.ctime_ns = node.mtime_ns;
-        node.mode &= !0o6000;
-        ns::set_inode(&mut tx, view, node)?;
         let changes = tx.finish()?;
         self.inner.persist_payload_batches(
             staged
@@ -1036,7 +1080,7 @@ impl ManagedFilesystem {
                 .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
         )?;
         self.inner.graph.tree.commit(&changes)?;
-        Ok(data.len())
+        Ok(())
     }
     /// Shrink removes whole covered Block subtrees without enumerating
     /// their mappings. A partial last block is rewritten in the same

@@ -2,11 +2,17 @@
 //! and serialized request state cover both data reads and retirement.
 use super::v3_readonly::{attr, errno, kind};
 use crate::error::{ArgosError, Result};
+use crate::storage::raw::managed_pool::ManagedPool;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+mod control;
+mod write_group;
 use crate::storage::raw::paged_metadata::objects::{
     InodeUpdate, ManagedFilesystem, NamespaceInode, NamespaceKind, ObjectLayout,
 };
+pub use control::{control_request, ControlRequest};
 use fuser::*;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -22,14 +28,38 @@ struct Handle {
     flags: i32,
     dir: bool,
 }
+enum MountedFilesystem {
+    Standalone(Box<ManagedFilesystem>),
+    Pool(Box<ManagedPool>),
+}
+impl Deref for MountedFilesystem {
+    type Target = ManagedFilesystem;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Standalone(fs) => fs,
+            Self::Pool(pool) => &pool.fs,
+        }
+    }
+}
+impl DerefMut for MountedFilesystem {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Standalone(fs) => fs,
+            Self::Pool(pool) => &mut pool.fs,
+        }
+    }
+}
 struct State {
-    fs: ManagedFilesystem,
+    fs: MountedFilesystem,
     view: String,
     layout: ObjectLayout,
     lookups: BTreeMap<u64, u64>,
     handles: BTreeMap<u64, Handle>,
     next: u64,
     ops: u64,
+    shutting_down: bool,
+    write_transactions: u64,
+    grouped_writes: u64,
 }
 impl State {
     fn lookup_ref(&mut self, ino: u64) {
@@ -98,10 +128,17 @@ impl State {
     }
 }
 pub struct V3Writable {
-    state: Mutex<State>,
+    state: Arc<RwLock<State>>,
+    writes: write_group::Queue,
 }
 impl V3Writable {
-    pub fn new(mut fs: ManagedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
+    pub fn new(fs: ManagedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
+        Self::new_inner(MountedFilesystem::Standalone(Box::new(fs)), view, layout)
+    }
+    fn new_pool(pool: ManagedPool, view: String, layout: ObjectLayout) -> Result<Self> {
+        Self::new_inner(MountedFilesystem::Pool(Box::new(pool)), view, layout)
+    }
+    fn new_inner(mut fs: MountedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
         if !fs.has_exclusive_lease() || !fs.view_writable(&view)? {
             return Err(ArgosError::UnsafeMount(
                 "writable V3 requires an exclusive local lease and writable view".into(),
@@ -109,17 +146,20 @@ impl V3Writable {
         }
         // No old mount handles can survive exclusive acquisition.
         while fs.recover_orphans(&view, 128)? != 0 {}
-        Ok(Self {
-            state: Mutex::new(State {
-                fs,
-                view,
-                layout,
-                lookups: BTreeMap::new(),
-                handles: BTreeMap::new(),
-                next: 1,
-                ops: 0,
-            }),
-        })
+        let state = Arc::new(RwLock::new(State {
+            fs,
+            view,
+            layout,
+            lookups: BTreeMap::new(),
+            handles: BTreeMap::new(),
+            next: 1,
+            ops: 0,
+            shutting_down: false,
+            write_transactions: 0,
+            grouped_writes: 0,
+        }));
+        let writes = write_group::Queue::start(state.clone())?;
+        Ok(Self { state, writes })
     }
 }
 fn empty(reply: ReplyEmpty, result: Result<()>) {
@@ -151,14 +191,16 @@ impl Filesystem for V3Writable {
         Ok(())
     }
     fn destroy(&mut self) {
-        let s = self.state.get_mut();
+        let mut s = self.state.write();
+        s.shutting_down = true;
         s.lookups.clear();
         s.handles.clear();
-        while matches!(s.fs.recover_orphans(&s.view,128),Ok(n) if n>0) {}
+        let State { fs, view, .. } = &mut *s;
+        while matches!(fs.recover_orphans(view,128),Ok(n) if n>0) {}
         let _ = s.fs.sync();
     }
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             let id = match name.as_bytes() {
                 b"." => parent.0,
@@ -176,7 +218,7 @@ impl Filesystem for V3Writable {
         }
     }
     fn forget(&self, _: &Request, ino: INodeNo, nlookup: u64) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         if let Some(n) = s.lookups.get_mut(&ino.0) {
             *n = n.saturating_sub(nlookup);
             if *n == 0 {
@@ -188,7 +230,7 @@ impl Filesystem for V3Writable {
         }
     }
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.state.lock().stat(ino.0) {
+        match self.state.read().stat(ino.0) {
             Ok(n) => reply.attr(&TTL, &attr(&n)),
             Err(e) => reply.error(errno(&e)),
         }
@@ -212,7 +254,7 @@ impl Filesystem for V3Writable {
         _: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             let n = s.stat(ino.0)?;
             if req.uid() != 0 {
@@ -268,7 +310,7 @@ impl Filesystem for V3Writable {
         }
     }
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             if s.stat(ino.0)?.kind != NamespaceKind::File {
                 return Err(ArgosError::IsDirectory(ino.0.to_string()));
@@ -297,7 +339,7 @@ impl Filesystem for V3Writable {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let s = self.state.lock();
+        let s = self.state.read();
         if s.get(ino, fh, false)
             .is_none_or(|h| h.flags & libc::O_ACCMODE == libc::O_WRONLY)
         {
@@ -321,35 +363,13 @@ impl Filesystem for V3Writable {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let mut s = self.state.lock();
-        let Some(h) = s
-            .get(ino, fh, false)
-            .filter(|h| h.flags & libc::O_ACCMODE != libc::O_RDONLY)
-        else {
-            reply.error(Errno::EBADF);
-            return;
-        };
-        let result = (|| {
-            let offset = if h.flags & libc::O_APPEND != 0 {
-                s.stat(ino.0)?.size
-            } else {
-                offset
-            };
-            let State {
-                fs, view, layout, ..
-            } = &mut *s;
-            fs.write_at(view, ino.0, offset, data, layout)
-        })();
-        match result {
-            Ok(n) => {
-                s.maintenance();
-                reply.written(n as u32);
-            }
-            Err(e) => reply.error(errno(&e)),
+        match self.writes.submit(ino, fh, offset, data) {
+            Ok(n) => reply.written(n as u32),
+            Err(err) => reply.error(err),
         }
     }
     fn flush(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         if s.get(ino, fh, false).is_none() {
             reply.error(Errno::EBADF);
             return;
@@ -357,7 +377,7 @@ impl Filesystem for V3Writable {
         empty(reply, s.fs.sync());
     }
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         if s.get(ino, fh, false).is_none() {
             reply.error(Errno::EBADF);
             return;
@@ -374,7 +394,7 @@ impl Filesystem for V3Writable {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         if s.get(ino, fh, false).is_none() {
             reply.error(Errno::EBADF);
             return;
@@ -392,7 +412,7 @@ impl Filesystem for V3Writable {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             let State { fs, view, .. } = &mut *s;
             let id = fs.create_with_umask(
@@ -434,7 +454,7 @@ impl Filesystem for V3Writable {
         rdev: u32,
         reply: ReplyEntry,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             if matches!(mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK) && req.uid() != 0 {
                 return Err(ArgosError::PermissionDenied(
@@ -485,7 +505,7 @@ impl Filesystem for V3Writable {
         umask: u32,
         reply: ReplyEntry,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             let State { fs, view, .. } = &mut *s;
             let id = fs.create_with_umask(
@@ -510,10 +530,10 @@ impl Filesystem for V3Writable {
         }
     }
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        empty(reply, self.state.lock().remove(parent.0, name, false));
+        empty(reply, self.state.write().remove(parent.0, name, false));
     }
     fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        empty(reply, self.state.lock().remove(parent.0, name, true));
+        empty(reply, self.state.write().remove(parent.0, name, true));
     }
     fn rename(
         &self,
@@ -525,7 +545,7 @@ impl Filesystem for V3Writable {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             if !flags.is_empty() && flags != RenameFlags::RENAME_NOREPLACE {
                 return Err(ArgosError::Unsupported("rename flags".into()));
@@ -566,7 +586,7 @@ impl Filesystem for V3Writable {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             let State { fs, view, .. } = &mut *s;
             fs.link(view, ino.0, newparent.0, newname.as_bytes())?;
@@ -589,7 +609,7 @@ impl Filesystem for V3Writable {
         target: &Path,
         reply: ReplyEntry,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             let State { fs, view, .. } = &mut *s;
             let id = fs.symlink(
@@ -612,14 +632,14 @@ impl Filesystem for V3Writable {
         }
     }
     fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
-        let s = self.state.lock();
+        let s = self.state.read();
         match s.fs.readlink(&s.view, ino.0) {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(errno(&e)),
         }
     }
     fn opendir(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             if s.stat(ino.0)?.kind != NamespaceKind::Directory {
                 return Err(ArgosError::NotDirectory(ino.0.to_string()));
@@ -639,7 +659,7 @@ impl Filesystem for V3Writable {
         _: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         if s.get(ino, fh, true).is_none() {
             reply.error(Errno::EBADF);
             return;
@@ -655,7 +675,7 @@ impl Filesystem for V3Writable {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let s = self.state.lock();
+        let s = self.state.read();
         if s.get(ino, fh, true).is_none() {
             reply.error(Errno::EBADF);
             return;
@@ -694,7 +714,7 @@ impl Filesystem for V3Writable {
         }
     }
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
-        let s = self.state.lock();
+        let s = self.state.read();
         match s.fs.capacity_usage() {
             Ok(usage) => {
                 // Conservative fixed-layout capacity: each object must fit
@@ -731,7 +751,7 @@ impl Filesystem for V3Writable {
         }
     }
     fn getxattr(&self, _: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let s = self.state.lock();
+        let s = self.state.read();
         let result = name
             .to_str()
             .ok_or_else(|| ArgosError::NoData("xattr name".into()))
@@ -745,7 +765,7 @@ impl Filesystem for V3Writable {
         }
     }
     fn listxattr(&self, _: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let s = self.state.lock();
+        let s = self.state.read();
         match s.fs.listxattr(&s.view, ino.0) {
             Ok(names) => {
                 let data = names
@@ -773,7 +793,7 @@ impl Filesystem for V3Writable {
         position: u32,
         reply: ReplyEmpty,
     ) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             let n = s.stat(ino.0)?;
             if req.uid() != 0 && req.uid() != n.uid {
@@ -803,7 +823,7 @@ impl Filesystem for V3Writable {
         }
     }
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let mut s = self.state.lock();
+        let mut s = self.state.write();
         let result = (|| {
             let n = s.stat(ino.0)?;
             if req.uid() != 0 && req.uid() != n.uid {
@@ -830,6 +850,7 @@ pub fn mount(
     mountpoint: impl AsRef<Path>,
 ) -> Result<()> {
     let mut config = Config::default();
+    config.n_threads = Some(8);
     config.mount_options = vec![
         MountOption::DefaultPermissions,
         MountOption::NoSuid,
@@ -837,4 +858,31 @@ pub fn mount(
         MountOption::FSName("argosfs-v3-experimental".into()),
     ];
     fuser::mount2(V3Writable::new(fs, view, layout)?, mountpoint, &config).map_err(ArgosError::Io)
+}
+
+/// Hold the pool envelope and all device claims for the lifetime of a
+/// writable mount. Configuration operations pause request dispatch under
+/// the existing state lock; open handles and lookup references survive.
+pub fn mount_pool(
+    pool: ManagedPool,
+    view: String,
+    layout: ObjectLayout,
+    mountpoint: impl AsRef<Path>,
+    socket: Option<&Path>,
+) -> Result<()> {
+    let filesystem = V3Writable::new_pool(pool, view, layout)?;
+    let _control = socket
+        .map(|path| {
+            control::Server::start(path, filesystem.state.clone(), Some(mountpoint.as_ref()))
+        })
+        .transpose()?;
+    let mut config = Config::default();
+    config.n_threads = Some(8);
+    config.mount_options = vec![
+        MountOption::DefaultPermissions,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+        MountOption::FSName("argosfs-v3-experimental".into()),
+    ];
+    fuser::mount2(filesystem, mountpoint, &config).map_err(ArgosError::Io)
 }

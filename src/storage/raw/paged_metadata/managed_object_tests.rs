@@ -1783,7 +1783,17 @@ fn managed_randomized_snapshot_fault_recovery_workload() {
         live: Vec::new(),
         views: BTreeMap::new(),
     };
-    let mut random = 0x83a91ef207d2c649u64;
+    let steps = std::env::var("ARGOSFS_MANAGED_ZTEST_STEPS")
+        .ok()
+        .map(|s| s.parse::<usize>().expect("invalid managed ztest steps"))
+        .unwrap_or(512);
+    assert!((1..=1_000_000).contains(&steps));
+    let seed = std::env::var("ARGOSFS_MANAGED_ZTEST_SEED")
+        .ok()
+        .map(|s| s.parse::<u64>().expect("invalid managed ztest seed"))
+        .unwrap_or(0x83a91ef207d2c649u64);
+    assert_ne!(seed, 0);
+    let mut random = seed;
     let mut next = || {
         random ^= random << 13;
         random ^= random >> 7;
@@ -1792,7 +1802,7 @@ fn managed_randomized_snapshot_fault_recovery_workload() {
     };
     let mut injections = 0;
     let mut ambiguous = 0;
-    for step in 0..512 {
+    for step in 0..steps {
         let op = next() % 8;
         let name = format!("snap-{}", next() % 4);
         let mut candidate = model.clone();
@@ -1882,5 +1892,65 @@ fn managed_randomized_snapshot_fault_recovery_workload() {
     }
     fs.audit().unwrap();
     assert!(matches_model(&fs, file, &model));
-    eprintln!("managed randomized workload: 512 steps, {injections} configured member fault injections, {ambiguous} failed/ambiguous operations");
+    eprintln!("managed randomized workload: {steps} steps, seed {seed}, {injections} configured member fault injections, {ambiguous} failed/ambiguous operations");
+}
+
+#[test]
+fn managed_grouped_independent_writes_are_one_transaction_and_quota_atomic() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 256);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let a = fs
+        .create("live", 1, b"a", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let b = fs
+        .create("live", 1, b"b", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let before = fs.txid();
+    fs.write_many("live", &[(a, 0, b"abc"), (b, 0, b"xyz")], &layout)
+        .unwrap();
+    assert_eq!(fs.txid(), before + 1);
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.set_directory_quota("live", 1, Some(8)).unwrap();
+    let before = fs.txid();
+    assert!(matches!(
+        fs.write_many("live", &[(a, 3, b"12"), (b, 3, b"34")], &layout),
+        Err(ArgosError::QuotaExceeded { .. })
+    ));
+    assert_eq!(fs.txid(), before);
+    assert_eq!(fs.read_at("live", a, 0, 100).unwrap(), b"abc");
+    assert_eq!(fs.read_at("live", b, 0, 100).unwrap(), b"xyz");
+    fs.write_many("live", &[(a, 1, b"Q"), (b, 3, b"1")], &layout)
+        .unwrap();
+    assert_eq!(fs.directory_quota("live", 1).unwrap(), (Some(8), 7));
+    assert_eq!(fs.read_at("live", a, 0, 100).unwrap(), b"aQc");
+    assert_eq!(fs.read_at("saved", a, 0, 100).unwrap(), b"abc");
+    let before = fs.txid();
+    faults
+        .failures
+        .lock()
+        .insert("disk-0000".into(), Phase::Body);
+    assert!(fs
+        .write_many("live", &[(a, 0, b"new"), (b, 0, b"next")], &layout)
+        .is_err());
+    faults.failures.lock().clear();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.txid(), before);
+    assert_eq!(fs.read_at("live", a, 0, 100).unwrap(), b"aQc");
+    assert_eq!(fs.read_at("live", b, 0, 100).unwrap(), b"xyz1");
+    fs.audit().unwrap();
 }

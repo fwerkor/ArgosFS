@@ -130,6 +130,16 @@ pub(super) enum ManagedCommand {
         view: String,
         #[arg(long)]
         write: bool,
+        /// Local admin socket inside an owner-only directory.
+        #[arg(long, requires = "write")]
+        control_socket: Option<PathBuf>,
+    },
+    /// Send a command to a mounted managed pool (same local UID).
+    Control {
+        #[arg(long)]
+        socket: PathBuf,
+        #[command(subcommand)]
+        command: crate::frontend::v3_writable::ControlRequest,
     },
     /// Offline metadata arena growth/compaction, preserving every view.
     GrowMetadata {
@@ -350,14 +360,25 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             mountpoint,
             view,
             write,
+            control_socket,
         } => {
             let pool = storage.open()?;
             if write {
                 let layout = layout.resolve(&pool)?;
-                crate::frontend::v3_writable::mount(pool.fs, view, layout, mountpoint)?;
+                crate::frontend::v3_writable::mount_pool(
+                    pool,
+                    view,
+                    layout,
+                    mountpoint,
+                    control_socket.as_deref(),
+                )?;
             } else {
                 crate::frontend::v3_readonly::mount(pool.fs, view, mountpoint)?;
             }
+        }
+        ManagedCommand::Control { socket, command } => {
+            let result = crate::frontend::v3_writable::control_request(&socket, &command)?;
+            println!("{}", result);
         }
         ManagedCommand::GrowMetadata { storage, bytes } => {
             let pool = storage.open()?.grow_metadata(bytes)?;

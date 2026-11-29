@@ -207,17 +207,23 @@ fn decode(bytes: &[u8], headers: &[RawSuperblock], slot: usize) -> Result<Option
         || bytes[16..48] != Sha256::digest(encode_catalog(headers)?)[..]
         || bytes[SLOT_BYTES - 32..] != Sha256::digest(&bytes[..SLOT_BYTES - 32])[..]
     {
-        return Err(bad("corrupt managed arena epoch vote"));
+        return Err(ArgosError::CorruptedMetadata(
+            "corrupt managed arena epoch vote".into(),
+        ));
     }
     let len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
     if len == 0 || len > SLOT_BYTES - 80 || bytes[48 + len..SLOT_BYTES - 32].iter().any(|&b| b != 0)
     {
-        return Err(bad("invalid epoch vote length"));
+        return Err(ArgosError::CorruptedMetadata(
+            "invalid epoch vote length".into(),
+        ));
     }
     let epoch: Epoch = serde_json::from_slice(&bytes[48..48 + len])?;
     epoch.validate(headers)?;
     if epoch.number == 0 || epoch.number % 2 != slot as u64 {
-        return Err(bad("epoch vote stored in incorrect slot"));
+        return Err(ArgosError::CorruptedMetadata(
+            "epoch vote stored in incorrect slot".into(),
+        ));
     }
     Ok(Some(epoch))
 }
@@ -273,11 +279,15 @@ fn read_certificate(
         || bytes[64..CERT_BYTES - 32].iter().any(|b| *b != 0)
         || bytes[CERT_BYTES - 32..] != Sha256::digest(&bytes[..CERT_BYTES - 32])[..]
     {
-        return Err(bad("corrupt managed arena certificate"));
+        return Err(ArgosError::CorruptedMetadata(
+            "corrupt managed arena certificate".into(),
+        ));
     }
     let epoch = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
     if epoch == 0 || epoch % 2 != slot as u64 {
-        return Err(bad("invalid arena certificate epoch"));
+        return Err(ArgosError::CorruptedMetadata(
+            "invalid arena certificate epoch".into(),
+        ));
     }
     Ok(Some((epoch, bytes[16..48].try_into().unwrap())))
 }
@@ -347,24 +357,72 @@ fn quorum(epoch: &Epoch, members: &[RawSuperblock], votes: &[Vote]) -> bool {
 fn identity(epoch: &Epoch, genesis: &[RawSuperblock]) -> Result<[u8; 32]> {
     Ok(Sha256::digest(encode(epoch, genesis)?).into())
 }
+#[derive(Clone, Debug)]
+pub(super) struct DamagedSlot {
+    sb: RawSuperblock,
+    slot: usize,
+    vote: bool,
+    certificate: bool,
+}
+pub(super) struct Selection {
+    pub epoch: Epoch,
+    pub votes: Vec<Vote>,
+    pub needs_audit: bool,
+    pub verify_prior: Option<Epoch>,
+    pub damaged: Vec<DamagedSlot>,
+}
 pub(super) fn select(
     backend: &dyn StorageBackend,
     genesis: &[RawSuperblock],
     supplied: &[RawSuperblock],
-) -> Result<(Epoch, Vec<Vote>, bool, Option<Epoch>)> {
+) -> Result<Selection> {
     let initial = Epoch::initial(genesis);
     let mut votes = Vec::new();
     let mut certificates = Vec::new();
+    let mut damaged = Vec::new();
+    let mut certificate_bounds = Vec::new();
+    let mut uncertain_latest = BTreeMap::new();
     let mut candidates = BTreeMap::from([(0, initial.clone())]);
     for sb in supplied {
         let mut latest = contains(genesis, sb).then(|| initial.clone());
+        let mut uncertain_vote = false;
         for slot in 0..2 {
-            if let Some(cert) = read_certificate(backend, sb, slot)? {
-                certificates.push((sb.clone(), cert));
-            }
+            let cert = match read_certificate(backend, sb, slot) {
+                Ok(value) => {
+                    if let Some(cert) = value {
+                        certificates.push((sb.clone(), cert));
+                    }
+                    false
+                }
+                Err(ArgosError::CorruptedMetadata(_)) => true,
+                Err(err) => return Err(err),
+            };
             let mut bytes = vec![0; SLOT_BYTES];
             backend.read_at(&sb.disk_id, offset(sb, slot)?, &mut bytes)?;
-            if let Some(epoch) = decode(&bytes, genesis, slot)? {
+            let (epoch, vote) = match decode(&bytes, genesis, slot) {
+                Ok(epoch) => (epoch, false),
+                Err(ArgosError::CorruptedMetadata(_) | ArgosError::Json(_)) => (None, true),
+                Err(err) => return Err(err),
+            };
+            if cert {
+                let bound = epoch
+                    .as_ref()
+                    .ok_or_else(|| {
+                        bad("damaged configuration certificate lacks an intact matching vote")
+                    })?
+                    .number;
+                certificate_bounds.push(bound);
+            }
+            if cert || vote {
+                damaged.push(DamagedSlot {
+                    sb: sb.clone(),
+                    slot,
+                    vote,
+                    certificate: cert,
+                });
+            }
+            uncertain_vote |= vote;
+            if let Some(epoch) = epoch {
                 if !contains(&epoch.members, sb) && !contains(&epoch.previous, sb) {
                     return Err(bad("epoch vote not bound to device identity"));
                 }
@@ -379,6 +437,9 @@ pub(super) fn select(
                     latest = Some(epoch);
                 }
             }
+        }
+        if uncertain_vote {
+            uncertain_latest.insert(sb.disk_id.clone(), latest.take());
         }
         votes.push((sb.clone(), latest));
     }
@@ -410,6 +471,9 @@ pub(super) fn select(
     let chosen = if let Some(chosen) = chosen {
         chosen
     } else {
+        if !damaged.is_empty() {
+            return Err(bad("configuration damage without independent joint quorum"));
+        }
         let newer = votes
             .iter()
             .filter_map(|(_, v)| v.as_ref())
@@ -476,13 +540,80 @@ pub(super) fn select(
             return Err(bad("distant active configuration vote"));
         }
     }
+    if !damaged.is_empty() {
+        if present != chosen.members.len() || certificate_bounds.iter().any(|n| *n > chosen.number)
+        {
+            return Err(bad("configuration slot damage requires complete current pool and non-regressing certificate evidence"));
+        }
+        if damaged
+            .iter()
+            .any(|slot| !contains(&chosen.members, &slot.sb))
+        {
+            return Err(bad("damaged retired configuration voter must be omitted"));
+        }
+    }
     let needs_audit = chosen.number > 0
         && !certificates.iter().any(|(sb, (n, hash))| {
             *n == chosen.number
                 && Some(*hash) == digest
                 && (contains(&chosen.members, sb) || contains(&chosen.previous, sb))
         });
-    Ok((chosen, votes, needs_audit, verify_prior))
+    // Selection excluded damaged voters. Reconciliation still needs
+    // their intact slot to clear a known, uncommitted future vote.
+    for (sb, vote) in &mut votes {
+        if let Some(known) = uncertain_latest.remove(&sb.disk_id) {
+            if known
+                .as_ref()
+                .is_some_and(|e| e.number.abs_diff(chosen.number) > 1)
+            {
+                return Err(bad("damaged voter has distant epoch history"));
+            }
+            *vote = known;
+        }
+    }
+    Ok(Selection {
+        epoch: chosen,
+        votes,
+        needs_audit: needs_audit || !damaged.is_empty(),
+        verify_prior,
+        damaged,
+    })
+}
+/// Repair only after independent configuration selection and a complete
+/// authenticated metadata audit. Never infer authority from torn bytes.
+pub(super) fn repair_damaged(
+    backend: &dyn StorageBackend,
+    genesis: &[RawSuperblock],
+    chosen: &Epoch,
+    damaged: &[DamagedSlot],
+) -> Result<()> {
+    for slot in damaged {
+        let current = chosen.number > 0 && (chosen.number % 2) as usize == slot.slot;
+        if slot.vote {
+            let bytes = if current {
+                encode(chosen, genesis)?
+            } else {
+                vec![0; SLOT_BYTES]
+            };
+            write_slot(backend, &slot.sb, slot.slot, &bytes)?;
+        }
+        if slot.certificate {
+            let bytes = if current {
+                cert_bytes(chosen, genesis, &slot.sb)?
+            } else {
+                vec![0; CERT_BYTES]
+            };
+            let pos = cert_offset(&slot.sb, slot.slot)?;
+            backend.write_at(&slot.sb.disk_id, pos, &bytes)?;
+            backend.flush_device(&slot.sb.disk_id)?;
+            let mut actual = vec![0; CERT_BYTES];
+            backend.read_at(&slot.sb.disk_id, pos, &mut actual)?;
+            if actual != bytes {
+                return Err(bad("configuration certificate repair readback mismatch"));
+            }
+        }
+    }
+    Ok(())
 }
 pub(super) fn reconcile(
     backend: &dyn StorageBackend,
@@ -552,6 +683,17 @@ impl ManagedPool {
     /// Offline, same-member metadata growth or compaction. Consumes the
     /// source handle, so errors after the first vote require reopen.
     pub fn grow_metadata(mut self, bytes: u64) -> Result<Self> {
+        self.grow_metadata_inner(bytes)?;
+        Ok(self)
+    }
+    pub(crate) fn grow_metadata_mounted(&mut self, bytes: u64) -> Result<()> {
+        let result = self.grow_metadata_inner(bytes);
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+    fn grow_metadata_inner(&mut self, bytes: u64) -> Result<()> {
         let next = self.plan_growth(bytes)?;
         let staged = self
             .fs
@@ -559,7 +701,7 @@ impl ManagedPool {
         publish(&*staged.metadata_backend(), &self.headers, &next)?;
         self.fs = staged;
         self.epoch = next;
-        Ok(self)
+        Ok(())
     }
     fn plan_growth(&self, bytes: u64) -> Result<Epoch> {
         self.plan_growth_mode(bytes, false)
@@ -1030,5 +1172,76 @@ mod replacement_tests {
         let active = vec![paths[3].clone(), paths[1].clone(), paths[2].clone()];
         let result = ManagedPool::open(BackendKind::LoopBlock, &active, false);
         assert!(matches!(result,Err(e) if e.to_string().contains("predecessor advanced")));
+    }
+}
+
+#[cfg(test)]
+mod torn_slot_tests {
+    use super::*;
+    fn fixture() -> (tempfile::TempDir, Vec<PathBuf>, ManagedPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(64 * 1024 * 1024)
+                    .unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "torn")
+            .unwrap()
+            .grow_metadata(8 * 1024 * 1024)
+            .unwrap();
+        (dir, paths, pool)
+    }
+    #[test]
+    fn repair_torn_vote_and_certificate_with_independent_quorum() {
+        let (_dir, paths, pool) = fixture();
+        let backend = pool.fs.metadata_backend();
+        let sb = &pool.epoch.members[0];
+        backend
+            .write_at(&sb.disk_id, offset(sb, 1).unwrap(), b"TORN")
+            .unwrap();
+        backend.flush_device(&sb.disk_id).unwrap();
+        drop(backend);
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.metadata_epoch(), 1);
+        let backend = pool.fs.metadata_backend();
+        let sb = &pool.epoch.members[1];
+        backend
+            .write_at(&sb.disk_id, cert_offset(sb, 1).unwrap(), b"TORN")
+            .unwrap();
+        backend.flush_device(&sb.disk_id).unwrap();
+        drop(backend);
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.metadata_epoch(), 1);
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false)
+            .unwrap()
+            .grow_metadata(8 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(pool.metadata_epoch(), 2);
+        pool.fs.audit().unwrap();
+    }
+    #[test]
+    fn torn_vote_and_certificate_without_matching_evidence_refuse() {
+        let (_dir, paths, pool) = fixture();
+        let backend = pool.fs.metadata_backend();
+        let sb = &pool.epoch.members[0];
+        backend
+            .write_at(&sb.disk_id, offset(sb, 1).unwrap(), b"TORN")
+            .unwrap();
+        backend
+            .write_at(&sb.disk_id, cert_offset(sb, 1).unwrap(), b"TORN")
+            .unwrap();
+        backend.flush_device(&sb.disk_id).unwrap();
+        drop(backend);
+        drop(pool);
+        assert!(ManagedPool::open(BackendKind::LoopBlock, &paths, false).is_err());
     }
 }

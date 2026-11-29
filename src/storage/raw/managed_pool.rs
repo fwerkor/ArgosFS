@@ -240,8 +240,13 @@ impl ManagedPool {
         let headers = catalog.ok_or_else(|| bad("missing managed catalog"))?;
         let pool = headers[0].pool_uuid;
         let union = backend.relabel(ids)?;
-        let (epoch, votes, needs_audit, verify_prior) =
-            epochs::select(&union, &headers, &supplied)?;
+        let epochs::Selection {
+            epoch,
+            votes,
+            needs_audit,
+            verify_prior,
+            damaged,
+        } = epochs::select(&union, &headers, &supplied)?;
         if let Some(prior) = verify_prior {
             let ids = supplied
                 .iter()
@@ -288,6 +293,7 @@ impl ManagedPool {
         if needs_audit {
             fs.audit()?;
         }
+        epochs::repair_damaged(&union, &headers, &epoch, &damaged)?;
         if present.len() == epoch.members.len() {
             epochs::reconcile(&union, &headers, &epoch, &votes)?;
         }

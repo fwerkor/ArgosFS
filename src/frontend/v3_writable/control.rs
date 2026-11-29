@@ -1,0 +1,541 @@
+//! Explicit local administration of an already mounted managed pool.
+//! The socket lives in a private directory and only same-UID peers are
+//! accepted. No command can bypass the pool's exclusive device leases.
+use super::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    io::{Read, Write},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    thread::{self, JoinHandle},
+};
+
+const MAX_MESSAGE: usize = 128 * 1024;
+#[derive(Debug, Serialize, Deserialize, clap::Subcommand)]
+#[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ControlRequest {
+    Info,
+    GrowMetadata {
+        #[arg(long)]
+        bytes: u64,
+    },
+    Reconfigure {
+        #[arg(long, value_delimiter = ',')]
+        add: Vec<PathBuf>,
+        #[arg(long, value_delimiter = ',')]
+        remove: Vec<String>,
+        #[arg(long)]
+        k: u32,
+        #[arg(long)]
+        m: u32,
+        #[arg(long)]
+        metadata_bytes: Option<u64>,
+    },
+    ReplaceMissing {
+        #[arg(long)]
+        disk: String,
+        #[arg(long)]
+        replacement: PathBuf,
+    },
+    StartEvacuation {
+        #[arg(long)]
+        disk: String,
+        #[arg(long)]
+        data_shards: usize,
+        #[arg(long)]
+        parity_shards: usize,
+        #[arg(long, value_delimiter = ',')]
+        members: Vec<String>,
+    },
+    EvacuationStep {
+        #[arg(long, default_value_t = 16)]
+        budget: usize,
+    },
+    CancelEvacuation,
+    Snapshot {
+        name: String,
+    },
+}
+fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
+    if state.shutting_down {
+        return Err(ArgosError::Conflict("mount is shutting down".into()));
+    }
+    let MountedFilesystem::Pool(pool) = &mut state.fs else {
+        return Err(ArgosError::Unsupported(
+            "control requires a managed pool envelope".into(),
+        ));
+    };
+    if matches!(request, ControlRequest::Info) {
+        return Ok(
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"fenced":pool.fs.configuration_fenced(),"write_transactions":state.write_transactions,"grouped_writes":state.grouped_writes}),
+        );
+    }
+    if pool.fs.configuration_fenced() {
+        return Err(ArgosError::IndeterminateCommit(
+            "configuration outcome requires unmount and reopen".into(),
+        ));
+    }
+    let value = match request {
+        ControlRequest::Info => unreachable!(),
+        ControlRequest::GrowMetadata { bytes } => {
+            pool.grow_metadata_mounted(bytes)?;
+            json!({"epoch":pool.metadata_epoch(),"arenas":pool.metadata_arenas()})
+        }
+        ControlRequest::Reconfigure {
+            add,
+            remove,
+            k,
+            m,
+            metadata_bytes,
+        } => {
+            pool.reconfigure_mounted(&add, &remove, k, m, metadata_bytes)?;
+            state.layout = pool.layout.clone();
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout})
+        }
+        ControlRequest::ReplaceMissing { disk, replacement } => {
+            let report = pool.replace_missing_mounted(&disk, replacement)?;
+            state.layout = pool.layout.clone();
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"rebuild":report})
+        }
+        ControlRequest::StartEvacuation {
+            disk,
+            data_shards,
+            parity_shards,
+            members,
+        } => {
+            let mut layout = pool.layout.clone();
+            layout.data_shards = data_shards;
+            layout.parity_shards = parity_shards;
+            layout.devices = if members.is_empty() {
+                pool.available
+                    .iter()
+                    .filter(|id| *id != &disk)
+                    .cloned()
+                    .collect()
+            } else {
+                members
+            };
+            if layout.devices.iter().any(|id| !pool.available.contains(id)) {
+                return Err(ArgosError::Invalid(
+                    "evacuation layout uses unavailable member".into(),
+                ));
+            }
+            let p = pool.fs.start_evacuation(&disk, layout.clone())?;
+            state.layout = layout;
+            json!(p)
+        }
+        ControlRequest::EvacuationStep { budget } => json!(pool.fs.evacuation_step(budget)?),
+        ControlRequest::CancelEvacuation => {
+            pool.fs.cancel_evacuation()?;
+            if pool.available.len() == pool.layout.devices.len() {
+                state.layout = pool.layout.clone();
+            }
+            json!({"cancelled":true})
+        }
+        ControlRequest::Snapshot { name } => {
+            json!({"id":pool.fs.fork_view(&state.view,&name,false)?})
+        }
+    };
+    Ok(value)
+}
+fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.len() > MAX_MESSAGE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "control message too large",
+        ));
+    }
+    stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    stream.write_all(bytes)
+}
+fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > MAX_MESSAGE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid control message length",
+        ));
+    }
+    let mut bytes = vec![0; len];
+    stream.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+#[cfg(target_os = "linux")]
+fn same_uid(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut credential: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credential as *mut libc::ucred).cast(),
+            &mut size,
+        )
+    };
+    result == 0
+        && size as usize == std::mem::size_of::<libc::ucred>()
+        && credential.uid == unsafe { libc::geteuid() }
+}
+#[cfg(not(target_os = "linux"))]
+fn same_uid(_stream: &UnixStream) -> bool {
+    true
+} // private directory + socket permissions
+fn validate_device_paths(request: &mut ControlRequest, mountpoint: Option<&Path>) -> Result<()> {
+    let paths: &mut [PathBuf] = match request {
+        ControlRequest::Reconfigure { add, .. } => add,
+        ControlRequest::ReplaceMissing { replacement, .. } => std::slice::from_mut(replacement),
+        _ => return Ok(()),
+    };
+    for path in paths {
+        let canonical = std::fs::canonicalize(&*path)?;
+        if let Some(mountpoint) = mountpoint {
+            if canonical.starts_with(mountpoint) {
+                return Err(ArgosError::Invalid(
+                    "control device cannot reside in the managed mount".into(),
+                ));
+            }
+            if let Some(parent) = mountpoint.parent() {
+                let mounted = std::fs::metadata(mountpoint)?;
+                let parent = std::fs::metadata(parent)?;
+                if mounted.dev() != parent.dev()
+                    && std::fs::metadata(&canonical)?.dev() == mounted.dev()
+                {
+                    return Err(ArgosError::Invalid(
+                        "control device cannot alias the managed mount".into(),
+                    ));
+                }
+            }
+        }
+        *path = canonical;
+    }
+    Ok(())
+}
+pub(super) struct Server {
+    path: PathBuf,
+    inode: (u64, u64),
+    stopped: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+impl Server {
+    pub(super) fn start(
+        path: &Path,
+        state: Arc<RwLock<State>>,
+        mountpoint: Option<&Path>,
+    ) -> Result<Self> {
+        let mountpoint = mountpoint.map(std::fs::canonicalize).transpose()?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                ArgosError::Invalid("control socket needs a private parent directory".into())
+            })?;
+        let meta = std::fs::symlink_metadata(parent)?;
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(ArgosError::PermissionDenied(
+                "control socket parent must be owned by mount UID with no group/other access"
+                    .into(),
+            ));
+        }
+        let listener = UnixListener::bind(path)?;
+        let meta = std::fs::symlink_metadata(path)?;
+        let mut server = Self {
+            path: path.to_owned(),
+            inode: (meta.dev(), meta.ino()),
+            stopped: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        let stopped = server.stopped.clone();
+        server.worker = Some(
+            thread::Builder::new()
+                .name("argosfs-managed-control".into())
+                .spawn(move || {
+                    while !stopped.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                if !same_uid(&stream) {
+                                    continue;
+                                }
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                                let reply = (|| -> Result<Value> {
+                                    let bytes = read_frame(&mut stream)?;
+                                    let mut request: ControlRequest =
+                                        serde_json::from_slice(&bytes)?;
+                                    validate_device_paths(&mut request, mountpoint.as_deref())?;
+                                    let mut s = state.write();
+                                    if stopped.load(Ordering::Acquire) {
+                                        return Err(ArgosError::Conflict(
+                                            "mount is shutting down".into(),
+                                        ));
+                                    }
+                                    execute(&mut s, request)
+                                })();
+                                let message = match reply {
+                                    Ok(value) => json!({"ok":true,"result":value}),
+                                    Err(err) => json!({"ok":false,"error":err.to_string()}),
+                                };
+                                if let Ok(bytes) = serde_json::to_vec(&message) {
+                                    let _ = write_frame(&mut stream, &bytes);
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(20))
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })?,
+        );
+        Ok(server)
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.inode) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+pub fn control_request(path: &Path, request: &ControlRequest) -> Result<Value> {
+    let mut request = serde_json::to_value(request)?;
+    if let Some(paths) = request.get_mut("add").and_then(Value::as_array_mut) {
+        for path in paths {
+            let input = path
+                .as_str()
+                .ok_or_else(|| ArgosError::Invalid("invalid device path".into()))?;
+            *path = json!(std::fs::canonicalize(input)?);
+        }
+    }
+    if let Some(path) = request.get_mut("replacement") {
+        let input = path
+            .as_str()
+            .ok_or_else(|| ArgosError::Invalid("invalid replacement path".into()))?;
+        *path = json!(std::fs::canonicalize(input)?);
+    }
+    let mut stream = UnixStream::connect(path)?;
+    write_frame(&mut stream, &serde_json::to_vec(&request)?)?;
+    let reply: Value = serde_json::from_slice(&read_frame(&mut stream)?)?;
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(reply["result"].clone())
+    } else {
+        Err(ArgosError::Message(
+            reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid control response")
+                .into(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BackendKind;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    fn images(dir: &tempfile::TempDir, count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|i| {
+                let p = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&p)
+                    .unwrap()
+                    .set_len(96 * 1024 * 1024)
+                    .unwrap();
+                p
+            })
+            .collect()
+    }
+    #[test]
+    #[ignore = "requires real Linux FUSE mount"]
+    fn mounted_configuration_preserves_open_handles_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = images(&dir, 4);
+        let pool =
+            ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "mounted").unwrap();
+        let layout = pool.layout.clone();
+        let fs = V3Writable::new_pool(pool, "live".into(), layout).unwrap();
+        let socket = dir.path().join("control.sock");
+        let server = Server::start(&socket, fs.state.clone(), None).unwrap();
+        assert_eq!(std::fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
+        let mountpoint = dir.path().join("mnt");
+        std::fs::create_dir(&mountpoint).unwrap();
+        let mut config = Config::default();
+        config.n_threads = Some(8);
+        config.mount_options = vec![
+            MountOption::DefaultPermissions,
+            MountOption::NoSuid,
+            MountOption::NoDev,
+            MountOption::FSName("managed-control-test".into()),
+        ];
+        let session = fuser_crate::spawn_mount(fs, &mountpoint, &config).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(mountpoint.join("file"))
+            .unwrap();
+        file.write_all(b"before").unwrap();
+        file.sync_all().unwrap();
+        control_request(
+            &socket,
+            &ControlRequest::Snapshot {
+                name: "saved".into(),
+            },
+        )
+        .unwrap();
+        let reply = control_request(
+            &socket,
+            &ControlRequest::GrowMetadata {
+                bytes: 12 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(reply["epoch"], 1);
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"before");
+        control_request(
+            &socket,
+            &ControlRequest::Reconfigure {
+                add: vec![paths[3].clone()],
+                remove: Vec::new(),
+                k: 2,
+                m: 2,
+                metadata_bytes: None,
+            },
+        )
+        .unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(b"-after").unwrap();
+        file.sync_all().unwrap();
+        control_request(
+            &socket,
+            &ControlRequest::StartEvacuation {
+                disk: "disk-0000".into(),
+                data_shards: 2,
+                parity_shards: 1,
+                members: Vec::new(),
+            },
+        )
+        .unwrap();
+        for _ in 0..128 {
+            let reply =
+                control_request(&socket, &ControlRequest::EvacuationStep { budget: 16 }).unwrap();
+            if reply["complete"] == true {
+                break;
+            }
+        }
+        let reply = control_request(
+            &socket,
+            &ControlRequest::Reconfigure {
+                add: Vec::new(),
+                remove: vec!["disk-0000".into()],
+                k: 2,
+                m: 1,
+                metadata_bytes: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(reply["epoch"], 3);
+        file.seek(SeekFrom::Start(0)).unwrap();
+        contents.clear();
+        file.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"before-after");
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(b"!").unwrap();
+        file.sync_all().unwrap();
+        // Real concurrent FUSE calls: independent inodes can share a
+        // certified write group, while each syscall waits for durability.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let files = (0..8)
+            .map(|i| mountpoint.join(format!("parallel-{i}")))
+            .collect::<Vec<_>>();
+        for path in &files {
+            std::fs::File::create(path).unwrap();
+        }
+        std::thread::scope(|scope| {
+            for (i, path) in files.iter().enumerate() {
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                    for _ in 0..4 {
+                        barrier.wait();
+                        file.write_all(&[i as u8; 4096]).unwrap();
+                    }
+                    file.sync_all().unwrap();
+                });
+            }
+        });
+        let info = control_request(&socket, &ControlRequest::Info).unwrap();
+        assert!(info["grouped_writes"].as_u64().unwrap() > 0, "{info}");
+        eprintln!(
+            "mounted write grouping: {} transactions, {} grouped writes",
+            info["write_transactions"], info["grouped_writes"]
+        );
+        for (i, path) in files.iter().enumerate() {
+            assert_eq!(std::fs::read(path).unwrap(), vec![i as u8; 16384]);
+        }
+        drop(file);
+        session.umount_and_join().unwrap();
+        drop(server);
+        assert!(!socket.exists());
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], false).unwrap();
+        let id = pool.fs.lookup("live", 1, b"file").unwrap().unwrap();
+        assert_eq!(
+            pool.fs.read_at("live", id, 0, 100).unwrap(),
+            b"before-after!"
+        );
+        assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"before");
+        pool.fs.audit().unwrap();
+    }
+    #[test]
+    fn control_socket_rejects_public_directory_and_fences_failed_transition() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = images(&dir, 1);
+        let pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 1, 0, "mounted").unwrap();
+        let layout = pool.layout.clone();
+        let fs = V3Writable::new_pool(pool, "live".into(), layout).unwrap();
+        let socket = dir.path().join("control.sock");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Server::start(&socket, fs.state.clone(), None).is_err());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let server = Server::start(&socket, fs.state.clone(), None).unwrap();
+        assert!(Server::start(&socket, fs.state.clone(), None).is_err());
+        assert!(control_request(&socket, &ControlRequest::GrowMetadata { bytes: 1 }).is_err());
+        assert_eq!(
+            control_request(&socket, &ControlRequest::Info).unwrap()["fenced"],
+            true
+        );
+        assert!(fs.state.read().fs.stat("live", 1).is_err());
+        assert!(control_request(
+            &socket,
+            &ControlRequest::Snapshot {
+                name: "blocked".into()
+            }
+        )
+        .is_err());
+        drop(server);
+        assert!(!socket.exists());
+        drop(fs);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        pool.fs.audit().unwrap();
+    }
+}

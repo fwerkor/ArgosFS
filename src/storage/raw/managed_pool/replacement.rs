@@ -14,6 +14,21 @@ impl ManagedPool {
         disk: &str,
         path: PathBuf,
     ) -> Result<(Self, ReplacementReport)> {
+        let report = self.replace_missing_inner(disk, path)?;
+        Ok((self, report))
+    }
+    pub(crate) fn replace_missing_mounted(
+        &mut self,
+        disk: &str,
+        path: PathBuf,
+    ) -> Result<ReplacementReport> {
+        let result = self.replace_missing_inner(disk, path);
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+    fn replace_missing_inner(&mut self, disk: &str, path: PathBuf) -> Result<ReplacementReport> {
         if self.available.len() + 1 != self.epoch.members.len()
             || self.available.len() <= self.epoch.members.len() / 2
             || self.available.iter().any(|id| id == disk)
@@ -98,6 +113,6 @@ impl ManagedPool {
             .iter()
             .map(|s| s.disk_id.clone())
             .collect();
-        Ok((self, report))
+        Ok(report)
     }
 }
