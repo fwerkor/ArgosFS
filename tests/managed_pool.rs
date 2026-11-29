@@ -1049,3 +1049,157 @@ fn host_volume_formats_and_round_trips_through_the_certified_engine() {
         .unwrap();
     assert!(!out.status.success(), "populated host volume was overwritten");
 }
+
+#[test]
+fn capos_boot_sequence_scan_replay_fsck_preflight_and_root_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 2);
+    let run = |args: &[&str]| -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| -> Vec<u8> {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let images_arg = format!("{},{}", paths[0].display(), paths[1].display());
+    ok(&["mkfs", "--backend", "loop", "--images", &images_arg, "--k", "2", "--m", "0"]);
+
+    // 1. scan reports the certified superblock as valid and clean, which is
+    // what the initramfs uses to decide whether replay/fsck are needed.
+    let scan = ok(&["scan", "--backend", "loop", "--images", &images_arg, "--json"]);
+    let scan: serde_json::Value = serde_json::from_slice(&scan).unwrap();
+    assert_eq!(scan.as_array().unwrap().len(), 2);
+    for device in scan.as_array().unwrap() {
+        assert_eq!(device["valid"], true);
+        assert_eq!(device["clean"], true);
+        assert!(device["pool_uuid"].is_string());
+    }
+
+    // 2. replay on a certified root is a no-op that reports the metadata
+    // source instead of pretending a journal was replayed.
+    let replay = ok(&["replay-journal", "--backend", "loop", "--images", &images_arg]);
+    let replay: serde_json::Value = serde_json::from_slice(&replay).unwrap();
+    assert_eq!(replay["metadata_source"], "certified-root");
+    assert_eq!(replay["replayed"], false);
+    assert_eq!(replay["invalid_entries"], 0);
+
+    // 3. fsck audits the certified graph.
+    let fsck = ok(&["fsck", "--backend", "loop", "--images", &images_arg]);
+    let fsck: serde_json::Value = serde_json::from_slice(&fsck).unwrap();
+    assert!(fsck["metadata_audit"].is_object());
+
+    // 4. preflight decides mountability.
+    let preflight = ok(&[
+        "preflight-root",
+        "--backend",
+        "loop",
+        "--images",
+        &images_arg,
+        "--mode",
+        "rw",
+        "--json",
+    ]);
+    let preflight: serde_json::Value = serde_json::from_slice(&preflight).unwrap();
+    assert_eq!(preflight["ok"], true);
+    assert_eq!(preflight["recommended_mode"], "rw");
+
+    // 5. The mount path the initramfs actually uses: a root mount exposing the
+    // owner-only control socket that is then handed to the new root.
+    let target = dir.path().join("sysroot");
+    std::fs::create_dir(&target).unwrap();
+    let control = dir.path().join("control");
+    std::fs::create_dir(&control).unwrap();
+    std::fs::set_permissions(&control, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .unwrap();
+    let socket = control.join("root.sock");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+        .args([
+            "mount-root",
+            "--backend",
+            "loop",
+            "--images",
+            &images_arg,
+            "--target",
+            target.to_str().unwrap(),
+            "--mode",
+            "rw",
+            "--foreground",
+            "--control-socket",
+            socket.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mounted = false;
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if target.join("").exists()
+            && std::fs::read_to_string("/proc/mounts")
+                .map(|m| m.contains(&format!("{} ", target.display())))
+                .unwrap_or(false)
+        {
+            mounted = true;
+            break;
+        }
+    }
+    if !mounted {
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        panic!(
+            "root mount did not appear: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // `sbin/init` is what the initramfs requires before calling switch_root.
+    std::fs::create_dir_all(target.join("sbin")).unwrap();
+    std::fs::write(target.join("sbin/init"), b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(
+        target.join("sbin/init"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let health = ok(&[
+        "managed",
+        "control",
+        "--socket",
+        socket.to_str().unwrap(),
+        "health",
+    ]);
+    let health: serde_json::Value = serde_json::from_slice(&health).unwrap();
+    assert_eq!(health["healthy"], true);
+    assert_eq!(health["view"], "live");
+    // The root monitor must refuse mutations, since its safety does not depend
+    // on a reachable original mountpoint after switch_root.
+    let refused = run(&[
+        "managed",
+        "control",
+        "--socket",
+        socket.to_str().unwrap(),
+        "extend-metadata",
+        "--bytes",
+        "8388608",
+    ]);
+    assert!(!refused.status.success());
+    std::process::Command::new("umount")
+        .arg(&target)
+        .status()
+        .unwrap();
+    let _ = child.wait();
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    // The write performed through the mounted root survives the unmount.
+    assert!(pool.fs.resolve_path("live", b"/sbin/init", false).unwrap() > 1);
+    pool.fs.audit().unwrap();
+}

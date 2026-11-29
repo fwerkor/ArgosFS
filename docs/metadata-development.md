@@ -35,8 +35,22 @@ checks that the root is actually mounted and contains executable `/sbin/init`,
 and hands the socket to the new root with the `/run` tmpfs. Read-only,
 degraded-read-only and recovery modes preserve their policy across the handoff.
 The post-switch systemd verification, health and watchdog units query the
-mount owner instead of attempting a conflicting exclusive open. A complete
-QEMU boot and power-loss qualification remains a release gate.
+mount owner instead of attempting a conflicting exclusive open.
+
+The boot sequence is `scan` (which already reads the authenticated
+superblock), optional `replay-journal` and `fsck` when the scan reports the
+pool unclean, `preflight-root`, then `mount-root` with the control socket.
+On the segmented engine a clean scan makes replay a no-op that reports
+`metadata_source: "certified-root"` and fsck a certified-graph audit. The
+`--deferred-commit-*` options no longer exist: commits are certified
+synchronously. `reshape` is gone; membership changes use `managed reconfigure`
+after `drain-device`.
+
+The whole sequence is exercised by an integration test that formats a loop
+pool, runs scan/replay/fsck/preflight, mounts the root in the foreground,
+creates `/sbin/init`, queries health and audit over the control socket,
+confirms the socket refuses mutations, unmounts and reopens the pool. A
+complete QEMU boot and power-loss qualification remains a release gate.
 
 ## Production Prometheus monitoring
 

@@ -10,8 +10,6 @@ use crate::types::{
     TransactionReport, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
     DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
 };
-use crate::util::clean_path;
-use crate::volume::NodeAttr;
 use crate::{ArgosError, ArgosFs, AutopilotPolicy};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -158,7 +156,7 @@ pub fn run() -> Result<()> {
             }
             let root = root.context("host mkfs requires ROOT")?;
             let count = disks.unwrap_or(6);
-            if k == 0 || k as usize + m as usize != count {
+            if k == 0 || k.checked_add(m) != Some(count) {
                 bail!("--disks must equal --k + --m for a host volume");
             }
             if chunk_size != 65536 {

@@ -217,6 +217,7 @@ pub(super) fn mkfs(
 /// Format a host-directory volume. The volume stays a single movable tree:
 /// all member images live under `<root>/.argosfs/host/` and the metadata is
 /// the same segmented format a loop or raw pool uses.
+#[allow(clippy::too_many_arguments)] // format policy mirrors `managed mkfs`
 pub(super) fn mkfs_host(
     root: &Path,
     count: usize,
