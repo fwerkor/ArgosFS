@@ -38,6 +38,17 @@ The post-switch systemd verification, health and watchdog units query the
 mount owner instead of attempting a conflicting exclusive open. A complete
 QEMU boot and power-loss qualification remains a release gate.
 
+## Production Prometheus monitoring
+
+Both root and ordinary certified FUSE mounts accept `--metrics-listen` and
+serve authenticated transaction, encryption, data capacity and backed metadata
+free-page counters from the mounted engine. No namespace scan or competing
+device lease is required. The standalone `prometheus pool.json` command
+holds the exclusive pool lease and is intended for offline observation.
+Fenced state returns HTTP 503. Accepted clients are bounded and drained
+when the mounted server is dropped. Legacy commit-phase histograms have not
+yet been ported to the certified engine.
+
 ## Production key provisioning
 
 Block selectors accept `--epoch-key-file EPOCH=PATH`, or a `key_files`

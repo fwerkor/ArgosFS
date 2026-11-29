@@ -32,7 +32,7 @@ fn request(volume: &ArgosFs, request: &[u8]) -> String {
         response
     });
     let (mut server, _) = listener.accept().unwrap();
-    handle_client(volume, &mut server).unwrap();
+    handle_client(&legacy_renderer(volume.clone()), &mut server).unwrap();
     drop(server);
     client.join().unwrap()
 }
@@ -312,4 +312,37 @@ fn read_cache_counters_are_scrapable_with_metadata_write_lock_held() {
         assert!(output.contains("argosfs_read_cache_direct_copy_bytes_total 0"));
         assert!(output.contains("argosfs_read_cache_l2_read_bytes_total 0"));
     });
+}
+
+#[test]
+fn certified_metrics_share_the_lease_and_drain_on_shutdown() {
+    use crate::{storage::raw::managed_pool::ManagedPool, types::BackendKind};
+    let dir = tempdir().unwrap();
+    let image = dir.path().join("disk.img");
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+    let paths = std::slice::from_ref(&image);
+    let fs = ManagedPool::format(BackendKind::LoopBlock, paths, 1, 0, "metrics")
+        .unwrap()
+        .fs;
+    let expected_txid = fs.txid();
+    let server =
+        MountedMetricsServer::start_managed("127.0.0.1:0", move || render_managed(&fs)).unwrap();
+    assert!(ManagedPool::open(BackendKind::LoopBlock, paths, false).is_err());
+    let mut client = TcpStream::connect(server.local_addr()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut body = String::new();
+    client.read_to_string(&mut body).unwrap();
+    assert!(body.starts_with("HTTP/1.1 200 OK"));
+    assert!(body.contains(&format!("argosfs_txid {expected_txid}\n")));
+    assert!(body.contains("argosfs_disk_free_bytes{disk=\"disk-0000\"}"));
+    drop(server);
+    ManagedPool::open(BackendKind::LoopBlock, paths, false).unwrap();
 }

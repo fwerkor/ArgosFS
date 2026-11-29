@@ -92,6 +92,7 @@ pub(super) fn mount_root(
     target: &Path,
     options: &[String],
     control_socket: Option<&Path>,
+    metrics: Option<&str>,
 ) -> Result<()> {
     let readonly = !matches!(
         mode,
@@ -145,6 +146,7 @@ pub(super) fn mount_root(
             target,
             config,
             control_socket,
+            metrics,
         )?;
     } else {
         let layout = pool.layout.clone();
@@ -155,7 +157,7 @@ pub(super) fn mount_root(
             target,
             control_socket,
             config,
-            true,
+            (true, metrics),
         )?;
     }
     Ok(())

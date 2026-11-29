@@ -1,22 +1,21 @@
 use crate::advanced_io;
 use crate::error::Result;
+use crate::storage::raw::paged_metadata::objects::ManagedFilesystem;
 use crate::types::DiskStatus;
 use crate::volume::ArgosFs;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::Arc;
+type Renderer = Arc<dyn Fn(bool) -> Result<String> + Send + Sync>;
 use std::thread;
 use std::time::Duration;
 
 pub fn serve(volume: ArgosFs, listen: &str) -> Result<()> {
     let listener = TcpListener::bind(listen)?;
-    for stream in listener.incoming() {
-        // Standalone serving is intentionally long-lived; mounted servers
-        // track and drain their request workers during unmount.
-        let _ = spawn_client(&volume, stream?);
-    }
-    Ok(())
+    let render = legacy_renderer(volume);
+    serve_listener(listener, render)
 }
 
 /// Optional HTTP server sharing the mounted volume's counters. Dropping it
@@ -30,12 +29,22 @@ pub struct MountedMetricsServer {
 
 impl MountedMetricsServer {
     pub fn start(volume: &ArgosFs, listen: &str) -> Result<Self> {
+        Self::start_renderer(listen, legacy_renderer(volume.clone()))
+    }
+
+    pub(crate) fn start_managed(
+        listen: &str,
+        render: impl Fn() -> Result<String> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::start_renderer(listen, Arc::new(move |_| render()))
+    }
+
+    fn start_renderer(listen: &str, render: Renderer) -> Result<Self> {
         // Bind synchronously so a port conflict fails the mount cleanly.
         let listener = TcpListener::bind(listen)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         let (stop, receiver) = mpsc::channel();
-        let volume = volume.clone();
         let join = thread::Builder::new()
             .name("argosfs-metrics".to_string())
             .spawn(move || {
@@ -49,10 +58,10 @@ impl MountedMetricsServer {
                     }
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            clients.push(spawn_client(&volume, stream));
-                            // Reap completed workers during long mounts. Never
-                            // let the owned JoinHandle list grow forever.
                             clients.retain(|client| !client.is_finished());
+                            if clients.len() < 32 {
+                                clients.push(spawn_client(render.clone(), stream));
+                            }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -95,14 +104,95 @@ impl Drop for MountedMetricsServer {
     }
 }
 
-fn spawn_client(volume: &ArgosFs, stream: TcpStream) -> thread::JoinHandle<()> {
-    let volume = volume.clone();
+fn spawn_client(render: Renderer, stream: TcpStream) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut stream = stream;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let _ = handle_client(&volume, &mut stream);
+        let _ = handle_client(&render, &mut stream);
     })
+}
+
+fn legacy_renderer(volume: ArgosFs) -> Renderer {
+    Arc::new(move |commit_only| {
+        Ok(if commit_only {
+            render_commit_metrics(&volume)
+        } else {
+            render(&volume)
+        })
+    })
+}
+
+fn serve_listener(listener: TcpListener, render: Renderer) -> Result<()> {
+    let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
+    for stream in listener.incoming() {
+        let stream = stream?;
+        clients.retain(|client| !client.is_finished());
+        if clients.len() < 32 {
+            clients.push(spawn_client(render.clone(), stream));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn serve_managed(fs: ManagedFilesystem, listen: &str) -> Result<()> {
+    serve_listener(
+        TcpListener::bind(listen)?,
+        Arc::new(move |_| render_managed(&fs)),
+    )
+}
+
+/// Read authenticated counters without scanning the namespace or object graph.
+pub(crate) fn render_managed(fs: &ManagedFilesystem) -> Result<String> {
+    if fs.configuration_fenced() {
+        return Err(crate::error::ArgosError::IndeterminateCommit(
+            "configuration outcome requires reopen".into(),
+        ));
+    }
+    let mut out = String::new();
+    let mut emitter = MetricEmitter::new(&mut out);
+    emitter.metric(
+        "argosfs_txid",
+        "Certified metadata transaction id",
+        fs.txid() as f64,
+        &[],
+    );
+    emitter.metric(
+        "argosfs_encryption_enabled",
+        "Whether payload encryption is enabled",
+        u8::from(fs.active_key_epoch()?.is_some()) as f64,
+        &[],
+    );
+    if let Some(pages) = fs.minimum_backed_free_pages()? {
+        emitter.metric(
+            "argosfs_metadata_free_pages",
+            "Minimum backed free metadata pages across members",
+            pages as f64,
+            &[],
+        );
+    }
+    for disk in fs.capacity_usage()? {
+        let labels = [("disk", disk.disk_id.as_str())];
+        emitter.metric(
+            "argosfs_disk_capacity_bytes",
+            "Authenticated data capacity",
+            disk.capacity as f64,
+            &labels,
+        );
+        emitter.metric(
+            "argosfs_disk_used_bytes",
+            "Allocated data bytes",
+            disk.capacity.saturating_sub(disk.free) as f64,
+            &labels,
+        );
+        emitter.metric(
+            "argosfs_disk_free_bytes",
+            "Authenticated free data bytes",
+            disk.free as f64,
+            &labels,
+        );
+    }
+    Ok(out)
 }
 
 pub fn render(volume: &ArgosFs) -> String {
@@ -402,23 +492,19 @@ fn emit_commit_phase(
     );
 }
 
-fn handle_client(volume: &ArgosFs, stream: &mut TcpStream) -> Result<()> {
+fn handle_client(render: &Renderer, stream: &mut TcpStream) -> Result<()> {
     let mut request = [0u8; 1024];
     let n = stream.read(&mut request)?;
     let first_line = std::str::from_utf8(&request[..n]).unwrap_or_default();
     let commit_only = first_line.starts_with("GET /commit-metrics ");
     let full = first_line.starts_with("GET /metrics ") || first_line.starts_with("GET / ");
-    let body = if commit_only {
-        render_commit_metrics(volume)
-    } else if full {
-        render(volume)
+    let (status, body) = if commit_only || full {
+        match render(commit_only) {
+            Ok(body) => ("200 OK", body),
+            Err(_) => ("503 Service Unavailable", "# metadata unavailable\n".into()),
+        }
     } else {
-        "# unsupported path\n".to_string()
-    };
-    let status = if commit_only || full {
-        "200 OK"
-    } else {
-        "404 Not Found"
+        ("404 Not Found", "# unsupported path\n".into())
     };
     write!(
         stream,

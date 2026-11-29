@@ -359,9 +359,6 @@ pub fn run() -> Result<()> {
             metrics_listen,
         } => {
             if let Some(pool) = production::open_location(&root, true)? {
-                if metrics_listen.is_some() {
-                    bail!("managed mount metrics are not yet available");
-                }
                 let mode = if option.iter().flat_map(|s| s.split(',')).any(|s| s == "ro") {
                     RootMountMode::ReadOnly
                 } else {
@@ -386,7 +383,14 @@ pub fn run() -> Result<()> {
                 {
                     options.push("nosuid".into());
                 }
-                return production::mount_root(pool, mode, &mountpoint, &options, None);
+                return production::mount_root(
+                    pool,
+                    mode,
+                    &mountpoint,
+                    &options,
+                    None,
+                    metrics_listen.as_deref(),
+                );
             }
             fusefs::mount_with_metrics(
                 root,
@@ -406,9 +410,6 @@ pub fn run() -> Result<()> {
             control_socket,
         } => {
             let _ = foreground;
-            if metrics_listen.is_some() {
-                bail!("managed root metrics are not yet available");
-            }
             let storage = storage.resolve(BackendKind::LoopBlock)?;
             let backend = storage.backend;
             let pool = production::open(storage, true)?;
@@ -422,6 +423,7 @@ pub fn run() -> Result<()> {
                 &target,
                 &root_mount_options(option),
                 control_socket.as_deref(),
+                metrics_listen.as_deref(),
             )?;
         }
         Command::PreflightRoot { storage, mode } => {
@@ -456,6 +458,7 @@ pub fn run() -> Result<()> {
                 RootMountMode::Recovery,
                 &target,
                 &["ro".into(), "nosuid".into(), "nodev".into()],
+                None,
                 None,
             )?;
         }
@@ -1170,6 +1173,10 @@ pub fn run() -> Result<()> {
             );
         }
         Command::Prometheus { root, listen } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                metrics::serve_managed(pool.fs, &listen)?;
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             metrics::serve(fs, &listen)?;
         }

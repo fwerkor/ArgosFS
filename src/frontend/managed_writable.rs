@@ -1050,7 +1050,15 @@ pub fn mount_pool(
         MountOption::NoDev,
         MountOption::FSName("argosfs".into()),
     ];
-    mount_pool_with_config(pool, view, layout, mountpoint, socket, config, false)
+    mount_pool_with_config(
+        pool,
+        view,
+        layout,
+        mountpoint,
+        socket,
+        config,
+        (false, None),
+    )
 }
 
 pub(crate) fn mount_pool_with_config(
@@ -1060,9 +1068,22 @@ pub(crate) fn mount_pool_with_config(
     mountpoint: impl AsRef<Path>,
     socket: Option<&Path>,
     config: Config,
-    monitor_only: bool,
+    services: (bool, Option<&str>),
 ) -> Result<()> {
     let filesystem = ManagedWritable::new_pool(pool, view, layout)?;
+    let (monitor_only, metrics) = services;
+    let _metrics = metrics
+        .map(|listen| {
+            let state = filesystem.state.clone();
+            super::metrics::MountedMetricsServer::start_managed(listen, move || {
+                let state = state.read();
+                if state.shutting_down {
+                    return Err(ArgosError::Conflict("mount is shutting down".into()));
+                }
+                super::metrics::render_managed(&state.fs)
+            })
+        })
+        .transpose()?;
     let _control = socket
         .map(|path| {
             if monitor_only {

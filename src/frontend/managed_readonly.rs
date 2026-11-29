@@ -349,7 +349,7 @@ pub(crate) fn mount_with_config(
     mountpoint: impl AsRef<Path>,
     config: Config,
 ) -> Result<()> {
-    mount_with_monitor(fs, view, mountpoint, config, None)
+    mount_with_monitor(fs, view, mountpoint, config, None, None)
 }
 pub(crate) fn mount_with_monitor(
     fs: ManagedFilesystem,
@@ -357,8 +357,17 @@ pub(crate) fn mount_with_monitor(
     mountpoint: impl AsRef<Path>,
     config: Config,
     socket: Option<&Path>,
+    metrics: Option<&str>,
 ) -> Result<()> {
     let filesystem = ManagedReadonly::new(fs, view)?;
+    let _metrics = metrics
+        .map(|listen| {
+            let fs = filesystem.fs.clone();
+            super::metrics::MountedMetricsServer::start_managed(listen, move || {
+                super::metrics::render_managed(&fs)
+            })
+        })
+        .transpose()?;
     let _control = socket
         .map(|path| {
             let fs = filesystem.fs.clone();
