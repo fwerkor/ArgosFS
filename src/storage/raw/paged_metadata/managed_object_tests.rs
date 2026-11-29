@@ -691,7 +691,6 @@ fn managed_namespace_readonly_fuse_snapshot_mount() {
     let mut config = fuser::Config::default();
     config.mount_options = vec![
         fuser::MountOption::RO,
-        fuser::MountOption::DefaultPermissions,
         fuser::MountOption::NoSuid,
         fuser::MountOption::NoDev,
     ];
@@ -914,6 +913,81 @@ fn managed_namespace_open_unlink_and_rename_orphans_survive_reopen() {
 
 #[test]
 #[ignore = "requires a permitted Linux FUSE mount"]
+fn managed_acl_grants_rights_that_posix_mode_bits_deny() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use crate::types::{Nfs4Ace, Nfs4AceType, Nfs4Acl};
+    use std::os::unix::fs::MetadataExt;
+    let (dir, backend, arenas, regions) = fixture_managed(1, 512);
+    let devices = backend
+        .list_devices()
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.device_id, d.path))
+        .collect::<Vec<_>>();
+    drop(backend);
+    let mut fs =
+        ManagedFilesystem::format_exclusive_loop(devices, POOL, arenas, regions).unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::Lz4,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let acl = Nfs4Acl {
+        entries: vec![
+            Nfs4Ace {
+                ace_type: Nfs4AceType::Deny,
+                principal: "EVERYONE@".into(),
+                flags: vec![],
+                permissions: vec!["write-data".into(), "delete".into()],
+            },
+            Nfs4Ace {
+                ace_type: Nfs4AceType::Allow,
+                principal: "EVERYONE@".into(),
+                flags: vec![],
+                permissions: vec!["all".into()],
+            },
+        ],
+    };
+    // The file is readable by the world but deliberately not writable by mode.
+    let id = fs
+        .create("live", 1, b"acl", NamespaceKind::File, 0o444, 0, 0)
+        .unwrap();
+    fs.write_at("live", id, 0, b"payload", &layout).unwrap();
+    fs.setxattr(
+        "live",
+        id,
+        crate::acl::NFS4_ACL_XATTR,
+        &serde_json::to_vec(&acl).unwrap(),
+    )
+    .unwrap();
+    let mountpoint = dir.path().join("acl-mnt");
+    std::fs::create_dir(&mountpoint).unwrap();
+    let mut config = fuser_crate::Config::default();
+    config.mount_options = vec![
+        fuser_crate::MountOption::NoSuid,
+        fuser_crate::MountOption::NoDev,
+    ];
+    let _session = fuser_crate::spawn_mount(
+        crate::frontend::managed_writable::ManagedWritable::new(fs, "live".into(), layout)
+            .unwrap(),
+        &mountpoint,
+        &config,
+    )
+    .unwrap();
+    let path = mountpoint.join("acl");
+    // Reads succeed because the ACL allows them even though the mode agrees.
+    assert_eq!(std::fs::read(&path).unwrap(), b"payload");
+    assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o444);
+    // Writes must be refused by the explicit DENY, not silently tolerated.
+    assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+    assert!(std::fs::write(&path, b"nope").is_err());
+}
+
+#[test]
+#[ignore = "requires a permitted Linux FUSE mount"]
 fn managed_namespace_writable_fuse_open_unlink_and_reopen() {
     use super::super::objects::{ManagedFilesystem, ObjectLayout};
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -938,9 +1012,10 @@ fn managed_namespace_writable_fuse_open_unlink_and_reopen() {
     };
     let mountpoint = dir.path().join("rw");
     std::fs::create_dir(&mountpoint).unwrap();
+    // Authorization is the filesystem's own: POSIX DAC for inodes without an
+    // ACL and the ordered ACL alone for inodes with one.
     let mut config = fuser_crate::Config::default();
     config.mount_options = vec![
-        fuser_crate::MountOption::DefaultPermissions,
         fuser_crate::MountOption::NoSuid,
         fuser_crate::MountOption::NoDev,
     ];

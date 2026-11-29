@@ -141,7 +141,7 @@ fn execute(state: &mut State, mut group: Vec<Job>) {
     group.retain_mut(|job| {
         let result = state
             .stat(job.spec.parent)
-            .and_then(|n| job.who.check(&n, EXECUTE | WRITE_DATA));
+            .and_then(|n| job.who.create(&n, NamespaceKind::File));
         if let Err(e) = result {
             let _ = job.reply.send(Err(errno(&e)));
             false
@@ -224,7 +224,22 @@ mod tests {
         pool.fs
             .create("live", 1, b"exists", NamespaceKind::File, 0o600, 0, 0)
             .unwrap();
+        // The directory must actually belong to the creating identity: with
+        // no ACL on it, authorization now follows plain POSIX DAC instead of
+        // being skipped.
         let layout = pool.layout.clone();
+        pool.fs
+            .update_inode(
+                "live",
+                1,
+                InodeUpdate {
+                    mode: Some(0o775),
+                    owner: Some((1000, 1001)),
+                    ..InodeUpdate::default()
+                },
+                &layout,
+            )
+            .unwrap();
         let mount = ManagedWritable::new_pool(pool, "live".into(), layout).unwrap();
         let spec = Spec {
             parent: 1,
@@ -247,6 +262,7 @@ mod tests {
                 flags: libc::O_RDWR,
                 who: Identity {
                     uid: spec.uid,
+                    gid: spec.gid,
                     groups: Some(vec![spec.gid]),
                 },
                 reply,

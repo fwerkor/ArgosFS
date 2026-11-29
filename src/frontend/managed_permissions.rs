@@ -1,51 +1,127 @@
-//! Additional ordered ACL checks at managed FUSE operation boundaries.
-//! Kernel POSIX DAC and sticky-bit enforcement remain mandatory.
+//! Authorization for the managed FUSE frontends.
+//!
+//! An inode without an NFSv4 ACL is authorized by POSIX DAC (owner/group/other
+//! mode bits, root override, sticky-bit delete semantics). An inode with one is
+//! authorized *only* by that ordered ACL, so an ALLOW entry can grant a right
+//! the mode bits deny and a DENY entry can withhold one the mode bits allow.
+//! Kernel `default_permissions` must not be enabled alongside this, or the
+//! kernel would apply POSIX DAC first and silently defeat every ACL grant.
 use crate::{
     acl::nfs4::*,
     error::{ArgosError, Result},
-    storage::raw::paged_metadata::objects::NamespaceInode,
+    storage::raw::paged_metadata::objects::{NamespaceInode, NamespaceKind},
 };
 use fuser::Request;
 
 #[derive(Clone, Debug)]
 pub(super) struct Identity {
     pub uid: u32,
-
+    pub gid: u32,
+    /// `None` means the supplementary groups could not be authenticated, so a
+    /// request whose decision depends on them must fail closed.
     pub groups: Option<Vec<u32>>,
 }
+
 impl Identity {
     pub fn request(req: &Request) -> Self {
         use super::fusefs::credentials::{parse_status_groups_for_identity, read_proc_status};
-        let groups = read_proc_status(req.pid())
-            .and_then(|s| parse_status_groups_for_identity(&s, req.uid(), req.gid()))
-            .map(|mut g| {
-                g.push(req.gid());
-                g.sort_unstable();
-                g.dedup();
-                g
-            });
+        let mut groups = read_proc_status(req.pid())
+            .and_then(|s| parse_status_groups_for_identity(&s, req.uid(), req.gid()));
+        if let Some(groups) = groups.as_mut() {
+            groups.push(req.gid());
+            groups.sort_unstable();
+            groups.dedup();
+        }
         Self {
             uid: req.uid(),
+            gid: req.gid(),
             groups,
         }
     }
+
+    fn group_member(&self, gid: u32, groups: &[u32]) -> bool {
+        self.gid == gid || groups.contains(&gid)
+    }
+
+    /// Root bypasses DAC, but an explicit DENY in an ACL still wins, matching
+    /// the order in which a server would evaluate the entries.
+    fn root(&self, node: &NamespaceInode, mask: u32) -> Option<bool> {
+        if self.uid != 0 {
+            return None;
+        }
+        let acl = node.nfs4_acl.as_ref()?;
+        let groups = self.groups.as_deref().unwrap_or(&[]);
+        (decide(acl, node.uid, node.gid, self.uid, groups, mask) != Decision::Deny).then_some(true)
+    }
+
+    fn posix(&self, node: &NamespaceInode, mask: u32) -> Result<bool> {
+        // Traversal/ownership metadata maps onto the POSIX owner bit; data and
+        // directory rights map onto read/write/execute respectively.
+        let read = mask & (READ_DATA | READ_ATTRIBUTES | READ_ACL | READ_NAMED_ATTRS) != 0;
+        let write = mask & (WRITE_DATA | APPEND_DATA | WRITE_ATTRIBUTES | DELETE_CHILD) != 0;
+        let execute = mask & (EXECUTE | DELETE) != 0;
+        let mut right = 0;
+        if read {
+            right |= 0o4;
+        }
+        if write {
+            right |= 0o2;
+        }
+        if execute {
+            right |= 0o1;
+        }
+        if right == 0 {
+            return Ok(true);
+        }
+        // Ownership changes are not a DAC right; callers check them separately.
+        if mask & WRITE_OWNER != 0 && self.uid != 0 && self.uid != node.uid {
+            return Ok(false);
+        }
+        let mode = node.mode & 0o777;
+        if self.uid == node.uid {
+            return Ok(mode & (right << 6) == right << 6);
+        }
+        let groups = self.groups.as_ref().ok_or_else(|| {
+            ArgosError::PermissionDenied("cannot authenticate supplementary groups".into())
+        })?;
+        if self.group_member(node.gid, groups) {
+            return Ok(mode & (right << 3) == right << 3);
+        }
+        Ok(mode & right == right)
+    }
+
     pub fn check_request(req: &Request, node: &NamespaceInode, mask: u32) -> Result<()> {
-        if req.uid() == 0 || node.nfs4_acl.is_none() || mask == 0 {
+        if mask == 0 {
             return Ok(());
         }
         Self::request(req).check(node, mask)
     }
+
     pub fn check(&self, node: &NamespaceInode, mask: u32) -> Result<()> {
-        if self.uid == 0 || mask == 0 {
+        if mask == 0 {
             return Ok(());
         }
-        let Some(acl) = &node.nfs4_acl else {
-            return Ok(());
+        let _ = self.uid;
+        let Some(acl) = node.nfs4_acl.as_ref() else {
+            // Root override applies only to the plain DAC path.
+            if self.uid == 0 {
+                return Ok(());
+            }
+            return if self.posix(node, mask)? {
+                Ok(())
+            } else {
+                Err(ArgosError::PermissionDenied(
+                    "POSIX mode denies requested operation".into(),
+                ))
+            };
         };
         let groups = self.groups.as_ref().ok_or_else(|| {
             ArgosError::PermissionDenied("cannot authenticate supplementary groups".into())
         })?;
-        if allows(acl, node.uid, node.gid, self.uid, groups, mask) {
+        if self.root(node, mask) == Some(true) {
+            return Ok(());
+        }
+        if decide(acl, node.uid, node.gid, self.uid, groups, mask) == Decision::Allow {
             Ok(())
         } else {
             Err(ArgosError::PermissionDenied(
@@ -53,31 +129,68 @@ impl Identity {
             ))
         }
     }
+
+    /// Remove or replace an entry: the parent needs DELETE_CHILD and the victim
+    /// needs DELETE, either granted by its ACL or by write access to its parent.
     pub fn delete(&self, parent: &NamespaceInode, target: &NamespaceInode) -> Result<()> {
+        self.check(parent, EXECUTE)?;
         if self.uid == 0 {
             return Ok(());
         }
-        self.check(parent, EXECUTE)?;
-        if parent.nfs4_acl.is_none() && target.nfs4_acl.is_none() {
-            return Ok(());
+        // Sticky directory: only the entry owner, the directory owner or root
+        // may remove an entry.
+        if parent.mode & 0o1000 != 0 && self.uid != target.uid && self.uid != parent.uid {
+            return Err(ArgosError::PermissionDenied(
+                "sticky directory restricts entry removal".into(),
+            ));
+        }
+        let parent_acl = parent.nfs4_acl.is_some();
+        let target_acl = target.nfs4_acl.is_some();
+        if !parent_acl && !target_acl {
+            // Plain DAC: write (and execute) on the parent is the removal right.
+            return if self.posix(parent, WRITE_DATA)? {
+                Ok(())
+            } else {
+                Err(ArgosError::PermissionDenied(
+                    "POSIX mode denies entry removal".into(),
+                ))
+            };
         }
         let groups = self.groups.as_ref().ok_or_else(|| {
             ArgosError::PermissionDenied("cannot authenticate supplementary groups".into())
         })?;
-        let decision = |n: &NamespaceInode, mask| {
-            n.nfs4_acl.as_ref().map_or(Decision::Unspecified, |acl| {
-                decide(acl, n.uid, n.gid, self.uid, groups, mask)
-            })
+        let decision = |node: &NamespaceInode, mask| {
+            node.nfs4_acl
+                .as_ref()
+                .map_or(Decision::Unspecified, |acl| {
+                    decide(acl, node.uid, node.gid, self.uid, groups, mask)
+                })
         };
-        let p = decision(parent, DELETE_CHILD);
-        let t = decision(target, DELETE);
-        if p == Decision::Allow || t == Decision::Allow {
-            Ok(())
-        } else {
-            Err(ArgosError::PermissionDenied("NFSv4 delete denied".into()))
+        // An explicit DENY on either side is authoritative.
+        if decision(target, DELETE) == Decision::Deny
+            || decision(parent, DELETE_CHILD) == Decision::Deny
+        {
+            return Err(ArgosError::PermissionDenied("NFSv4 delete denied".into()));
+        }
+        if decision(parent, DELETE_CHILD) == Decision::Allow
+            || decision(target, DELETE) == Decision::Allow
+            || (!parent_acl && self.posix(parent, WRITE_DATA)?)
+        {
+            return Ok(());
+        }
+        Err(ArgosError::PermissionDenied("NFSv4 delete denied".into()))
+    }
+
+    /// Create a directory entry in `parent`.
+    pub fn create(&self, parent: &NamespaceInode, kind: NamespaceKind) -> Result<()> {
+        self.check(parent, EXECUTE)?;
+        match kind {
+            NamespaceKind::Directory => self.check(parent, APPEND_DATA),
+            _ => self.check(parent, WRITE_DATA),
         }
     }
 }
+
 pub(super) fn open_mask(flags: i32) -> u32 {
     let mut mask = match flags & libc::O_ACCMODE {
         libc::O_WRONLY => 0,
@@ -93,8 +206,10 @@ pub(super) fn open_mask(flags: i32) -> u32 {
     if flags & libc::O_TRUNC != 0 {
         mask |= WRITE_DATA;
     }
+    mask |= SYNCHRONIZE;
     mask
 }
+
 pub(super) fn access_mask(mask: i32) -> u32 {
     (if mask & libc::R_OK != 0 { READ_DATA } else { 0 })
         | (if mask & libc::W_OK != 0 {
@@ -104,6 +219,7 @@ pub(super) fn access_mask(mask: i32) -> u32 {
         })
         | (if mask & libc::X_OK != 0 { EXECUTE } else { 0 })
 }
+
 pub(super) fn xattr_mask(name: &str, write: bool) -> u32 {
     let acl = matches!(
         name,
@@ -126,6 +242,35 @@ mod tests {
         storage::raw::managed_pool::ManagedPool,
         types::{BackendKind, Nfs4Ace, Nfs4AceType, Nfs4Acl},
     };
+
+    fn node(mode: u32, acl: Option<Nfs4Acl>) -> NamespaceInode {
+        NamespaceInode {
+            id: 1,
+            kind: NamespaceKind::File,
+            mode,
+            uid: 1000,
+            gid: 1000,
+            size: 0,
+            allocated_sectors: 0,
+            links: 1,
+            parent: 1,
+            subdirs: 0,
+            atime_ns: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            symlink: None,
+            xattrs: Default::default(),
+            rdev: 0,
+            quota_limit: None,
+            quota_used: 0,
+            posix_acl_access: None,
+            posix_acl_default: None,
+            nfs4_acl: acl,
+            boot_critical: false,
+            storage_class: crate::types::StorageTier::Warm,
+        }
+    }
+
     #[test]
     fn ordered_acl_checks_groups_and_fail_closed_without_group_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -163,6 +308,7 @@ mod tests {
         let node = pool.fs.stat("live", 1).unwrap();
         let member = Identity {
             uid: 1001,
+            gid: 1001,
             groups: Some(vec![42, 1001]),
         };
         assert!(member.check(&node, READ_DATA | EXECUTE).is_ok());
@@ -170,8 +316,122 @@ mod tests {
         assert!(member.check(&node, APPEND_DATA).is_ok());
         let unknown = Identity {
             uid: 1001,
+            gid: 1001,
             groups: None,
         };
         assert!(unknown.check(&node, READ_DATA).is_err());
+    }
+
+    #[test]
+    fn acl_grants_override_denying_mode_bits_and_denies_override_grants() {
+        // Mode 0 forbids everything for a non-owner, but the ACL allows reads.
+        let allow_read = Nfs4Acl {
+            entries: vec![Nfs4Ace {
+                ace_type: Nfs4AceType::Allow,
+                principal: "EVERYONE@".into(),
+                flags: vec![],
+                permissions: vec!["read-data".into()],
+            }],
+        };
+        let n = node(0, Some(allow_read));
+        let who = Identity {
+            uid: 1001,
+            gid: 1001,
+            groups: Some(vec![1001]),
+        };
+        assert!(who.check(&n, READ_DATA).is_ok());
+        assert!(who.check(&n, WRITE_DATA).is_err());
+
+        // Mode 0o777 would allow writes, but the ACL denies them.
+        let deny_write = Nfs4Acl {
+            entries: vec![
+                Nfs4Ace {
+                    ace_type: Nfs4AceType::Deny,
+                    principal: "EVERYONE@".into(),
+                    flags: vec![],
+                    permissions: vec!["write-data".into()],
+                },
+                Nfs4Ace {
+                    ace_type: Nfs4AceType::Allow,
+                    principal: "EVERYONE@".into(),
+                    flags: vec![],
+                    permissions: vec!["all".into()],
+                },
+            ],
+        };
+        let n = node(0o777, Some(deny_write));
+        assert!(who.check(&n, WRITE_DATA).is_err());
+        assert!(who.check(&n, READ_DATA).is_ok());
+    }
+
+    #[test]
+    fn nodes_without_acl_use_posix_dac_and_root_override() {
+        let n = node(0o640, None);
+        let owner = Identity {
+            uid: 1000,
+            gid: 5,
+            groups: Some(vec![5]),
+        };
+        assert!(owner.check(&n, READ_DATA | WRITE_DATA).is_ok());
+        assert!(owner.check(&n, EXECUTE).is_err());
+        let group = Identity {
+            uid: 2000,
+            gid: 1000,
+            groups: Some(vec![1000]),
+        };
+        assert!(group.check(&n, READ_DATA).is_ok());
+        assert!(group.check(&n, WRITE_DATA).is_err());
+        let other = Identity {
+            uid: 2000,
+            gid: 2000,
+            groups: Some(vec![2000]),
+        };
+        assert!(other.check(&n, READ_DATA).is_err());
+        let root = Identity {
+            uid: 0,
+            gid: 0,
+            groups: Some(vec![0]),
+        };
+        assert!(root.check(&n, READ_DATA | WRITE_DATA | EXECUTE).is_ok());
+        // An unauthenticated group list must not silently grant group access.
+        let opaque = Identity {
+            uid: 2000,
+            gid: 1000,
+            groups: None,
+        };
+        assert!(opaque.check(&n, READ_DATA).is_err());
+    }
+
+    #[test]
+    fn sticky_directory_and_explicit_deny_govern_entry_removal() {
+        let mut dir = node(0o1777, None);
+        dir.kind = NamespaceKind::Directory;
+        dir.uid = 1000;
+        let mut victim = node(0o644, None);
+        victim.uid = 1001;
+        let owner = Identity {
+            uid: 1001,
+            gid: 1001,
+            groups: Some(vec![1001]),
+        };
+        assert!(owner.delete(&dir, &victim).is_ok());
+        let other = Identity {
+            uid: 2000,
+            gid: 2000,
+            groups: Some(vec![2000]),
+        };
+        assert!(other.delete(&dir, &victim).is_err());
+
+        // An explicit DENY on the parent wins even for a world-writable parent.
+        dir.mode = 0o777;
+        dir.nfs4_acl = Some(Nfs4Acl {
+            entries: vec![Nfs4Ace {
+                ace_type: Nfs4AceType::Deny,
+                principal: "uid:2000".into(),
+                flags: vec![],
+                permissions: vec!["delete-child".into()],
+            }],
+        });
+        assert!(other.delete(&dir, &victim).is_err());
     }
 }

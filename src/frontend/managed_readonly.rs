@@ -336,7 +336,6 @@ pub fn mount(fs: ManagedFilesystem, view: String, mountpoint: impl AsRef<Path>) 
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::RO,
-        MountOption::DefaultPermissions,
         MountOption::NoSuid,
         MountOption::NoDev,
         MountOption::FSName("argosfs".into()),

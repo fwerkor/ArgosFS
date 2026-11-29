@@ -107,19 +107,21 @@ pub(super) fn mount_root(
     }
     let mut config = Config::default();
     config.n_threads = Some(8);
-    config.mount_options = vec![
-        MountOption::DefaultPermissions,
-        MountOption::FSName("argosfs".into()),
-    ];
+    // The filesystem performs all authorization itself: POSIX DAC for inodes
+    // without an NFSv4 ACL, and the ordered ACL alone for inodes that have one.
+    // Kernel `default_permissions` would apply POSIX DAC first and make every
+    // ACL grant unreachable, so it must never be enabled here.
+    config.mount_options = vec![MountOption::FSName("argosfs".into())];
     if readonly {
         config.mount_options.push(MountOption::RO);
     }
-    // A root mount is only initiated by the administrator. Kernel DAC is
-    // mandatory and ordinary users must be able to access the mounted root.
 
     for option in options.iter().flat_map(|s| s.split(',')) {
         match option {
-            "" | "default_permissions" => {}
+            "" => {}
+            "default_permissions" => bail!(
+                "default_permissions would disable NFSv4 ACL authorization"
+            ),
             "allow_other" => config.acl = SessionACL::All,
             "allow_root" if config.acl != SessionACL::All => config.acl = SessionACL::RootAndOwner,
             "allow_root" => {}

@@ -263,11 +263,20 @@ impl Filesystem for ManagedWritable {
         }
     }
     fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        let result = self
-            .state
-            .read()
-            .stat(ino.0)
-            .and_then(|n| Identity::check_request(req, &n, access_mask(mask.bits())));
+        // A FUSE access reply is empty: success means every requested bit is
+        // granted, so a partial grant must nevertheless fail.
+        let result = self.state.read().stat(ino.0).and_then(|n| {
+            let who = Identity::request(req);
+            let requested = access_mask(mask.bits());
+            // F_OK (an empty mask) only checks existence, which lookup already
+            // established, so nothing more is authorized here.
+            for bit in [READ_DATA, WRITE_DATA, EXECUTE] {
+                if requested & bit != 0 {
+                    who.check(&n, bit)?;
+                }
+            }
+            Ok(())
+        });
         empty(reply, result);
     }
     #[allow(clippy::too_many_arguments)]
@@ -306,20 +315,25 @@ impl Filesystem for ManagedWritable {
             if size.is_some() {
                 who.check(&n, WRITE_DATA)?;
             }
+            // Ownership is the POSIX requirement, not an NFSv4 one: a WRITE_ACL
+            // or WRITE_ATTRIBUTES grant is sufficient on its own. Ownership
+            // changes stay restricted, and only root may take a file away.
+            let acl_authorized = n.nfs4_acl.is_some();
             if req.uid() != 0 {
-                if (mode.is_some()
-                    || uid.is_some()
-                    || gid.is_some()
-                    || atime.is_some()
-                    || mtime.is_some())
+                if !acl_authorized
+                    && (mode.is_some()
+                        || uid.is_some()
+                        || gid.is_some()
+                        || atime.is_some()
+                        || mtime.is_some())
                     && req.uid() != n.uid
                 {
                     return Err(ArgosError::PermissionDenied(
                         "attribute change requires ownership".into(),
                     ));
                 }
-                if uid.is_some_and(|u| u != n.uid)
-                    || gid.is_some_and(|g| g != n.gid && g != req.gid())
+                if uid.is_some_and(|u| u != n.uid && req.uid() != n.uid)
+                    || gid.is_some_and(|g| g != n.gid && (g != req.gid() || req.uid() != n.uid))
                 {
                     return Err(ArgosError::PermissionDenied("owner change denied".into()));
                 }
@@ -567,7 +581,13 @@ impl Filesystem for ManagedWritable {
         let mut s = self.state.write();
         let result = (|| {
             s.metadata_headroom()?;
-            Identity::check_request(req, &s.stat(parent.0)?, EXECUTE | WRITE_DATA)?;
+            let parent_node = s.stat(parent.0)?;
+            let kind = if mode & libc::S_IFMT == libc::S_IFDIR {
+                NamespaceKind::Directory
+            } else {
+                NamespaceKind::File
+            };
+            Identity::request(req).create(&parent_node, kind)?;
             if matches!(mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK) && req.uid() != 0 {
                 return Err(ArgosError::PermissionDenied(
                     "device creation requires root".into(),
@@ -620,7 +640,7 @@ impl Filesystem for ManagedWritable {
         let mut s = self.state.write();
         let result = (|| {
             s.metadata_headroom()?;
-            Identity::check_request(req, &s.stat(parent.0)?, EXECUTE | APPEND_DATA)?;
+            Identity::request(req).create(&s.stat(parent.0)?, NamespaceKind::Directory)?;
             let State { fs, view, .. } = &mut *s;
             let id = fs.create_with_umask(
                 view,
@@ -730,7 +750,11 @@ impl Filesystem for ManagedWritable {
         let mut s = self.state.write();
         let result = (|| {
             s.metadata_headroom()?;
-            Identity::check_request(req, &s.stat(newparent.0)?, EXECUTE | WRITE_DATA)?;
+            let who = Identity::request(req);
+            who.create(&s.stat(newparent.0)?, NamespaceKind::File)?;
+            // NFSv4 links need APPEND_DATA on the target itself, not just the
+            // destination directory.
+            who.check(&s.stat(ino.0)?, APPEND_DATA)?;
             let State { fs, view, .. } = &mut *s;
             fs.link(view, ino.0, newparent.0, newname.as_bytes())?;
             s.stat(ino.0)
@@ -755,7 +779,7 @@ impl Filesystem for ManagedWritable {
         let mut s = self.state.write();
         let result = (|| {
             s.metadata_headroom()?;
-            Identity::check_request(req, &s.stat(parent.0)?, EXECUTE | WRITE_DATA)?;
+            Identity::request(req).create(&s.stat(parent.0)?, NamespaceKind::Symlink)?;
             let State { fs, view, .. } = &mut *s;
             let id = fs.symlink(
                 view,
@@ -1023,7 +1047,6 @@ pub fn mount(
     let mut config = Config::default();
     config.n_threads = Some(8);
     config.mount_options = vec![
-        MountOption::DefaultPermissions,
         MountOption::NoSuid,
         MountOption::NoDev,
         MountOption::FSName("argosfs".into()),
@@ -1045,7 +1068,6 @@ pub fn mount_pool(
     let mut config = Config::default();
     config.n_threads = Some(8);
     config.mount_options = vec![
-        MountOption::DefaultPermissions,
         MountOption::NoSuid,
         MountOption::NoDev,
         MountOption::FSName("argosfs".into()),

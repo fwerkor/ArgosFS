@@ -486,7 +486,6 @@ mod tests {
         let mut config = Config::default();
         config.n_threads = Some(8);
         config.mount_options = vec![
-            MountOption::DefaultPermissions,
             MountOption::NoSuid,
             MountOption::NoDev,
             MountOption::FSName("managed-control-test".into()),
