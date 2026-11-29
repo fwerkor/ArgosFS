@@ -138,19 +138,22 @@ The offline `managed-v3 migrate` command copies a complete verified
 legacy raw/loop source into a separate, already formatted empty managed
 destination. Source devices are opened read-only with exclusive local
 claims, and member identities are checked again under those claims.
-An isolated named staging view is populated with directory entries,
-hardlinks, symlinks, sparse data windows, permissions, ownership,
-timestamps, user xattrs and retained storage-class/boot-critical flags.
+Isolated staging views are populated for the live image and each native
+historical snapshot. They preserve directory entries (including non-UTF8),
+hardlinks, symlinks, special inode types/rdev, sparse data windows,
+permissions, ownership, timestamps, user xattrs, POSIX access/default
+ACLs, directory quotas and retained storage-class/boot-critical flags.
 The importer restores attributes after namespace/data writes and
 independently checks inode metadata, directory identities and decoded
-data. Only then does one paired-root rollback publish the staging view
-as live. The source is never overwritten. Failure leaves any staging
-view for inspection/deletion; automatic copy resume is not implemented.
-The target's inode numbers can differ from the source. Historical source
-snapshots, special inodes, ACLs, quota and unsupported xattrs are refused,
-not discarded. An encrypted source requires an encrypted target.
-Storage policy flags are preserved as metadata; boot-aware placement
-policy is not yet implemented in the managed engine.
+data. One transaction publishes the live root and every original snapshot
+name, with historical views immutable. The source is never overwritten.
+Failure leaves staging views for inspection/deletion; automatic copy
+resume is not implemented. The report lists staging views on success.
+The target's inode numbers can differ from the source. Historical images
+are copied independently; old physical sharing is not preserved across
+the copy. NFSv4 ACLs, unsupported xattrs and active reshape are refused.
+An encrypted source requires an encrypted target. Storage policy flags
+are preserved; boot-aware placement policy remains open.
 
 Example for pre-created disposable images:
 
@@ -332,18 +335,44 @@ There is no fixed inode count limit reported. Earlier unshipped managed
 prototype arenas lack these counters and are rejected, rather than
 silently deriving or inventing a final migration path.
 
-A real Linux FUSE test covers multi-block writes, open-unlink reads and
-writes, replacement rename with a retained old file handle, append,
-symlink reads, truncation/regrowth, unmount and audited reopen.
+The managed namespace also stores native POSIX access/default ACLs, with
+mode synchronization, inheritance and setgid directory ownership. Mounts
+negotiate kernel POSIX ACL support and refuse unsupported kernels rather
+than silently enforce only mode bits. Special inode types and device IDs
+are persisted; the mount helper remains nodev. Local flock and OFD byte
+range locks use the kernel's single-mount fallback (no distributed locking
+capability is advertised).
 
-This is not the complete production namespace implementation. Reads
-use noatime semantics; creation time, ACLs, quotas, exact allocated
-block accounting, complete POSIX access and locking semantics, and
-concurrent optimized I/O remain release gates. The local lease is
-cooperative and covers ordinary image files, not direct uncooperative
-I/O, raw-device aliases or multiple hosts. The opt-in managed-v3 envelope and CLI above are separate from the default production volume path. Automatic degraded layout selection, complete key retirement/provisioning and
-production topology/migration integration still require implementation.
+Directory quotas use persistent membership records keyed by (file, quota
+root) and counts of directory links. A regular file contributes its size
+once to each quota regardless of aliases. Resize queries just its
+memberships, and same-quota rename skips subtree accounting. Cross-quota
+moves update only the changed subtree and ancestor quota sets. A full audit
+recomputes the ledger independently per view. Initial quota creation,
+clearing and cross-quota subtree moves have an explicit transaction budget
+of 32,768 files/directories and 131,072 visited edges; oversized operations
+fail before publication. Unlinked open files are no longer reachable and
+do not contribute to directory quotas. Quota configuration, data and
+namespace share the snapshot root.
+
+Compound writes group payloads by member, issue one ordered write batch
+and one flush per participating device and independently verify every
+shard before the metadata commit. Member workers run concurrently and
+join before return, including on failure. Metadata commits and FUSE
+requests remain serialized.
+
+Real Linux FUSE tests cover multi-block writes, open-unlink, replacement
+rename, append, symlinks, truncation/regrowth, ACL inheritance/chmod,
+FIFO creation, flock/OFD locking, unmount and audited reopen.
+
+This is not the complete production namespace implementation. Reads use
+noatime; creation time, NFSv4 ACLs, exact allocated block accounting,
+full POSIX conformance, and concurrent metadata commits remain release
+gates. Local loop and raw-device leases are not distributed fencing.
+Automatic degraded layout selection, in-place topology reconfiguration,
+dynamic metadata segmentation and production activation remain open.
 The prototype format remains unfrozen.
+
 
 ## Experimental snapshot implementation
 

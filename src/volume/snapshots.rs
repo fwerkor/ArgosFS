@@ -150,6 +150,54 @@ impl ArgosFs {
         durability
     }
 
+    /// Offline migration reads historical images once per snapshot, under
+    /// the exclusive source lease owned by the migration caller.
+    pub(crate) fn migration_snapshot_image(&self, name: &str) -> Result<Metadata> {
+        let live = self.meta.read();
+        let store = self
+            .paged_metadata
+            .as_ref()
+            .ok_or_else(|| ArgosError::CorruptedMetadata("missing snapshot store".into()))?;
+        let mut image = store.lock().snapshot_image(name)?;
+        image.disks = live.disks.clone();
+        Ok(image)
+    }
+    pub(crate) fn migration_read_image(
+        &self,
+        image: &Metadata,
+        inode: &Inode,
+        offset: u64,
+        size: usize,
+    ) -> Result<Vec<u8>> {
+        if inode.kind != NodeKind::File {
+            return Err(ArgosError::Invalid(
+                "migration read requires regular file".into(),
+            ));
+        }
+        let start = usize::try_from(offset.min(inode.size))
+            .map_err(|_| ArgosError::Invalid("migration offset overflow".into()))?;
+        let end = usize::try_from(inode.size.min(offset.saturating_add(size as u64)))
+            .map_err(|_| ArgosError::Invalid("migration range overflow".into()))?;
+        self.decode_inode_range_with_cache_policy_locked(
+            image,
+            inode,
+            start,
+            end,
+            BlockCachePolicy::Bypass,
+        )
+        .map(|(data, _)| data)
+    }
+    pub(crate) fn migration_entry_name(name: &str) -> Vec<u8> {
+        namespace::decode_entry_name_bytes(name)
+    }
+    pub(crate) fn migration_symlink_target(inode: &Inode) -> Result<Vec<u8>> {
+        inode
+            .target
+            .as_deref()
+            .map(namespace::decode_symlink_target_bytes)
+            .ok_or_else(|| ArgosError::CorruptedMetadata("source symlink has no target".into()))
+    }
+
     /// Historical read holds a live metadata read guard until data decoding
     /// finishes, preventing a concurrent snapshot deletion from releasing
     /// its last physical pins. Use current device identities/statuses but

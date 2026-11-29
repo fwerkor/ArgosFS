@@ -178,7 +178,7 @@ fn managed_migration_preserves_sparse_data_hardlinks_and_attributes() {
 }
 
 #[test]
-fn managed_migration_rejects_quota_without_publishing() {
+fn managed_migration_preserves_and_enforces_quota() {
     use argosfs::types::VolumeConfig;
     let source_dir = tempfile::tempdir().unwrap();
     let source_paths = vec![source_dir.path().join("source.img")];
@@ -203,13 +203,31 @@ fn managed_migration_rejects_quota_without_publishing() {
     let target_paths = images(&target_dir, 1);
     let mut target =
         ManagedPool::format(BackendKind::LoopBlock, &target_paths, 1, 0, "target").unwrap();
-    let before = target.fs.txid();
-    assert!(target
+    target
         .migrate_from(BackendKind::LoopBlock, &source_paths, "stage")
+        .unwrap();
+    let dir = target.fs.lookup("live", 1, b"quota").unwrap().unwrap();
+    assert_eq!(
+        target.fs.directory_quota("live", dir).unwrap(),
+        (Some(4096), 0)
+    );
+    let file = target
+        .fs
+        .create("live", dir, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    assert!(target
+        .fs
+        .write_at("live", file, 0, &vec![1; 4097], &target.layout)
         .is_err());
-    assert_eq!(target.fs.txid(), before);
-    assert!(target.fs.readdir("live", 1, None, 1).unwrap().0.is_empty());
-    assert!(target.fs.stat("stage", 1).is_err());
+    target
+        .fs
+        .write_at("live", file, 0, &vec![1; 4096], &target.layout)
+        .unwrap();
+    assert_eq!(
+        target.fs.directory_quota("live", dir).unwrap(),
+        (Some(4096), 4096)
+    );
+    target.fs.audit().unwrap();
 }
 
 #[test]

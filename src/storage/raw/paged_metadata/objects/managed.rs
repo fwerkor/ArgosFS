@@ -393,39 +393,77 @@ impl ManagedObjectGraph {
     }
 
     fn persist_payloads(&mut self, encoding: &FileBlock, payloads: &[Vec<u8>]) -> Result<()> {
+        self.persist_payload_batches(std::iter::once((encoding, payloads)))
+    }
+
+    /// One data durability barrier per device per compound transaction.
+    /// Each device receives its own ordered batch; independent devices
+    /// run concurrently. All scoped workers finish before publication or
+    /// error return, so no late I/O can target a reused extent.
+    fn persist_payload_batches<'a>(
+        &mut self,
+        objects: impl Iterator<Item = (&'a FileBlock, &'a [Vec<u8>])>,
+    ) -> Result<()> {
         let tree = &mut self.graph.tree;
         let result = (|| {
-            let mut disks = BTreeSet::new();
-            for (shard, data) in encoding.shards.iter().zip(payloads) {
-                let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
-                    return Err(corrupt("missing prepared data placement"));
-                };
-                tree.backend
-                    .write_at(&extent.disk_id, extent.offset, data)?;
-                disks.insert(extent.disk_id.clone());
-            }
-            for disk in disks {
-                tree.backend.flush_device(&disk)?;
-            }
-            for (shard, expected) in encoding.shards.iter().zip(payloads) {
-                let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
-                    return Err(corrupt("missing prepared data placement"));
-                };
-                // Some backends do not implement cache invalidation. Flush
-                // is mandatory; cache-drop is best effort, not power-cut proof.
-                let _ = tree
-                    .backend
-                    .drop_cache(&extent.disk_id, extent.offset, extent.length);
-                let mut bytes = vec![0; expected.len()];
-                tree.backend
-                    .read_at(&extent.disk_id, extent.offset, &mut bytes)?;
-                if bytes != *expected {
-                    return Err(ArgosError::Checksum(
-                        "staged object shard readback mismatch".into(),
+            let mut batches = BTreeMap::<String, Vec<(u64, u64, &[u8])>>::new();
+            for (encoding, payloads) in objects {
+                if encoding.shards.len() != payloads.len() {
+                    return Err(corrupt("prepared shard count mismatch"));
+                }
+                for (shard, data) in encoding.shards.iter().zip(payloads) {
+                    let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                        return Err(corrupt("missing prepared data placement"));
+                    };
+                    batches.entry(extent.disk_id.clone()).or_default().push((
+                        extent.offset,
+                        extent.length,
+                        data,
                     ));
                 }
             }
-            Ok(())
+            let backend = &*tree.backend;
+            let persist = |disk: &String, batch: &[(u64, u64, &[u8])]| -> Result<()> {
+                let writes = batch
+                    .iter()
+                    .map(|(offset, _, data)| (*offset, *data))
+                    .collect::<Vec<_>>();
+                backend.write_batch(disk, &writes)?;
+                backend.flush_device(disk)?;
+                for (offset, length, expected) in batch {
+                    let _ = backend.drop_cache(disk, *offset, *length);
+                    let mut bytes = vec![0; expected.len()];
+                    backend.read_at(disk, *offset, &mut bytes)?;
+                    if bytes.as_slice() != *expected {
+                        return Err(ArgosError::Checksum(
+                            "staged object shard readback mismatch".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            if batches.len() <= 1 {
+                for (disk, batch) in &batches {
+                    persist(disk, batch)?;
+                }
+                return Ok(());
+            }
+            std::thread::scope(|scope| {
+                let workers = batches
+                    .iter()
+                    .map(|(disk, batch)| scope.spawn(|| persist(disk, batch)))
+                    .collect::<Vec<_>>();
+                let mut first = None;
+                for worker in workers {
+                    let result = worker.join().unwrap_or_else(|_| {
+                        Err(ArgosError::Message("managed data worker panicked".into()))
+                    });
+                    if let Err(err) = result {
+                        first.get_or_insert(err);
+                    }
+                }
+                first.map_or(Ok(()), Err)
+            })
         })();
         if result.is_err() {
             tree.fenced = true;

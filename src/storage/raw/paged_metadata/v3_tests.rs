@@ -574,6 +574,47 @@ fn v3_294k_records_writable_mount_is_path_bounded() {
 }
 
 #[test]
+#[ignore = "million-record V3 standalone metadata engine cold-open regression"]
+fn v3_million_records_writable_mount_is_path_bounded() {
+    use super::typed::Domain;
+    let (_dir, backend, arenas) = fixture(1, 131072);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut tree = TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap();
+    let changes = (1..=1_000_000u64)
+        .map(|ino| {
+            (
+                Domain::Inode.inode_prefix(ino),
+                Some(vec![(ino % 251) as u8; 128]),
+            )
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let initial = tree.commit(&changes).unwrap();
+    let build = start.elapsed();
+    drop(changes);
+    drop(tree);
+    faults
+        .read_calls
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    let mut tree = TypedMetadata::open(faults.clone(), POOL, arenas).unwrap();
+    let elapsed = start.elapsed();
+    let reads = faults.read_calls.load(std::sync::atomic::Ordering::Relaxed);
+    let key = Domain::Inode.inode_prefix(500_000);
+    let edited = tree
+        .commit(&TypedChanges::from([(
+            key.clone(),
+            Some(b"changed".to_vec()),
+        )]))
+        .unwrap();
+    assert_eq!(tree.get(key).unwrap().unwrap(), b"changed");
+    assert!(reads <= 8);
+    assert!(edited.members["disk-0000"].pages_written <= 24);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    eprintln!("V3 1M records: initial {} pages ({build:?}), writable open {reads} read requests ({elapsed:?}), edit {:?}",initial.members["disk-0000"].pages_written,edited.members["disk-0000"]);
+}
+
+#[test]
 fn v3_catalog_independent_domains_and_atomic_cross_domain_updates() {
     use super::typed::Domain;
     let (_dir, backend, arenas) = fixture(3, 4096);

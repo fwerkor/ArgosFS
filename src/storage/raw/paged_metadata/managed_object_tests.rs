@@ -950,10 +950,129 @@ fn managed_namespace_writable_fuse_open_unlink_and_reopen() {
     )
     .unwrap();
     std::fs::create_dir(mountpoint.join("dir")).unwrap();
+    // Kernel POSIX ACL negotiation, inherited masks, and special nodes.
+    use std::ffi::CString;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let directory = CString::new(mountpoint.join("dir").as_os_str().as_encoded_bytes()).unwrap();
+    let acl = crate::acl::parse_posix_acl("u::rwx,u:1234:r-x,g::r-x,m::r-x,o::---").unwrap();
+    let bytes = crate::acl::posix_acl_to_xattr(&acl);
+    let name = c"system.posix_acl_default";
+    assert_eq!(
+        unsafe {
+            libc::setxattr(
+                directory.as_ptr(),
+                name.as_ptr(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                0,
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let fifo = CString::new(mountpoint.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(
+        unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    assert!(std::fs::symlink_metadata(mountpoint.join("fifo"))
+        .unwrap()
+        .file_type()
+        .is_fifo());
+    let acl_file = mountpoint.join("dir/acl-file");
+    std::fs::write(&acl_file, b"acl").unwrap();
+    let access = CString::new(acl_file.as_os_str().as_encoded_bytes()).unwrap();
+    let mut actual = [0u8; 1024];
+    let n = unsafe {
+        libc::getxattr(
+            access.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            actual.as_mut_ptr().cast(),
+            actual.len(),
+        )
+    };
+    assert!(n > 0, "{}", std::io::Error::last_os_error());
+    let inherited = crate::acl::parse_posix_acl_xattr(&actual[..n as usize]).unwrap();
+    assert!(inherited.entries.iter().any(|e| e.id == Some(1234)));
+    assert_eq!(
+        std::fs::metadata(&acl_file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    std::fs::set_permissions(&acl_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let n = unsafe {
+        libc::getxattr(
+            access.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            actual.as_mut_ptr().cast(),
+            actual.len(),
+        )
+    };
+    assert!(n > 0);
+    let updated = crate::acl::parse_posix_acl_xattr(&actual[..n as usize]).unwrap();
+    assert_eq!(crate::acl::mode_from_access_acl(&updated, 0), 0o600);
     let file = mountpoint.join("dir/file");
     let data = (0..140000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     std::fs::write(&file, &data).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), data);
+    use std::os::fd::AsRawFd;
+    let lock_a = std::fs::File::open(&file).unwrap();
+    let lock_b = std::fs::File::open(&file).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lock_a.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    assert_ne!(
+        unsafe { libc::flock(lock_b.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    drop(lock_a);
+    assert_eq!(
+        unsafe { libc::flock(lock_b.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    drop(lock_b);
+    #[cfg(target_os = "linux")]
+    {
+        let fd1 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file)
+            .unwrap();
+        let fd2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file)
+            .unwrap();
+        let mut lock = libc::flock {
+            l_type: libc::F_WRLCK as i16,
+            l_whence: libc::SEEK_SET as i16,
+            l_start: 0,
+            l_len: 64,
+            l_pid: 0,
+        };
+        assert_eq!(
+            unsafe { libc::fcntl(fd1.as_raw_fd(), libc::F_OFD_SETLK, &lock) },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::fcntl(fd2.as_raw_fd(), libc::F_OFD_SETLK, &lock) },
+            -1
+        );
+        lock.l_type = libc::F_UNLCK as i16;
+        assert_eq!(
+            unsafe { libc::fcntl(fd1.as_raw_fd(), libc::F_OFD_SETLK, &lock) },
+            0
+        );
+        lock.l_type = libc::F_WRLCK as i16;
+        assert_eq!(
+            unsafe { libc::fcntl(fd2.as_raw_fd(), libc::F_OFD_SETLK, &lock) },
+            0
+        );
+    }
+
     let mut held = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1493,4 +1612,120 @@ fn managed_encryption_rejects_external_plaintext_and_nonempty_enable() {
     assert!(put(&mut graph, "live", 0, &data, "disk-0000").is_err());
     assert_eq!(graph.txid(), txid);
     graph.audit().unwrap();
+}
+
+#[test]
+fn managed_namespace_quota_is_exact_across_hardlinks_moves_and_snapshots() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let a = fs
+        .create("live", 1, b"a", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let b = fs
+        .create("live", 1, b"b", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let sub = fs
+        .create("live", a, b"sub", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let file = fs
+        .create("live", sub, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", file, 0, b"123456", &layout).unwrap();
+    fs.link("live", file, a, b"alias").unwrap();
+    fs.set_directory_quota("live", 1, Some(12)).unwrap();
+    fs.set_directory_quota("live", a, Some(10)).unwrap();
+    fs.set_directory_quota("live", b, Some(5)).unwrap();
+    assert_eq!(fs.directory_quota("live", 1).unwrap(), (Some(12), 6));
+    assert_eq!(fs.directory_quota("live", a).unwrap(), (Some(10), 6));
+    let before = fs.txid();
+    assert!(matches!(
+        fs.rename("live", a, b"sub", b, b"sub"),
+        Err(ArgosError::QuotaExceeded { .. })
+    ));
+    assert_eq!(fs.txid(), before);
+    assert_eq!(fs.lookup("live", a, b"sub").unwrap(), Some(sub));
+    fs.set_directory_quota("live", b, Some(8)).unwrap();
+    fs.rename("live", a, b"sub", b, b"sub").unwrap();
+    assert_eq!(fs.directory_quota("live", 1).unwrap().1, 6);
+    assert_eq!(fs.directory_quota("live", a).unwrap().1, 6);
+    assert_eq!(fs.directory_quota("live", b).unwrap().1, 6);
+    fs.fork_view("live", "saved", false).unwrap();
+    let before = fs.txid();
+    assert!(matches!(
+        fs.write_at("live", file, 8, b"bad", &layout),
+        Err(ArgosError::QuotaExceeded { .. })
+    ));
+    assert_eq!(fs.txid(), before);
+    fs.truncate("live", file, 3, &layout).unwrap();
+    assert_eq!(fs.directory_quota("live", 1).unwrap().1, 3);
+    assert_eq!(fs.directory_quota("live", a).unwrap().1, 3);
+    assert_eq!(fs.directory_quota("live", b).unwrap().1, 3);
+    assert_eq!(fs.directory_quota("saved", b).unwrap().1, 6);
+    fs.unlink("live", a, b"alias").unwrap();
+    assert_eq!(fs.directory_quota("live", a).unwrap().1, 0);
+    fs.unlink_preserving("live", sub, b"file").unwrap();
+    assert_eq!(fs.directory_quota("live", 1).unwrap().1, 0);
+    assert_eq!(fs.directory_quota("live", b).unwrap().1, 0);
+    fs.write_at("live", file, 3, b"unlinked", &layout).unwrap();
+    fs.reap_orphan("live", file).unwrap();
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    fs.rollback("live", "saved").unwrap();
+    assert_eq!(fs.directory_quota("live", a).unwrap().1, 6);
+    fs.set_directory_quota("live", a, None).unwrap();
+    assert_eq!(fs.directory_quota("live", a).unwrap(), (None, 0));
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_parallel_payload_batch_failure_does_not_publish() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let file = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", file, 0, b"old", &layout).unwrap();
+    let before = fs.txid();
+    faults
+        .failures
+        .lock()
+        .insert("disk-0001".into(), Phase::Body);
+    assert!(fs
+        .write_at("live", file, 0, &vec![8; 65540], &layout)
+        .is_err());
+    drop(fs);
+    faults.failures.lock().clear();
+    let fs = ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.txid(), before);
+    assert_eq!(fs.read_at("live", file, 0, 20).unwrap(), b"old");
+    fs.audit().unwrap();
 }

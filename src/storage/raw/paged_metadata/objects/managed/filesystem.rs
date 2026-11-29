@@ -23,7 +23,7 @@ pub struct InodeUpdate {
 impl InodeUpdate {
     fn apply(self, inode: &mut NamespaceInode) {
         if let Some(mode) = self.mode {
-            inode.mode = mode & 0o7777;
+            inode.chmod(mode);
         }
         if let Some((uid, gid)) = self.owner {
             inode.uid = uid;
@@ -279,7 +279,53 @@ impl ManagedFilesystem {
         if kind == NamespaceKind::Symlink {
             return Err(invalid("use symlink creation API"));
         }
-        self.create_node(view, parent, name, kind, mode, (uid, gid), None)
+        self.create_with_umask(view, parent, name, kind, mode, 0, uid, gid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_umask(
+        &mut self,
+        view: &str,
+        parent: u64,
+        name: &[u8],
+        kind: NamespaceKind,
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<u64> {
+        if kind == NamespaceKind::Symlink || kind.is_special() {
+            return Err(invalid("use typed creation API"));
+        }
+        self.create_node(view, parent, name, kind, mode, umask, (uid, gid), None, 0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn mknod(
+        &mut self,
+        view: &str,
+        parent: u64,
+        name: &[u8],
+        mode: u32,
+        umask: u32,
+        rdev: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<u64> {
+        let kind = NamespaceKind::from_special_mode(mode)?;
+        if !kind.is_device() && rdev != 0 {
+            return Err(invalid("non-device special inode cannot have rdev"));
+        }
+        self.create_node(
+            view,
+            parent,
+            name,
+            kind,
+            mode,
+            umask,
+            (uid, gid),
+            None,
+            rdev,
+        )
     }
 
     pub fn symlink(
@@ -300,8 +346,10 @@ impl ManagedFilesystem {
             name,
             NamespaceKind::Symlink,
             0o777,
+            0,
             (uid, gid),
             Some(target.to_vec()),
+            0,
         )
     }
 
@@ -313,13 +361,26 @@ impl ManagedFilesystem {
         name: &[u8],
         kind: NamespaceKind,
         mode: u32,
+        umask: u32,
         owner: (u32, u32),
         target: Option<Vec<u8>>,
+        rdev: u32,
     ) -> Result<u64> {
         let mut tx = self.edit()?;
         if ns::child(&tx, view, parent, name)?.is_some() {
             return Err(ArgosError::AlreadyExists("directory entry".into()));
         }
+        let parent_node = ns::inode(&tx, view, parent)?;
+        let (mut mode, posix_acl_access, posix_acl_default) =
+            ns::inherited_acl(&parent_node, kind, mode, umask);
+        let owner = if parent_node.mode & 0o2000 != 0 {
+            if kind == NamespaceKind::Directory {
+                mode |= 0o2000;
+            }
+            (owner.0, parent_node.gid)
+        } else {
+            owner
+        };
         let id = tx.id()?;
         let now = ns::now_ns();
         ns::set_inode(
@@ -340,10 +401,16 @@ impl ManagedFilesystem {
                 ctime_ns: now,
                 symlink: target,
                 xattrs: BTreeMap::new(),
+                rdev,
+                quota_limit: None,
+                quota_used: 0,
+                posix_acl_access,
+                posix_acl_default,
                 boot_critical: false,
                 storage_class: crate::types::StorageTier::Warm,
             },
         )?;
+        ns::quota::edge_change(&mut tx, view, parent, id, true)?;
         ns::set_child(&mut tx, view, parent, name, Some(id))?;
         Self::touch_dir(
             &mut tx,
@@ -378,30 +445,77 @@ impl ManagedFilesystem {
             .ok_or_else(|| invalid("inode is not symlink"))
     }
     pub fn getxattr(&self, view: &str, id: u64, name: &str) -> Result<Vec<u8>> {
-        self.stat(view, id)?
-            .xattrs
-            .remove(name)
-            .ok_or_else(|| ArgosError::NoData(name.into()))
+        let mut inode = self.stat(view, id)?;
+        match name {
+            crate::acl::POSIX_ACL_ACCESS_XATTR => inode
+                .posix_acl_access
+                .as_ref()
+                .map(crate::acl::posix_acl_to_xattr),
+            crate::acl::POSIX_ACL_DEFAULT_XATTR => inode
+                .posix_acl_default
+                .as_ref()
+                .map(crate::acl::posix_acl_to_xattr),
+            _ => inode.xattrs.remove(name),
+        }
+        .ok_or_else(|| ArgosError::NoData(name.into()))
     }
     pub fn listxattr(&self, view: &str, id: u64) -> Result<Vec<String>> {
-        Ok(self.stat(view, id)?.xattrs.into_keys().collect())
+        let inode = self.stat(view, id)?;
+        let mut names = Vec::new();
+        if inode.posix_acl_access.is_some() {
+            names.push(crate::acl::POSIX_ACL_ACCESS_XATTR.into());
+        }
+        if inode.posix_acl_default.is_some() {
+            names.push(crate::acl::POSIX_ACL_DEFAULT_XATTR.into());
+        }
+        names.extend(inode.xattrs.into_keys());
+        Ok(names)
     }
     pub fn setxattr(&mut self, view: &str, id: u64, name: &str, value: &[u8]) -> Result<()> {
-        if !ns::valid_xattr(name) || value.len() > 4096 {
-            return Err(invalid("unsupported or oversized user xattr"));
-        }
         let mut tx = self.edit()?;
         let mut inode = ns::inode(&tx, view, id)?;
-        inode.xattrs.insert(name.into(), value.to_vec());
-        if inode.xattrs.len() > 32
-            || inode
-                .xattrs
-                .iter()
-                .map(|(k, v)| k.len() + v.len())
-                .sum::<usize>()
-                > 16384
-        {
-            return Err(invalid("inode xattr budget exceeded"));
+        match name {
+            crate::acl::POSIX_ACL_ACCESS_XATTR | crate::acl::POSIX_ACL_DEFAULT_XATTR => {
+                if inode.kind == NamespaceKind::Symlink
+                    || name == crate::acl::POSIX_ACL_DEFAULT_XATTR
+                        && inode.kind != NamespaceKind::Directory
+                {
+                    return Err(invalid("ACL not valid for inode kind"));
+                }
+                let acl = if crate::acl::is_empty_posix_acl_xattr(value) {
+                    None
+                } else {
+                    let acl = crate::acl::parse_posix_acl_xattr(value)?;
+                    if acl.entries.len() > 128 {
+                        return Err(invalid("ACL entry budget exceeded"));
+                    }
+                    Some(acl)
+                };
+                if name == crate::acl::POSIX_ACL_ACCESS_XATTR {
+                    if let Some(acl) = &acl {
+                        inode.mode = crate::acl::mode_from_access_acl(acl, inode.mode);
+                    }
+                    inode.posix_acl_access = acl;
+                } else {
+                    inode.posix_acl_default = acl;
+                }
+            }
+            _ => {
+                if !ns::valid_xattr(name) || value.len() > 4096 {
+                    return Err(invalid("unsupported or oversized user xattr"));
+                }
+                inode.xattrs.insert(name.into(), value.to_vec());
+                if inode.xattrs.len() > 32
+                    || inode
+                        .xattrs
+                        .iter()
+                        .map(|(k, v)| k.len() + v.len())
+                        .sum::<usize>()
+                        > 16384
+                {
+                    return Err(invalid("inode xattr budget exceeded"));
+                }
+            }
         }
         inode.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, inode)?;
@@ -412,7 +526,12 @@ impl ManagedFilesystem {
     pub fn removexattr(&mut self, view: &str, id: u64, name: &str) -> Result<()> {
         let mut tx = self.edit()?;
         let mut inode = ns::inode(&tx, view, id)?;
-        if inode.xattrs.remove(name).is_none() {
+        let removed = match name {
+            crate::acl::POSIX_ACL_ACCESS_XATTR => inode.posix_acl_access.take().is_some(),
+            crate::acl::POSIX_ACL_DEFAULT_XATTR => inode.posix_acl_default.take().is_some(),
+            _ => inode.xattrs.remove(name).is_some(),
+        };
+        if !removed {
             return Err(ArgosError::NoData(name.into()));
         }
         inode.ctime_ns = ns::now_ns();
@@ -436,6 +555,8 @@ impl ManagedFilesystem {
         inode.gid = source.gid;
         inode.boot_critical = source.boot_critical;
         inode.storage_class = source.storage_class;
+        inode.posix_acl_access = source.posix_acl_access.clone();
+        inode.posix_acl_default = source.posix_acl_default.clone();
         fn ns_time(value: f64) -> Result<u64> {
             if !value.is_finite() || value < 0.0 || value >= u64::MAX as f64 / 1e9 {
                 return Err(invalid("source timestamp cannot be represented"));
@@ -461,7 +582,7 @@ impl ManagedFilesystem {
         let mut tx = self.edit()?;
         let mut inode = ns::inode(&tx, view, id)?;
         if let Some(mode) = mode {
-            inode.mode = mode & 0o7777;
+            inode.chmod(mode);
         }
         if let Some((uid, gid)) = owner {
             inode.uid = uid;
@@ -474,6 +595,20 @@ impl ManagedFilesystem {
         }
         inode.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, inode)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+    pub fn directory_quota(&self, view: &str, dir: u64) -> Result<(Option<u64>, u64)> {
+        let n = self.stat(view, dir)?;
+        if n.kind != NamespaceKind::Directory {
+            return Err(ArgosError::NotDirectory(dir.to_string()));
+        }
+        Ok((n.quota_limit, n.quota_used))
+    }
+    pub fn set_directory_quota(&mut self, view: &str, dir: u64, limit: Option<u64>) -> Result<()> {
+        let mut tx = self.edit()?;
+        ns::quota::set_limit(&mut tx, view, dir, limit)?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
         Ok(())
@@ -496,6 +631,7 @@ impl ManagedFilesystem {
             .ok_or_else(|| invalid("inode link count overflow"))?;
         node.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, node)?;
+        ns::quota::edge_change(&mut tx, view, parent, ino, true)?;
         ns::set_child(&mut tx, view, parent, name, Some(ino))?;
         Self::touch_dir(&mut tx, view, parent, 0)?;
         let changes = tx.finish()?;
@@ -514,6 +650,7 @@ impl ManagedFilesystem {
         if node.kind == NamespaceKind::Directory && !tx.ns_page(view, id, None, 1)?.0.is_empty() {
             return Err(ArgosError::DirectoryNotEmpty(id.to_string()));
         }
+        ns::quota::edge_change(tx, view, parent, id, false)?;
         ns::set_child(tx, view, parent, name, None)?;
         Self::touch_dir(
             tx,
@@ -619,6 +756,7 @@ impl ManagedFilesystem {
             }
             Self::remove_link(&mut tx, view, to, new, target, preserve)?;
         }
+        ns::quota::move_edge(&mut tx, view, from, to, id)?;
         ns::set_child(&mut tx, view, from, old, None)?;
         ns::set_child(&mut tx, view, to, new, Some(id))?;
         let is_dir = node.kind == NamespaceKind::Directory;
@@ -697,6 +835,7 @@ impl ManagedFilesystem {
             .ok_or_else(|| invalid("file offset overflow"))?;
         self.inner.ensure_data_barrier()?;
         let mut tx = self.edit()?;
+        ns::quota::resize(&mut tx, view, ino, node.size, node.size.max(logical_end))?;
         let mut staged = Vec::new();
         let mut total_payload = 0usize;
         let mut done = 0;
@@ -734,9 +873,11 @@ impl ManagedFilesystem {
         node.mode &= !0o6000;
         ns::set_inode(&mut tx, view, node)?;
         let changes = tx.finish()?;
-        for (encoding, payloads) in &staged {
-            self.inner.persist_payloads(encoding, payloads)?;
-        }
+        self.inner.persist_payload_batches(
+            staged
+                .iter()
+                .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
+        )?;
         self.inner.graph.tree.commit(&changes)?;
         Ok(data.len())
     }
@@ -771,6 +912,7 @@ impl ManagedFilesystem {
         layout: &ObjectLayout,
     ) -> Result<()> {
         let mut inode = self.stat(view, ino)?;
+        let old_size = inode.size;
         let size = update.size.unwrap_or(inode.size);
         if update.size.is_some() && inode.kind != NamespaceKind::File {
             return Err(ArgosError::IsDirectory(ino.to_string()));
@@ -814,6 +956,7 @@ impl ManagedFilesystem {
                             if let Some(offset) = remove_from {
                                 tx.remove_inode_blocks(view, ino, offset)?;
                             }
+                            ns::quota::resize(tx, view, ino, old_size, size)?;
                             ns::set_inode(tx, view, inode)
                         })?;
                     return Ok(());
@@ -826,6 +969,7 @@ impl ManagedFilesystem {
                 tx.remove_inode_blocks(view, ino, offset)?;
             }
         }
+        ns::quota::resize(&mut tx, view, ino, old_size, size)?;
         ns::set_inode(&mut tx, view, inode)?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
@@ -881,6 +1025,65 @@ impl ManagedFilesystem {
             ));
         }
         self.inner.delete_view(name)
+    }
+    /// Atomically publish the verified live staging root and all named
+    /// historical roots. Every staging view is isolated until this commit.
+    pub(crate) fn publish_migration(
+        &mut self,
+        staging: &str,
+        snapshots: &[(String, String)],
+    ) -> Result<()> {
+        let mut tx = self.edit()?;
+        let source = tx.view(staging)?;
+        let mut dest = tx.view("live")?;
+        if !dest.writable
+            || !tx.ns_orphans("live", 1)?.is_empty()
+            || !tx.ns_orphans(staging, 1)?.is_empty()
+        {
+            return Err(invalid("migration destination cannot be published"));
+        }
+        for (name, stage) in snapshots {
+            if tx.get::<View>(view_key(name)?)?.is_some() {
+                return Err(ArgosError::AlreadyExists(name.clone()));
+            }
+            if !tx.ns_orphans(stage, 1)?.is_empty() {
+                return Err(invalid("migration snapshot has orphan inodes"));
+            }
+            let mut view = tx.view(stage)?;
+            if let Some(root) = view.root {
+                tx.add_node_ref(root)?;
+            }
+            if let Some(root) = &view.namespace {
+                tx.ns_add_ref(root)?;
+            }
+            view.id = tx.id()?;
+            view.writable = false;
+            tx.put(view_key(name)?, &view)?;
+        }
+        if let Some(root) = source.root {
+            tx.add_node_ref(root)?;
+        }
+        if let Some(root) = dest.root {
+            tx.retire_node(root)?;
+        }
+        if let Some(root) = &source.namespace {
+            tx.ns_add_ref(root)?;
+        }
+        if let Some(root) = dest.namespace.take() {
+            tx.ns_retire(root)?;
+        }
+        dest.root = source.root;
+        dest.namespace = source.namespace;
+        tx.put(view_key("live")?, &dest)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+    pub(crate) fn validate_migration_view_name(&self, name: &str) -> Result<()> {
+        if self.edit()?.get::<View>(view_key(name)?)?.is_some() {
+            return Err(ArgosError::AlreadyExists(name.into()));
+        }
+        Ok(())
     }
     pub fn rollback(&mut self, destination: &str, source: &str) -> Result<()> {
         let mut tx = self.edit()?;

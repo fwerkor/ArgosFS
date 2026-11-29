@@ -140,6 +140,13 @@ fn timestamp(t: TimeOrNow) -> u64 {
 }
 impl Filesystem for V3Writable {
     fn init(&mut self, _: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
+        cfg.add_capabilities(InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_DONT_MASK)
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "managed V3 requires kernel POSIX ACL and umask support",
+                )
+            })?;
         let _ = cfg.set_max_write(1024 * 1024);
         Ok(())
     }
@@ -388,12 +395,13 @@ impl Filesystem for V3Writable {
         let mut s = self.state.lock();
         let result = (|| {
             let State { fs, view, .. } = &mut *s;
-            let id = fs.create(
+            let id = fs.create_with_umask(
                 view,
                 parent.0,
                 name.as_bytes(),
                 NamespaceKind::File,
-                mode & !umask,
+                mode,
+                umask,
                 req.uid(),
                 req.gid(),
             )?;
@@ -416,6 +424,58 @@ impl Filesystem for V3Writable {
             Err(e) => reply.error(errno(&e)),
         }
     }
+    fn mknod(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            if matches!(mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK) && req.uid() != 0 {
+                return Err(ArgosError::PermissionDenied(
+                    "device creation requires root".into(),
+                ));
+            }
+            let State { fs, view, .. } = &mut *s;
+            let id = if mode & libc::S_IFMT == libc::S_IFREG {
+                fs.create_with_umask(
+                    view,
+                    parent.0,
+                    name.as_bytes(),
+                    NamespaceKind::File,
+                    mode,
+                    umask,
+                    req.uid(),
+                    req.gid(),
+                )?
+            } else {
+                fs.mknod(
+                    view,
+                    parent.0,
+                    name.as_bytes(),
+                    mode,
+                    umask,
+                    rdev,
+                    req.uid(),
+                    req.gid(),
+                )?
+            };
+            s.stat(id)
+        })();
+        match result {
+            Ok(n) => {
+                s.lookup_ref(n.id);
+                s.maintenance();
+                reply.entry(&TTL, &attr(&n), Generation(0));
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
     fn mkdir(
         &self,
         req: &Request,
@@ -428,12 +488,13 @@ impl Filesystem for V3Writable {
         let mut s = self.state.lock();
         let result = (|| {
             let State { fs, view, .. } = &mut *s;
-            let id = fs.create(
+            let id = fs.create_with_umask(
                 view,
                 parent.0,
                 name.as_bytes(),
                 NamespaceKind::Directory,
-                mode & !umask,
+                mode,
+                umask,
                 req.uid(),
                 req.gid(),
             )?;
@@ -724,7 +785,7 @@ impl Filesystem for V3Writable {
             if position != 0 || !matches!(flags, 0 | libc::XATTR_CREATE | libc::XATTR_REPLACE) {
                 return Err(ArgosError::Invalid("xattr flags".into()));
             }
-            let exists = n.xattrs.contains_key(name);
+            let exists = n.has_xattr(name);
             if flags == libc::XATTR_CREATE && exists {
                 return Err(ArgosError::AlreadyExists(name.into()));
             }

@@ -166,6 +166,30 @@ pub(super) enum ManagedCommand {
         storage: Selector,
         name: String,
     },
+    /// Read the persistent quota of a directory by view and inode ID.
+    Quota {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long, default_value = "live")]
+        view: String,
+        inode: u64,
+    },
+    /// Set an exact logical-byte quota (distinct file identities per subtree).
+    SetQuota {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long, default_value = "live")]
+        view: String,
+        inode: u64,
+        bytes: u64,
+    },
+    ClearQuota {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long, default_value = "live")]
+        view: String,
+        inode: u64,
+    },
     /// One bounded persistent GC step.
     Collect {
         #[command(flatten)]
@@ -330,6 +354,28 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             destination,
         } => storage.open()?.fs.rollback(&destination, &source)?,
         ManagedCommand::DeleteView { storage, name } => storage.open()?.fs.delete_view(&name)?,
+        ManagedCommand::Quota {
+            storage,
+            view,
+            inode,
+        } => {
+            let (limit, used) = storage.open()?.fs.directory_quota(&view, inode)?;
+            println!("{}", json!({"inode":inode,"limit":limit,"used":used}));
+        }
+        ManagedCommand::SetQuota {
+            storage,
+            view,
+            inode,
+            bytes,
+        } => storage
+            .open()?
+            .fs
+            .set_directory_quota(&view, inode, Some(bytes))?,
+        ManagedCommand::ClearQuota {
+            storage,
+            view,
+            inode,
+        } => storage.open()?.fs.set_directory_quota(&view, inode, None)?,
         ManagedCommand::Collect { storage } => {
             println!("{}", storage.open()?.fs.maintenance_step()?)
         }

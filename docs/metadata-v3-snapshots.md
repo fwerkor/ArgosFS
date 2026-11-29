@@ -67,6 +67,12 @@ snapshot. It must not be advertised or silently imported as one.
 > remain gates. Unused key epochs can be removed after full ownership and
 > retained-root checks; this is not secure media erase.
 
+> Native historical snapshots from the materialized adapter can now be
+> copied into managed V3 with live + historical roots published in one
+> transaction. POSIX ACLs, special inode metadata and directory quotas
+> share the snapshot namespace roots. Migration copies each historical
+> image independently; cross-view physical sharing is not preserved.
+
 ## 1. Scope and contract
 
 The first production implementation supports atomic, pool-wide read-only

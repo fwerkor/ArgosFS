@@ -40,6 +40,10 @@ pub(super) fn kind(node: &NamespaceInode) -> FileType {
         NamespaceKind::Directory => FileType::Directory,
         NamespaceKind::File => FileType::RegularFile,
         NamespaceKind::Symlink => FileType::Symlink,
+        NamespaceKind::Fifo => FileType::NamedPipe,
+        NamespaceKind::CharDevice => FileType::CharDevice,
+        NamespaceKind::BlockDevice => FileType::BlockDevice,
+        NamespaceKind::Socket => FileType::Socket,
     }
 }
 
@@ -57,7 +61,7 @@ pub(super) fn attr(node: &NamespaceInode) -> FileAttr {
         nlink: node.nlink().min(u32::MAX as u64) as u32,
         uid: node.uid,
         gid: node.gid,
-        rdev: 0,
+        rdev: node.rdev,
         blksize: 65536,
         flags: 0,
     }
@@ -68,6 +72,16 @@ pub(super) fn errno(err: &ArgosError) -> Errno {
 }
 
 impl Filesystem for V3Readonly {
+    fn init(&mut self, _: &Request, cfg: &mut fuser::KernelConfig) -> std::io::Result<()> {
+        cfg.add_capabilities(fuser::InitFlags::FUSE_POSIX_ACL)
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "managed V3 requires kernel POSIX ACL support",
+                )
+            })?;
+        Ok(())
+    }
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let result = (|| {
             let id = match name.as_bytes() {

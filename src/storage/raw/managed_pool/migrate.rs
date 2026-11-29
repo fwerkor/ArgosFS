@@ -19,6 +19,8 @@ pub struct MigrationReport {
     pub logical_bytes: u128,
     pub verified_bytes: u128,
     pub staging: String,
+    pub snapshots: Vec<String>,
+    pub snapshot_staging: Vec<String>,
 }
 
 fn unsupported(message: impl Into<String>) -> ArgosError {
@@ -31,28 +33,32 @@ fn preflight(meta: &Metadata, encrypted_target: bool) -> Result<()> {
             "encrypted source requires encrypted destination",
         ));
     }
-    if meta.reshape.is_some()
-        || meta
-            .raw_pool
-            .snapshot_state
-            .as_ref()
-            .is_some_and(|s| !s.names.is_empty() || !s.pins.is_empty())
-    {
-        return Err(unsupported(
-            "active reshape or existing native snapshots require a snapshot-aware migration",
-        ));
+    if meta.reshape.is_some() {
+        return Err(unsupported("active reshape must finish before migration"));
     }
     for (id, node) in meta.inodes.iter() {
-        if node.nlink == 0
-            || node.kind == NodeKind::Special
-            || node.quota_bytes.is_some()
-            || node.posix_acl_access.is_some()
-            || node.posix_acl_default.is_some()
-            || node.nfs4_acl.is_some()
-        {
+        if node.nlink == 0 || node.nfs4_acl.is_some() {
             return Err(unsupported(format!(
-                "inode {id} has unsupported lifetime, special type, ACL or quota metadata"
+                "inode {id} has unsupported lifetime or NFS4 ACL metadata"
             )));
+        }
+        if node.kind == NodeKind::Special {
+            let kind = NamespaceKind::from_special_mode(node.mode)?;
+            if node.rdev > u32::MAX as u64 || !kind.is_device() && node.rdev != 0 {
+                return Err(unsupported("unrepresentable special inode rdev"));
+            }
+        }
+        for acl in [
+            node.posix_acl_access.as_ref(),
+            node.posix_acl_default.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            crate::acl::validate_posix_acl(acl)?;
+            if acl.entries.len() > 128 {
+                return Err(unsupported("source ACL exceeds destination budget"));
+            }
         }
         if [node.atime, node.mtime, node.ctime]
             .iter()
@@ -162,9 +168,28 @@ impl ManagedPool {
         if meta.uuid == self.pool_uuid.to_string() {
             return Err(bad("source and destination identities match"));
         }
-        self.fs.fork_view("live", staging, true)?;
-        let mut map = BTreeMap::from([(1u64, 1u64)]);
-        let mut stack = vec![1u64];
+        self.fs.validate_migration_view_name(staging)?;
+        let names = meta
+            .raw_pool
+            .snapshot_state
+            .as_ref()
+            .map(|state| state.names.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut stages = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            if name == "live" || name == staging {
+                return Err(unsupported(
+                    "snapshot name conflicts with destination staging/live",
+                ));
+            }
+            self.fs.validate_migration_view_name(name)?;
+            let stage = format!("migration-{}-{index}", Uuid::new_v4());
+            self.fs.validate_migration_view_name(&stage)?;
+            // Preflight every historical image before writing target views.
+            let historical = source.migration_snapshot_image(name)?;
+            preflight(&historical, self.fs.active_key_epoch()?.is_some())?;
+            stages.push((name.clone(), stage));
+        }
         let mut report = MigrationReport {
             source_uuid: meta.uuid.clone(),
             destination_uuid: self.pool_uuid,
@@ -172,15 +197,37 @@ impl ManagedPool {
             logical_bytes: 0,
             verified_bytes: 0,
             staging: staging.into(),
+            snapshots: names,
+            snapshot_staging: stages.iter().map(|(_, s)| s.clone()).collect(),
         };
+        for (name, stage) in &stages {
+            let historical = source.migration_snapshot_image(name)?;
+            self.fs.fork_view("live", stage, true)?;
+            self.copy_image(&source, &historical, stage, &mut report)?;
+        }
+        self.fs.fork_view("live", staging, true)?;
+        report.inodes = self.copy_image(&source, &meta, staging, &mut report)?;
+        self.fs.publish_migration(staging, &stages)?;
+        self.fs.sync()?;
+        Ok(report)
+    }
+
+    fn copy_image(
+        &mut self,
+        source: &ArgosFs,
+        meta: &Metadata,
+        staging: &str,
+        report: &mut MigrationReport,
+    ) -> Result<usize> {
+        let mut map = BTreeMap::from([(1u64, 1u64)]);
+        let mut stack = vec![1u64];
         while let Some(parent) = stack.pop() {
-            for entry in source.readdir(parent)? {
-                let name = &entry.name_bytes;
+            for (encoded, &id) in &inode(meta, parent)?.entries {
+                let name = &ArgosFs::migration_entry_name(encoded);
                 if name == b"." || name == b".." {
                     continue;
                 }
-                let id = entry.attr.ino;
-                let node = inode(&meta, id)?;
+                let node = inode(meta, id)?;
                 let dest_parent = map[&parent];
                 if let Some(&dest) = map.get(&id) {
                     if node.kind == NodeKind::Directory {
@@ -223,7 +270,7 @@ impl ManagedPool {
                             let mut pos = start;
                             while pos < end {
                                 let size = (end - pos).min(CHUNK as u64) as usize;
-                                let bytes = source.read_inode(id, pos, size, false)?;
+                                let bytes = source.migration_read_image(meta, node, pos, size)?;
                                 if bytes.len() != size {
                                     return Err(bad("short source data read"));
                                 }
@@ -238,11 +285,20 @@ impl ManagedPool {
                         dest
                     }
                     NodeKind::Symlink => {
-                        let target = source.readlink_inode_bytes(id)?;
+                        let target = ArgosFs::migration_symlink_target(node)?;
                         self.fs
                             .symlink(staging, dest_parent, name, &target, node.uid, node.gid)?
                     }
-                    NodeKind::Special => return Err(unsupported("source special inode")),
+                    NodeKind::Special => self.fs.mknod(
+                        staging,
+                        dest_parent,
+                        name,
+                        node.mode,
+                        0,
+                        node.rdev as u32,
+                        node.uid,
+                        node.gid,
+                    )?,
                 };
                 map.insert(id, dest);
                 self.fs.maintenance_step()?;
@@ -252,10 +308,18 @@ impl ManagedPool {
             return Err(bad("source contains unreachable inodes"));
         }
         for (&id, &dest) in &map {
-            let node = inode(&meta, id)?;
+            let node = inode(meta, id)?;
             for name in node.xattrs.keys() {
-                self.fs
-                    .setxattr(staging, dest, name, &source.getxattr_inode(id, name)?)?;
+                self.fs.setxattr(
+                    staging,
+                    dest,
+                    name,
+                    &hex::decode(&node.xattrs[name])
+                        .map_err(|_| bad("invalid source xattr encoding"))?,
+                )?;
+            }
+            if let Some(limit) = node.quota_bytes {
+                self.fs.set_directory_quota(staging, dest, Some(limit))?;
             }
             self.fs.restore_import_attributes(staging, dest, node)?;
             self.fs.maintenance_step()?;
@@ -265,13 +329,13 @@ impl ManagedPool {
         // Second independently decoded read pass. Compare the logical
         // namespace, hard-link identities, attributes and data windows.
         for (&id, &dest) in &map {
-            let node = inode(&meta, id)?;
+            let node = inode(meta, id)?;
             let target = self.fs.stat(staging, dest)?;
             let expected_kind = match node.kind {
                 NodeKind::File => NamespaceKind::File,
                 NodeKind::Directory => NamespaceKind::Directory,
                 NodeKind::Symlink => NamespaceKind::Symlink,
-                NodeKind::Special => return Err(unsupported("source special inode")),
+                NodeKind::Special => NamespaceKind::from_special_mode(node.mode)?,
             };
             if target.kind != expected_kind
                 || target.mode != node.mode & 0o7777
@@ -285,6 +349,10 @@ impl ManagedPool {
                         node.size
                     }
                 || target.xattrs.len() != node.xattrs.len()
+                || target.rdev as u64 != node.rdev
+                || target.posix_acl_access != node.posix_acl_access
+                || target.posix_acl_default != node.posix_acl_default
+                || target.quota_limit != node.quota_bytes
                 || target.boot_critical != node.boot_critical
                 || target.storage_class != node.storage_class
                 || target.atime_ns != (node.atime * 1e9).round() as u64
@@ -294,17 +362,21 @@ impl ManagedPool {
                 return Err(bad("migrated inode attributes mismatch"));
             }
             for name in node.xattrs.keys() {
-                if target.xattrs.get(name) != Some(&source.getxattr_inode(id, name)?) {
+                if target.xattrs.get(name)
+                    != Some(
+                        &hex::decode(&node.xattrs[name])
+                            .map_err(|_| bad("invalid source xattr encoding"))?,
+                    )
+                {
                     return Err(bad("migrated xattr mismatch"));
                 }
             }
             match node.kind {
                 NodeKind::Directory => {
-                    let entries = source
-                        .readdir(id)?
-                        .into_iter()
-                        .filter(|e| e.name_bytes != b"." && e.name_bytes != b"..")
-                        .map(|e| (e.name_bytes, e.attr.ino))
+                    let entries = node
+                        .entries
+                        .iter()
+                        .map(|(name, &child)| (ArgosFs::migration_entry_name(name), child))
                         .collect::<BTreeMap<_, _>>();
                     let mut cursor = None;
                     let mut count = 0;
@@ -334,7 +406,7 @@ impl ManagedPool {
                         let mut pos = start;
                         while pos < end {
                             let size = (end - pos).min(CHUNK as u64) as usize;
-                            let a = source.read_inode(id, pos, size, false)?;
+                            let a = source.migration_read_image(meta, node, pos, size)?;
                             let b = self.fs.read_at(staging, dest, pos, size)?;
                             if a.len() != size || a != b {
                                 return Err(ArgosError::Checksum(format!(
@@ -347,18 +419,14 @@ impl ManagedPool {
                     }
                 }
                 NodeKind::Symlink => {
-                    if self.fs.readlink(staging, dest)? != source.readlink_inode_bytes(id)? {
+                    if self.fs.readlink(staging, dest)? != ArgosFs::migration_symlink_target(node)?
+                    {
                         return Err(bad("migrated symlink mismatch"));
                     }
                 }
-                NodeKind::Special => return Err(unsupported("source special inode")),
+                NodeKind::Special => {}
             }
         }
-        report.inodes = map.len();
-        self.fs.rollback("live", staging)?;
-        self.fs.sync()?;
-        // Keep the verified staging view as an explicit recovery anchor.
-        // The operator can delete it after confirming the new mount.
-        Ok(report)
+        Ok(map.len())
     }
 }

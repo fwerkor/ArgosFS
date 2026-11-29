@@ -3,6 +3,7 @@
 //! published together in a single View record.
 use super::edit::Edit;
 use super::*;
+pub(super) mod quota;
 
 pub type DirectoryPage = (Vec<(Vec<u8>, u64)>, bool);
 
@@ -14,6 +15,30 @@ pub enum NamespaceKind {
     Directory,
     File,
     Symlink,
+    Fifo,
+    CharDevice,
+    BlockDevice,
+    Socket,
+}
+impl NamespaceKind {
+    pub fn from_special_mode(mode: u32) -> Result<Self> {
+        match mode & libc::S_IFMT {
+            libc::S_IFIFO => Ok(Self::Fifo),
+            libc::S_IFCHR => Ok(Self::CharDevice),
+            libc::S_IFBLK => Ok(Self::BlockDevice),
+            libc::S_IFSOCK => Ok(Self::Socket),
+            _ => Err(invalid("unsupported special inode mode")),
+        }
+    }
+    pub fn is_special(self) -> bool {
+        matches!(
+            self,
+            Self::Fifo | Self::CharDevice | Self::BlockDevice | Self::Socket
+        )
+    }
+    pub fn is_device(self) -> bool {
+        matches!(self, Self::CharDevice | Self::BlockDevice)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -32,6 +57,11 @@ pub struct NamespaceInode {
     pub ctime_ns: u64,
     pub symlink: Option<Vec<u8>>,
     pub xattrs: BTreeMap<String, Vec<u8>>,
+    pub rdev: u32,
+    pub quota_limit: Option<u64>,
+    pub quota_used: u64,
+    pub posix_acl_access: Option<crate::types::PosixAcl>,
+    pub posix_acl_default: Option<crate::types::PosixAcl>,
     pub boot_critical: bool,
     pub storage_class: crate::types::StorageTier,
 }
@@ -55,7 +85,21 @@ impl NamespaceInode {
         }
     }
     fn valid(&self) -> bool {
-        self.id != 0
+        self.quota_limit.map_or(self.quota_used == 0, |limit| {
+            self.kind == NamespaceKind::Directory && self.quota_used <= limit
+        }) && (self.kind.is_device() || self.rdev == 0)
+            && self.posix_acl_access.as_ref().is_none_or(|acl| {
+                self.kind != NamespaceKind::Symlink
+                    && acl.entries.len() <= 128
+                    && crate::acl::validate_posix_acl(acl).is_ok()
+                    && crate::acl::mode_from_access_acl(acl, self.mode) == self.mode
+            })
+            && self.posix_acl_default.as_ref().is_none_or(|acl| {
+                self.kind == NamespaceKind::Directory
+                    && acl.entries.len() <= 128
+                    && crate::acl::validate_posix_acl(acl).is_ok()
+            })
+            && self.id != 0
             && self.parent != 0
             && match self.kind {
                 NamespaceKind::Directory => {
@@ -65,6 +109,12 @@ impl NamespaceInode {
                         && (self.links != 0 || self.subdirs == 0)
                 }
                 NamespaceKind::File => self.subdirs == 0 && self.symlink.is_none(),
+                NamespaceKind::Fifo
+                | NamespaceKind::CharDevice
+                | NamespaceKind::BlockDevice
+                | NamespaceKind::Socket => {
+                    self.size == 0 && self.subdirs == 0 && self.symlink.is_none()
+                }
                 NamespaceKind::Symlink => {
                     self.subdirs == 0
                         && self.symlink.as_ref().is_some_and(|v| {
@@ -88,6 +138,59 @@ impl NamespaceInode {
                 <= 16384
     }
 }
+impl NamespaceInode {
+    pub fn has_xattr(&self, name: &str) -> bool {
+        match name {
+            crate::acl::POSIX_ACL_ACCESS_XATTR => self.posix_acl_access.is_some(),
+            crate::acl::POSIX_ACL_DEFAULT_XATTR => self.posix_acl_default.is_some(),
+            _ => self.xattrs.contains_key(name),
+        }
+    }
+    pub(super) fn chmod(&mut self, mode: u32) {
+        self.mode = mode & 0o7777;
+        if let Some(acl) = &mut self.posix_acl_access {
+            crate::acl::apply_mode_to_access_acl(acl, self.mode);
+        }
+    }
+}
+pub(super) fn inherited_acl(
+    parent: &NamespaceInode,
+    kind: NamespaceKind,
+    mode: u32,
+    umask: u32,
+) -> (
+    u32,
+    Option<crate::types::PosixAcl>,
+    Option<crate::types::PosixAcl>,
+) {
+    use crate::types::PosixAclTag::*;
+    if kind == NamespaceKind::Symlink {
+        return (mode & 0o7777, None, None);
+    }
+    let Some(default) = &parent.posix_acl_default else {
+        return (mode & !umask & 0o7777, None, None);
+    };
+    let mut access = default.clone();
+    let has_mask = access.entries.iter().any(|e| e.tag == Mask);
+    for entry in &mut access.entries {
+        let bits = match entry.tag {
+            UserObj => Some((mode >> 6) & 7),
+            Mask => Some((mode >> 3) & 7),
+            GroupObj if !has_mask => Some((mode >> 3) & 7),
+            Other => Some(mode & 7),
+            _ => None,
+        };
+        if let Some(bits) = bits {
+            entry.perms &= bits as u16;
+        }
+    }
+    let mode = crate::acl::mode_from_access_acl(&access, mode & 0o7777);
+    (
+        mode,
+        Some(access),
+        (kind == NamespaceKind::Directory).then(|| default.clone()),
+    )
+}
 pub(super) fn valid_xattr(name: &str) -> bool {
     name.starts_with("user.")
         && name.len() > 5
@@ -100,6 +203,7 @@ pub(super) enum NsKey {
     Inode(u64),
     Entry(u64, Vec<u8>),
     Orphan(u64),
+    QuotaMember(u64, u64),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -107,6 +211,7 @@ pub(super) enum NsValue {
     Inode(NamespaceInode),
     Entry(u64),
     Orphan,
+    QuotaMember(u64),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -176,6 +281,8 @@ impl NsBody {
                         (NsKey::Entry(parent, name), NsValue::Entry(child))
                             if *parent != 0 && *child != 0 && name_valid(name) => {}
                         (NsKey::Orphan(id), NsValue::Orphan) if *id > 1 => {}
+                        (NsKey::QuotaMember(file, root), NsValue::QuotaMember(count))
+                            if *file > 1 && *root > 0 && *count > 0 => {}
                         _ => return Err(corrupt("invalid namespace key/value")),
                     }
                 }
@@ -242,6 +349,11 @@ pub(super) fn initial_root() -> Result<(NsRef, NsNode)> {
         ctime_ns: now_ns(),
         symlink: None,
         xattrs: BTreeMap::new(),
+        rdev: 0,
+        quota_limit: None,
+        quota_used: 0,
+        posix_acl_access: None,
+        posix_acl_default: None,
         boot_critical: true,
         storage_class: crate::types::StorageTier::Warm,
     };
@@ -536,7 +648,7 @@ impl Edit<'_> {
         let mut pending = self.view(view)?.namespace.into_iter().collect::<Vec<_>>();
         let mut out = Vec::new();
         while let Some(ptr) = pending.pop() {
-            if ptr.max < NsKey::Orphan(0) {
+            if ptr.max < NsKey::Orphan(0) || ptr.min > NsKey::Orphan(u64::MAX) {
                 continue;
             }
             let node = self.ns_node(&ptr)?;
@@ -654,6 +766,7 @@ pub(super) fn audit_view(
     let mut inodes = BTreeMap::new();
     let mut entries = Vec::new();
     let mut orphans = BTreeSet::new();
+    let mut quotas = BTreeMap::new();
     let mut pending = vec![root.clone()];
     let mut seen = BTreeSet::new();
     while let Some(ptr) = pending.pop() {
@@ -679,6 +792,11 @@ pub(super) fn audit_view(
                         (NsKey::Orphan(id), NsValue::Orphan) => {
                             if !orphans.insert(*id) {
                                 return Err(corrupt("duplicate orphan marker"));
+                            }
+                        }
+                        (NsKey::QuotaMember(file, root), NsValue::QuotaMember(count)) => {
+                            if quotas.insert((*file, *root), *count).is_some() {
+                                return Err(corrupt("duplicate quota membership"));
                             }
                         }
                         _ => return Err(corrupt("invalid namespace audit record")),
@@ -758,6 +876,7 @@ pub(super) fn audit_view(
     if reachable.len() != inodes.len() {
         return Err(corrupt("unreachable namespace inode"));
     }
+    quota::audit(&inodes, &children, &quotas)?;
     Ok(inodes)
 }
 
