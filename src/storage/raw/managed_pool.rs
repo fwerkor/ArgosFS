@@ -22,6 +22,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod epochs;
 mod migrate;
 pub use migrate::MigrationReport;
 
@@ -89,7 +90,7 @@ fn validate_catalog(headers: &[RawSuperblock]) -> Result<()> {
             || sb.k != first.k
             || sb.m != first.m
             || sb.chunk_size != first.chunk_size
-            || sb.required_feature_flags != REQUIRED_FEATURE_MANAGED_V3
+            || sb.required_feature_flags != epochs::FLAGS
             || sb.generation != 1
             || sb.disk_index as usize != index
             || sb.disk_id != format!("disk-{index:04}")
@@ -143,6 +144,8 @@ pub struct ManagedPool {
     pub pool_uuid: Uuid,
     pub layout: ObjectLayout,
     pub available: Vec<String>,
+    headers: Vec<RawSuperblock>,
+    epoch: epochs::Epoch,
 }
 impl ManagedPool {
     /// Never overwrites a recognized pool or a nonzero protected region.
@@ -172,7 +175,7 @@ impl ManagedPool {
                 d.capacity,
                 label.into(),
             )?;
-            sb.required_feature_flags = REQUIRED_FEATURE_MANAGED_V3;
+            sb.required_feature_flags = epochs::FLAGS;
             headers.push(sb);
         }
         let catalog = encode_catalog(&headers)?;
@@ -181,6 +184,7 @@ impl ManagedPool {
         // initialization cannot open because the new root is absent.
         store::initialize_member_headers(&backend, &headers)?;
         for sb in &headers {
+            epochs::initialize(&backend, sb)?;
             backend.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
             backend.flush_device(&sb.disk_id)?;
         }
@@ -191,6 +195,7 @@ impl ManagedPool {
             fs,
             &headers,
             headers.iter().map(|s| s.disk_id.clone()).collect(),
+            epochs::Epoch::initial(&headers),
         ))
     }
 
@@ -202,7 +207,7 @@ impl ManagedPool {
         for device in backend.list_devices()? {
             let (sb, _) =
                 store::read_managed_superblock(&backend, &device.device_id, device.capacity)?;
-            if sb.required_feature_flags != REQUIRED_FEATURE_MANAGED_V3
+            if sb.required_feature_flags != epochs::FLAGS
                 || sb.allocator.length < CATALOG_BYTES as u64
             {
                 return Err(bad("not a managed V3 member"));
@@ -227,18 +232,32 @@ impl ManagedPool {
             return Err(bad("insufficient managed members"));
         }
         let pool = headers[0].pool_uuid;
-        let (arenas, regions) = geometry(&headers);
-        let tree = TypedMetadata::open(Arc::new(backend.relabel(ids)?), *pool.as_bytes(), arenas)?;
+        let backend = Arc::new(backend.relabel(ids)?);
+        let (epoch, votes) = epochs::select(&*backend, &headers, &present)?;
+        let tree = TypedMetadata::open(backend.clone(), *pool.as_bytes(), epoch.active.clone())?;
         let fs = ManagedFilesystem::open_leased(tree, degraded)?;
-        if fs.data_regions() != regions {
+        if fs.data_regions() != epoch.regions {
             return Err(bad(
-                "managed data geometry differs from authenticated object catalog",
+                "managed data geometry differs from authenticated epoch",
             ));
         }
-
-        Ok(Self::finish(fs, &headers, present.into_iter().collect()))
+        if present.len() == headers.len() {
+            epochs::reconcile(&*backend, &headers, &epoch, &votes)?;
+        }
+        epochs::certify(&*backend, &headers, &epoch, &present)?;
+        Ok(Self::finish(
+            fs,
+            &headers,
+            present.into_iter().collect(),
+            epoch,
+        ))
     }
-    fn finish(fs: ManagedFilesystem, headers: &[RawSuperblock], available: Vec<String>) -> Self {
+    fn finish(
+        fs: ManagedFilesystem,
+        headers: &[RawSuperblock],
+        available: Vec<String>,
+        epoch: epochs::Epoch,
+    ) -> Self {
         let first = &headers[0];
         Self {
             fs,
@@ -252,6 +271,8 @@ impl ManagedPool {
                 tier: StorageTier::Warm,
             },
             available,
+            headers: headers.to_vec(),
+            epoch,
         }
     }
 }

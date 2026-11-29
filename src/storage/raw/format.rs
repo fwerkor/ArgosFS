@@ -52,6 +52,8 @@ pub const REQUIRED_FEATURE_PAGED_TOPOLOGY: u64 = 1 << 5;
 pub const REQUIRED_FEATURE_METADATA_V3: u64 = 1 << 6;
 /// Separate, opt-in managed object format. Legacy volume paths must refuse it.
 pub const REQUIRED_FEATURE_MANAGED_V3: u64 = 1 << 7;
+/// Managed V3 metadata arena epoch voting. Older experimental binaries must refuse.
+pub const REQUIRED_FEATURE_MANAGED_EPOCHS: u64 = 1 << 8;
 /// Bits 8..15 of optional feature flags identify the erasure-code wire format.
 /// Zero is the implicit legacy ID used by superblocks formatted before #259.
 /// Both IDs currently use byte-identical GF(2^8) systematic Vandermonde parity.
@@ -68,7 +70,8 @@ const SUPPORTED_REQUIRED_FEATURE_FLAGS: u64 = REQUIRED_FEATURE_DELTA_INTEGRITY
     | REQUIRED_FEATURE_PAGED_MIGRATION
     | REQUIRED_FEATURE_PAGED_TOPOLOGY
     | REQUIRED_FEATURE_METADATA_V3
-    | REQUIRED_FEATURE_MANAGED_V3;
+    | REQUIRED_FEATURE_MANAGED_V3
+    | REQUIRED_FEATURE_MANAGED_EPOCHS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RawRegion {

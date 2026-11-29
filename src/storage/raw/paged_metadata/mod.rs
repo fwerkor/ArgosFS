@@ -120,6 +120,8 @@ pub struct MetadataTree<K: TreeKey> {
     members: Vec<Member<K>>,
     current: (u64, Hash),
     fenced: bool,
+    point_budget: usize,
+    point_cache: parking_lot::Mutex<typed_cache::State<K>>,
 }
 
 fn validate_members(arenas: &[Arena]) -> Result<usize> {
@@ -386,6 +388,8 @@ impl<K: TreeKey> MetadataTree<K> {
             members,
             current,
             fenced: false,
+            point_budget: 0,
+            point_cache: parking_lot::Mutex::new(typed_cache::State::default()),
         })
     }
 
@@ -469,7 +473,21 @@ impl<K: TreeKey> MetadataTree<K> {
                 })
                 .collect()
         });
-        self.publish_plans(plans, failures, None)
+        let report = self.publish_plans(plans, failures, None)?;
+        // Only the writer can change the root. Point cache entries whose
+        // keys were not changed remain valid across certified commits.
+        // Snapshot-domain edits are not represented in changes.
+        if self.point_budget > 0 {
+            let cache = self.point_cache.get_mut();
+            if snapshot.is_some() {
+                cache.clear();
+            } else {
+                for key in changes.keys() {
+                    cache.remove(key);
+                }
+            }
+        }
+        Ok(report)
     }
 
     fn publish_plans(
@@ -759,7 +777,28 @@ impl<K: TreeKey> MetadataTree<K> {
         Ok(report)
     }
 
+    pub fn set_point_cache_budget(&mut self, budget: usize) {
+        self.point_cache.get_mut().clear();
+        self.point_budget = budget;
+    }
+    pub fn point_cache_info(&self) -> CacheInfo {
+        self.point_cache.lock().info(self.point_budget)
+    }
     pub fn get(&self, key: K) -> Result<Option<Vec<u8>>> {
+        if self.point_budget == 0 || self.fenced {
+            return self.get_uncached(key);
+        }
+        if let Some(value) = self.point_cache.lock().lookup(&key) {
+            return Ok(value);
+        }
+        let value = self.get_uncached(key.clone())?;
+        self.point_cache
+            .lock()
+            .insert(self.point_budget, key, value.clone());
+        Ok(value)
+    }
+
+    fn get_uncached(&self, key: K) -> Result<Option<Vec<u8>>> {
         if K::PERSISTENT_ALLOCATOR {
             let window = ScanWindow {
                 start: Bound::Included(key.clone()),
@@ -897,7 +936,9 @@ impl MetadataTree<TypedKey> {
                 );
             }
         }
-        self.publish_plans(plans, failures, Some(source.current))
+        let report = self.publish_plans(plans, failures, Some(source.current))?;
+        self.point_cache.get_mut().clear();
+        Ok(report)
     }
 
     /// Pin the current catalog without copying its domain trees. This is

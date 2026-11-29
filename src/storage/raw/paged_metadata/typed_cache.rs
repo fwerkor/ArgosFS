@@ -1,7 +1,7 @@
 //! A byte-budgeted, generation-pinned record cache. Borrowing the source
 //! prevents mutation of that generation while this cache is alive.
 use super::typed::RecordRead;
-use super::{ScanPage, ScanWindow, TypedKey};
+use super::{ScanPage, ScanWindow, TreeKey, TypedKey};
 use crate::error::Result;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,17 +12,43 @@ struct Entry {
     value: Option<Vec<u8>>,
 }
 
-#[derive(Default)]
-struct State {
-    entries: BTreeMap<TypedKey, Entry>,
-    order: BTreeSet<(u64, TypedKey)>,
+pub(super) struct State<K: TreeKey> {
+    entries: BTreeMap<K, Entry>,
+    order: BTreeSet<(u64, K)>,
     used: usize,
     next: u64,
     hits: u64,
     misses: u64,
 }
 
-impl State {
+impl<K: TreeKey> Default for State<K> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: BTreeSet::new(),
+            used: 0,
+            next: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+impl<K: TreeKey> State<K> {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.used = 0;
+    }
+    pub(super) fn info(&self, budget: usize) -> CacheInfo {
+        CacheInfo {
+            entries: self.entries.len(),
+            charged_bytes: self.used,
+            budget_bytes: budget,
+            hits: self.hits,
+            misses: self.misses,
+        }
+    }
+
     fn generation(&mut self) -> u64 {
         if self.next == u64::MAX {
             self.entries.clear();
@@ -34,18 +60,18 @@ impl State {
         self.next
     }
 
-    fn remove(&mut self, key: &TypedKey) {
+    pub(super) fn remove(&mut self, key: &K) {
         if let Some(entry) = self.entries.remove(key) {
             self.order.remove(&(entry.generation, key.clone()));
             self.used -= entry.charge;
         }
     }
 
-    fn insert(&mut self, budget: usize, key: TypedKey, value: Option<Vec<u8>>) {
+    pub(super) fn insert(&mut self, budget: usize, key: K, value: Option<Vec<u8>>) {
         // Include duplicate keys, the owned value, and conservative
         // per-record container overhead. Negative entries are charged too.
         let charge = 128usize
-            .saturating_add(key.as_bytes().len().saturating_mul(2))
+            .saturating_add(key.encoded_len().saturating_mul(2))
             .saturating_add(value.as_ref().map_or(0, Vec::capacity));
         self.remove(&key);
         if charge > budget {
@@ -70,7 +96,7 @@ impl State {
         self.used += charge;
     }
 
-    fn lookup(&mut self, key: &TypedKey) -> Option<Option<Vec<u8>>> {
+    pub(super) fn lookup(&mut self, key: &K) -> Option<Option<Vec<u8>>> {
         let generation = self.generation();
         if let Some(entry) = self.entries.get_mut(key) {
             self.hits = self.hits.saturating_add(1);
@@ -97,7 +123,7 @@ pub struct CacheInfo {
 pub struct RecordCache<'a, R: RecordRead + ?Sized> {
     source: &'a R,
     budget: usize,
-    state: Mutex<State>,
+    state: Mutex<State<TypedKey>>,
 }
 
 impl<'a, R: RecordRead + ?Sized> RecordCache<'a, R> {

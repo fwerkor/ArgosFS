@@ -926,3 +926,52 @@ fn v3_file_core_accounting_updates_nested_quotas_once_and_rejects_overflow_atomi
         24_576
     );
 }
+
+#[test]
+fn v3_runtime_cache_retains_unchanged_keys_and_invalidates_mutations() {
+    use super::typed::Domain;
+    let (_dir, backend, arenas) = fixture(3, 256);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut tree = TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap();
+    let a = Domain::Inode.inode_prefix(1);
+    let b = Domain::Inode.inode_prefix(2);
+    let c = Domain::Inode.inode_prefix(3);
+    tree.commit(&TypedChanges::from([
+        (a.clone(), Some(b"original".to_vec())),
+        (b.clone(), Some(b"unchanged".to_vec())),
+    ]))
+    .unwrap();
+    tree.set_point_cache_budget(4096);
+    assert_eq!(tree.get(a.clone()).unwrap(), Some(b"original".to_vec()));
+    assert_eq!(tree.get(b.clone()).unwrap(), Some(b"unchanged".to_vec()));
+    assert_eq!(tree.get(c.clone()).unwrap(), None);
+    let read_calls = || faults.read_calls.load(std::sync::atomic::Ordering::Relaxed);
+    let before = read_calls();
+    assert_eq!(tree.get(b.clone()).unwrap(), Some(b"unchanged".to_vec()));
+    assert_eq!(read_calls(), before);
+    tree.commit(&TypedChanges::from([
+        (a.clone(), None),
+        (c.clone(), Some(b"created".to_vec())),
+    ]))
+    .unwrap();
+    let before = read_calls();
+    assert_eq!(tree.get(b.clone()).unwrap(), Some(b"unchanged".to_vec()));
+    assert_eq!(read_calls(), before);
+    assert_eq!(tree.get(a.clone()).unwrap(), None);
+    assert_eq!(tree.get(c.clone()).unwrap(), Some(b"created".to_vec()));
+    assert!(tree.point_cache_info().charged_bytes <= 4096);
+    // Certificate failures must never expose even a cached positive hit.
+    *faults.failures.lock() = arenas
+        .iter()
+        .map(|a| (a.disk_id.clone(), Phase::Certificate))
+        .collect();
+    assert!(tree
+        .commit(&TypedChanges::from([(b.clone(), Some(b"maybe".to_vec()))]))
+        .is_err());
+    assert!(tree.get(b).is_err());
+    faults.failures.lock().clear();
+    drop(tree);
+    let tree = TypedMetadata::open(faults, POOL, arenas).unwrap();
+    assert_eq!(tree.point_cache_info().entries, 0);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}

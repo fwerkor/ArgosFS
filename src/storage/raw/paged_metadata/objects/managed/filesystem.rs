@@ -3,7 +3,7 @@
 //! namespace. Fixed block size and bounded compound operations are part of
 //! this prototype, not a final POSIX contract.
 use super::*;
-use crate::storage::backend::FileBlockBackend;
+use crate::storage::backend::{FileBlockBackend, StorageBackend};
 use crate::storage::raw::paged_metadata::objects::namespace::{
     self as ns, DirectoryPage, NamespaceInode, NamespaceKind, NsKey, NsValue,
 };
@@ -85,6 +85,7 @@ impl ManagedFilesystem {
         let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
         let mut fs = Self::initialize(TypedMetadata::format(backend, pool, arenas)?, regions)?;
         fs.leased = true;
+        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
         Ok(fs)
     }
     pub fn open_exclusive_loop(
@@ -95,6 +96,7 @@ impl ManagedFilesystem {
         let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
         let mut fs = Self::open(TypedMetadata::open(backend, pool, arenas)?)?;
         fs.leased = true;
+        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
         Ok(fs)
     }
     /// The caller supplies the complete configured arena set and acquires
@@ -108,6 +110,7 @@ impl ManagedFilesystem {
         let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
         let mut fs = Self::open_degraded(TypedMetadata::open(backend, pool, arenas)?)?;
         fs.leased = true;
+        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
         Ok(fs)
     }
     pub(in crate::storage::raw) fn initialize_leased(
@@ -116,6 +119,7 @@ impl ManagedFilesystem {
     ) -> Result<Self> {
         let mut fs = Self::initialize(tree, regions)?;
         fs.leased = true;
+        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
         Ok(fs)
     }
     pub(in crate::storage::raw) fn open_leased(
@@ -124,7 +128,14 @@ impl ManagedFilesystem {
     ) -> Result<Self> {
         let mut fs = Self::open_mode(tree, degraded)?;
         fs.leased = true;
+        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
         Ok(fs)
+    }
+    pub fn metadata_cache_info(&self) -> super::super::super::CacheInfo {
+        self.inner.graph.tree.point_cache_info()
+    }
+    pub fn set_metadata_cache_budget(&mut self, bytes: usize) {
+        self.inner.graph.tree.set_point_cache_budget(bytes);
     }
     pub fn has_exclusive_lease(&self) -> bool {
         self.leased
@@ -199,6 +210,65 @@ impl ManagedFilesystem {
     pub(in crate::storage::raw) fn data_regions(&self) -> Vec<DataRegion> {
         self.inner.regions.values().cloned().collect()
     }
+    pub(in crate::storage::raw) fn stage_arena_switch(
+        &mut self,
+        arenas: Vec<super::super::super::Arena>,
+        regions: &[DataRegion],
+    ) -> Result<Self> {
+        if !self.leased || self.inner.degraded {
+            return Err(invalid("arena switch requires a complete exclusive pool"));
+        }
+        self.sync()?;
+        self.audit()?;
+        // Validate the whole reserve against the old authoritative free
+        // index BEFORE touching any byte of the staging arenas.
+        let mut check = self.edit()?;
+        for region in regions {
+            let old = self
+                .inner
+                .regions
+                .get(&region.disk_id)
+                .ok_or_else(|| invalid("unknown reserve member"))?;
+            if old.start != region.start || old.block_size != region.block_size {
+                return Err(invalid("invalid reserve geometry"));
+            }
+            free::shrink_tail(&mut check, old, region.end)?;
+        }
+        drop(check);
+        let source = &mut self.inner.graph.tree;
+        let backend = source.backend.clone();
+        for arena in &arenas {
+            if source.members.iter().any(|m| {
+                m.arena.disk_id == arena.disk_id
+                    && arena.offset < m.arena.offset.saturating_add(m.arena.length)
+                    && m.arena.offset < arena.offset.saturating_add(arena.length)
+            }) {
+                return Err(invalid("staging metadata overlaps active metadata"));
+            }
+        }
+        for arena in &arenas {
+            backend.write_at(&arena.disk_id, arena.offset, &[0; 4096 * 4])?;
+            backend.flush_device(&arena.disk_id)?;
+        }
+        let mut target = TypedMetadata::format(backend, source.pool, arenas)?;
+        target.transfer_from(source)?;
+        target.confirm_all(target.configured_members)?;
+        let mut tx = edit::Edit::new(&target)?;
+        for region in regions {
+            free::shrink_tail(&mut tx, &self.inner.regions[&region.disk_id], region.end)?;
+        }
+        let changes = tx.finish()?;
+        target.commit(&changes)?;
+        target.confirm_all(target.configured_members)?;
+        let mut next = Self::open_leased(target, false)?;
+        next.inner.keys = std::mem::take(&mut self.inner.keys);
+        next.audit()?;
+        Ok(next)
+    }
+    pub(in crate::storage::raw) fn metadata_backend(&self) -> Arc<dyn StorageBackend> {
+        self.inner.graph.tree.backend.clone()
+    }
+
     pub fn capacity_usage(&self) -> Result<Vec<DataUsage>> {
         self.inner.capacity_usage()
     }

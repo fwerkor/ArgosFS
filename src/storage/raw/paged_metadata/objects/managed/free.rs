@@ -324,3 +324,56 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
     }
     Ok((expected.len() / 2, free_bytes))
 }
+
+// The current free ledger must own the entire tail before it can be used
+// as a disjoint metadata staging arena. A staging-only edit removes it
+// from the new data geometry; the old configuration stays untouched.
+pub(super) fn shrink_tail(
+    tx: &mut edit::Edit<'_>,
+    region: &DataRegion,
+    new_end: u64,
+) -> Result<()> {
+    if new_end == region.end {
+        return Ok(());
+    }
+    if new_end <= region.start || new_end > region.end || !new_end.is_multiple_of(region.block_size)
+    {
+        return Err(invalid("invalid metadata reserve boundary"));
+    }
+    let lower = Bound::Included(offset_key(&region.disk_id, region.start)?);
+    let upper = Bound::Included(offset_key(&region.disk_id, new_end)?);
+    let Some((key, value)) = tx.seek(lower, upper, ScanOrder::Descending)? else {
+        return Err(invalid("metadata reserve requires a free data tail"));
+    };
+    let range = checked_range(tx, region, &key, &value)?;
+    if range.offset > new_end || range.offset.checked_add(range.length) != Some(region.end) {
+        return Err(invalid(
+            "metadata reserve overlaps owned data or fragmentation",
+        ));
+    }
+    remove(tx, &region.disk_id, range)?;
+    let mut next = region.clone();
+    next.end = new_end;
+    if range.offset < new_end {
+        insert(
+            tx,
+            &next,
+            Range {
+                offset: range.offset,
+                length: new_end - range.offset,
+            },
+        )?;
+    }
+    let mut usage: DataUsage = tx.require(usage_key(&region.disk_id)?)?;
+    let delta = region.end - new_end;
+    usage.capacity = usage
+        .capacity
+        .checked_sub(delta)
+        .ok_or_else(|| corrupt("reserve capacity underflow"))?;
+    usage.free = usage
+        .free
+        .checked_sub(delta)
+        .ok_or_else(|| corrupt("reserve free capacity underflow"))?;
+    tx.put(usage_key(&region.disk_id)?, &usage)?;
+    tx.put(region_key(&region.disk_id)?, &next)
+}

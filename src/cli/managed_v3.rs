@@ -131,6 +131,13 @@ pub(super) enum ManagedCommand {
         #[arg(long)]
         write: bool,
     },
+    /// Offline metadata arena growth/compaction, preserving every view.
+    GrowMetadata {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long)]
+        bytes: u64,
+    },
     /// Read the pool identity and authenticated capacity counters.
     Info {
         #[command(flatten)]
@@ -324,12 +331,19 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 crate::frontend::v3_readonly::mount(pool.fs, view, mountpoint)?;
             }
         }
+        ManagedCommand::GrowMetadata { storage, bytes } => {
+            let pool = storage.open()?.grow_metadata(bytes)?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"arenas":pool.metadata_arenas()})
+            );
+        }
         ManagedCommand::Info { storage } => {
             let pool = storage.open()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &json!({"pool_uuid":pool.pool_uuid,"available":pool.available,"layout":pool.layout,"txid":pool.fs.txid(),"active_key_epoch":pool.fs.active_key_epoch()?,"capacity":pool.fs.capacity_usage()?})
+                    &json!({"pool_uuid":pool.pool_uuid,"available":pool.available,"layout":pool.layout,"txid":pool.fs.txid(),"metadata_epoch":pool.metadata_epoch(),"metadata_arenas":pool.metadata_arenas(),"active_key_epoch":pool.fs.active_key_epoch()?,"capacity":pool.fs.capacity_usage()?})
                 )?
             );
         }

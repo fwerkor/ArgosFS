@@ -165,9 +165,44 @@ argosfs managed-v3 mount --images new.img --write /mnt/new
 ```
 
 The command family is opt-in and experimental. This envelope's member
-catalog is immutable; actual in-place topology changes and dynamic
-metadata-segment growth are still release gates. Earlier unshipped
+catalog of device identities is immutable. Offline metadata growth and
+compaction use certified arena epochs (below). Online membership changes
+and dynamic segment allocation remain release gates. Earlier unshipped
 managed prototypes are not a supported on-disk upgrade source.
+
+## Managed metadata arena growth and compaction
+
+New managed pools require both managed V3 and arena-epoch feature bits.
+Older development binaries reject the additional required bit. No released
+format or default mkfs is changed. The immutable genesis catalog binds
+two alternating epoch vote slots and independent per-member certificate
+slots in the reserved allocator region.
+
+`managed-v3 grow-metadata --images ... --bytes N` holds all configured
+member leases. A complete audit and all-member certification precede the
+switch. The free extent index must prove that the entire reserved data
+tail is free; insufficient contiguous space rejects the operation.
+Growth reserves a pair of disjoint page arenas, transfers the complete
+authenticated tree (including the managed namespace, all snapshot and
+clone roots, ownership and key registry), updates region/free-capacity
+records only in the staged tree, and audits/certifies the result before
+publishing any epoch vote. The old configuration is untouched during
+staging. Subsequent compaction alternates the reserved arenas without
+consuming further data space. Growing beyond the existing pair reserves
+a larger new pair; reclaiming older metadata reservations remains open.
+
+Each member votes only its latest valid epoch. A majority of identical
+votes selects authority. With all members available, an exact adjacent
+half/half split on even membership can finish the fully staged newer tree
+after verified open. Full-pool reopen reconciles minority votes before
+returning a writer. Degraded mixed votes and malformed records fail closed.
+Independent certificates reject rollback behind a known committed epoch,
+even if vote records disappear. The operation consumes the source handle:
+any publication error requires reopen. This is an offline full-tree
+transfer, not online segment growth, and uses additional space. The
+member set does not change. Fault tests cover 0/1/2/3 votes on three
+members, two of four votes, certified vote loss, repeated arena reuse,
+snapshot contents and insufficient capacity.
 
 ## Stable object payload encryption and key epochs
 
@@ -359,7 +394,10 @@ Compound writes group payloads by member, issue one ordered write batch
 and one flush per participating device and independently verify every
 shard before the metadata commit. Member workers run concurrently and
 join before return, including on failure. Metadata commits and FUSE
-requests remain serialized.
+requests remain serialized. Leased managed handles now enable a bounded
+16 MiB point record cache. Successful certified commits invalidate only
+changed keys, negative entries are charged, fenced readers cannot serve
+cache hits, and full audit/range scans bypass the cache.
 
 Real Linux FUSE tests cover multi-block writes, open-unlink, replacement
 rename, append, symlinks, truncation/regrowth, ACL inheritance/chmod,
