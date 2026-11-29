@@ -1,0 +1,465 @@
+//! Managed data-plane prototype for the canonical object graph.
+//!
+//! A caller must exclusively own the pool/backend for the handle lifetime,
+//! including quiescing old asynchronous I/O before reopen. The Rust borrow
+//! prevents a same-handle reader from racing reclamation. Production process
+//! leases, degraded writes and encrypted object AAD are not implemented here.
+use super::*;
+use crate::types::DiskStatus;
+
+mod codec;
+mod free;
+pub use codec::ObjectLayout;
+pub(super) use free::audit_free;
+
+const REGION: u16 = 8;
+const FREE: u16 = 9;
+const MAX_SHARDS: usize = 32;
+const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DataRegion {
+    pub disk_id: String,
+    pub start: u64,
+    pub end: u64,
+    pub block_size: u64,
+}
+
+fn region_key(disk: &str) -> Result<TypedKey> {
+    let prefix = placement_prefix(disk)?;
+    TypedKey::new(REGION, &prefix.as_bytes()[2..])
+}
+
+fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion]) -> Result<()> {
+    if tree.members.len() != tree.configured_members || regions.len() != tree.configured_members {
+        return Err(invalid(
+            "managed object graph requires all configured metadata members",
+        ));
+    }
+    let devices = tree
+        .backend
+        .list_devices()?
+        .into_iter()
+        .map(|d| (d.device_id.clone(), d))
+        .collect::<BTreeMap<_, _>>();
+    let mut seen = BTreeSet::new();
+    for region in regions {
+        let device = devices
+            .get(&region.disk_id)
+            .ok_or_else(|| ArgosError::MissingDevice(region.disk_id.clone()))?;
+        let arena = tree
+            .members
+            .iter()
+            .find(|m| m.arena.disk_id == region.disk_id)
+            .ok_or_else(|| invalid("unconfigured data member"))?;
+        let arena_end = arena
+            .arena
+            .offset
+            .checked_add(arena.arena.length)
+            .ok_or_else(|| invalid("metadata arena overflow"))?;
+        if !seen.insert(&region.disk_id)
+            || device.status != DiskStatus::Online
+            || !(4096..=65536).contains(&region.block_size)
+            || !region.block_size.is_power_of_two()
+            || !region.start.is_multiple_of(region.block_size)
+            || !region.end.is_multiple_of(region.block_size)
+            || region.end <= region.start
+            || region.end > device.capacity
+            || (region.start < arena_end && arena.arena.offset < region.end)
+        {
+            return Err(invalid("invalid or overlapping managed data region"));
+        }
+    }
+    Ok(())
+}
+
+pub struct ManagedObjectGraph {
+    graph: ObjectGraph,
+    regions: BTreeMap<String, DataRegion>,
+}
+
+impl ManagedObjectGraph {
+    pub fn initialize(tree: TypedMetadata, regions: Vec<DataRegion>) -> Result<Self> {
+        validate_regions(&tree, &regions)?;
+        let mut records = TypedChanges::new();
+        for region in &regions {
+            records.insert(region_key(&region.disk_id)?, Some(encode_record(region)?));
+            let extent = free::Range {
+                offset: region.start,
+                length: region.end - region.start,
+            };
+            for key in free::range_keys(&region.disk_id, extent)? {
+                records.insert(key, Some(encode_record(&extent)?));
+            }
+        }
+        let graph = ObjectGraph::initialize_with(tree, true, records)?;
+        Ok(Self {
+            graph,
+            regions: regions
+                .into_iter()
+                .map(|r| (r.disk_id.clone(), r))
+                .collect(),
+        })
+    }
+
+    pub fn open(tree: TypedMetadata) -> Result<Self> {
+        let graph = ObjectGraph::open_with(tree, true)?;
+        let regions = graph
+            .tree
+            .members
+            .iter()
+            .map(|member| {
+                let region: DataRegion = required(&graph.tree, region_key(&member.arena.disk_id)?)?;
+                if region.disk_id != member.arena.disk_id {
+                    return Err(corrupt("data region key mismatch"));
+                }
+                Ok(region)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        validate_regions(&graph.tree, &regions)?;
+        Ok(Self {
+            graph,
+            regions: regions
+                .into_iter()
+                .map(|r| (r.disk_id.clone(), r))
+                .collect(),
+        })
+    }
+
+    pub fn txid(&self) -> u64 {
+        self.graph.txid()
+    }
+    /// Inspect mapping metadata; use read_verified for actual I/O.
+    pub fn resolve(&self, view: &str, key: BlockKey) -> Result<Option<Object>> {
+        self.graph.resolve(view, key)
+    }
+    pub fn view_digest(&self, view: &str) -> Result<Option<[u8; 32]>> {
+        self.graph.view_digest(view)
+    }
+    pub fn fork_view(&mut self, source: &str, name: &str, writable: bool) -> Result<u64> {
+        self.graph.fork_view(source, name, writable)
+    }
+    pub fn delete_view(&mut self, name: &str) -> Result<()> {
+        self.graph.delete_view(name)
+    }
+    pub fn unmap(&mut self, view: &str, key: BlockKey) -> Result<()> {
+        self.graph.unmap(view, key)
+    }
+    pub fn share_object(&mut self, view: &str, key: BlockKey, object: u64) -> Result<()> {
+        self.graph.share_object(view, key, object)
+    }
+    pub fn rollback_blocks(&mut self, dest: &str, source: &str) -> Result<()> {
+        self.graph.rollback_blocks(dest, source)
+    }
+    pub fn rotate(&mut self) -> Result<()> {
+        self.graph.rotate()
+    }
+    pub fn collect_nodes(&mut self, budget: usize) -> Result<usize> {
+        self.graph.collect_nodes(budget)
+    }
+    pub fn audit(&self) -> Result<audit::AuditReport> {
+        self.graph.audit()
+    }
+
+    pub fn repair_metadata_members(
+        &mut self,
+    ) -> Result<BTreeMap<String, std::result::Result<super::super::CommitIo, String>>> {
+        self.graph.tree.repair_stale()
+    }
+
+    fn ensure_data_barrier(&mut self) -> Result<()> {
+        let tree = &mut self.graph.tree;
+        if tree.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "managed graph must reopen".into(),
+            ));
+        }
+        // Deliberately conservative: every configured member must certify
+        // the current generation before allocating or reusing data space.
+        tree.confirm_all(tree.configured_members)
+    }
+
+    fn prepare_encoding(
+        regions: &BTreeMap<String, DataRegion>,
+        tx: &mut edit::Edit<'_>,
+        mut encoding: FileBlock,
+        payloads: &[Vec<u8>],
+    ) -> Result<FileBlock> {
+        if encoding.encrypted
+            || encoding.shards.is_empty()
+            || encoding.shards.len() > MAX_SHARDS
+            || encoding.shards.len() != payloads.len()
+            || encoding.raw_size > MAX_PAYLOAD
+        {
+            return Err(invalid(
+                "unsupported managed encoding geometry or encryption",
+            ));
+        }
+        encoding.raw_offset = 0;
+        let mut total = 0usize;
+        for (shard, payload) in encoding.shards.iter_mut().zip(payloads) {
+            total = total
+                .checked_add(payload.len())
+                .filter(|n| *n <= MAX_PAYLOAD)
+                .ok_or_else(|| invalid("managed write exceeds payload budget"))?;
+            if payload.is_empty()
+                || shard.location.is_some()
+                || shard.size != payload.len()
+                || shard.sha256 != hex::encode(Sha256::digest(payload))
+            {
+                return Err(invalid("managed shard template or checksum mismatch"));
+            }
+            let region = regions
+                .get(&shard.disk_id)
+                .ok_or_else(|| invalid("unconfigured placement device"))?;
+            let generation = tx.id()?;
+            let extent = free::allocate(tx, region, payload.len() as u64, generation)?;
+            shard.location = Some(ShardLocation::RawExtent(extent));
+        }
+        Ok(encoding)
+    }
+
+    fn persist_payloads(&mut self, encoding: &FileBlock, payloads: &[Vec<u8>]) -> Result<()> {
+        let tree = &mut self.graph.tree;
+        let result = (|| {
+            let mut disks = BTreeSet::new();
+            for (shard, data) in encoding.shards.iter().zip(payloads) {
+                let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                    return Err(corrupt("missing prepared data placement"));
+                };
+                tree.backend
+                    .write_at(&extent.disk_id, extent.offset, data)?;
+                disks.insert(extent.disk_id.clone());
+            }
+            for disk in disks {
+                tree.backend.flush_device(&disk)?;
+            }
+            for (shard, expected) in encoding.shards.iter().zip(payloads) {
+                let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                    return Err(corrupt("missing prepared data placement"));
+                };
+                // Some backends do not implement cache invalidation. Flush
+                // is mandatory; cache-drop is best effort, not power-cut proof.
+                let _ = tree
+                    .backend
+                    .drop_cache(&extent.disk_id, extent.offset, extent.length);
+                let mut bytes = vec![0; expected.len()];
+                tree.backend
+                    .read_at(&extent.disk_id, extent.offset, &mut bytes)?;
+                if bytes != *expected {
+                    return Err(ArgosError::Checksum(
+                        "staged object shard readback mismatch".into(),
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            tree.fenced = true;
+        }
+        result
+    }
+
+    /// The engine allocates addresses itself, validates the complete edit,
+    /// writes/flushes/verifies the staged shards, then publishes mapping,
+    /// ownership and allocator changes in one quorum transaction.
+    /// The decoder is trusted code operating on the supplied encoded bytes.
+    pub fn write_new(
+        &mut self,
+        view: &str,
+        key: BlockKey,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<u64> {
+        self.ensure_data_barrier()?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let encoding = Self::prepare_encoding(&self.regions, &mut tx, encoding, payloads)?;
+        verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
+        let id = tx.id()?;
+        let object = Object {
+            id,
+            length: encoding.raw_size as u64,
+            digest: encoding.raw_sha256.clone(),
+            placement: Placement {
+                revision: 1,
+                encoding,
+            },
+        };
+        tx.index_placement(id, &object.placement)?;
+        tx.put(id_key(OBJECT, id), &object)?;
+        tx.put(id_key(OBJECT_REF, id), &0u64)?;
+        tx.replace_mapping(
+            view,
+            key,
+            Some(Mapping {
+                object: id,
+                length: object.length,
+            }),
+        )?;
+        let changes = tx.finish()?;
+        self.persist_payloads(&object.placement.encoding, payloads)?;
+        self.graph.tree.commit(&changes)?;
+        Ok(id)
+    }
+
+    pub fn relocate(
+        &mut self,
+        id: u64,
+        expected_revision: u64,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.ensure_data_barrier()?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let mut object: Object = tx.require(id_key(OBJECT, id))?;
+        if object.id != id
+            || object.placement.revision != expected_revision
+            || tx.require::<u64>(id_key(OBJECT_REF, id))? == 0
+        {
+            return Err(ArgosError::Conflict(
+                "object placement revision changed".into(),
+            ));
+        }
+        let encoding = Self::prepare_encoding(&self.regions, &mut tx, encoding, payloads)?;
+        verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
+        if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
+            return Err(invalid("relocation changes object bytes"));
+        }
+        let revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| corrupt("placement revision exhausted"))?;
+        let next = Placement { revision, encoding };
+        tx.index_placement(id, &next)?;
+        tx.retire_placement(id, object.placement)?;
+        object.placement = next;
+        tx.put(id_key(OBJECT, id), &object)?;
+        let changes = tx.finish()?;
+        self.persist_payloads(&object.placement.encoding, payloads)?;
+        self.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+
+    fn read_shards(&self, encoding: &FileBlock) -> Result<Vec<Option<Vec<u8>>>> {
+        if encoding.shards.is_empty() || encoding.shards.len() > MAX_SHARDS {
+            return Err(corrupt("invalid managed shard count"));
+        }
+        let mut payloads = Vec::new();
+        let mut total = 0usize;
+        for shard in &encoding.shards {
+            let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                return Err(corrupt("missing managed extent"));
+            };
+            if shard.disk_id != extent.disk_id {
+                return Err(corrupt("managed shard device identity mismatch"));
+            }
+            let region = self
+                .regions
+                .get(&extent.disk_id)
+                .ok_or_else(|| corrupt("unknown managed data region"))?;
+            free::validate_range(
+                region,
+                free::Range {
+                    offset: extent.offset,
+                    length: extent.length,
+                },
+            )?;
+            total = total
+                .checked_add(shard.size)
+                .filter(|n| *n <= MAX_PAYLOAD)
+                .ok_or_else(|| corrupt("managed read exceeds budget"))?;
+            if shard.size == 0 || shard.size as u64 > extent.length {
+                return Err(corrupt("invalid managed shard size"));
+            }
+            let mut data = vec![0; shard.size];
+            let read =
+                self.graph
+                    .tree
+                    .backend
+                    .read_shard_at(&extent.disk_id, extent.offset, &mut data);
+            if read.is_ok() && hex::encode(Sha256::digest(&data)) == shard.sha256 {
+                payloads.push(Some(data));
+            } else {
+                payloads.push(None);
+            }
+        }
+        Ok(payloads)
+    }
+
+    pub fn read_verified(
+        &self,
+        view: &str,
+        key: BlockKey,
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.graph.read_verified(view, key, |encoding| {
+            let payloads = self
+                .read_shards(encoding)?
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| ArgosError::Checksum("managed shard missing or damaged".into()))?;
+            decode(encoding, &payloads)
+        })
+    }
+
+    /// Reclaim at most a bounded number of retired placements. The previous
+    /// root must no longer expose them, and all configured members must
+    /// certify that root. The ownership index, retirement record and free
+    /// intervals change in the SAME certified transaction.
+    pub fn collect_placements(&mut self, budget: usize) -> Result<usize> {
+        if !(1..=32).contains(&budget) {
+            return Err(invalid("placement GC budget must be 1..32"));
+        }
+        self.ensure_data_barrier()?;
+        // A repaired member may retain a much older alternate root even
+        // after it certifies the newest generation. A numeric txid gap
+        // alone does not prove that every old physical reader root rotated.
+        let oldest_retained = self
+            .graph
+            .tree
+            .members
+            .iter()
+            .flat_map(|member| member.roots.iter().flatten().map(|root| root.txid))
+            .min()
+            .ok_or_else(|| corrupt("missing retained metadata root"))?;
+        let (retired, _) = self.graph.retired_placements(None, budget)?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let mut done = 0;
+        for (id, record) in retired {
+            if record.retired_at >= self.graph.txid() || oldest_retained < record.retired_at {
+                break;
+            }
+            if record.placement.encoding.shards.len() > MAX_SHARDS {
+                return Err(corrupt("invalid retired placement fanout"));
+            }
+            for shard in &record.placement.encoding.shards {
+                let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                    return Err(corrupt("missing retired extent"));
+                };
+                let index = placement_key(extent)?;
+                let owner: PlacementOwner = tx.require(index.clone())?;
+                if owner.object != record.object
+                    || owner.revision != record.placement.revision
+                    || owner.slot != shard.slot
+                    || owner.extent != *extent
+                {
+                    return Err(corrupt("retired physical owner mismatch"));
+                }
+                let region = self
+                    .regions
+                    .get(&extent.disk_id)
+                    .ok_or_else(|| corrupt("missing retired data region"))?;
+                free::release(&mut tx, region, extent)?;
+                tx.remove(index);
+            }
+            tx.remove(retirement_key(b'P', id));
+            done += 1;
+        }
+        if done != 0 {
+            let changes = tx.finish()?;
+            self.graph.tree.commit(&changes)?;
+        }
+        Ok(done)
+    }
+}

@@ -8,6 +8,8 @@ pub struct AuditReport {
     pub retired_edges: usize,
     pub retired_placements: usize,
     pub owned_extents: usize,
+    pub free_extents: usize,
+    pub free_bytes: u128,
 }
 
 fn number(bytes: &[u8]) -> Result<u64> {
@@ -87,6 +89,7 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     let mut queue = Vec::<RetiredNode>::new();
     let mut retired = Vec::<RetiredPlacement>::new();
     let mut placement = BTreeMap::<TypedKey, PlacementOwner>::new();
+    let mut allocator_records = BTreeMap::new();
     for (key, value) in records {
         let suffix = &key.as_bytes()[2..];
         let allocated = match key.domain() {
@@ -162,6 +165,10 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                     _ => return Err(corrupt("unknown retirement record")),
                 }
                 Some(id)
+            }
+            8 | 9 if state.managed => {
+                allocator_records.insert(key, value);
+                None
             }
             LIFECYCLE if key == lifecycle_key() => None,
             _ => return Err(corrupt("foreign record in isolated object graph")),
@@ -257,6 +264,11 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     if tree.audit_allocators().values().any(Result::is_err) {
         return Err(corrupt("member-local physical allocator audit failed"));
     }
+    let (free_extents, free_bytes) = if state.managed {
+        super::managed::audit_free(tree, &allocator_records, &placement)?
+    } else {
+        (0, 0)
+    };
     Ok(AuditReport {
         views: views.len(),
         logical_nodes: nodes.len(),
@@ -264,5 +276,7 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
         retired_edges: queue.len(),
         retired_placements: retired.len(),
         owned_extents: placement.len(),
+        free_extents,
+        free_bytes,
     })
 }

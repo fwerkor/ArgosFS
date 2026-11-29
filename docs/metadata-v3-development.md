@@ -49,7 +49,7 @@ materialized volume adapter. It is not a new production format or mkfs path.
   from the persistent ordered queue after reopening. An edge is ineligible
   until the predecessor recovery root has rotated. Zero object ownership
   and placement replacement enqueue the old encoding; its physical extent
-  ownership is retained. The engine never publishes raw free space.
+  ownership is retained. The original unmanaged engine never publishes raw free space; the managed variant described below implements certified free-space publication.
 - An explicit exhaustive audit independently reconstructs node and object
   counts and placement indexes from all published and retired roots and
   verifies member-local allocator state. Normal open reads the lifecycle
@@ -59,13 +59,60 @@ The isolated engine uses the design's object domains 17–21 and 23 plus an
 ordered placement index in domain 12. The existing experimental root
 feature bit remains unchanged: the materialized volume adapter rejects
 these domains rather than interpreting an incompatible Block mapping.
-Do not enable the final bit 3 yet. Before volume integration, the actual
-data allocator must own reservations and atomically consume retired
-placements after the full reader/recovery barrier; encryption/key
+Do not enable the final bit 3 yet. The managed variant owns reservations and consumes retired placements; before
+volume integration, the process-level reader/recovery barrier must also be enforced; encryption/key
 registry, namespace roots and stable object AAD still require integration.
 The current raw encoding descriptor reuses FileBlock encoding fields.
 The logical-node GC budget is a record/edge bound, not a measured
 wall-clock or physical-I/O limit.
+
+## Managed object data allocator and native encoding
+
+The isolated canonical engine now also supports `ManagedObjectGraph`, a
+managed data path using the same certified metadata transaction as the
+logical object graph. The previous externally allocated graph API refuses
+managed arenas. No production superblock flag or CLI creation path has
+been added.
+
+- Each member has a validated, aligned, nonoverlapping data region. Two
+  authenticated ordered free indexes (offset and length/offset, domain 9)
+  support best-fit allocation, split and predecessor/successor coalescing.
+  The transaction overlay merges bounded seeks with pending edits. Ordinary
+  allocation does not materialize the entire free list. The region geometry
+  is in domain 8. The full audit independently verifies both indexes and
+  exact coverage by free/current/retired extents.
+- A write or relocation reserves addresses in the canonical transaction
+  overlay, validates all mappings, writes the staged data, flushes each
+  destination and verifies the readback before publishing ownership and
+  allocation changes. Failed preflight does not write data; data I/O
+  failure fences the handle. Each allocation has a durable unique
+  generation when committed. A failed certificate acknowledgement is
+  resolved by reopening; there is no separate free-space commit.
+- Bounded physical placement GC removes the retirement record, exact
+  reverse-index owner and both free-index entries atomically. All current
+  members must certify the selected root; every retained member root must
+  be at or beyond the placement's retirement generation before reclaim.
+  A stale repaired member's older alternate root can delay reclamation.
+  Actual addresses can then be reused without aliasing the earlier
+  generation. Rust borrowing serializes same-handle reads and reclamation.
+- Native Reed-Solomon encoding uses the repository codec with authenticated
+  data/parity geometry and per-shard checksums. Missing or corrupt shard
+  payloads are erasures; reconstructed payloads and decoded content are
+  checked. None/LZ4/Zstd decoding is bounded by the authenticated logical
+  length. A snapshot-only object can be re-encoded to a different layout,
+  compression and disk placement without changing its historical Block
+  root or object ID.
+
+This is a data-plane implementation on the isolated object engine, not
+the live ArgosFs volume or FUSE integration. The managed handle assumes
+exclusive ownership of the backend for its lifetime, including quiescing
+old asynchronous I/O before reopen. It conservatively requires all
+configured metadata members for data allocation/reclamation and validates
+data regions against those members. It does not acquire a cross-process
+pool lease, implement degraded mounting/writes, encryption/key lifecycle,
+the final namespace root catalog, or automatic maintenance scheduling.
+The native codec is unencrypted; the generic payload decoder is a trusted
+internal callback. These limitations remain production release gates.
 
 ## Experimental snapshot implementation
 

@@ -22,6 +22,70 @@ impl<'a> Edit<'a> {
             None => read(self.tree, key),
         }
     }
+    /// Merge a bounded point/range seek with the dirty overlay. Deleted
+    /// underlying keys are skipped; at most the overlay's changed keys
+    /// can force additional seeks. This avoids whole free-tree scans.
+    pub(super) fn seek(
+        &self,
+        start: Bound<TypedKey>,
+        end: Bound<TypedKey>,
+        order: ScanOrder,
+    ) -> Result<Option<(TypedKey, Vec<u8>)>> {
+        let in_range = |key: &TypedKey| {
+            let lower = match &start {
+                Bound::Included(k) => key >= k,
+                Bound::Excluded(k) => key > k,
+                Bound::Unbounded => true,
+            };
+            let upper = match &end {
+                Bound::Included(k) => key <= k,
+                Bound::Excluded(k) => key < k,
+                Bound::Unbounded => true,
+            };
+            lower && upper
+        };
+        let mut overlay = self
+            .changes
+            .iter()
+            .filter(|(key, value)| in_range(key) && value.is_some());
+        let candidate = match order {
+            ScanOrder::Ascending => overlay.next(),
+            ScanOrder::Descending => overlay.next_back(),
+        }
+        .map(|(key, value)| (key.clone(), value.as_ref().unwrap().clone()));
+        let mut window = ScanWindow {
+            start: start.clone(),
+            end: end.clone(),
+            max_records: 1,
+            max_bytes: SCAN_BYTES,
+            order,
+        };
+        let base = loop {
+            let Some((key, value)) = self.tree.scan(&window)?.records.pop() else {
+                break None;
+            };
+            if !self.changes.contains_key(&key) {
+                break Some((key, value));
+            }
+            match order {
+                ScanOrder::Ascending => window.start = Bound::Excluded(key),
+                ScanOrder::Descending => window.end = Bound::Excluded(key),
+            }
+        };
+        Ok(match (candidate, base) {
+            (Some(a), Some(b)) => Some(
+                if (order == ScanOrder::Ascending && a.0 < b.0)
+                    || (order == ScanOrder::Descending && a.0 > b.0)
+                {
+                    a
+                } else {
+                    b
+                },
+            ),
+            (a, b) => a.or(b),
+        })
+    }
+
     pub(super) fn require<T: DeserializeOwned>(&self, key: TypedKey) -> Result<T> {
         self.get(key)?
             .ok_or_else(|| corrupt("missing logical edit record"))

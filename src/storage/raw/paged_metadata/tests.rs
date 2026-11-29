@@ -581,3 +581,6 @@ mod snapshot_tests;
 
 #[path = "object_tests.rs"]
 mod object_tests;
+
+#[path = "managed_object_tests.rs"]
+mod managed_object_tests;

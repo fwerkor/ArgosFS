@@ -3,7 +3,8 @@
 //! This engine is isolated from the materializing volume adapter until the
 //! allocator, reader fences and namespace root set are integrated. It uses
 //! the final reserved object domains, but does not advertise final feature
-//! negotiation. No method returns a physical extent to the raw allocator.
+//! negotiation. ManagedObjectGraph integrates an experimental disk-resident
+//! data allocator without exposing it to the legacy volume adapter.
 use super::typed::{decode_record, encode_record};
 use super::{ScanOrder, ScanWindow, TypedChanges, TypedKey, TypedMetadata};
 use crate::error::{ArgosError, Result};
@@ -17,6 +18,8 @@ use std::{
 
 mod audit;
 mod edit;
+mod managed;
+pub use managed::{DataRegion, ManagedObjectGraph, ObjectLayout};
 
 const VIEW: u16 = 17;
 const OBJECT: u16 = 18;
@@ -224,6 +227,8 @@ struct View {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Lifecycle {
     next_id: u64,
+    #[serde(default)]
+    managed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -280,7 +285,15 @@ pub struct ObjectGraph {
 impl ObjectGraph {
     /// Initialize a fresh, exclusively owned graph. Do not mix with a
     /// materialized image: that adapter cannot represent final object domains.
-    pub fn initialize(mut tree: TypedMetadata) -> Result<Self> {
+    pub fn initialize(tree: TypedMetadata) -> Result<Self> {
+        Self::initialize_with(tree, false, TypedChanges::new())
+    }
+
+    fn initialize_with(
+        mut tree: TypedMetadata,
+        managed: bool,
+        mut changes: TypedChanges,
+    ) -> Result<Self> {
         if tree.txid() != 0
             || !tree
                 .scan(&ScanWindow {
@@ -295,28 +308,34 @@ impl ObjectGraph {
         {
             return Err(invalid("object graph requires unused metadata arena"));
         }
-        tree.commit(&TypedChanges::from([
-            (
-                lifecycle_key(),
-                Some(encode_record(&Lifecycle { next_id: 2 })?),
-            ),
-            (
-                view_key("live")?,
-                Some(encode_record(&View {
-                    id: 1,
-                    writable: true,
-                    root: None,
-                })?),
-            ),
-        ]))?;
+        changes.insert(
+            lifecycle_key(),
+            Some(encode_record(&Lifecycle {
+                next_id: 2,
+                managed,
+            })?),
+        );
+        changes.insert(
+            view_key("live")?,
+            Some(encode_record(&View {
+                id: 1,
+                writable: true,
+                root: None,
+            })?),
+        );
+        tree.commit(&changes)?;
         Ok(Self { tree })
     }
 
     pub fn open(tree: TypedMetadata) -> Result<Self> {
+        Self::open_with(tree, false)
+    }
+
+    fn open_with(tree: TypedMetadata, managed: bool) -> Result<Self> {
         let state: Lifecycle = required(&tree, lifecycle_key())?;
         let live: View = required(&tree, view_key("live")?)?;
-        if state.next_id < 2 || live.id != 1 || !live.writable {
-            return Err(corrupt("invalid object graph lifecycle or live view"));
+        if state.next_id < 2 || live.id != 1 || !live.writable || state.managed != managed {
+            return Err(corrupt("invalid object graph lifecycle or allocator mode"));
         }
         if let Some(root) = live.root {
             let node: Node = required(&tree, id_key(NODE, root.id))?;

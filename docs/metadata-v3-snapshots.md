@@ -21,6 +21,13 @@ snapshot. It must not be advertised or silently imported as one.
 > publication, namespace roots, FUSE and the final feature bit remain
 > release gates. See the development document for implementation status.
 
+> The isolated managed variant now implements actual data-region allocation,
+> checksum-verified data writes, atomic free-index/owner publication and
+> bounded physical placement retirement with retained-root checks. Native
+> RS reads and re-encoding cover historical-only objects. The process-wide
+> lease, degraded volume paths, complete namespace and production format
+> remain unimplemented. See the development document.
+
 ## 1. Scope and contract
 
 The first production implementation supports atomic, pool-wide read-only
