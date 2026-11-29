@@ -71,6 +71,8 @@ impl Identity {
             right |= 0o1;
         }
         if right == 0 {
+            // Only non-DAC rights were requested (e.g. plain SYNCHRONIZE), so
+            // the mode bits have nothing to say and the right is granted.
             return Ok(true);
         }
         // Ownership changes are not a DAC right; callers check them separately.
@@ -400,6 +402,43 @@ mod tests {
             groups: None,
         };
         assert!(opaque.check(&n, READ_DATA).is_err());
+    }
+
+    #[test]
+    fn execute_only_grant_and_inherited_directory_acl_authorize_correctly() {
+        // An execute-only grant must allow traversal but deny reads; a naive
+        // "any bit set means allow" implementation would leak the read.
+        let acl = Nfs4Acl {
+            entries: vec![Nfs4Ace {
+                ace_type: Nfs4AceType::Allow,
+                principal: "EVERYONE@".into(),
+                flags: vec![],
+                permissions: vec!["execute".into()],
+            }],
+        };
+        let dir = node(0, Some(acl.clone()));
+        let who = Identity {
+            uid: 1001,
+            gid: 1001,
+            groups: Some(vec![1001]),
+        };
+        assert!(who.check(&dir, EXECUTE).is_ok());
+        assert!(who.check(&dir, READ_DATA).is_err());
+        assert!(who.check(&dir, EXECUTE | READ_DATA).is_err());
+
+        // An inherited ACE carries into a child without re-granting more.
+        let inheriting = Nfs4Acl {
+            entries: vec![Nfs4Ace {
+                ace_type: Nfs4AceType::Allow,
+                principal: "EVERYONE@".into(),
+                flags: vec!["file-inherit".into(), "directory-inherit".into()],
+                permissions: vec!["read-data".into()],
+            }],
+        };
+        let child = inherited(&inheriting, false).expect("file inherits");
+        let file = node(0, Some(child));
+        assert!(who.check(&file, READ_DATA).is_ok());
+        assert!(who.check(&file, WRITE_DATA).is_err());
     }
 
     #[test]

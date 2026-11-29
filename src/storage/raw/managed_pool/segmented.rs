@@ -1351,6 +1351,60 @@ mod tests {
     }
 
     #[test]
+    fn repeated_middle_extension_keeps_every_span_contiguous_and_reclaimable() {
+        let (_dir, paths, mut pool) = fixture();
+        let before = pool.metadata_backed_bytes();
+        let bytes = 512 * 1024;
+        for round in 0..3u64 {
+            let regions = pool.fs.data_regions();
+            let run = pool.fs.largest_free_run_below(u64::MAX).unwrap();
+            let mut planned = std::collections::BTreeMap::new();
+            for region in &regions {
+                // Alternate between the tail and a genuine interior hole, so a
+                // planning bug that assumed "the tail is the highest span"
+                // would show up on the very next round.
+                let (offset, length) = run[&region.disk_id];
+                let start = if round % 2 == 0 {
+                    offset + length - bytes
+                } else {
+                    region.data_end() - bytes
+                };
+                planned.insert(region.disk_id.clone(), (start, bytes));
+            }
+            pool.fs.reserve_metadata_intervals(&planned).unwrap();
+            pool = pool.extend_metadata(bytes).unwrap();
+            for region in pool.fs.data_regions() {
+                // Every span must stay ordered and non-touching; a bad planner
+                // would either overlap a hole or emit an empty span.
+                region.validate_geometry().unwrap();
+                assert!(region.capacity().unwrap() > 0);
+            }
+            pool.fs.audit().unwrap();
+            let id = pool
+                .fs
+                .create("live", 1, format!("r{round}").as_bytes(), NamespaceKind::File, 0o600, 0, 0)
+                .unwrap();
+            pool.fs
+                .write_at("live", id, 0, format!("round {round}").as_bytes(), &pool.layout)
+                .unwrap();
+            pool.fs.audit().unwrap();
+        }
+        let pool = pool.reclaim_metadata().unwrap();
+        assert_eq!(pool.metadata_backed_bytes(), before);
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        for round in 0..3u64 {
+            let id = pool.fs.resolve_path("live", format!("/r{round}").as_bytes(), false).unwrap();
+            assert_eq!(
+                pool.fs.read_at("live", id, 0, 32).unwrap(),
+                format!("round {round}").into_bytes()
+            );
+        }
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
     fn append_preserves_arena_identity_and_recovers_reserved_tail() {
         let (_dir, paths, mut pool) = fixture();
         let id = pool

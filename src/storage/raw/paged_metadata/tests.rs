@@ -584,3 +584,6 @@ mod object_tests;
 
 #[path = "managed_object_tests.rs"]
 mod managed_object_tests;
+
+#[path = "conversion_tests.rs"]
+mod conversion_tests;
