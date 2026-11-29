@@ -1105,3 +1105,228 @@ fn managed_capacity_and_combined_setattr_are_transactional() {
     assert_eq!(fs.capacity_usage().unwrap()[0].free, initial);
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_degraded_mount_writes_and_scrubs_snapshot_only_objects() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(4, 128);
+    let devices = backend
+        .list_devices()
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.device_id, d.path))
+        .collect::<Vec<_>>();
+    drop(backend);
+    let mut fs =
+        ManagedFilesystem::format_exclusive_loop(devices.clone(), POOL, arenas.clone(), regions)
+            .unwrap();
+    let old_layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let new_layout = ObjectLayout {
+        devices: vec!["disk-0001".into(), "disk-0002".into(), "disk-0003".into()],
+        ..old_layout.clone()
+    };
+    let data = (0..17000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let ino = fs
+        .create("live", 1, b"history", NamespaceKind::File, 0o644, 0, 0)
+        .unwrap();
+    fs.write_at("live", ino, 0, &data, &old_layout).unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.unlink("live", 1, b"history").unwrap();
+    for _ in 0..8 {
+        fs.maintenance_step().unwrap();
+    }
+    let (objects, more) = fs.objects_page(None, 1).unwrap();
+    assert!(!more);
+    let original = objects[0].id;
+    drop(fs);
+    let available = devices
+        .iter()
+        .filter(|(id, _)| id != "disk-0000")
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut fs =
+        ManagedFilesystem::open_exclusive_loop_degraded(available, POOL, arenas.clone()).unwrap();
+    assert_eq!(fs.read_at("saved", ino, 0, data.len()).unwrap(), data);
+    let current = fs
+        .create("live", 1, b"new", NamespaceKind::File, 0o644, 0, 0)
+        .unwrap();
+    let before = fs.txid();
+    assert!(fs
+        .write_at("live", current, 0, b"bad layout", &old_layout)
+        .is_err());
+    assert_eq!(fs.txid(), before);
+    fs.write_at("live", current, 0, b"new data", &new_layout)
+        .unwrap();
+    assert_eq!(fs.read_at("live", current, 0, 20).unwrap(), b"new data");
+    let first = fs.scrub_page(None, 1, Some(&new_layout)).unwrap();
+    assert_eq!(first.scanned, 1);
+    assert_eq!(first.damaged, 1);
+    assert_eq!(first.repaired, 1);
+    assert_eq!(first.next, Some(original));
+    assert!(first.more && first.failures.is_empty());
+    let second = fs.scrub_page(first.next, 1, Some(&new_layout)).unwrap();
+    assert_eq!(second.scanned, 1);
+    assert_eq!(second.damaged, 0);
+    assert!(!second.more);
+    assert_eq!(fs.read_at("saved", ino, 0, data.len()).unwrap(), data);
+    assert!(fs.collect_placements(1).is_err());
+    fs.sync().unwrap();
+    drop(fs);
+    let mut fs = ManagedFilesystem::open_exclusive_loop(devices, POOL, arenas).unwrap();
+    assert!(fs
+        .repair_metadata_members()
+        .unwrap()
+        .values()
+        .all(std::result::Result::is_ok));
+    assert_eq!(fs.read_at("saved", ino, 0, data.len()).unwrap(), data);
+    assert_eq!(fs.read_at("live", current, 0, 20).unwrap(), b"new data");
+    for _ in 0..16 {
+        fs.maintenance_step().unwrap();
+    }
+    assert_eq!(fs.audit().unwrap().retired_placements, 0);
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    let historical = objects.iter().find(|object| object.id == original).unwrap();
+    assert_eq!(historical.placement.revision, 2);
+    assert!(historical
+        .placement
+        .encoding
+        .shards
+        .iter()
+        .all(|s| s.disk_id != "disk-0000"));
+    assert_eq!(fs.scrub_page(None, 16, None).unwrap().damaged, 0);
+}
+
+#[test]
+fn managed_scrub_cursor_resumes_and_excludes_new_objects() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let id = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o644, 0, 0)
+        .unwrap();
+    fs.write_at("live", id, 0, b"first", &layout).unwrap();
+    fs.write_at("live", id, 65536, b"second", &layout).unwrap();
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    let first = objects[0].id;
+    let second = objects[1].id;
+    let Some(ShardLocation::RawExtent(bad)) = &objects[1].placement.encoding.shards[0].location
+    else {
+        panic!("missing extent");
+    };
+    backend.write_at(&bad.disk_id, bad.offset, b"X").unwrap();
+    backend.flush_device(&bad.disk_id).unwrap();
+    fs.start_scrub(Some(layout.clone())).unwrap();
+    assert!(fs.start_scrub(None).is_err());
+    let (progress, page) = fs.scrub_step(1).unwrap();
+    assert_eq!(progress.after, Some(first));
+    assert_eq!(page.scanned, 1);
+    assert!(!progress.complete);
+    fs.write_at("live", id, 131072, b"new object", &layout)
+        .unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.scrub_progress().unwrap(), Some(progress));
+    let (progress, page) = fs.scrub_step(1).unwrap();
+    assert_eq!(progress.after, Some(second));
+    assert_eq!(page.repaired, 1);
+    // If a new object made the page's "more" bit true, the next page
+    // completes the finite sweep without processing that new object.
+    let progress = if progress.complete {
+        progress
+    } else {
+        fs.scrub_step(1).unwrap().0
+    };
+    assert!(progress.complete);
+    assert_eq!(progress.scanned, 2);
+    assert_eq!(progress.damaged, 1);
+    assert_eq!(progress.repaired, 1);
+    assert_eq!(progress.failed, 0);
+    assert_eq!(fs.read_at("live", id, 65536, 6).unwrap(), b"second");
+    fs.audit().unwrap();
+    fs.start_scrub(None).unwrap();
+    let (progress, _) = fs.scrub_step(16).unwrap();
+    assert!(progress.complete);
+    assert_eq!(progress.scanned, 3);
+    assert_eq!(progress.damaged, 0);
+}
+
+#[test]
+fn managed_member_evacuation_persists_exclusion_and_moves_historical_data() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let old = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let new = ObjectLayout {
+        devices: vec!["disk-0001".into(), "disk-0002".into()],
+        ..old.clone()
+    };
+    let id = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", id, 0, b"historical", &old).unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.write_at("live", id, 0, b"current", &old).unwrap();
+    fs.start_evacuation("disk-0000", new.clone()).unwrap();
+    assert!(fs.write_at("live", id, 65536, b"blocked", &old).is_err());
+    let progress = fs.evacuation_step(1).unwrap();
+    assert_eq!(progress.migrated, 1);
+    assert!(!progress.complete);
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.evacuation_progress().unwrap(), Some(progress));
+    assert!(fs.write_at("live", id, 65536, b"blocked", &old).is_err());
+    fs.write_at("live", id, 65536, b"allowed", &new).unwrap();
+    for _ in 0..32 {
+        if fs.evacuation_step(1).unwrap().complete {
+            break;
+        }
+    }
+    assert!(fs.evacuation_progress().unwrap().unwrap().complete);
+    let usage = fs
+        .capacity_usage()
+        .unwrap()
+        .into_iter()
+        .find(|u| u.disk_id == "disk-0000")
+        .unwrap();
+    assert_eq!(usage.capacity, usage.free);
+    assert_eq!(fs.read_at("saved", id, 0, 20).unwrap(), b"historical");
+    assert_eq!(fs.read_at("live", id, 0, 7).unwrap(), b"current");
+    assert_eq!(fs.read_at("live", id, 65536, 20).unwrap(), b"allowed");
+    assert!(fs.write_at("live", id, 0, b"still blocked", &old).is_err());
+    fs.audit().unwrap();
+    fs.cancel_evacuation().unwrap();
+    fs.write_at("live", id, 0, b"back", &old).unwrap();
+    fs.audit().unwrap();
+}

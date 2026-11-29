@@ -108,10 +108,50 @@ exclusive ownership of the backend for its lifetime, including quiescing
 old asynchronous I/O before reopen. It conservatively requires all
 configured metadata members for data allocation/reclamation and validates
 data regions against those members. It does not acquire a cross-process
-pool lease, implement degraded mounting/writes, encryption/key lifecycle,
+pool lease, implement encryption/key lifecycle,
 the complete production namespace contract, or automatic maintenance scheduling.
 The native codec is unencrypted; the generic payload decoder is a trusted
 internal callback. These limitations remain production release gates.
+
+## Degraded object operations and resumable maintenance
+
+The managed engine has an explicit degraded open mode. The replicated
+region catalog retains geometry and usage counters for absent members,
+while present members are validated against their physical arenas.
+Metadata commits still require the configured majority. Native RS reads
+can reconstruct missing shards, and a write or relocation must explicitly
+select available current-root members (no implicit redundancy downgrade).
+Physical retirement GC continues to require every configured member and
+the retained-root barrier; logical GC can proceed without freeing those
+extents. The local exclusive-loop open accepts a subset of images but
+requires the complete configured arena set. It is not a raw-device or
+cross-host fencing protocol.
+
+Scrub traverses the ordered stable object table, including historical-only
+objects, rather than the live namespace. Each bounded page checks the
+encoding and shard/content digests and optionally re-encodes recoverable
+damage into an explicit layout. Persistent scrub state records a finite
+allocation high-water mark, cursor, counters and last error. Reopen
+resumes the sweep; objects created after the sweep began are deferred to
+the next sweep. A repair committed before a lost cursor publication may
+be checked again; counters describe completed cursor pages, not attempts.
+Budgets bound object records, not elapsed time or bytes per second.
+
+Directed evacuation persists an allocation exclusion before scanning the
+target member's reverse placement index. Current placements are migrated
+by object ID, retired revisions are skipped, and the cursor survives
+reopen. Completion requires the target to have no remaining current or
+retired data owners. Allocation exclusion remains until explicitly
+cancelled. This is data evacuation, not a joint-quorum membership removal
+or physical device replacement. Relocation currently re-encodes and
+rewrites the whole object and needs spare capacity. Full background
+scheduler integration and production topology transitions remain open.
+
+Tests cover a four-member pool with one absent device, degraded writes
+using a healthy explicit layout, scrub repair of a snapshot-only object,
+returning metadata member repair, retained-root retirement, finite
+persistent scrub resume, and persistent member evacuation with live and
+historical data.
 
 ## Disk-resident namespace and read-only FUSE views
 
@@ -212,7 +252,7 @@ block accounting, complete POSIX access and locking semantics, and
 concurrent optimized I/O remain release gates. The local lease is
 cooperative and covers ordinary image files, not direct uncooperative
 I/O, raw-device aliases or multiple hosts. There is no production CLI
-or superblock entry. Degraded writes, encrypted object identity and
+or superblock entry. Automatic degraded layout selection, encrypted object identity and
 production topology/migration integration still require implementation.
 The prototype format remains unfrozen.
 

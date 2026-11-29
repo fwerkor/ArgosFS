@@ -53,7 +53,17 @@ impl ManagedFilesystem {
         })
     }
     pub fn open(tree: TypedMetadata) -> Result<Self> {
-        let inner = ManagedObjectGraph::open_inner(tree)?;
+        Self::open_mode(tree, false)
+    }
+    pub fn open_degraded(tree: TypedMetadata) -> Result<Self> {
+        Self::open_mode(tree, true)
+    }
+    fn open_mode(tree: TypedMetadata, degraded: bool) -> Result<Self> {
+        let inner = if degraded {
+            ManagedObjectGraph::open_inner_mode(tree, true)?
+        } else {
+            ManagedObjectGraph::open_inner(tree)?
+        };
         let tx = edit::Edit::new(&inner.graph.tree)?;
         let root = ns::inode(&tx, "live", 1)?;
         if root.kind != NamespaceKind::Directory || root.parent != 1 {
@@ -87,6 +97,19 @@ impl ManagedFilesystem {
         fs.leased = true;
         Ok(fs)
     }
+    /// The caller supplies the complete configured arena set and acquires
+    /// exclusive locks on every available image. Majority intersection
+    /// prevents a second cooperating local writer on a disjoint subset.
+    pub fn open_exclusive_loop_degraded(
+        devices: Vec<(String, PathBuf)>,
+        pool: [u8; 16],
+        arenas: Vec<super::super::super::Arena>,
+    ) -> Result<Self> {
+        let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
+        let mut fs = Self::open_degraded(TypedMetadata::open(backend, pool, arenas)?)?;
+        fs.leased = true;
+        Ok(fs)
+    }
     pub fn has_exclusive_loop_lease(&self) -> bool {
         self.leased
     }
@@ -95,6 +118,50 @@ impl ManagedFilesystem {
     }
     /// Physical capacity (not logical capacity under a selected RS layout).
     /// O(number of members) authenticated counter reads; no inode scan.
+    pub fn start_evacuation(
+        &mut self,
+        disk: &str,
+        layout: ObjectLayout,
+    ) -> Result<EvacuationProgress> {
+        self.inner.start_evacuation(disk, layout)
+    }
+    pub fn evacuation_progress(&self) -> Result<Option<EvacuationProgress>> {
+        self.inner.evacuation_progress()
+    }
+    pub fn evacuation_step(&mut self, budget: usize) -> Result<EvacuationProgress> {
+        self.inner.evacuation_step(budget)
+    }
+    pub fn cancel_evacuation(&mut self) -> Result<()> {
+        self.inner.cancel_evacuation()
+    }
+    pub fn start_scrub(&mut self, repair: Option<ObjectLayout>) -> Result<ScrubProgress> {
+        self.inner.start_scrub(repair)
+    }
+    pub fn scrub_progress(&self) -> Result<Option<ScrubProgress>> {
+        self.inner.scrub_progress()
+    }
+    pub fn scrub_step(&mut self, budget: usize) -> Result<(ScrubProgress, ScrubPage)> {
+        self.inner.scrub_step(budget)
+    }
+    pub fn scrub_page(
+        &mut self,
+        after: Option<u64>,
+        budget: usize,
+        repair: Option<&ObjectLayout>,
+    ) -> Result<ScrubPage> {
+        self.inner.scrub_page(after, budget, repair)
+    }
+    pub fn reencode_object(&mut self, id: u64, layout: &ObjectLayout) -> Result<()> {
+        self.inner.reencode_object(id, layout)
+    }
+    pub fn objects_page(&self, after: Option<u64>, budget: usize) -> Result<(Vec<Object>, bool)> {
+        self.inner.objects_page(after, budget)
+    }
+    pub fn repair_metadata_members(
+        &mut self,
+    ) -> Result<BTreeMap<String, std::result::Result<super::super::super::CommitIo, String>>> {
+        self.inner.repair_metadata_members()
+    }
     pub fn capacity_usage(&self) -> Result<Vec<DataUsage>> {
         self.inner.capacity_usage()
     }
@@ -116,7 +183,11 @@ impl ManagedFilesystem {
         }
         self.rotate()?;
         let nodes = self.collect_nodes(32)?;
-        let placements = self.collect_placements(16)?;
+        let placements = if self.inner.can_collect_placements() {
+            self.collect_placements(16)?
+        } else {
+            0
+        };
         Ok(nodes + placements)
     }
     pub fn txid(&self) -> u64 {
@@ -578,6 +649,7 @@ impl ManagedFilesystem {
             bytes.resize(bytes.len().max(within + amount), 0);
             bytes[within..within + amount].copy_from_slice(&data[done..done + amount]);
             let (encoding, payloads) = codec::encode(&bytes, layout)?;
+            self.inner.ensure_layout_available(&encoding)?;
             for payload in &payloads {
                 total_payload = total_payload
                     .checked_add(payload.len())

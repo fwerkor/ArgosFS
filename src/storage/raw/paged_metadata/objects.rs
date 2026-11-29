@@ -22,7 +22,8 @@ mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
 pub use managed::{
-    DataRegion, DataUsage, InodeUpdate, ManagedFilesystem, ManagedObjectGraph, ObjectLayout,
+    DataRegion, DataUsage, EvacuationProgress, InodeUpdate, ManagedFilesystem, ManagedObjectGraph,
+    ObjectLayout, ScrubFailure, ScrubPage, ScrubProgress,
 };
 
 const VIEW: u16 = 17;

@@ -188,6 +188,14 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 None
             }
             LIFECYCLE if key == lifecycle_key() => None,
+            LIFECYCLE if state.managed && key == managed::evacuation_key() => {
+                decode_record::<managed::EvacuationProgress>(&value)?.validate()?;
+                None
+            }
+            LIFECYCLE if state.managed && key == managed::scrub_key() => {
+                decode_record::<managed::ScrubProgress>(&value)?.validate(state.next_id)?;
+                None
+            }
             _ => return Err(corrupt("foreign record in isolated object graph")),
         };
         if allocated.is_some_and(|id| !valid_id(id) || !ids.insert(id)) {

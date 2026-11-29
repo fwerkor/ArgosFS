@@ -3,7 +3,7 @@
 //! A caller must exclusively own the pool/backend for the handle lifetime,
 //! including quiescing old asynchronous I/O before reopen. The Rust borrow
 //! prevents a same-handle reader from racing reclamation. Production process
-//! leases, degraded writes and encrypted object AAD are not implemented here.
+//! leases and encrypted object AAD remain production release gates.
 use super::*;
 use crate::types::DiskStatus;
 
@@ -12,8 +12,11 @@ mod filesystem;
 pub(super) use filesystem::BLOCK_SIZE as NAMESPACE_BLOCK_SIZE;
 pub use filesystem::{InodeUpdate, ManagedFilesystem};
 mod free;
+mod maintenance;
 pub use codec::ObjectLayout;
 pub(super) use free::audit_free;
+pub(super) use maintenance::{evacuation_key, scrub_key};
+pub use maintenance::{EvacuationProgress, ScrubFailure, ScrubPage, ScrubProgress};
 
 const REGION: u16 = 8;
 const FREE: u16 = 9;
@@ -71,8 +74,10 @@ fn change_free(
     tx.put(key, &usage)
 }
 
-fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion]) -> Result<()> {
-    if tree.members.len() != tree.configured_members || regions.len() != tree.configured_members {
+fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool) -> Result<()> {
+    if (!degraded && tree.members.len() != tree.configured_members)
+        || regions.len() != tree.configured_members
+    {
         return Err(invalid(
             "managed object graph requires all configured metadata members",
         ));
@@ -85,31 +90,43 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion]) -> Result<()> 
         .collect::<BTreeMap<_, _>>();
     let mut seen = BTreeSet::new();
     for region in regions {
-        let device = devices
-            .get(&region.disk_id)
-            .ok_or_else(|| ArgosError::MissingDevice(region.disk_id.clone()))?;
-        let arena = tree
-            .members
-            .iter()
-            .find(|m| m.arena.disk_id == region.disk_id)
-            .ok_or_else(|| invalid("unconfigured data member"))?;
-        let arena_end = arena
-            .arena
-            .offset
-            .checked_add(arena.arena.length)
-            .ok_or_else(|| invalid("metadata arena overflow"))?;
         if !seen.insert(&region.disk_id)
-            || device.status != DiskStatus::Online
             || !(4096..=65536).contains(&region.block_size)
             || !region.block_size.is_power_of_two()
             || !region.start.is_multiple_of(region.block_size)
             || !region.end.is_multiple_of(region.block_size)
             || region.end <= region.start
-            || region.end > device.capacity
-            || (region.start < arena_end && arena.arena.offset < region.end)
         {
-            return Err(invalid("invalid or overlapping managed data region"));
+            return Err(invalid("invalid managed data region geometry"));
         }
+        let arena = tree
+            .members
+            .iter()
+            .find(|m| m.arena.disk_id == region.disk_id);
+        match (arena, devices.get(&region.disk_id)) {
+            (Some(arena), Some(device)) => {
+                let arena_end = arena
+                    .arena
+                    .offset
+                    .checked_add(arena.arena.length)
+                    .ok_or_else(|| invalid("metadata arena overflow"))?;
+                if device.status != DiskStatus::Online
+                    || region.end > device.capacity
+                    || (region.start < arena_end && arena.arena.offset < region.end)
+                {
+                    return Err(invalid("invalid or overlapping managed data region"));
+                }
+            }
+            (None, _) if degraded => {}
+            _ => return Err(invalid("unavailable managed member")),
+        }
+    }
+    if tree
+        .members
+        .iter()
+        .any(|m| !seen.contains(&m.arena.disk_id))
+    {
+        return Err(corrupt("configured member has no data region"));
     }
     Ok(())
 }
@@ -117,6 +134,7 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion]) -> Result<()> 
 pub struct ManagedObjectGraph {
     graph: ObjectGraph,
     regions: BTreeMap<String, DataRegion>,
+    degraded: bool,
 }
 
 impl ManagedObjectGraph {
@@ -129,7 +147,7 @@ impl ManagedObjectGraph {
         regions: Vec<DataRegion>,
         with_namespace: bool,
     ) -> Result<Self> {
-        validate_regions(&tree, &regions)?;
+        validate_regions(&tree, &regions, false)?;
         let mut records = TypedChanges::new();
         for region in &regions {
             records.insert(region_key(&region.disk_id)?, Some(encode_record(region)?));
@@ -153,6 +171,7 @@ impl ManagedObjectGraph {
         let graph = ObjectGraph::initialize_with(tree, true, records, with_namespace)?;
         Ok(Self {
             graph,
+            degraded: false,
             regions: regions
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
@@ -169,21 +188,43 @@ impl ManagedObjectGraph {
         Ok(graph)
     }
 
+    pub fn open_degraded(tree: TypedMetadata) -> Result<Self> {
+        let graph = Self::open_inner_mode(tree, true)?;
+        let view: View = required(&graph.graph.tree, view_key("live")?)?;
+        if view.namespace.is_some() {
+            return Err(invalid("namespace arena requires ManagedFilesystem"));
+        }
+        Ok(graph)
+    }
     fn open_inner(tree: TypedMetadata) -> Result<Self> {
+        Self::open_inner_mode(tree, false)
+    }
+    fn open_inner_mode(tree: TypedMetadata, degraded: bool) -> Result<Self> {
         let graph = ObjectGraph::open_with(tree, true)?;
-        let regions = graph
+        // Geometry is replicated, including absent members. Bound startup
+        // by the configured member count; no data extent or inode scan.
+        let limit = graph
             .tree
-            .members
-            .iter()
-            .map(|member| {
-                let region: DataRegion = required(&graph.tree, region_key(&member.arena.disk_id)?)?;
-                if region.disk_id != member.arena.disk_id {
-                    return Err(corrupt("data region key mismatch"));
-                }
-                Ok(region)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        validate_regions(&graph.tree, &regions)?;
+            .configured_members
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| corrupt("member count overflow"))?;
+        let page = graph.tree.scan(&prefix_window(key(REGION, b""), limit))?;
+        if page.more || page.records.len() != graph.tree.configured_members * 2 {
+            return Err(corrupt("managed member catalog count mismatch"));
+        }
+        let mut regions = Vec::new();
+        for (key, value) in page.records {
+            if key.as_bytes().get(2) == Some(&0xff) {
+                continue;
+            }
+            let region: DataRegion = decode_record(&value)?;
+            if region_key(&region.disk_id)? != key {
+                return Err(corrupt("data region key mismatch"));
+            }
+            regions.push(region);
+        }
+        validate_regions(&graph.tree, &regions, degraded)?;
         for region in &regions {
             let usage: DataUsage = required(&graph.tree, usage_key(&region.disk_id)?)?;
             if usage.disk_id != region.disk_id
@@ -195,6 +236,7 @@ impl ManagedObjectGraph {
         }
         Ok(Self {
             graph,
+            degraded,
             regions: regions
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
@@ -267,7 +309,42 @@ impl ManagedObjectGraph {
         }
         // Deliberately conservative: every configured member must certify
         // the current generation before allocating or reusing data space.
-        tree.confirm_all(tree.configured_members)
+        if self.degraded {
+            tree.ensure_certified_base(None)
+        } else {
+            tree.confirm_all(tree.configured_members)
+        }
+    }
+
+    fn ensure_layout_available(&self, encoding: &FileBlock) -> Result<()> {
+        if self
+            .evacuation_progress()?
+            .is_some_and(|p| encoding.shards.iter().any(|s| s.disk_id == p.disk))
+        {
+            return Err(invalid(
+                "member excluded from new allocations by evacuation",
+            ));
+        }
+        if self.degraded {
+            let available = self
+                .graph
+                .tree
+                .members
+                .iter()
+                .filter(|m| m.root_slot(self.graph.tree.current).is_some())
+                .map(|m| m.arena.disk_id.as_str())
+                .collect::<BTreeSet<_>>();
+            if encoding
+                .shards
+                .iter()
+                .any(|s| !available.contains(s.disk_id.as_str()))
+            {
+                return Err(invalid(
+                    "degraded writes require an explicitly available, certified-member layout",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn prepare_encoding(
@@ -376,6 +453,7 @@ impl ManagedObjectGraph {
         namespace_edit: impl FnOnce(&mut edit::Edit<'_>) -> Result<()>,
     ) -> Result<u64> {
         self.ensure_data_barrier()?;
+        self.ensure_layout_available(&encoding)?;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
         let object = Self::stage_object(
             &self.regions,
@@ -439,6 +517,7 @@ impl ManagedObjectGraph {
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
     ) -> Result<()> {
         self.ensure_data_barrier()?;
+        self.ensure_layout_available(&encoding)?;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
         let mut object: Object = tx.require(id_key(OBJECT, id))?;
         if object.id != id
@@ -534,11 +613,28 @@ impl ManagedObjectGraph {
     /// root must no longer expose them, and all configured members must
     /// certify that root. The ownership index, retirement record and free
     /// intervals change in the SAME certified transaction.
+    pub fn can_collect_placements(&self) -> bool {
+        let tree = &self.graph.tree;
+        !tree.fenced
+            && tree.members.len() == tree.configured_members
+            && tree
+                .members
+                .iter()
+                .all(|m| m.root_slot(tree.current).is_some())
+    }
+
     pub fn collect_placements(&mut self, budget: usize) -> Result<usize> {
         if !(1..=32).contains(&budget) {
             return Err(invalid("placement GC budget must be 1..32"));
         }
-        self.ensure_data_barrier()?;
+        if self.graph.tree.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "managed graph must reopen".into(),
+            ));
+        }
+        self.graph
+            .tree
+            .confirm_all(self.graph.tree.configured_members)?;
         // A repaired member may retain a much older alternate root even
         // after it certifies the newest generation. A numeric txid gap
         // alone does not prove that every old physical reader root rotated.

@@ -1,0 +1,393 @@
+//! Object-table maintenance does not walk the live namespace or enumerate
+//! snapshots. Each immutable object is visited once per sweep, including
+//! objects that only have historical references.
+use super::*;
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ScrubFailure {
+    pub object: u64,
+    pub error: String,
+}
+
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
+pub struct ScrubPage {
+    pub scanned: usize,
+    pub damaged: usize,
+    pub repaired: usize,
+    pub failures: Vec<ScrubFailure>,
+    pub next: Option<u64>,
+    pub more: bool,
+}
+
+/// One finite sweep, fenced at the allocation high-water mark at start.
+/// A crash between repair and cursor publication repeats an idempotent
+/// check. Counters count completed durable cursor pages, not attempts.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScrubProgress {
+    pub end_id: u64,
+    pub after: Option<u64>,
+    pub scanned: u64,
+    pub damaged: u64,
+    pub repaired: u64,
+    pub failed: u64,
+    pub complete: bool,
+    pub repair_layout: Option<ObjectLayout>,
+    pub last_error: Option<(u64, String)>,
+}
+pub(in crate::storage::raw::paged_metadata::objects) fn scrub_key() -> TypedKey {
+    key(LIFECYCLE, b"managed-scrub/v1")
+}
+impl ScrubProgress {
+    pub(in crate::storage::raw::paged_metadata::objects) fn validate(
+        &self,
+        next_id: u64,
+    ) -> Result<()> {
+        if self.end_id >= next_id
+            || self.after.is_some_and(|id| id == 0 || id > self.end_id)
+            || self.damaged > self.scanned
+            || self.repaired > self.damaged
+            || self.failed > self.scanned
+            || self
+                .last_error
+                .as_ref()
+                .is_some_and(|(id, e)| *id == 0 || *id > self.end_id || e.len() > 4096)
+        {
+            return Err(corrupt("invalid persistent scrub progress"));
+        }
+        Ok(())
+    }
+}
+impl ManagedObjectGraph {
+    /// Ordered bounded object iteration. A cursor is the last processed
+    /// object ID, not a view-specific offset. New IDs are monotonic.
+    pub fn objects_page(&self, after: Option<u64>, budget: usize) -> Result<(Vec<Object>, bool)> {
+        if !(1..=64).contains(&budget) {
+            return Err(invalid("object maintenance budget must be 1..64"));
+        }
+        let mut window = prefix_window(key(OBJECT, b""), budget);
+        if let Some(id) = after {
+            window.start = Bound::Excluded(id_key(OBJECT, id));
+        }
+        let page = self.graph.tree.scan(&window)?;
+        let mut objects = Vec::new();
+        for (key, bytes) in page.records {
+            let object: Object = decode_record(&bytes)?;
+            if key != id_key(OBJECT, object.id)
+                || object.id == 0
+                || object.length != object.placement.encoding.raw_size as u64
+                || object.digest != object.placement.encoding.raw_sha256
+                || required::<u64>(&self.graph.tree, id_key(OBJECT_REF, object.id))? == 0
+            {
+                return Err(corrupt("invalid object maintenance record"));
+            }
+            objects.push(object);
+        }
+        Ok((objects, page.more))
+    }
+
+    /// Relocate a whole native RS object by stable ID, even when no live
+    /// namespace references it. Decode and validate before writing.
+    pub fn reencode_object(&mut self, id: u64, layout: &ObjectLayout) -> Result<()> {
+        let object: Object = required(&self.graph.tree, id_key(OBJECT, id))?;
+        if object.id != id || required::<u64>(&self.graph.tree, id_key(OBJECT_REF, id))? == 0 {
+            return Err(corrupt("invalid object maintenance ID"));
+        }
+        let data = codec::decode(
+            &object.placement.encoding,
+            self.read_shards(&object.placement.encoding)?,
+        )?;
+        let (encoding, shards) = codec::encode(&data, layout)?;
+        self.relocate(
+            id,
+            object.placement.revision,
+            encoding,
+            &shards,
+            codec::decode_full,
+        )
+    }
+
+    /// Scrub a bounded page of object records. If repair_layout is supplied,
+    /// recoverable damaged objects are rewritten into that explicit layout.
+    /// Failures are surfaced with IDs; ambiguous commit aborts the sweep.
+    /// The caller owns the cursor and may persist it in its scheduler.
+    pub fn scrub_page(
+        &mut self,
+        after: Option<u64>,
+        budget: usize,
+        repair_layout: Option<&ObjectLayout>,
+    ) -> Result<ScrubPage> {
+        self.scrub_page_until(after, budget, repair_layout, None)
+    }
+    fn scrub_page_until(
+        &mut self,
+        after: Option<u64>,
+        budget: usize,
+        repair_layout: Option<&ObjectLayout>,
+        end: Option<u64>,
+    ) -> Result<ScrubPage> {
+        let (mut objects, mut more) = self.objects_page(after, budget)?;
+        if let Some(end) = end {
+            if objects.last().is_some_and(|o| o.id >= end) {
+                more = false;
+            }
+            objects.retain(|o| o.id <= end);
+        }
+        let mut report = ScrubPage {
+            more,
+            ..Default::default()
+        };
+        for object in objects {
+            report.scanned += 1;
+            report.next = Some(object.id);
+            let encoding = &object.placement.encoding;
+            let shards = self.read_shards(encoding)?;
+            let damaged = shards.iter().any(Option::is_none);
+            if damaged {
+                report.damaged += 1;
+            }
+            match codec::decode(encoding, shards) {
+                Ok(data) => {
+                    if let Some(layout) = repair_layout.filter(|_| damaged) {
+                        let result = (|| {
+                            let (new, payloads) = codec::encode(&data, layout)?;
+                            self.relocate(
+                                object.id,
+                                object.placement.revision,
+                                new,
+                                &payloads,
+                                codec::decode_full,
+                            )
+                        })();
+                        match result {
+                            Ok(()) => report.repaired += 1,
+                            Err(err) => {
+                                if self.graph.tree.fenced {
+                                    return Err(err);
+                                }
+                                report.failures.push(ScrubFailure {
+                                    object: object.id,
+                                    error: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(err) => report.failures.push(ScrubFailure {
+                    object: object.id,
+                    error: err.to_string(),
+                }),
+            }
+        }
+        Ok(report)
+    }
+    pub fn scrub_progress(&self) -> Result<Option<ScrubProgress>> {
+        let progress: Option<ScrubProgress> = read(&self.graph.tree, scrub_key())?;
+        if let Some(p) = &progress {
+            p.validate(required::<Lifecycle>(&self.graph.tree, lifecycle_key())?.next_id)?;
+        }
+        Ok(progress)
+    }
+    pub fn start_scrub(&mut self, repair_layout: Option<ObjectLayout>) -> Result<ScrubProgress> {
+        if self.scrub_progress()?.is_some_and(|p| !p.complete) {
+            return Err(ArgosError::Conflict("scrub already active".into()));
+        }
+        if let Some(layout) = &repair_layout {
+            let (encoding, _) = codec::encode(b"validate layout", layout)?;
+            if layout
+                .devices
+                .iter()
+                .any(|id| !self.regions.contains_key(id))
+            {
+                return Err(invalid("unknown repair device"));
+            }
+            self.ensure_layout_available(&encoding)?;
+        }
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let state: Lifecycle = tx.require(lifecycle_key())?;
+        let progress = ScrubProgress {
+            end_id: state.next_id - 1,
+            after: None,
+            scanned: 0,
+            damaged: 0,
+            repaired: 0,
+            failed: 0,
+            complete: false,
+            repair_layout,
+            last_error: None,
+        };
+        tx.put(scrub_key(), &progress)?;
+        let changes = tx.finish()?;
+        self.graph.tree.commit(&changes)?;
+        Ok(progress)
+    }
+    pub fn scrub_step(&mut self, budget: usize) -> Result<(ScrubProgress, ScrubPage)> {
+        let mut progress = self
+            .scrub_progress()?
+            .ok_or_else(|| ArgosError::NotFound("active scrub".into()))?;
+        if progress.complete {
+            return Ok((progress, ScrubPage::default()));
+        }
+        let page = self.scrub_page_until(
+            progress.after,
+            budget,
+            progress.repair_layout.as_ref(),
+            Some(progress.end_id),
+        )?;
+        progress.after = page.next.or(progress.after);
+        progress.scanned = progress
+            .scanned
+            .checked_add(page.scanned as u64)
+            .ok_or_else(|| corrupt("scrub counter overflow"))?;
+        progress.damaged = progress
+            .damaged
+            .checked_add(page.damaged as u64)
+            .ok_or_else(|| corrupt("scrub counter overflow"))?;
+        progress.repaired = progress
+            .repaired
+            .checked_add(page.repaired as u64)
+            .ok_or_else(|| corrupt("scrub counter overflow"))?;
+        progress.failed = progress
+            .failed
+            .checked_add(page.failures.len() as u64)
+            .ok_or_else(|| corrupt("scrub counter overflow"))?;
+        progress.complete = !page.more;
+        if let Some(failure) = page.failures.last() {
+            let error = failure.error.chars().take(1024).collect();
+            progress.last_error = Some((failure.object, error));
+        }
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        tx.put(scrub_key(), &progress)?;
+        let changes = tx.finish()?;
+        self.graph.tree.commit(&changes)?;
+        Ok((progress, page))
+    }
+}
+
+/// A persistent allocation exclusion and directed member evacuation.
+/// Completion proves there are no current or retired data owners on the
+/// member; it does not remove its metadata vote or change topology.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EvacuationProgress {
+    pub disk: String,
+    pub layout: ObjectLayout,
+    pub after: Option<u64>,
+    pub migrated: u64,
+    pub scanned: bool,
+    pub complete: bool,
+}
+pub(in crate::storage::raw::paged_metadata::objects) fn evacuation_key() -> TypedKey {
+    key(LIFECYCLE, b"managed-evacuation/v1")
+}
+impl EvacuationProgress {
+    pub(in crate::storage::raw::paged_metadata::objects) fn validate(&self) -> Result<()> {
+        if self.disk.is_empty()
+            || self.layout.devices.contains(&self.disk)
+            || (self.complete && !self.scanned)
+        {
+            return Err(corrupt("invalid member evacuation progress"));
+        }
+        Ok(())
+    }
+}
+impl ManagedObjectGraph {
+    pub fn evacuation_progress(&self) -> Result<Option<EvacuationProgress>> {
+        let progress: Option<EvacuationProgress> = read(&self.graph.tree, evacuation_key())?;
+        if let Some(p) = &progress {
+            p.validate()?;
+        }
+        Ok(progress)
+    }
+    pub fn start_evacuation(
+        &mut self,
+        disk: &str,
+        layout: ObjectLayout,
+    ) -> Result<EvacuationProgress> {
+        if self.evacuation_progress()?.is_some() {
+            return Err(ArgosError::Conflict(
+                "member evacuation already configured".into(),
+            ));
+        }
+        if !self.regions.contains_key(disk)
+            || layout
+                .devices
+                .iter()
+                .any(|id| !self.regions.contains_key(id) || id == disk)
+        {
+            return Err(invalid(
+                "evacuation layout must exclude the target and use configured devices",
+            ));
+        }
+        let (encoding, _) = codec::encode(b"validate layout", &layout)?;
+        self.ensure_layout_available(&encoding)?;
+        let progress = EvacuationProgress {
+            disk: disk.into(),
+            layout,
+            after: None,
+            migrated: 0,
+            scanned: false,
+            complete: false,
+        };
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        tx.put(evacuation_key(), &progress)?;
+        let changes = tx.finish()?;
+        self.graph.tree.commit(&changes)?;
+        Ok(progress)
+    }
+    pub fn evacuation_step(&mut self, budget: usize) -> Result<EvacuationProgress> {
+        if !(1..=64).contains(&budget) {
+            return Err(invalid("evacuation budget must be 1..64"));
+        }
+        let mut p = self
+            .evacuation_progress()?
+            .ok_or_else(|| ArgosError::NotFound("member evacuation".into()))?;
+        if p.complete {
+            return Ok(p);
+        }
+        if !p.scanned {
+            let (owners, more) = self.graph.member_placements(&p.disk, p.after, budget)?;
+            for owner in owners {
+                let current: Option<Object> = read(&self.graph.tree, id_key(OBJECT, owner.object))?;
+                if let Some(object) = current {
+                    if object.placement.revision == owner.revision {
+                        if !object.placement.encoding.shards.iter().any(|s| {
+                            s.location == Some(ShardLocation::RawExtent(owner.extent.clone()))
+                        }) {
+                            return Err(corrupt("member reverse index disagrees with object"));
+                        }
+                        self.reencode_object(object.id, &p.layout)?;
+                        p.migrated = p
+                            .migrated
+                            .checked_add(1)
+                            .ok_or_else(|| corrupt("evacuation counter overflow"))?;
+                    }
+                }
+                p.after = Some(owner.extent.offset);
+            }
+            p.scanned = !more;
+        }
+        if p.scanned {
+            if self.can_collect_placements() {
+                self.rotate()?;
+                self.collect_placements(budget.min(32))?;
+            }
+            p.complete = self.graph.member_placements(&p.disk, None, 1)?.0.is_empty();
+        }
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        tx.put(evacuation_key(), &p)?;
+        let changes = tx.finish()?;
+        self.graph.tree.commit(&changes)?;
+        Ok(p)
+    }
+    /// Explicitly allow allocations on this member again. Existing moved
+    /// objects are not moved back; any pending retired space remains owned.
+    pub fn cancel_evacuation(&mut self) -> Result<()> {
+        if self.evacuation_progress()?.is_none() {
+            return Ok(());
+        }
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        tx.remove(evacuation_key());
+        let changes = tx.finish()?;
+        self.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+}

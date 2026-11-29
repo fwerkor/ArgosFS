@@ -49,6 +49,13 @@ snapshot. It must not be advertised or silently imported as one.
 > Real mounted writes and audited reopen are tested. This is not a
 > production mount or format activation.
 
+> The managed graph now supports explicit majority-based degraded open,
+> verified writes on an available layout, persistent object-table scrub
+> and directed member data evacuation, including historical-only objects.
+> Physical reclamation still requires all retained-root barriers. Actual
+> membership changes, raw-device fencing and production migration remain
+> distinct release gates.
+
 ## 1. Scope and contract
 
 The first production implementation supports atomic, pool-wide read-only

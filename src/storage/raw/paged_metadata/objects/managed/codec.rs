@@ -4,7 +4,7 @@ use super::*;
 use crate::data::erasure::RsCodec;
 use crate::types::{Compression, Shard, StorageTier};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ObjectLayout {
     pub data_shards: usize,
     pub parity_shards: usize,
@@ -18,7 +18,7 @@ fn layout_id(k: usize, m: usize) -> String {
     format!("managed-rs-v1:{k}:{m}")
 }
 
-fn geometry(encoding: &FileBlock) -> Result<(usize, usize)> {
+pub(super) fn geometry(encoding: &FileBlock) -> Result<(usize, usize)> {
     let Some(tail) = encoding.layout_id.strip_prefix("managed-rs-v1:") else {
         return Err(ArgosError::IncompatibleFormat(
             "unknown managed object encoding".into(),
@@ -125,7 +125,7 @@ pub(super) fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, V
     Ok((encoding, shards))
 }
 
-fn decode(encoding: &FileBlock, shards: Vec<Option<Vec<u8>>>) -> Result<Vec<u8>> {
+pub(super) fn decode(encoding: &FileBlock, shards: Vec<Option<Vec<u8>>>) -> Result<Vec<u8>> {
     let (k, m) = geometry(encoding)?;
     if shards.len() != k + m {
         return Err(corrupt("managed RS shard count mismatch"));

@@ -256,7 +256,7 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
             return Err(corrupt("unexpected managed allocator domain"));
         }
     }
-    validate_regions(tree, &regions.values().cloned().collect::<Vec<_>>())?;
+    validate_regions(tree, &regions.values().cloned().collect::<Vec<_>>(), true)?;
     if usage.len() != regions.len() {
         return Err(corrupt("missing managed capacity counters"));
     }
