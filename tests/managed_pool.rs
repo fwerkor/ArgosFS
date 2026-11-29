@@ -828,3 +828,57 @@ fn production_key_provisioning_and_preflight() {
     .status
     .success());
 }
+
+#[test]
+fn production_maintenance_and_autopilot_use_the_certified_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 3);
+    let selector = dir.path().join("pool.json");
+    std::fs::write(
+        &selector,
+        r#"{"backend":"loop","images":["disk-0.img","disk-1.img","disk-2.img"]}"#,
+    )
+    .unwrap();
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "maintenance").unwrap();
+    let id = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    pool.fs
+        .write_at("live", id, 0, b"history", &pool.layout)
+        .unwrap();
+    pool.fs.fork_view("live", "saved", false).unwrap();
+    let txid = pool.fs.txid();
+    drop(pool);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let path = selector.to_str().unwrap();
+    let plan = run(&["autopilot", path, "--dry-run"]);
+    assert_eq!(plan["decisions"][0]["chosen_action"], "start-scrub");
+    assert_eq!(plan["health"]["txid"], txid);
+    let plan = run(&["autopilot", path, "--once"]);
+    assert_eq!(plan["decisions"][0]["executed"], true);
+    let progress = run(&["scrub", path]);
+    assert_eq!(progress["complete"], true);
+    assert_eq!(progress["failed"], 0);
+    assert_eq!(run(&["rebalance", path])["rewritten_objects"], 1);
+    assert_eq!(
+        run(&["rebalance", path, "--member", "disk-0000"])["rewritten_objects"],
+        0
+    );
+    assert!(run(&["fsck", path, "--repair"])["metadata_audit"].is_object());
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(pool.fs.read_at("saved", id, 0, 32).unwrap(), b"history");
+    pool.fs.audit().unwrap();
+}

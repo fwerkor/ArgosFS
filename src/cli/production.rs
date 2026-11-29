@@ -684,3 +684,151 @@ pub(super) fn list(pool: &ManagedPool, path: &str, json_output: bool) -> Result<
     }
     Ok(())
 }
+
+/// Complete or resume a persistent object sweep; historical objects are
+/// covered once regardless of their namespace or snapshot references.
+pub(super) fn scrub(
+    pool: &mut ManagedPool,
+) -> Result<crate::storage::raw::paged_metadata::objects::ScrubProgress> {
+    if !pool.fs.locked_key_epochs()?.is_empty() {
+        bail!("scrub requires all registered payload keys");
+    }
+    pool.ensure_metadata_headroom(512)?;
+    if pool.fs.scrub_progress()?.is_none_or(|p| p.complete) {
+        let layout =
+            (pool.available.len() == pool.layout.devices.len()).then(|| pool.layout.clone());
+        pool.fs.start_scrub(layout)?;
+    }
+    loop {
+        pool.ensure_metadata_headroom(512)?;
+        let (progress, _) = pool.fs.scrub_step(64)?;
+        if progress.complete {
+            pool.fs.sync()?;
+            return Ok(progress);
+        }
+        pool.fs.maintenance_step()?;
+    }
+}
+
+pub(super) fn reencode(pool: &mut ManagedPool, member: Option<&str>) -> Result<u64> {
+    if !pool.fs.locked_key_epochs()?.is_empty() {
+        bail!("rebalance requires all registered payload keys");
+    }
+    if pool.fs.scrub_progress()?.is_some_and(|p| !p.complete)
+        || pool.fs.evacuation_progress()?.is_some_and(|p| !p.complete)
+    {
+        bail!("finish active maintenance before rebalance");
+    }
+    let mut cursor = None;
+    let mut migrated = 0;
+    loop {
+        let (objects, more) = pool.fs.objects_page(cursor, 32)?;
+        for object in objects {
+            cursor = Some(object.id);
+            if member.is_some_and(|member| {
+                object
+                    .placement
+                    .encoding
+                    .shards
+                    .iter()
+                    .any(|shard| shard.disk_id == member)
+            }) {
+                continue;
+            }
+            pool.ensure_metadata_headroom(512)?;
+            pool.fs.reencode_object(object.id, &pool.layout)?;
+            migrated += 1;
+        }
+        pool.fs.maintenance_step()?;
+        if !more {
+            break;
+        }
+    }
+    pool.fs.sync()?;
+    Ok(migrated)
+}
+
+/// Conservative offline maintenance cycle. It never invents SMART or
+/// latency measurements, or initiates a member removal without a plan.
+pub(super) fn autopilot(
+    pool: &mut ManagedPool,
+    policy: &AutopilotPolicy,
+    dry_run: bool,
+) -> Result<serde_json::Value> {
+    use crate::control::autopilot::AutopilotMode;
+    policy.validate()?;
+    let scrub = pool.fs.scrub_progress()?;
+    let evacuation = pool.fs.evacuation_progress()?;
+    let locked = pool.fs.locked_key_epochs()?;
+    let mut pause = None;
+    if matches!(policy.mode, AutopilotMode::Observe) {
+        pause = Some("observe policy");
+    } else if pool.available.len() != pool.layout.devices.len() {
+        pause = Some("degraded pool: explicit repair required");
+    } else if !locked.is_empty() {
+        pause = Some("payload keys are locked");
+    } else if policy.background_io.max_read_mib_s.is_some()
+        || policy.background_io.max_write_mib_s.is_some()
+        || policy.background_io.pause_if_foreground_p99_ms.is_some()
+    {
+        pause = Some("requested I/O or latency policy needs certified-engine telemetry");
+    } else if policy
+        .background_io
+        .pause_if_loadavg_gt
+        .is_some_and(|limit| {
+            fs::read_to_string("/proc/loadavg")
+                .ok()
+                .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+                .is_none_or(|load| load > limit)
+        })
+    {
+        pause = Some("load average unavailable or over policy threshold");
+    } else if policy.placement.boot_critical_tier.is_some()
+        || policy.placement.min_boot_copies.is_some()
+        || policy.placement.failure_domain_aware.is_some()
+        || !policy.paths.boot_critical.is_empty()
+        || !policy.paths.cold_candidates.is_empty()
+    {
+        pause = Some("requested placement policy needs object-level tier support");
+    }
+    let budget = match policy.mode {
+        AutopilotMode::Observe => 0,
+        AutopilotMode::Safe => 1,
+        AutopilotMode::Balanced => 8,
+        AutopilotMode::Aggressive => 16,
+    };
+    let planned = if pause.is_some() {
+        "observe"
+    } else if evacuation.as_ref().is_some_and(|p| !p.complete) {
+        "resume-evacuation"
+    } else if scrub.as_ref().is_some_and(|p| !p.complete) {
+        "resume-scrub"
+    } else if scrub.is_none() {
+        "start-scrub"
+    } else {
+        "collect-retired"
+    };
+    let mut result = serde_json::Value::Null;
+    if !dry_run && pause.is_none() {
+        pool.ensure_metadata_headroom(512)?;
+        match planned {
+            "resume-evacuation" => {
+                result = json!(pool.fs.evacuation_step(budget)?);
+            }
+            "resume-scrub" => {
+                result = json!(pool.fs.scrub_step(budget)?.0);
+            }
+            "start-scrub" => {
+                result = json!(pool.fs.start_scrub(Some(pool.layout.clone()))?);
+            }
+            "collect-retired" => {}
+            _ => unreachable!(),
+        }
+        let collected = pool.fs.maintenance_step()?;
+        pool.fs.sync()?;
+        result = json!({"progress":result,"collected":collected});
+    }
+    Ok(
+        json!({"health":{"volume_uuid":pool.pool_uuid,"txid":pool.fs.txid(),"capacity":pool.fs.capacity_usage()?,"available_members":pool.available,"locked_key_epochs":locked},"planner":{"adaptive_mode":policy.mode,"pause_reason":pause,"budget":budget},"decisions":[{"target":"object-graph","chosen_action":planned,"executed":!dry_run && pause.is_none()}],"result":result}),
+    )
+}

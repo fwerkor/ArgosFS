@@ -211,6 +211,28 @@ impl BackendArgs {
 }
 
 impl PoolArgs {
+    /// A positional regular file is the canonical pool selector used by
+    /// the file commands. Reject a conflicting explicit selector.
+    pub(super) fn resolve_location(
+        mut self,
+        root: &mut Option<PathBuf>,
+    ) -> Result<ResolvedBackendArgs> {
+        if root.as_ref().is_some_and(|p| p.is_file()) {
+            if self.storage.pool_config.is_some()
+                || self.storage.backend.is_some()
+                || !self.storage.images.is_empty()
+                || !self.storage.devices.is_empty()
+            {
+                bail!("positional pool selector conflicts with explicit storage selector");
+            }
+            self.storage.pool_config = root.take();
+        }
+        self.resolve(if root.is_some() {
+            BackendKind::Host
+        } else {
+            BackendKind::LoopBlock
+        })
+    }
     pub(super) fn resolve(self, default_backend: BackendKind) -> Result<ResolvedBackendArgs> {
         let requested_pool = self.pool;
         let mut resolved = self.storage.resolve(default_backend)?;

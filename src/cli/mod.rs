@@ -828,17 +828,12 @@ pub fn run() -> Result<()> {
             print_health_report(&report, json, false)?;
         }
         Command::Fsck {
-            root,
+            mut root,
             storage,
             repair,
             remove_orphans,
         } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
+            let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
             if storage.backend != BackendKind::Host {
                 let mut pool = production::open(storage, true)?;
@@ -848,10 +843,32 @@ pub fn run() -> Result<()> {
                     }
                 }
                 if remove_orphans {
-                    while pool.fs.recover_orphans("live", 128)? != 0 {}
+                    if pool.available.len() != pool.layout.devices.len() {
+                        bail!("orphan removal requires all configured members");
+                    }
+                    loop {
+                        pool.ensure_metadata_headroom(512)?;
+                        if pool.fs.recover_orphans("live", 128)? == 0 {
+                            break;
+                        }
+                    }
                 }
                 let audit = pool.fs.audit()?;
-                println!("{audit:#?}");
+                let scrub = if repair {
+                    Some(production::scrub(&mut pool)?)
+                } else {
+                    None
+                };
+                if repair || remove_orphans {
+                    pool.fs.sync()?;
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"metadata_audit":audit,"scrub":scrub}))?
+                );
+                if scrub.is_some_and(|p| p.failed != 0) {
+                    bail!("scrub detected unrecoverable objects");
+                }
                 return Ok(());
             }
             let fs = open_backend(
@@ -871,36 +888,21 @@ pub fn run() -> Result<()> {
             print_fsck_report(&report, json)?;
         }
         Command::Scrub {
-            root,
+            mut root,
             storage,
             member,
         } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
+            let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
             if storage.backend != BackendKind::Host {
                 let mut pool = production::open(storage, true)?;
                 if member.is_some() {
                     bail!("use managed replace-members for missing members; targeted scrub is not yet exposed");
                 }
-                if pool.fs.scrub_progress()?.is_none_or(|p| p.complete) {
-                    let layout = (pool.available.len() == pool.layout.devices.len())
-                        .then(|| pool.layout.clone());
-                    pool.fs.start_scrub(layout)?;
-                }
-                loop {
-                    let (progress, _) = pool.fs.scrub_step(64)?;
-                    if progress.complete {
-                        println!("{}", serde_json::to_string_pretty(&progress)?);
-                        if progress.failed != 0 {
-                            bail!("scrub detected unrecoverable objects");
-                        }
-                        break;
-                    }
+                let progress = production::scrub(&mut pool)?;
+                println!("{}", serde_json::to_string_pretty(&progress)?);
+                if progress.failed != 0 {
+                    bail!("scrub detected unrecoverable objects");
                 }
                 return Ok(());
             }
@@ -955,7 +957,7 @@ pub fn run() -> Result<()> {
             print_fsck_report(&report, json)?;
         }
         Command::Rebalance {
-            root,
+            mut root,
             storage,
             member,
             max_shards,
@@ -964,15 +966,30 @@ pub fn run() -> Result<()> {
             max_inode,
             prefer_data,
         } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
+            let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
-            if storage.backend != BackendKind::Host && member.is_none() {
-                bail!("raw/loop rebalance requires --member");
+            if storage.backend != BackendKind::Host {
+                if path.is_some()
+                    || min_inode.is_some()
+                    || max_inode.is_some()
+                    || prefer_data
+                    || max_shards.is_some()
+                {
+                    bail!("member/path/shard-filtered legacy rebalance is not supported by the object graph");
+                }
+                let mut pool = production::open(storage, false)?;
+                if member
+                    .as_ref()
+                    .is_some_and(|id| !pool.layout.devices.contains(id))
+                {
+                    bail!("unknown member");
+                }
+                let rewritten = production::reencode(&mut pool, member.as_deref())?;
+                println!(
+                    "{}",
+                    json!({"rewritten_objects":rewritten,"layout":pool.layout})
+                );
+                return Ok(());
             }
             if storage.backend == BackendKind::Host && member.is_some() {
                 bail!("--member is only supported for raw/loop storage");
@@ -1002,18 +1019,13 @@ pub fn run() -> Result<()> {
             }
         }
         Command::Reshape {
-            root,
+            mut root,
             storage,
             k,
             m,
             max_files,
         } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
+            let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
             if storage.backend != BackendKind::Host {
                 if max_files.is_some() {
@@ -1027,24 +1039,7 @@ pub fn run() -> Result<()> {
                     pool =
                         pool.reconfigure(&[], &[], u32::try_from(k)?, u32::try_from(m)?, None)?;
                 }
-                let mut cursor = None;
-                let mut migrated = 0;
-                loop {
-                    let (objects, more) = pool.fs.objects_page(cursor, 32)?;
-                    for object in objects {
-                        cursor = Some(object.id);
-                        // Existing objects may have historical encodings;
-                        // republish only the placement, never namespace roots.
-                        pool.ensure_metadata_headroom(512)?;
-                        pool.fs.reencode_object(object.id, &pool.layout)?;
-                        pool.fs.maintenance_step()?;
-                        migrated += 1;
-                    }
-                    if !more {
-                        break;
-                    }
-                }
-                pool.fs.sync()?;
+                let migrated = production::reencode(&mut pool, None)?;
                 println!(
                     "{}",
                     json!({"epoch":pool.metadata_epoch(),"layout":pool.layout,"rewritten_objects":migrated})
@@ -1065,6 +1060,22 @@ pub fn run() -> Result<()> {
             explain,
             interval,
         } => loop {
+            if let Some(mut pool) = production::open_location(&root, true)? {
+                let autopilot_policy = policy
+                    .as_deref()
+                    .map(AutopilotPolicy::load_json)
+                    .transpose()?
+                    .unwrap_or_default();
+                let report =
+                    production::autopilot(&mut pool, &autopilot_policy, dry_run || explain)?;
+                print_autopilot_report(&report, json)?;
+                drop(pool);
+                if once || dry_run || explain {
+                    break;
+                }
+                thread::sleep(Duration::from_secs(interval));
+                continue;
+            }
             let fs = ArgosFs::open(&root)?;
             let autopilot_policy = load_autopilot_policy(&root, policy.as_deref())?;
             let report = if dry_run || explain {

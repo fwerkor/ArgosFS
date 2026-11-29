@@ -14,8 +14,8 @@ The fixed-arena managed variant, its copy-based growth, and the legacy-to-manage
 migration implementation have been removed. The management CLI is
 `argosfs managed`, with no version suffix. The standard raw/loop mkfs, root mount/preflight, tree import/export, pool inspection,
 member lifecycle and basic maintenance entry points now use the segmented engine.
-Host-directory volumes and remaining maintenance/policy commands still depend on
-the old volume API and must be ported before removal.
+Host-directory volumes and remaining policy and maintenance features still
+depend on the old volume API and must be ported before removal.
 This document also records historical development details below; those are
 not additional supported formats or migration requirements.
 
@@ -85,8 +85,27 @@ leave partial content), and get refuses to overwrite existing host paths.
 These are offline administrative commands requiring exclusive member access,
 not a bypass path through a mounted FUSE namespace.
 
-The host-directory backend and remaining policy/encryption/metrics
-interfaces still require conversion before removing the old Volume API.
+The host-directory backend and remaining policy, encryption and metrics
+features still require conversion before removing the old Volume API.
+
+## Certified maintenance entry points
+
+`fsck`, `scrub`, `rebalance`, and `reshape` accept the pool selector as
+a positional operand. Scrub resumes the persistent object cursor, covers
+historical objects, reserves metadata headroom and reports uncorrected
+objects as failure. Rebalance uses bounded object pages and preserves
+snapshot references. The certified rebalance member selector skips objects
+already present on that member; legacy path/inode/shard filters are rejected.
+
+Offline `autopilot pool.json` reports certified capacity and health, resumes
+active evacuation or scrub, starts an initial scrub, and performs bounded
+retirement collection. Observe and dry-run modes do not execute maintenance
+actions; opening a pool can still reconcile existing certified state.
+Degraded pools, locked payload keys, and policies requiring unavailable
+latency, I/O-rate or placement telemetry pause explicitly. Automatic
+health-triggered evacuation, periodic scrub scheduling and the full tier
+policy remain to be implemented. This is not yet a replacement for all
+legacy Autopilot behavior.
 
 ## Ordered ACLs and privilege metadata
 
@@ -863,8 +882,9 @@ Remaining release gates:
    CI. No old-format migration or compatibility work is required.
 
 The primary block production entry points now use the segmented engine.
-The remaining host, policy and maintenance entry points still need conversion;
-CapOS boot integration and production qualification remain release gates.
+Host volumes and the remaining policy/maintenance features still need
+conversion. CapOS now has a mounted-engine monitoring handoff; actual boot
+and production qualification remain release gates.
 
 ## Experimental volume integration tests
 
