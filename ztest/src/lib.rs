@@ -4,12 +4,14 @@
 //! split into its own package or repository without touching ArgosFS internals.
 
 pub mod atomic;
+pub mod combinations;
 pub mod fault;
 pub mod invariants;
 pub mod mixed;
 pub mod model;
 pub mod oracle;
 pub mod supervisor;
+pub mod topology;
 pub mod workload;
 
 pub use fault::{FaultBackend, FaultConfig, FaultStats, FaultStatsSnapshot};
