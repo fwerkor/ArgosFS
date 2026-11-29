@@ -1,0 +1,779 @@
+//! Experimental single-owner writable FUSE mount. The exclusive loop lease
+//! and serialized request state cover both data reads and retirement.
+use super::v3_readonly::{attr, errno, kind};
+use crate::error::{ArgosError, Result};
+use crate::storage::raw::paged_metadata::objects::{
+    InodeUpdate, ManagedFilesystem, NamespaceInode, NamespaceKind, ObjectLayout,
+};
+use fuser::*;
+use parking_lot::Mutex;
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+const TTL: Duration = Duration::ZERO;
+
+#[derive(Clone, Copy)]
+struct Handle {
+    ino: u64,
+    flags: i32,
+    dir: bool,
+}
+struct State {
+    fs: ManagedFilesystem,
+    view: String,
+    layout: ObjectLayout,
+    lookups: BTreeMap<u64, u64>,
+    handles: BTreeMap<u64, Handle>,
+    next: u64,
+    ops: u64,
+}
+impl State {
+    fn lookup_ref(&mut self, ino: u64) {
+        if ino != 1 {
+            let n = self.lookups.entry(ino).or_default();
+            *n = n.saturating_add(1);
+        }
+    }
+    fn held(&self, ino: u64) -> bool {
+        self.lookups.get(&ino).copied().unwrap_or(0) != 0
+            || self.handles.values().any(|h| h.ino == ino)
+    }
+    fn reap(&mut self, ino: u64) -> Result<()> {
+        if !self.held(ino) {
+            self.fs.reap_orphan(&self.view, ino)?;
+        }
+        Ok(())
+    }
+    fn handle(&mut self, ino: u64, flags: i32, dir: bool) -> Result<FileHandle> {
+        let id = self.next;
+        self.next = id
+            .checked_add(1)
+            .ok_or_else(|| ArgosError::FileTooLarge("handle counter exhausted".into()))?;
+        self.handles.insert(id, Handle { ino, flags, dir });
+        Ok(FileHandle(id))
+    }
+    fn get(&self, ino: INodeNo, fh: FileHandle, dir: bool) -> Option<Handle> {
+        self.handles
+            .get(&fh.0)
+            .copied()
+            .filter(|h| h.ino == ino.0 && h.dir == dir)
+    }
+    fn stat(&self, id: u64) -> Result<NamespaceInode> {
+        self.fs.stat(&self.view, id)
+    }
+    fn child(&self, parent: u64, name: &OsStr) -> Result<u64> {
+        self.fs
+            .lookup(&self.view, parent, name.as_bytes())?
+            .ok_or_else(|| ArgosError::NotFound("directory entry".into()))
+    }
+    fn maintenance(&mut self) {
+        self.ops = self.ops.wrapping_add(1);
+        if self.ops.is_multiple_of(8) {
+            if let Err(e) = self.fs.maintenance_step() {
+                eprintln!("V3 maintenance: {e}");
+            }
+        }
+    }
+    fn remove(&mut self, parent: u64, name: &OsStr, dir: bool) -> Result<()> {
+        let id = self.child(parent, name)?;
+        let node = self.stat(id)?;
+        if dir && node.kind != NamespaceKind::Directory {
+            return Err(ArgosError::NotDirectory(id.to_string()));
+        }
+        if !dir && node.kind == NamespaceKind::Directory {
+            return Err(ArgosError::IsDirectory(id.to_string()));
+        }
+        if self.held(id) {
+            self.fs
+                .unlink_preserving(&self.view, parent, name.as_bytes())?;
+        } else {
+            self.fs.unlink(&self.view, parent, name.as_bytes())?;
+        }
+        self.maintenance();
+        Ok(())
+    }
+}
+pub struct V3Writable {
+    state: Mutex<State>,
+}
+impl V3Writable {
+    pub fn new(mut fs: ManagedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
+        if !fs.has_exclusive_loop_lease() || !fs.view_writable(&view)? {
+            return Err(ArgosError::UnsafeMount(
+                "writable V3 requires an exclusive loop lease and writable view".into(),
+            ));
+        }
+        // No old mount handles can survive exclusive acquisition.
+        while fs.recover_orphans(&view, 128)? != 0 {}
+        Ok(Self {
+            state: Mutex::new(State {
+                fs,
+                view,
+                layout,
+                lookups: BTreeMap::new(),
+                handles: BTreeMap::new(),
+                next: 1,
+                ops: 0,
+            }),
+        })
+    }
+}
+fn empty(reply: ReplyEmpty, result: Result<()>) {
+    match result {
+        Ok(()) => reply.ok(),
+        Err(e) => reply.error(errno(&e)),
+    }
+}
+fn timestamp(t: TimeOrNow) -> u64 {
+    let t = match t {
+        TimeOrNow::Now => SystemTime::now(),
+        TimeOrNow::SpecificTime(t) => t,
+    };
+    t.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .min(u64::MAX as u128) as u64
+}
+impl Filesystem for V3Writable {
+    fn init(&mut self, _: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
+        let _ = cfg.set_max_write(1024 * 1024);
+        Ok(())
+    }
+    fn destroy(&mut self) {
+        let s = self.state.get_mut();
+        s.lookups.clear();
+        s.handles.clear();
+        while matches!(s.fs.recover_orphans(&s.view,128),Ok(n) if n>0) {}
+        let _ = s.fs.sync();
+    }
+    fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            let id = match name.as_bytes() {
+                b"." => parent.0,
+                b".." => s.stat(parent.0)?.parent,
+                _ => s.child(parent.0, name)?,
+            };
+            s.stat(id)
+        })();
+        match result {
+            Ok(n) => {
+                s.lookup_ref(n.id);
+                reply.entry(&TTL, &attr(&n), Generation(0));
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn forget(&self, _: &Request, ino: INodeNo, nlookup: u64) {
+        let mut s = self.state.lock();
+        if let Some(n) = s.lookups.get_mut(&ino.0) {
+            *n = n.saturating_sub(nlookup);
+            if *n == 0 {
+                s.lookups.remove(&ino.0);
+            }
+        }
+        if let Err(e) = s.reap(ino.0) {
+            eprintln!("V3 orphan reap: {e}");
+        }
+    }
+    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        match self.state.lock().stat(ino.0) {
+            Ok(n) => reply.attr(&TTL, &attr(&n)),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn setattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _: Option<SystemTime>,
+        fh: Option<FileHandle>,
+        _: Option<SystemTime>,
+        _: Option<SystemTime>,
+        _: Option<SystemTime>,
+        _: Option<BsdFileFlags>,
+        reply: ReplyAttr,
+    ) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            let n = s.stat(ino.0)?;
+            if req.uid() != 0 {
+                if (mode.is_some()
+                    || uid.is_some()
+                    || gid.is_some()
+                    || atime.is_some()
+                    || mtime.is_some())
+                    && req.uid() != n.uid
+                {
+                    return Err(ArgosError::PermissionDenied(
+                        "attribute change requires ownership".into(),
+                    ));
+                }
+                if uid.is_some_and(|u| u != n.uid)
+                    || gid.is_some_and(|g| g != n.gid && g != req.gid())
+                {
+                    return Err(ArgosError::PermissionDenied("owner change denied".into()));
+                }
+            }
+            if let Some(fh) = fh {
+                let h = s
+                    .get(ino, fh, false)
+                    .ok_or_else(|| ArgosError::Invalid("unknown file handle".into()))?;
+                if size.is_some() && h.flags & libc::O_ACCMODE == libc::O_RDONLY {
+                    return Err(ArgosError::PermissionDenied(
+                        "truncate requires writable handle".into(),
+                    ));
+                }
+            }
+            let State {
+                fs, view, layout, ..
+            } = &mut *s;
+            fs.update_inode(
+                view,
+                ino.0,
+                InodeUpdate {
+                    mode,
+                    owner: (uid.is_some() || gid.is_some())
+                        .then_some((uid.unwrap_or(n.uid), gid.unwrap_or(n.gid))),
+                    atime: atime.map(timestamp),
+                    mtime: mtime.map(timestamp),
+                    size,
+                },
+                layout,
+            )?;
+            s.maintenance();
+            s.stat(ino.0)
+        })();
+        match result {
+            Ok(n) => reply.attr(&TTL, &attr(&n)),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            if s.stat(ino.0)?.kind != NamespaceKind::File {
+                return Err(ArgosError::IsDirectory(ino.0.to_string()));
+            }
+            if flags.0 & libc::O_TRUNC != 0 && flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
+                let State {
+                    fs, view, layout, ..
+                } = &mut *s;
+                fs.truncate(view, ino.0, 0, layout)?;
+            }
+            s.handle(ino.0, flags.0, false)
+        })();
+        match result {
+            Ok(h) => reply.opened(h, FopenFlags::FOPEN_DIRECT_IO),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn read(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        let s = self.state.lock();
+        if s.get(ino, fh, false)
+            .is_none_or(|h| h.flags & libc::O_ACCMODE == libc::O_WRONLY)
+        {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        match s.fs.read_at(&s.view, ino.0, offset, size as usize) {
+            Ok(data) => reply.data(&data),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn write(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _: WriteFlags,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        let mut s = self.state.lock();
+        let Some(h) = s
+            .get(ino, fh, false)
+            .filter(|h| h.flags & libc::O_ACCMODE != libc::O_RDONLY)
+        else {
+            reply.error(Errno::EBADF);
+            return;
+        };
+        let result = (|| {
+            let offset = if h.flags & libc::O_APPEND != 0 {
+                s.stat(ino.0)?.size
+            } else {
+                offset
+            };
+            let State {
+                fs, view, layout, ..
+            } = &mut *s;
+            fs.write_at(view, ino.0, offset, data, layout)
+        })();
+        match result {
+            Ok(n) => {
+                s.maintenance();
+                reply.written(n as u32);
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn flush(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+        let mut s = self.state.lock();
+        if s.get(ino, fh, false).is_none() {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        empty(reply, s.fs.sync());
+    }
+    fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
+        let mut s = self.state.lock();
+        if s.get(ino, fh, false).is_none() {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        empty(reply, s.fs.sync());
+    }
+    fn release(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        _: bool,
+        reply: ReplyEmpty,
+    ) {
+        let mut s = self.state.lock();
+        if s.get(ino, fh, false).is_none() {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        s.handles.remove(&fh.0);
+        empty(reply, s.reap(ino.0));
+    }
+    fn create(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            let State { fs, view, .. } = &mut *s;
+            let id = fs.create(
+                view,
+                parent.0,
+                name.as_bytes(),
+                NamespaceKind::File,
+                mode & !umask,
+                req.uid(),
+                req.gid(),
+            )?;
+            let n = s.stat(id)?;
+            let h = s.handle(id, flags, false)?;
+            s.lookup_ref(id);
+            Ok((n, h))
+        })();
+        match result {
+            Ok((n, h)) => {
+                s.maintenance();
+                reply.created(
+                    &TTL,
+                    &attr(&n),
+                    Generation(0),
+                    h,
+                    FopenFlags::FOPEN_DIRECT_IO,
+                );
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn mkdir(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            let State { fs, view, .. } = &mut *s;
+            let id = fs.create(
+                view,
+                parent.0,
+                name.as_bytes(),
+                NamespaceKind::Directory,
+                mode & !umask,
+                req.uid(),
+                req.gid(),
+            )?;
+            s.stat(id)
+        })();
+        match result {
+            Ok(n) => {
+                s.lookup_ref(n.id);
+                s.maintenance();
+                reply.entry(&TTL, &attr(&n), Generation(0));
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        empty(reply, self.state.lock().remove(parent.0, name, false));
+    }
+    fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        empty(reply, self.state.lock().remove(parent.0, name, true));
+    }
+    fn rename(
+        &self,
+        _: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        flags: RenameFlags,
+        reply: ReplyEmpty,
+    ) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            if !flags.is_empty() && flags != RenameFlags::RENAME_NOREPLACE {
+                return Err(ArgosError::Unsupported("rename flags".into()));
+            }
+            let target = s.fs.lookup(&s.view, newparent.0, newname.as_bytes())?;
+            if target.is_some() && flags == RenameFlags::RENAME_NOREPLACE {
+                return Err(ArgosError::AlreadyExists("rename destination".into()));
+            }
+            let preserve = target.is_some_and(|id| s.held(id));
+            let State { fs, view, .. } = &mut *s;
+            if preserve {
+                fs.rename_preserving_target(
+                    view,
+                    parent.0,
+                    name.as_bytes(),
+                    newparent.0,
+                    newname.as_bytes(),
+                )?;
+            } else {
+                fs.rename(
+                    view,
+                    parent.0,
+                    name.as_bytes(),
+                    newparent.0,
+                    newname.as_bytes(),
+                )?;
+            }
+            s.maintenance();
+            Ok(())
+        })();
+        empty(reply, result);
+    }
+    fn link(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        newparent: INodeNo,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            let State { fs, view, .. } = &mut *s;
+            fs.link(view, ino.0, newparent.0, newname.as_bytes())?;
+            s.stat(ino.0)
+        })();
+        match result {
+            Ok(n) => {
+                s.lookup_ref(n.id);
+                s.maintenance();
+                reply.entry(&TTL, &attr(&n), Generation(0));
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn symlink(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            let State { fs, view, .. } = &mut *s;
+            let id = fs.symlink(
+                view,
+                parent.0,
+                name.as_bytes(),
+                target.as_os_str().as_bytes(),
+                req.uid(),
+                req.gid(),
+            )?;
+            s.stat(id)
+        })();
+        match result {
+            Ok(n) => {
+                s.lookup_ref(n.id);
+                s.maintenance();
+                reply.entry(&TTL, &attr(&n), Generation(0));
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+        let s = self.state.lock();
+        match s.fs.readlink(&s.view, ino.0) {
+            Ok(data) => reply.data(&data),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn opendir(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            if s.stat(ino.0)?.kind != NamespaceKind::Directory {
+                return Err(ArgosError::NotDirectory(ino.0.to_string()));
+            }
+            s.handle(ino.0, flags.0, true)
+        })();
+        match result {
+            Ok(h) => reply.opened(h, FopenFlags::empty()),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn releasedir(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        let mut s = self.state.lock();
+        if s.get(ino, fh, true).is_none() {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        s.handles.remove(&fh.0);
+        empty(reply, s.reap(ino.0));
+    }
+    fn readdir(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        let s = self.state.lock();
+        if s.get(ino, fh, true).is_none() {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        let result = (|| -> Result<()> {
+            let node = s.stat(ino.0)?;
+            if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
+                return Ok(());
+            }
+            if offset <= 1 && reply.add(INodeNo(node.parent), 2, FileType::Directory, "..") {
+                return Ok(());
+            }
+            let mut index = offset.saturating_sub(2);
+            loop {
+                let (entries, more) = s.fs.readdir_at(&s.view, ino.0, index, 64)?;
+                if entries.is_empty() {
+                    return Ok(());
+                }
+                for (name, id) in entries {
+                    let n = s.stat(id)?;
+                    index = index
+                        .checked_add(1)
+                        .ok_or_else(|| ArgosError::Invalid("directory cookie overflow".into()))?;
+                    if reply.add(INodeNo(id), index + 2, kind(&n), OsStr::from_bytes(&name)) {
+                        return Ok(());
+                    }
+                }
+                if !more {
+                    return Ok(());
+                }
+            }
+        })();
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
+        let s = self.state.lock();
+        match s.fs.capacity_usage() {
+            Ok(usage) => {
+                // Conservative fixed-layout capacity: each object must fit
+                // on every selected member. Compression gains are excluded.
+                let count = s.layout.devices.len();
+                let mut capacity = u64::MAX;
+                let mut free = u64::MAX;
+                for id in &s.layout.devices {
+                    let Some(member) = usage.iter().find(|u| &u.disk_id == id) else {
+                        reply.error(Errno::EIO);
+                        return;
+                    };
+                    capacity = capacity.min(member.capacity);
+                    free = free.min(member.free);
+                }
+                if count == 0 {
+                    reply.error(Errno::EINVAL);
+                    return;
+                }
+                let k = s.layout.data_shards as u64;
+                // Dynamic inode space, no fixed inode budget.
+                reply.statfs(
+                    capacity.saturating_mul(k) / 4096,
+                    free.saturating_mul(k) / 4096,
+                    free.saturating_mul(k) / 4096,
+                    0,
+                    0,
+                    4096,
+                    255,
+                    4096,
+                );
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn getxattr(&self, _: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let s = self.state.lock();
+        let result = name
+            .to_str()
+            .ok_or_else(|| ArgosError::NoData("xattr name".into()))
+            .and_then(|name| s.fs.getxattr(&s.view, ino.0, name));
+        match result {
+            Ok(data) if size == 0 => reply.size(data.len() as u32),
+            Ok(data) if data.len() <= size as usize => reply.data(&data),
+            Ok(_) => reply.error(Errno::ERANGE),
+            Err(ArgosError::NoData(_)) => reply.error(Errno::NO_XATTR),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn listxattr(&self, _: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let s = self.state.lock();
+        match s.fs.listxattr(&s.view, ino.0) {
+            Ok(names) => {
+                let data = names
+                    .into_iter()
+                    .flat_map(|name| name.into_bytes().into_iter().chain([0]))
+                    .collect::<Vec<_>>();
+                if size == 0 {
+                    reply.size(data.len() as u32);
+                } else if data.len() <= size as usize {
+                    reply.data(&data);
+                } else {
+                    reply.error(Errno::ERANGE);
+                }
+            }
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
+    fn setxattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        flags: i32,
+        position: u32,
+        reply: ReplyEmpty,
+    ) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            let n = s.stat(ino.0)?;
+            if req.uid() != 0 && req.uid() != n.uid {
+                return Err(ArgosError::PermissionDenied("xattr owner required".into()));
+            }
+            let name = name
+                .to_str()
+                .ok_or_else(|| ArgosError::Invalid("xattr name".into()))?;
+            if position != 0 || !matches!(flags, 0 | libc::XATTR_CREATE | libc::XATTR_REPLACE) {
+                return Err(ArgosError::Invalid("xattr flags".into()));
+            }
+            let exists = n.xattrs.contains_key(name);
+            if flags == libc::XATTR_CREATE && exists {
+                return Err(ArgosError::AlreadyExists(name.into()));
+            }
+            if flags == libc::XATTR_REPLACE && !exists {
+                return Err(ArgosError::NoData(name.into()));
+            }
+            let State { fs, view, .. } = &mut *s;
+            fs.setxattr(view, ino.0, name, value)?;
+            s.maintenance();
+            Ok(())
+        })();
+        match result {
+            Err(ArgosError::NoData(_)) => reply.error(Errno::NO_XATTR),
+            r => empty(reply, r),
+        }
+    }
+    fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let mut s = self.state.lock();
+        let result = (|| {
+            let n = s.stat(ino.0)?;
+            if req.uid() != 0 && req.uid() != n.uid {
+                return Err(ArgosError::PermissionDenied("xattr owner required".into()));
+            }
+            let name = name
+                .to_str()
+                .ok_or_else(|| ArgosError::Invalid("xattr name".into()))?;
+            let State { fs, view, .. } = &mut *s;
+            fs.removexattr(view, ino.0, name)?;
+            s.maintenance();
+            Ok(())
+        })();
+        match result {
+            Err(ArgosError::NoData(_)) => reply.error(Errno::NO_XATTR),
+            r => empty(reply, r),
+        }
+    }
+}
+pub fn mount(
+    fs: ManagedFilesystem,
+    view: String,
+    layout: ObjectLayout,
+    mountpoint: impl AsRef<Path>,
+) -> Result<()> {
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::DefaultPermissions,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+        MountOption::FSName("argosfs-v3-experimental".into()),
+    ];
+    fuser::mount2(V3Writable::new(fs, view, layout)?, mountpoint, &config).map_err(ArgosError::Io)
+}

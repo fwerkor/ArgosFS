@@ -21,7 +21,9 @@ mod edit;
 mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
-pub use managed::{DataRegion, ManagedFilesystem, ManagedObjectGraph, ObjectLayout};
+pub use managed::{
+    DataRegion, DataUsage, InodeUpdate, ManagedFilesystem, ManagedObjectGraph, ObjectLayout,
+};
 
 const VIEW: u16 = 17;
 const OBJECT: u16 = 18;

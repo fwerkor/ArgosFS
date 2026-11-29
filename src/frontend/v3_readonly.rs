@@ -35,7 +35,7 @@ impl V3Readonly {
     }
 }
 
-fn kind(node: &NamespaceInode) -> FileType {
+pub(super) fn kind(node: &NamespaceInode) -> FileType {
     match node.kind {
         NamespaceKind::Directory => FileType::Directory,
         NamespaceKind::File => FileType::RegularFile,
@@ -43,7 +43,7 @@ fn kind(node: &NamespaceInode) -> FileType {
     }
 }
 
-fn attr(node: &NamespaceInode) -> FileAttr {
+pub(super) fn attr(node: &NamespaceInode) -> FileAttr {
     FileAttr {
         ino: INodeNo(node.id),
         size: node.size,
@@ -63,7 +63,7 @@ fn attr(node: &NamespaceInode) -> FileAttr {
     }
 }
 
-fn errno(err: &ArgosError) -> Errno {
+pub(super) fn errno(err: &ArgosError) -> Errno {
     Errno::from_i32(err.errno())
 }
 
@@ -95,6 +95,17 @@ impl Filesystem for V3Readonly {
         match self.fs.readlink(&self.view, ino.0) {
             Ok(data) => reply.data(&data),
             Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn statfs(&self, _: &Request, _: INodeNo, reply: fuser::ReplyStatfs) {
+        match self.fs.capacity_usage() {
+            Ok(usage) => {
+                let total = usage.iter().fold(0u64, |n, u| n.saturating_add(u.capacity));
+                // Historical view has no writable space. Physical capacity
+                // is reported because it has no selected write layout.
+                reply.statfs(total / 4096, 0, 0, 0, 0, 4096, 255, 4096);
+            }
+            Err(e) => reply.error(errno(&e)),
         }
     }
     fn getxattr(&self, _: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {

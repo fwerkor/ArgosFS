@@ -12,6 +12,34 @@ use std::{path::PathBuf, sync::Arc};
 pub const BLOCK_SIZE: u64 = 64 * 1024;
 const MAX_DEPTH: usize = 1024;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InodeUpdate {
+    pub mode: Option<u32>,
+    pub owner: Option<(u32, u32)>,
+    pub atime: Option<u64>,
+    pub mtime: Option<u64>,
+    pub size: Option<u64>,
+}
+impl InodeUpdate {
+    fn apply(self, inode: &mut NamespaceInode) {
+        if let Some(mode) = self.mode {
+            inode.mode = mode & 0o7777;
+        }
+        if let Some((uid, gid)) = self.owner {
+            inode.uid = uid;
+            inode.gid = gid;
+            inode.mode &= !0o6000;
+        }
+        if let Some(atime) = self.atime {
+            inode.atime_ns = atime;
+        }
+        if let Some(mtime) = self.mtime {
+            inode.mtime_ns = mtime;
+        }
+        inode.ctime_ns = ns::now_ns();
+    }
+}
+
 pub struct ManagedFilesystem {
     inner: ManagedObjectGraph,
     leased: bool,
@@ -64,6 +92,32 @@ impl ManagedFilesystem {
     }
     fn edit(&self) -> Result<edit::Edit<'_>> {
         edit::Edit::new(&self.inner.graph.tree)
+    }
+    /// Physical capacity (not logical capacity under a selected RS layout).
+    /// O(number of members) authenticated counter reads; no inode scan.
+    pub fn capacity_usage(&self) -> Result<Vec<DataUsage>> {
+        self.inner.capacity_usage()
+    }
+    pub fn view_writable(&self, view: &str) -> Result<bool> {
+        Ok(self.edit()?.view(view)?.writable)
+    }
+    /// No deferred data writes are held by the managed engine.
+    pub fn sync(&mut self) -> Result<()> {
+        self.inner.ensure_data_barrier()?;
+        self.inner.graph.tree.backend.flush_all()
+    }
+    /// Bounded maintenance after foreground transactions. Rotate only
+    /// when retirement records exist, so idle mounts do not write roots.
+    pub fn maintenance_step(&mut self) -> Result<usize> {
+        let tree = &self.inner.graph.tree;
+        let pending = tree.scan(&prefix_window(key(RETIRE, b""), 1))?;
+        if pending.records.is_empty() {
+            return Ok(0);
+        }
+        self.rotate()?;
+        let nodes = self.collect_nodes(32)?;
+        let placements = self.collect_placements(16)?;
+        Ok(nodes + placements)
     }
     pub fn txid(&self) -> u64 {
         self.inner.txid()
@@ -565,18 +619,49 @@ impl ManagedFilesystem {
         size: u64,
         layout: &ObjectLayout,
     ) -> Result<()> {
+        self.update_inode(
+            view,
+            ino,
+            InodeUpdate {
+                size: Some(size),
+                ..Default::default()
+            },
+            layout,
+        )
+    }
+    /// Size, mode, ownership and timestamps share one certified publication,
+    /// even when a partial last data block needs rewriting.
+    pub fn update_inode(
+        &mut self,
+        view: &str,
+        ino: u64,
+        update: InodeUpdate,
+        layout: &ObjectLayout,
+    ) -> Result<()> {
         let mut inode = self.stat(view, ino)?;
-        if inode.kind != NamespaceKind::File {
+        let size = update.size.unwrap_or(inode.size);
+        if update.size.is_some() && inode.kind != NamespaceKind::File {
             return Err(ArgosError::IsDirectory(ino.to_string()));
         }
-        if size == inode.size {
+        let shrink = size < inode.size;
+        let changed = size != inode.size;
+        if !changed
+            && update.mode.is_none()
+            && update.owner.is_none()
+            && update.atime.is_none()
+            && update.mtime.is_none()
+        {
             return Ok(());
         }
-        let shrink = size < inode.size;
         inode.size = size;
-        inode.mtime_ns = ns::now_ns();
-        inode.ctime_ns = inode.mtime_ns;
-        inode.mode &= !0o6000;
+        if changed {
+            inode.mtime_ns = ns::now_ns();
+            inode.mode &= !0o6000;
+        }
+        update.apply(&mut inode);
+        if changed {
+            inode.mode &= !0o6000;
+        }
         let start = size / BLOCK_SIZE * BLOCK_SIZE;
         let within = (size - start) as usize;
         let remove_from = if within == 0 {

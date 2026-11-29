@@ -5,3 +5,5 @@ pub mod metrics;
 pub mod rootfs;
 
 pub mod v3_readonly;
+
+pub mod v3_writable;

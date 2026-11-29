@@ -910,3 +910,198 @@ fn managed_namespace_open_unlink_and_rename_orphans_survive_reopen() {
     fs.rollback("live", "saved").unwrap();
     fs.audit().unwrap();
 }
+
+#[test]
+#[ignore = "requires a permitted Linux FUSE mount"]
+fn managed_namespace_writable_fuse_open_unlink_and_reopen() {
+    use super::super::objects::{ManagedFilesystem, ObjectLayout};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let (dir, backend, arenas, regions) = fixture_managed(1, 512);
+    let devices = backend
+        .list_devices()
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.device_id, d.path))
+        .collect::<Vec<_>>();
+    drop(backend);
+    let fs =
+        ManagedFilesystem::format_exclusive_loop(devices.clone(), POOL, arenas.clone(), regions)
+            .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::Lz4,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let mountpoint = dir.path().join("rw");
+    std::fs::create_dir(&mountpoint).unwrap();
+    let mut config = fuser_crate::Config::default();
+    config.mount_options = vec![
+        fuser_crate::MountOption::DefaultPermissions,
+        fuser_crate::MountOption::NoSuid,
+        fuser_crate::MountOption::NoDev,
+    ];
+    let session = fuser_crate::spawn_mount(
+        crate::frontend::v3_writable::V3Writable::new(fs, "live".into(), layout).unwrap(),
+        &mountpoint,
+        &config,
+    )
+    .unwrap();
+    std::fs::create_dir(mountpoint.join("dir")).unwrap();
+    let file = mountpoint.join("dir/file");
+    let data = (0..140000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    std::fs::write(&file, &data).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), data);
+    let mut held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file)
+        .unwrap();
+    std::fs::hard_link(&file, mountpoint.join("alias")).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_file(mountpoint.join("alias")).unwrap();
+    assert!(!file.exists());
+    held.seek(SeekFrom::Start(65530)).unwrap();
+    held.write_all(b"new boundary data").unwrap();
+    held.sync_all().unwrap();
+    held.seek(SeekFrom::Start(65530)).unwrap();
+    let mut bytes = [0; 17];
+    held.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"new boundary data");
+    drop(held);
+    std::fs::write(mountpoint.join("source"), b"source").unwrap();
+    std::fs::write(mountpoint.join("target"), b"target").unwrap();
+    let mut old = std::fs::File::open(mountpoint.join("target")).unwrap();
+    std::fs::rename(mountpoint.join("source"), mountpoint.join("target")).unwrap();
+    let mut text = String::new();
+    old.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "target");
+    drop(old);
+    assert_eq!(std::fs::read(mountpoint.join("target")).unwrap(), b"source");
+    let mut append = std::fs::OpenOptions::new()
+        .append(true)
+        .open(mountpoint.join("target"))
+        .unwrap();
+    append.write_all(b"-append").unwrap();
+    append.sync_all().unwrap();
+    drop(append);
+    std::os::unix::fs::symlink("target", mountpoint.join("sym")).unwrap();
+    assert_eq!(
+        std::fs::read(mountpoint.join("sym")).unwrap(),
+        b"source-append"
+    );
+    let fd = std::fs::OpenOptions::new()
+        .write(true)
+        .open(mountpoint.join("target"))
+        .unwrap();
+    fd.set_len(3).unwrap();
+    fd.set_len(12).unwrap();
+    drop(fd);
+    assert_eq!(
+        std::fs::read(mountpoint.join("target")).unwrap(),
+        b"sou\0\0\0\0\0\0\0\0\0"
+    );
+    session.umount_and_join().unwrap();
+    let mut fs = ManagedFilesystem::open_exclusive_loop(devices, POOL, arenas).unwrap();
+    while fs.recover_orphans("live", 128).unwrap() != 0 {}
+    let ino = fs.lookup("live", 1, b"target").unwrap().unwrap();
+    assert_eq!(
+        fs.read_at("live", ino, 0, 12).unwrap(),
+        b"sou\0\0\0\0\0\0\0\0\0"
+    );
+    assert!(fs.pending_orphans("live", 128).unwrap().is_empty());
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_capacity_and_combined_setattr_are_transactional() {
+    use super::super::objects::{InodeUpdate, ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 18);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let id = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let initial = fs.capacity_usage().unwrap()[0].free;
+    fs.write_at("live", id, 0, &vec![3; 65536], &layout)
+        .unwrap();
+    assert_eq!(fs.capacity_usage().unwrap()[0].free, initial - 65536);
+    fs.fork_view("live", "saved", false).unwrap();
+    let txid = fs.txid();
+    fs.update_inode(
+        "live",
+        id,
+        InodeUpdate {
+            size: Some(10),
+            mode: Some(0o640),
+            mtime: Some(123),
+            ..Default::default()
+        },
+        &layout,
+    )
+    .unwrap();
+    assert_eq!(fs.txid(), txid + 1);
+    let inode = fs.stat("live", id).unwrap();
+    assert_eq!((inode.size, inode.mode, inode.mtime_ns), (10, 0o640, 123));
+    let saved = fs.stat("saved", id).unwrap();
+    assert_eq!((saved.size, saved.mode), (65536, 0o600));
+    assert_eq!(fs.capacity_usage().unwrap()[0].free, initial - 65536 - 4096);
+    let before = fs.stat("live", id).unwrap();
+    fs.update_inode(
+        "live",
+        id,
+        InodeUpdate {
+            size: Some(1),
+            mode: Some(0o644),
+            ..Default::default()
+        },
+        &layout,
+    )
+    .unwrap();
+    let full = fs.capacity_usage().unwrap()[0].free;
+    assert_eq!(full, 0);
+    let txid = fs.txid();
+    let result = fs.update_inode(
+        "saved",
+        id,
+        InodeUpdate {
+            size: Some(5),
+            mode: Some(0o777),
+            ..Default::default()
+        },
+        &layout,
+    );
+    assert!(result.is_err());
+    assert_eq!(fs.txid(), txid);
+    assert_eq!(fs.stat("saved", id).unwrap().mode, 0o600);
+    assert_eq!(before.mode, 0o640);
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.capacity_usage().unwrap()[0].free, 0);
+    fs.delete_view("saved").unwrap();
+    fs.unlink("live", 1, b"file").unwrap();
+    for _ in 0..128 {
+        fs.maintenance_step().unwrap();
+        let report = fs.audit().unwrap();
+        if report.retired_edges == 0 && report.retired_placements == 0 {
+            break;
+        }
+    }
+    assert_eq!(fs.capacity_usage().unwrap()[0].free, initial);
+    fs.audit().unwrap();
+}

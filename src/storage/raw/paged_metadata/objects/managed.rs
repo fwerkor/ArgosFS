@@ -9,8 +9,8 @@ use crate::types::DiskStatus;
 
 mod codec;
 mod filesystem;
-pub use filesystem::ManagedFilesystem;
 pub(super) use filesystem::BLOCK_SIZE as NAMESPACE_BLOCK_SIZE;
+pub use filesystem::{InodeUpdate, ManagedFilesystem};
 mod free;
 pub use codec::ObjectLayout;
 pub(super) use free::audit_free;
@@ -31,6 +31,44 @@ pub struct DataRegion {
 fn region_key(disk: &str) -> Result<TypedKey> {
     let prefix = placement_prefix(disk)?;
     TypedKey::new(REGION, &prefix.as_bytes()[2..])
+}
+
+/// A per-member authenticated capacity counter, updated in the same
+/// transaction as both free indexes and physical ownership.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DataUsage {
+    pub disk_id: String,
+    pub capacity: u64,
+    pub free: u64,
+}
+fn usage_key(disk: &str) -> Result<TypedKey> {
+    let prefix = placement_prefix(disk)?;
+    let mut bytes = vec![0xff];
+    bytes.extend_from_slice(&prefix.as_bytes()[2..]);
+    TypedKey::new(REGION, &bytes)
+}
+fn change_free(
+    tx: &mut edit::Edit<'_>,
+    region: &DataRegion,
+    amount: u64,
+    release: bool,
+) -> Result<()> {
+    let key = usage_key(&region.disk_id)?;
+    let mut usage: DataUsage = tx.require(key.clone())?;
+    if usage.disk_id != region.disk_id
+        || usage.capacity != region.end - region.start
+        || usage.free > usage.capacity
+    {
+        return Err(corrupt("invalid managed capacity counter"));
+    }
+    usage.free = if release {
+        usage.free.checked_add(amount)
+    } else {
+        usage.free.checked_sub(amount)
+    }
+    .filter(|n| *n <= usage.capacity)
+    .ok_or_else(|| corrupt("managed free counter overflow"))?;
+    tx.put(key, &usage)
 }
 
 fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion]) -> Result<()> {
@@ -95,6 +133,15 @@ impl ManagedObjectGraph {
         let mut records = TypedChanges::new();
         for region in &regions {
             records.insert(region_key(&region.disk_id)?, Some(encode_record(region)?));
+            let capacity = region.end - region.start;
+            records.insert(
+                usage_key(&region.disk_id)?,
+                Some(encode_record(&DataUsage {
+                    disk_id: region.disk_id.clone(),
+                    capacity,
+                    free: capacity,
+                })?),
+            );
             let extent = free::Range {
                 offset: region.start,
                 length: region.end - region.start,
@@ -137,6 +184,15 @@ impl ManagedObjectGraph {
             })
             .collect::<Result<Vec<_>>>()?;
         validate_regions(&graph.tree, &regions)?;
+        for region in &regions {
+            let usage: DataUsage = required(&graph.tree, usage_key(&region.disk_id)?)?;
+            if usage.disk_id != region.disk_id
+                || usage.capacity != region.end - region.start
+                || usage.free > usage.capacity
+            {
+                return Err(corrupt("invalid managed capacity counter"));
+            }
+        }
         Ok(Self {
             graph,
             regions: regions
@@ -146,6 +202,21 @@ impl ManagedObjectGraph {
         })
     }
 
+    pub fn capacity_usage(&self) -> Result<Vec<DataUsage>> {
+        self.regions
+            .values()
+            .map(|region| {
+                let usage: DataUsage = required(&self.graph.tree, usage_key(&region.disk_id)?)?;
+                if usage.disk_id != region.disk_id
+                    || usage.capacity != region.end - region.start
+                    || usage.free > usage.capacity
+                {
+                    return Err(corrupt("invalid managed capacity counter"));
+                }
+                Ok(usage)
+            })
+            .collect()
+    }
     pub fn txid(&self) -> u64 {
         self.graph.txid()
     }

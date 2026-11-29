@@ -173,15 +173,48 @@ can recover orphan markers in bounded batches. Snapshot, rollback and view
 deletion currently refuse a view with open orphan inodes, rather than
 accidentally capturing or discarding their lifetime.
 
-This is not the complete production namespace implementation. Reads use
-noatime semantics; creation time, ACLs, quotas, full statfs, larger I/O
-requests, integration of orphan ownership with kernel lookup/open counts,
-and writable FUSE remain unfinished. The
-local lease is cooperative and covers ordinary image files, not direct
-uncooperative I/O, raw-device aliases or multiple hosts. It has no CLI
-or production superblock entry. The read-only adapter reports approximate
-allocated block counts. It does not imply production V3 boot/mount
-performance has been qualified. The format and API are still experimental.
+### Experimental writable FUSE and constant-size capacity queries
+
+The writable frontend owns an exclusive local loop lease and a writable
+view. A serialized request state tracks kernel lookup counts and distinct
+file/directory handles. FORGET and RELEASE reap persistent orphan inodes
+only after the last reference disappears; replacement rename and unlink
+preserve open files. Exclusive mount recovery removes abandoned orphan
+records. Data is written through direct I/O and certified synchronously;
+append selects EOF under the request lock. The frontend supports regular
+file creation, directory operations, symlinks, hard links, user xattrs,
+read/write, truncate, fsync, and combined size/ownership/mode/timestamp
+setattr transactions. Bounded retirement maintenance is triggered by
+foreground operations; idle mounts do not continuously publish roots.
+The mount helper enforces kernel default permissions, nosuid and nodev
+and does not enable allow_other. It is not an unrestricted multi-user
+or production mount interface.
+
+Per-member authenticated capacity counters are published atomically with
+the free indexes and ownership records; audit independently checks them
+against the complete extent partition. Statfs reads these counters
+without traversing the free list or namespace. Writable capacity is a
+fixed-layout, uncompressed estimate based on the selected devices'
+minimum capacity/free bytes and the data shard count; fragmentation,
+block rounding and metadata exhaustion may reduce usable capacity.
+Read-only views report physical capacity and zero writable space.
+There is no fixed inode count limit reported. Earlier unshipped managed
+prototype arenas lack these counters and are rejected, rather than
+silently deriving or inventing a final migration path.
+
+A real Linux FUSE test covers multi-block writes, open-unlink reads and
+writes, replacement rename with a retained old file handle, append,
+symlink reads, truncation/regrowth, unmount and audited reopen.
+
+This is not the complete production namespace implementation. Reads
+use noatime semantics; creation time, ACLs, quotas, exact allocated
+block accounting, complete POSIX access and locking semantics, and
+concurrent optimized I/O remain release gates. The local lease is
+cooperative and covers ordinary image files, not direct uncooperative
+I/O, raw-device aliases or multiple hosts. There is no production CLI
+or superblock entry. Degraded writes, encrypted object identity and
+production topology/migration integration still require implementation.
+The prototype format remains unfrozen.
 
 ## Experimental snapshot implementation
 

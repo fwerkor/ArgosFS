@@ -42,6 +42,13 @@ snapshot. It must not be advertised or silently imported as one.
 > prevent conflicting cooperative backend opens before accessing roots.
 > Raw-device/cluster fencing and writable mount semantics remain gates.
 
+> The experimental writable FUSE adapter now owns a local exclusive
+> lease, tracks kernel/open references, and integrates persistent orphan
+> retirement with unlink and replacement rename. Combined setattr and
+> authenticated capacity counters share the data/metadata transaction.
+> Real mounted writes and audited reopen are tested. This is not a
+> production mount or format activation.
+
 ## 1. Scope and contract
 
 The first production implementation supports atomic, pool-wide read-only

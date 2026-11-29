@@ -131,6 +131,7 @@ pub(super) fn allocate(
             },
         )?;
     }
+    change_free(tx, region, length, false)?;
     Ok(PhysicalExtent {
         disk_id: region.disk_id.clone(),
         offset: range.offset,
@@ -195,7 +196,8 @@ pub(super) fn release(
                 .ok_or_else(|| corrupt("free merge overflow"))?;
         }
     }
-    insert(tx, region, range)
+    insert(tx, region, range)?;
+    change_free(tx, region, extent.length, true)
 }
 
 /// Independent exhaustive partition audit. Check every byte of each region
@@ -207,10 +209,18 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
 ) -> Result<(usize, u128)> {
     let mut regions = BTreeMap::<String, DataRegion>::new();
     let mut free = BTreeMap::<String, Vec<Range>>::new();
+    let mut usage = BTreeMap::<String, DataUsage>::new();
     let mut expected = BTreeMap::<TypedKey, Range>::new();
     let mut actual = BTreeMap::<TypedKey, Range>::new();
     for (key, value) in records {
-        if key.domain() == REGION {
+        if key.domain() == REGION && key.as_bytes().get(2) == Some(&0xff) {
+            let count: DataUsage = decode_record(value)?;
+            if usage_key(&count.disk_id)? != *key
+                || usage.insert(count.disk_id.clone(), count).is_some()
+            {
+                return Err(corrupt("managed usage index mismatch"));
+            }
+        } else if key.domain() == REGION {
             let region: DataRegion = decode_record(value)?;
             if region_key(&region.disk_id)? != *key
                 || regions.insert(region.disk_id.clone(), region).is_some()
@@ -247,6 +257,24 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
         }
     }
     validate_regions(tree, &regions.values().cloned().collect::<Vec<_>>())?;
+    if usage.len() != regions.len() {
+        return Err(corrupt("missing managed capacity counters"));
+    }
+    for (id, region) in &regions {
+        let count = usage
+            .get(id)
+            .ok_or_else(|| corrupt("missing managed capacity counter"))?;
+        let free_total = free.get(id).into_iter().flatten().try_fold(0u64, |n, r| {
+            n.checked_add(r.length)
+                .ok_or_else(|| corrupt("free byte overflow"))
+        })?;
+        if count.capacity != region.end - region.start
+            || count.free != free_total
+            || count.free > count.capacity
+        {
+            return Err(corrupt("managed capacity audit mismatch"));
+        }
+    }
     if actual != expected {
         return Err(corrupt("free extent dual-index mismatch"));
     }
