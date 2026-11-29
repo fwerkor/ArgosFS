@@ -40,6 +40,11 @@ pub struct ScrubProgress {
     pub converting: bool,
     pub failed: u64,
     pub complete: bool,
+    /// Wall-clock completion time, in nanoseconds since the epoch. The
+    /// periodic scrub schedule compares this against its interval; a sweep
+    /// that never completed carries `None`.
+    #[serde(default)]
+    pub completed_at_ns: Option<u64>,
     pub repair_layout: Option<ObjectLayout>,
     pub last_error: Option<(u64, String)>,
 }
@@ -255,6 +260,7 @@ impl ManagedObjectGraph {
             converting: converting && rekey_epoch.is_some(),
             failed: 0,
             complete: false,
+            completed_at_ns: None,
             repair_layout,
             last_error: None,
         };
@@ -302,6 +308,15 @@ impl ManagedObjectGraph {
             .checked_add(page.failures.len() as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
         progress.complete = !page.more;
+        if progress.complete && progress.completed_at_ns.is_none() {
+            progress.completed_at_ns = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64,
+            );
+        }
         if let Some(failure) = page.failures.last() {
             let error = failure.error.chars().take(1024).collect();
             progress.last_error = Some((failure.object, error));

@@ -192,6 +192,30 @@ pub(crate) fn render_managed(fs: &ManagedFilesystem) -> Result<String> {
             &labels,
         );
     }
+    // Live-namespace placement per tier. The audit walks the namespace, so
+    // this is reported as a maintenance gauge rather than a hot counter.
+    if let Ok(tiers) = fs.tier_usage() {
+        for (tier, usage) in tiers {
+            let name = match tier {
+                crate::types::StorageTier::Hot => "hot",
+                crate::types::StorageTier::Warm => "warm",
+                crate::types::StorageTier::Cold => "cold",
+            };
+            let labels = [("tier", name)];
+            emitter.metric(
+                "argosfs_tier_inodes",
+                "Live namespace inodes per storage tier",
+                usage.inodes as f64,
+                &labels,
+            );
+            emitter.metric(
+                "argosfs_tier_logical_bytes",
+                "Live namespace logical bytes per storage tier",
+                usage.logical_bytes as f64,
+                &labels,
+            );
+        }
+    }
     Ok(out)
 }
 

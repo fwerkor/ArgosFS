@@ -2336,3 +2336,98 @@ fn managed_punch_hole_is_atomic_preserves_history_and_reclaims_full_windows() {
     assert_eq!(fs.stat("live", id).unwrap().allocated_sectors, 0);
     fs.audit().unwrap();
 }
+
+#[test]
+fn tier_policy_reencodes_objects_and_reports_per_tier_usage() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use crate::control::autopilot::{PlacementPolicy, TierPolicy};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 256);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend, POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let small = fs
+        .create("live", 1, b"small", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", small, 0, b"tiny", &layout).unwrap();
+    let large = fs
+        .create("live", 1, b"large", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", large, 0, &vec![7u8; 200_000], &layout)
+        .unwrap();
+    fs.audit().unwrap();
+    // Everything starts on Warm: the root directory and both files.
+    let before = fs.tier_usage().unwrap();
+    assert_eq!(before[&StorageTier::Warm].inodes, 3);
+    assert!(before[&StorageTier::Warm].logical_bytes >= 200_000);
+
+    let policy = TierPolicy {
+        policies: PlacementPolicy {
+            hot_max_bytes: Some(1024),
+            cold_after_seconds: None,
+            ..PlacementPolicy::default()
+        },
+        paths: Default::default(),
+    };
+    let report = fs.apply_tier_policy(&policy).unwrap();
+    assert_eq!(report.migrated, 1, "only the small file is within the hot cap");
+    let after = fs.tier_usage().unwrap();
+    assert_eq!(after[&StorageTier::Hot].inodes, 1);
+    // Root directory plus the large file stay Warm.
+    assert_eq!(after[&StorageTier::Warm].inodes, 2);
+    // The promoted file still reads back through its re-encoded object.
+    assert_eq!(fs.read_at("live", small, 0, 16).unwrap(), b"tiny");
+    assert_eq!(fs.read_at("live", large, 0, 8).unwrap(), &[7u8; 8]);
+    fs.audit().unwrap();
+}
+
+#[test]
+fn tier_policy_demotes_idle_candidates_to_cold() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use crate::control::autopilot::{PlacementPolicy, TierPolicy};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 64);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend, POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let id = fs
+        .create("live", 1, b"cold", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", id, 0, b"payload", &layout).unwrap();
+    // A zero idle window makes every file a cold candidate immediately.
+    let policy = TierPolicy {
+        policies: PlacementPolicy {
+            cold_after_seconds: Some(0),
+            ..PlacementPolicy::default()
+        },
+        paths: Default::default(),
+    };
+    let report = fs.apply_tier_policy(&policy).unwrap();
+    assert_eq!(report.migrated, 1);
+    assert_eq!(
+        fs.stat("live", id).unwrap().storage_class,
+        StorageTier::Cold
+    );
+    assert_eq!(fs.read_at("live", id, 0, 16).unwrap(), b"payload");
+    // Applying it again is a no-op: the tier already matches.
+    assert_eq!(fs.apply_tier_policy(&policy).unwrap().migrated, 0);
+    fs.audit().unwrap();
+}

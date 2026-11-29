@@ -400,6 +400,7 @@ impl ManagedObjectGraph {
             })
             .collect()
     }
+
     pub fn txid(&self) -> u64 {
         self.graph.txid()
     }
@@ -433,6 +434,123 @@ impl ManagedObjectGraph {
     }
     pub fn audit(&self) -> Result<audit::AuditReport> {
         self.graph.audit()
+    }
+
+    /// Every published view with its name, for bounded policy walks.
+    pub(super) fn views(&self) -> Result<Vec<(String, View)>> {
+        let page = self
+            .graph
+            .tree
+            .scan(&prefix_window(key(VIEW, b""), 64))?;
+        let mut views = Vec::new();
+        for (record, value) in page.records {
+            if record.as_bytes().len() <= 2 {
+                continue;
+            }
+            let name = std::str::from_utf8(&record.as_bytes()[2..])
+                .map_err(|_| corrupt("invalid view name"))?
+                .to_string();
+            views.push((name, decode_record(&value)?));
+        }
+        Ok(views)
+    }
+
+    /// All namespace nodes keyed by id, for a single semantic walk.
+    pub(super) fn namespace_nodes(&self) -> Result<BTreeMap<u64, namespace::NsNode>> {
+        // A namespace can be arbitrarily large, so page through it instead
+        // of asking for one impossible scan window.
+        let mut nodes = BTreeMap::new();
+        let mut after: Option<TypedKey> = None;
+        loop {
+            let mut window = prefix_window(key(NODE, b""), 4096);
+            if let Some(after) = after {
+                window.start = Bound::Excluded(after);
+            }
+            let page = self.graph.tree.scan(&window)?;
+            for (record, value) in &page.records {
+                if record.as_bytes().len() != 11 {
+                    continue;
+                }
+                let id = namespace::node_id(&record.as_bytes()[2..])?;
+                nodes.insert(id, decode_record(value)?);
+            }
+            let Some(last) = page.records.last().map(|(k, _)| k.clone()) else {
+                break;
+            };
+            after = Some(last);
+            if !page.more {
+                break;
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Object IDs currently mapped by one inode on the live view.
+    pub(super) fn inode_objects(&self, inode: u64) -> Result<Vec<u64>> {
+        let view: View = required(&self.graph.tree, view_key("live")?)?;
+        let Some(root) = view.root else {
+            return Ok(Vec::new());
+        };
+        let mut pending = vec![root];
+        let mut seen = BTreeSet::new();
+        let mut objects = BTreeSet::new();
+        while let Some(ptr) = pending.pop() {
+            if inode < ptr.min.inode || inode > ptr.max.inode || !seen.insert(ptr.id) {
+                continue;
+            }
+            let node: Node = required(&self.graph.tree, id_key(NODE, ptr.id))?;
+            if node.refs == 0 || node.body.descriptor(ptr.id)? != ptr {
+                return Err(corrupt("logical block node identity mismatch"));
+            }
+            match node.body {
+                NodeBody::Branch(children) => pending.extend(children),
+                NodeBody::Leaf(items) => {
+                    objects.extend(
+                        items
+                            .into_iter()
+                            .filter(|(k, _)| k.inode == inode)
+                            .map(|(_, m)| m.object),
+                    );
+                }
+            }
+        }
+        Ok(objects.into_iter().collect())
+    }
+
+    /// Record a new storage tier for one live inode and its objects.
+    pub(super) fn set_storage_class(
+        &mut self,
+        inode: u64,
+        tier: crate::types::StorageTier,
+    ) -> Result<()> {
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let mut node = namespace::inode(&tx, "live", inode)?;
+        if node.storage_class == tier {
+            return Ok(());
+        }
+        node.storage_class = tier;
+        node.ctime_ns = namespace::now_ns();
+        namespace::set_inode(&mut tx, "live", node)?;
+        let changes = tx.finish()?;
+        self.graph.tree.commit(&changes).map(|_| ())
+    }
+
+    /// Layout template for a tier: the pool's shard geometry with the tier
+    /// recorded on it. `None` means no language defines that tier yet.
+    pub(super) fn layout_template(&self) -> Result<ObjectLayout> {
+        let (data_shards, parity_shards) = (self.regions.len(), 0);
+        Ok(ObjectLayout {
+            data_shards,
+            parity_shards,
+            devices: self.regions.keys().cloned().collect(),
+            compression: crate::types::Compression::Lz4,
+            compression_level: 3,
+            tier: crate::types::StorageTier::Warm,
+        })
+    }
+
+    pub(super) fn fenced(&self) -> bool {
+        self.graph.tree.fenced
     }
 
     pub fn repair_metadata_members(

@@ -1980,4 +1980,86 @@ impl ManagedFilesystem {
     pub fn audit(&self) -> Result<audit::AuditReport> {
         self.inner.audit()
     }
+    /// Recompute per-tier live namespace usage. This walks the published
+    /// namespace, so it is a telemetry/maintenance query, not a hot path.
+    pub fn tier_usage(&self) -> Result<BTreeMap<crate::types::StorageTier, audit::TierUsage>> {
+        Ok(self.inner.audit()?.tiers)
+    }
+    /// Apply a placement policy to the live namespace: count inodes by tier
+    /// and, where it is safe, move a file to `target` by re-encoding each of
+    /// its current objects. Returns the number of files whose tier changed.
+    ///
+    /// `boot_critical` paths are kept on the policy's boot tier and are never
+    /// demoted; `cold_candidates` older than `age_seconds` may be demoted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_tier_policy(
+        &mut self,
+        policy: &crate::control::autopilot::TierPolicy,
+    ) -> Result<TierMigrationReport> {
+        let mut report = TierMigrationReport::default();
+        // Collect the candidate set before mutating, so an inode is only
+        // visited once and a relocation cannot shift the walk underneath it.
+        let mut targets = Vec::new();
+        let nodes = self.inner.namespace_nodes()?;
+        let view = self
+            .inner
+            .views()?
+            .into_iter()
+            .find(|(name, _)| name == "live")
+            .map(|(_, view)| view)
+            .ok_or_else(|| ArgosError::NotFound("live view".into()))?;
+        let root = view
+            .namespace
+            .as_ref()
+            .ok_or_else(|| ArgosError::Invalid("live view has no namespace".into()))?;
+        let inodes = namespace::audit_view(&nodes, root)?;
+        let now = ns::now_ns();
+        for inode in inodes.values() {
+            report.scanned = report.scanned.saturating_add(1);
+            let next = policy.classify(
+                inode.kind == NamespaceKind::Directory,
+                inode.size,
+                inode.boot_critical,
+                now,
+                inode.atime_ns,
+                inode.mtime_ns,
+            );
+            if next == inode.storage_class || inode.kind != NamespaceKind::File {
+                continue;
+            }
+            targets.push((inode.id, next));
+        }
+        for (id, to) in targets {
+            let Some(next) = policy.tier_layout(to, &self.inner.layout_template()?) else {
+                report.skipped = report.skipped.saturating_add(1);
+                continue;
+            };
+            let objects = self.inner.inode_objects(id)?;
+            let mut failed = false;
+            for object in objects {
+                if let Err(err) = self.inner.reencode_object(object, &next) {
+                    if self.inner.fenced() {
+                        return Err(err);
+                    }
+                    report.skipped = report.skipped.saturating_add(1);
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                continue;
+            }
+            self.inner.set_storage_class(id, to)?;
+            report.migrated = report.migrated.saturating_add(1);
+        }
+        Ok(report)
+    }
+}
+
+/// Outcome of applying a tier policy to the live namespace.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TierMigrationReport {
+    pub scanned: u64,
+    pub migrated: u64,
+    pub skipped: u64,
 }

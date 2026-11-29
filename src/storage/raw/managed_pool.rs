@@ -308,6 +308,25 @@ impl ManagedPool {
     pub fn backend_kind(&self) -> BackendKind {
         self.backend.backend_kind()
     }
+    /// Whether a present member's own device status justifies pre-emptive
+    /// evacuation. Only observable device failure evidence counts: a member
+    /// that reports itself failed or offline is at risk, and an unavailable
+    /// member cannot be evacuated at all. This never invents SMART data the
+    /// engine cannot read.
+    pub fn member_at_risk(&self, disk: &str, _threshold: f64) -> Result<bool> {
+        if !self.available.iter().any(|id| id == disk) {
+            return Ok(false);
+        }
+        let id = disk.to_string();
+        match self.backend.device_status(&id)? {
+            crate::types::DiskStatus::Online => Ok(false),
+            crate::types::DiskStatus::Degraded
+            | crate::types::DiskStatus::Draining
+            | crate::types::DiskStatus::Failed
+            | crate::types::DiskStatus::Offline
+            | crate::types::DiskStatus::Removed => Ok(true),
+        }
+    }
     pub fn label(&self) -> &str {
         &self.headers[0].label
     }

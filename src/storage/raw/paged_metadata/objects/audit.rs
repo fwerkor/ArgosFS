@@ -11,6 +11,15 @@ pub struct AuditReport {
     pub owned_extents: usize,
     pub free_extents: usize,
     pub free_bytes: u128,
+    /// Inode count and logical bytes per storage tier on the live view.
+    pub tiers: BTreeMap<crate::types::StorageTier, TierUsage>,
+}
+
+/// Per-tier live-namespace accounting, recomputed by the exhaustive audit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct TierUsage {
+    pub inodes: u64,
+    pub logical_bytes: u64,
 }
 
 fn number(bytes: &[u8]) -> Result<u64> {
@@ -320,12 +329,24 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     // Cross-check each published namespace against its own Block root,
     // rather than current placement or another view's inode records.
     let namespace_mode = views["live"].namespace.is_some();
+    let mut tiers = BTreeMap::<crate::types::StorageTier, TierUsage>::new();
+    let mut live_tiers = true;
     for view in views.values() {
         if view.namespace.is_some() != namespace_mode {
             return Err(corrupt("mixed namespace and block-only views"));
         }
         if let Some(root) = &view.namespace {
             let inodes = namespace::audit_view(&ns_nodes, root)?;
+            // Tier accounting describes the writable live namespace, not
+            // historical snapshots that share the same inode records.
+            if live_tiers {
+                live_tiers = false;
+                for inode in inodes.values() {
+                    let entry = tiers.entry(inode.storage_class).or_default();
+                    entry.inodes = entry.inodes.saturating_add(1);
+                    entry.logical_bytes = entry.logical_bytes.saturating_add(inode.size);
+                }
+            }
             let mut pending = view.root.into_iter().collect::<Vec<_>>();
             let mut seen = BTreeSet::new();
             while let Some(ptr) = pending.pop() {
@@ -415,5 +436,6 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
         owned_extents: placement.len(),
         free_extents,
         free_bytes,
+        tiers,
     })
 }

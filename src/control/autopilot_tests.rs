@@ -207,3 +207,66 @@ fn rejects_unsafe_policy_values() {
     policy.paths.boot_critical.push("../boot".to_string());
     assert!(policy.validate().is_err());
 }
+
+#[test]
+fn failure_and_scrub_policy_defaults_validate_and_round_trip() {
+    let policy = AutopilotPolicy::default();
+    assert!(!policy.failure_handling.evacuate_predicted_failure);
+    assert_eq!(policy.failure_handling.risk_threshold, 80.0);
+    assert!(!policy.failure_handling.require_degraded);
+    assert!(policy.scrub.interval_seconds.is_none());
+    policy.validate().unwrap();
+
+    let json = serde_json::to_string(&policy).unwrap();
+    let parsed: AutopilotPolicy = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        parsed.failure_handling.risk_threshold,
+        policy.failure_handling.risk_threshold
+    );
+
+    // A zero interval would schedule a scrub on every cycle.
+    let mut invalid = AutopilotPolicy::default();
+    invalid.scrub.interval_seconds = Some(0);
+    assert!(invalid.validate().is_err());
+
+    let mut invalid = AutopilotPolicy::default();
+    invalid.failure_handling.risk_threshold = 101.0;
+    assert!(invalid.validate().is_err());
+
+    let mut invalid = AutopilotPolicy::default();
+    invalid.failure_handling.risk_threshold = -1.0;
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn tier_policy_classifies_boot_critical_cold_and_hot_files() {
+    let now = 100_000_000_000_000u64;
+    let policy = TierPolicy {
+        policies: PlacementPolicy {
+            boot_critical_tier: Some(StorageTier::Hot),
+            cold_after_seconds: Some(3600),
+            hot_max_bytes: Some(4096),
+            ..PlacementPolicy::default()
+        },
+        paths: PathPolicy::default(),
+    };
+    // Boot-critical files follow their own tier even when idle and large.
+    assert_eq!(
+        policy.classify(false, 10_000_000, true, now, now, now),
+        StorageTier::Hot
+    );
+    // An idle candidate demotes to cold before size is considered.
+    assert_eq!(
+        policy.classify(false, 10, false, now, now, now - 7_200_000_000_000),
+        StorageTier::Cold
+    );
+    // A recently used small file is hot; a recent large one stays warm.
+    assert_eq!(
+        policy.classify(false, 1024, false, now, now, now),
+        StorageTier::Hot
+    );
+    assert_eq!(
+        policy.classify(false, 1 << 20, false, now, now, now),
+        StorageTier::Warm
+    );
+}

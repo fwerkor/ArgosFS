@@ -110,15 +110,35 @@ objects as failure. Rebalance uses bounded object pages and preserves
 snapshot references. The certified rebalance member selector skips objects
 already present on that member; legacy path/inode/shard filters are rejected.
 
-Offline `autopilot pool.json` reports certified capacity and health, resumes
-active evacuation or scrub, starts an initial scrub, and performs bounded
-retirement collection. Observe and dry-run modes do not execute maintenance
-actions; opening a pool can still reconcile existing certified state.
-Degraded pools, locked payload keys, and policies requiring unavailable
-latency, I/O-rate or placement telemetry pause explicitly. Automatic
-health-triggered evacuation, periodic scrub scheduling and the full tier
-policy remain to be implemented. This is not yet a replacement for all
-legacy Autopilot behavior.
+Offline `autopilot pool.json` reports certified capacity, tier usage and
+health, resumes an active evacuation or scrub, starts an initial scrub,
+applies the tier policy and performs bounded retirement collection. Observe
+and dry-run modes do not execute maintenance actions; opening a pool can still
+reconcile existing certified state. Degraded pools, locked payload keys and
+policies requiring foreground-latency telemetry pause explicitly, because the
+certified engine does not expose request latency yet and must not pretend a
+latency pause was honoured.
+
+Failure handling is policy driven. `failure_handling.evacuate_predicted_failure`
+evacuates a member the backend reports as degraded, draining, failed, offline
+or removed; a member that is already absent cannot be evacuated and is left to
+explicit repair. The engine never invents SMART evidence it cannot read, so
+`risk_threshold` only gates evidence the backend actually provides.
+
+`scrub.interval_seconds` makes periodic scrub work: a completed sweep records
+its completion time in the durable cursor, and the planner re-runs it only
+when that timestamp is older than the interval. Without such a timestamp a
+finished sweep is never treated as due again, because restarting it every
+cycle would never converge.
+
+`placement.hot_max_bytes`, `placement.cold_after_seconds` and
+`placement.boot_critical_tier` drive per-file tier placement. Applying the
+policy re-encodes each file's current objects with the new tier and records
+the tier on the inode in the same certified transaction as the re-encoding;
+files whose tier already matches are untouched. Boot-critical inodes keep
+their configured tier even when idle and large. Tier accounting is part of
+the exhaustive audit, so `autopilot` and `mount-root --metrics-listen` report
+inode counts and logical bytes per tier from a single verified traversal.
 
 ## Ordered ACLs and privilege metadata
 

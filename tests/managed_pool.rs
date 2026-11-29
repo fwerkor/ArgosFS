@@ -882,3 +882,113 @@ fn production_maintenance_and_autopilot_use_the_certified_graph() {
     assert_eq!(pool.fs.read_at("saved", id, 0, 32).unwrap(), b"history");
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn autopilot_applies_tier_policy_and_reports_telemetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 2);
+    let pool_selector = dir.path().join("pool.json");
+    std::fs::write(
+        &pool_selector,
+        r#"{"backend":"loop","images":["disk-0.img","disk-1.img"]}"#,
+    )
+    .unwrap();
+    let policy = dir.path().join("autopilot.json");
+    std::fs::write(
+        &policy,
+        r#"{
+  "mode": "safe",
+  "scrub": {"interval_seconds": 86400},
+  "placement": {"hot_max_bytes": 16}
+}"#,
+    )
+    .unwrap();
+    let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 0, "tiers").unwrap();
+    let small = pool
+        .fs
+        .create("live", 1, b"small", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    pool.fs
+        .write_at("live", small, 0, b"tiny", &pool.layout)
+        .unwrap();
+    let large = pool
+        .fs
+        .create("live", 1, b"large", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    pool.fs
+        .write_at("live", large, 0, &[3u8; 4096], &pool.layout)
+        .unwrap();
+    pool.fs.audit().unwrap();
+    drop(pool);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let selector = pool_selector.to_str().unwrap();
+    let plan = run(&[
+        "autopilot",
+        selector,
+        "--policy",
+        policy.to_str().unwrap(),
+        "--once",
+    ]);
+    // An initial scrub is due because the pool has never been scrubbed.
+    assert_eq!(plan["decisions"][0]["chosen_action"], "start-scrub");
+    assert!(plan["telemetry"]["tiers"].is_object());
+    // A second pass reaches the tier policy.
+    let plan = run(&[
+        "autopilot",
+        selector,
+        "--policy",
+        policy.to_str().unwrap(),
+        "--once",
+    ]);
+    let mut action = plan["decisions"][0]["chosen_action"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Safe mode advances one object per cycle, so drive the scrub to the end
+    // before the tier policy becomes the next action.
+    for _ in 0..64 {
+        if action == "apply-tier-policy" {
+            break;
+        }
+        assert!(
+            action == "resume-scrub" || action == "start-scrub",
+            "unexpected plan: {plan}"
+        );
+        let next = run(&[
+            "autopilot",
+            selector,
+            "--policy",
+            policy.to_str().unwrap(),
+            "--once",
+        ]);
+        action = next["decisions"][0]["chosen_action"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if action == "apply-tier-policy" {
+            assert_eq!(next["result"]["progress"]["migrated"], 1);
+            // The pass that migrated also reports the resulting placement.
+            let telemetry = &next["telemetry"]["tiers"];
+            assert!(telemetry["hot"]["inodes"].as_u64().unwrap() >= 1);
+            break;
+        }
+    }
+    assert_eq!(action, "apply-tier-policy");
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(pool.fs.read_at("live", small, 0, 16).unwrap(), b"tiny");
+    assert_eq!(pool.fs.stat("live", small).unwrap().storage_class, {
+        argosfs::types::StorageTier::Hot
+    });
+    pool.fs.audit().unwrap();
+}
