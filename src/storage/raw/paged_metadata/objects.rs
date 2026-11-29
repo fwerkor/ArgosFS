@@ -18,8 +18,10 @@ use std::{
 
 mod audit;
 mod edit;
+mod namespace;
+pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
-pub use managed::{DataRegion, ManagedObjectGraph, ObjectLayout};
+pub use managed::{DataRegion, ManagedFilesystem, ManagedObjectGraph, ObjectLayout};
 
 const VIEW: u16 = 17;
 const OBJECT: u16 = 18;
@@ -222,6 +224,8 @@ struct View {
     id: u64,
     writable: bool,
     root: Option<NodeRef>,
+    #[serde(default)]
+    namespace: Option<namespace::NsRef>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -286,13 +290,14 @@ impl ObjectGraph {
     /// Initialize a fresh, exclusively owned graph. Do not mix with a
     /// materialized image: that adapter cannot represent final object domains.
     pub fn initialize(tree: TypedMetadata) -> Result<Self> {
-        Self::initialize_with(tree, false, TypedChanges::new())
+        Self::initialize_with(tree, false, TypedChanges::new(), false)
     }
 
     fn initialize_with(
         mut tree: TypedMetadata,
         managed: bool,
         mut changes: TypedChanges,
+        with_namespace: bool,
     ) -> Result<Self> {
         if tree.txid() != 0
             || !tree
@@ -308,10 +313,17 @@ impl ObjectGraph {
         {
             return Err(invalid("object graph requires unused metadata arena"));
         }
+        let namespace = if with_namespace {
+            let (ptr, node) = namespace::initial_root()?;
+            changes.insert(namespace::node_key(2), Some(encode_record(&node)?));
+            Some(ptr)
+        } else {
+            None
+        };
         changes.insert(
             lifecycle_key(),
             Some(encode_record(&Lifecycle {
-                next_id: 2,
+                next_id: if with_namespace { 3 } else { 2 },
                 managed,
             })?),
         );
@@ -321,6 +333,7 @@ impl ObjectGraph {
                 id: 1,
                 writable: true,
                 root: None,
+                namespace,
             })?),
         );
         tree.commit(&changes)?;
@@ -465,12 +478,16 @@ impl ObjectGraph {
         if let Some(root) = source.root {
             tx.add_node_ref(root)?;
         }
+        if let Some(ref root) = source.namespace {
+            tx.ns_add_ref(root)?;
+        }
         tx.put(
             view_key(name)?,
             &View {
                 id,
                 writable,
                 root: source.root,
+                namespace: source.namespace,
             },
         )?;
         let changes = tx.finish()?;
@@ -485,6 +502,9 @@ impl ObjectGraph {
         let view = tx.view(name)?;
         if let Some(root) = view.root {
             tx.retire_node(root)?;
+        }
+        if let Some(root) = view.namespace {
+            tx.ns_retire(root)?;
         }
         tx.remove(view_key(name)?);
         {
@@ -502,6 +522,9 @@ impl ObjectGraph {
             return Err(ArgosError::PermissionDenied(
                 "immutable logical view".into(),
             ));
+        }
+        if destination_view.namespace.is_some() || source.namespace.is_some() {
+            return Err(invalid("namespace views require full rollback"));
         }
         if destination_view.root == source.root {
             return Ok(());
@@ -631,19 +654,37 @@ impl ObjectGraph {
         if !(1..=128).contains(&max_edges) {
             return Err(invalid("logical GC budget must be 1..128"));
         }
-        let page = self
-            .tree
-            .scan(&prefix_window(key(RETIRE, b"N"), max_edges))?;
         let mut tx = edit::Edit::new(&self.tree)?;
         let mut done = 0;
-        for (key, value) in page.records {
-            let record: RetiredNode = decode_record(&value)?;
-            if record.eligible_after > self.tree.txid() {
+        let tags = if self.tree.txid().is_multiple_of(2) {
+            [b'N', b'S']
+        } else {
+            [b'S', b'N']
+        };
+        for tag in tags {
+            if done == max_edges {
                 break;
             }
-            tx.release_node(record.root)?;
-            tx.remove(key);
-            done += 1;
+            let page = self
+                .tree
+                .scan(&prefix_window(key(RETIRE, &[tag]), max_edges - done))?;
+            for (key, value) in page.records {
+                if tag == b'N' {
+                    let record: RetiredNode = decode_record(&value)?;
+                    if record.eligible_after > self.tree.txid() {
+                        break;
+                    }
+                    tx.release_node(record.root)?;
+                } else {
+                    let record: namespace::NsRetired = decode_record(&value)?;
+                    if record.eligible_after > self.tree.txid() {
+                        break;
+                    }
+                    tx.ns_release(&record.root)?;
+                }
+                tx.remove(key);
+                done += 1;
+            }
         }
         if done > 0 {
             let changes = tx.finish()?;

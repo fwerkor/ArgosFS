@@ -432,3 +432,284 @@ fn managed_retirement_waits_for_repaired_members_actual_alternate_root() {
     assert_eq!(read(&graph, "live", 0), data);
     graph.audit().unwrap();
 }
+
+#[test]
+fn managed_namespace_snapshots_clones_rollback_and_sparse_truncate() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 512);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let initial = fs.audit().unwrap();
+    assert_eq!(initial.namespace_nodes, 1);
+    let dir = fs
+        .create(
+            "live",
+            1,
+            b"dir",
+            NamespaceKind::Directory,
+            0o755,
+            1000,
+            1000,
+        )
+        .unwrap();
+    let file = fs
+        .create("live", dir, b"file", NamespaceKind::File, 0o640, 1000, 1000)
+        .unwrap();
+    fs.link("live", file, dir, b"alias").unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::Lz4,
+        compression_level: 3,
+        tier: StorageTier::Warm,
+    };
+    fs.write_at("live", file, 0, b"abcdefgh", &layout).unwrap();
+    fs.write_at("live", file, 65536 + 3, b"tail", &layout)
+        .unwrap();
+    assert_eq!(fs.stat("live", file).unwrap().size, 65543);
+    assert_eq!(
+        fs.read_at("live", file, 65534, 12).unwrap(),
+        b"\0\0\0\0\0tail"
+    );
+    fs.fork_view("live", "snapshot", false).unwrap();
+    fs.fork_view("snapshot", "clone", true).unwrap();
+    assert!(fs
+        .create("snapshot", 1, b"bad", NamespaceKind::File, 0o600, 0, 0)
+        .is_err());
+    assert!(fs.write_at("snapshot", file, 0, b"BAD", &layout).is_err());
+    fs.rename("clone", dir, b"file", 1, b"moved").unwrap();
+    fs.unlink("clone", dir, b"alias").unwrap();
+    assert_eq!(fs.stat("clone", file).unwrap().links, 1);
+    fs.truncate("clone", file, 3, &layout).unwrap();
+    fs.truncate("clone", file, 65543, &layout).unwrap();
+    assert_eq!(fs.read_at("clone", file, 0, 8).unwrap(), b"abc\0\0\0\0\0");
+    assert_eq!(fs.read_at("clone", file, 65534, 9).unwrap(), vec![0; 9]);
+    assert_eq!(fs.read_at("snapshot", file, 0, 8).unwrap(), b"abcdefgh");
+    assert_eq!(fs.lookup("snapshot", dir, b"file").unwrap(), Some(file));
+    assert_eq!(fs.lookup("clone", dir, b"file").unwrap(), None);
+    assert_eq!(fs.lookup("clone", 1, b"moved").unwrap(), Some(file));
+    fs.rollback("live", "clone").unwrap();
+    assert_eq!(fs.lookup("live", 1, b"moved").unwrap(), Some(file));
+    assert_eq!(fs.read_at("live", file, 0, 8).unwrap(), b"abc\0\0\0\0\0");
+    fs.audit().unwrap();
+    drop(fs);
+    assert!(ManagedObjectGraph::open(
+        TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap()
+    )
+    .is_err());
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("snapshot", file, 65539, 4).unwrap(), b"tail");
+    fs.unlink("live", 1, b"moved").unwrap();
+    assert!(fs.stat("live", file).is_err());
+    fs.delete_view("clone").unwrap();
+    fs.delete_view("snapshot").unwrap();
+    for _ in 0..128 {
+        fs.rotate().unwrap();
+        fs.collect_nodes(128).unwrap();
+        fs.collect_placements(32).unwrap();
+        let audit = fs.audit().unwrap();
+        if audit.retired_edges == 0 && audit.retired_placements == 0 {
+            break;
+        }
+    }
+    let audit = fs.audit().unwrap();
+    assert_eq!(audit.objects, 0);
+    assert_eq!(audit.free_bytes, initial.free_bytes);
+}
+
+#[test]
+fn managed_namespace_wide_directory_paging_and_rename_cycle() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 32);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let dir = fs
+        .create("live", 1, b"dir", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let sub = fs
+        .create("live", dir, b"sub", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    assert!(fs.rename("live", 1, b"dir", sub, b"bad").is_err());
+    for i in 0..40 {
+        fs.create(
+            "live",
+            dir,
+            format!("file-{i:03}").as_bytes(),
+            NamespaceKind::File,
+            0o600,
+            0,
+            0,
+        )
+        .unwrap();
+        fs.rotate().unwrap();
+        fs.collect_nodes(128).unwrap();
+    }
+    fs.create("live", dir, b"\xff", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.fork_view("live", "snapshot", false).unwrap();
+    let mut names = Vec::new();
+    let mut cursor = None;
+    loop {
+        let (page, more) = fs.readdir("snapshot", dir, cursor.as_deref(), 7).unwrap();
+        cursor = page.last().map(|(name, _)| name.clone());
+        names.extend(page.into_iter().map(|(name, _)| name));
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(names.len(), 42);
+    assert_eq!(names.last().unwrap(), b"\xff");
+    for offset in [0, 1, 7, 15, 16, 31, 40, 41, 42, 100] {
+        let (page, more) = fs.readdir_at("snapshot", dir, offset, 5).unwrap();
+        let expected = names
+            .iter()
+            .skip(offset as usize)
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            page.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(more, offset + 5 < names.len() as u64);
+    }
+
+    assert!(fs.unlink("live", 1, b"dir").is_err());
+    fs.rename("live", dir, b"sub", 1, b"sub").unwrap();
+    assert_eq!(fs.stat("live", sub).unwrap().parent, 1);
+    assert_eq!(fs.stat("snapshot", sub).unwrap().parent, dir);
+    fs.audit().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.lookup("snapshot", dir, b"sub").unwrap(), Some(sub));
+    assert_eq!(fs.lookup("live", 1, b"sub").unwrap(), Some(sub));
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_namespace_atomic_write_and_rename_recover_lost_certificate() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 32);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    fs.write_at("live", ino, 0, b"old", &layout).unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    *faults.failures.lock() = arenas
+        .iter()
+        .map(|a| (a.disk_id.clone(), Phase::Certificate))
+        .collect();
+    assert!(matches!(
+        fs.rename("live", 1, b"file", 1, b"new"),
+        Err(ArgosError::IndeterminateCommit(_))
+    ));
+    drop(fs);
+    faults.failures.lock().clear();
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.lookup("live", 1, b"file").unwrap(), None);
+    assert_eq!(fs.lookup("live", 1, b"new").unwrap(), Some(ino));
+    assert_eq!(fs.lookup("saved", 1, b"file").unwrap(), Some(ino));
+    fs.write_at("live", ino, 16, b"tail", &layout).unwrap();
+    assert_eq!(fs.stat("live", ino).unwrap().size, 20);
+    assert_eq!(fs.stat("saved", ino).unwrap().size, 3);
+    assert_eq!(fs.read_at("saved", ino, 0, 20).unwrap(), b"old");
+    assert_eq!(fs.read_at("live", ino, 16, 4).unwrap(), b"tail");
+    fs.audit().unwrap();
+}
+
+#[test]
+#[ignore = "requires a permitted Linux FUSE mount"]
+fn managed_namespace_readonly_fuse_snapshot_mount() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use std::os::unix::ffi::OsStrExt;
+    let (dir, backend, arenas, regions) = fixture_managed(1, 32);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend, POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o644, 0, 0)
+        .unwrap();
+    fs.write_at("live", ino, 0, b"original", &layout).unwrap();
+    fs.link("live", ino, 1, b"alias").unwrap();
+    for i in 0..40 {
+        fs.create(
+            "live",
+            1,
+            format!("empty-{i:03}").as_bytes(),
+            NamespaceKind::File,
+            0o644,
+            0,
+            0,
+        )
+        .unwrap();
+        fs.rotate().unwrap();
+        fs.collect_nodes(128).unwrap();
+    }
+    fs.create("live", 1, b"\xff", NamespaceKind::File, 0o644, 0, 0)
+        .unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.write_at("live", ino, 0, b"modified", &layout).unwrap();
+    fs.rename("live", 1, b"file", 1, b"changed").unwrap();
+    let mountpoint = dir.path().join("mnt");
+    std::fs::create_dir(&mountpoint).unwrap();
+    let mut config = fuser::Config::default();
+    config.mount_options = vec![
+        fuser::MountOption::RO,
+        fuser::MountOption::DefaultPermissions,
+        fuser::MountOption::NoSuid,
+        fuser::MountOption::NoDev,
+    ];
+    let session = fuser_crate::spawn_mount(
+        crate::frontend::v3_readonly::V3Readonly::new(fs, "saved".into()).unwrap(),
+        &mountpoint,
+        &config,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(mountpoint.join("file")).unwrap(), b"original");
+    assert_eq!(
+        std::fs::read(mountpoint.join("alias")).unwrap(),
+        b"original"
+    );
+    assert!(!mountpoint.join("changed").exists());
+    let names = std::fs::read_dir(&mountpoint)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 43);
+    assert!(names.iter().any(|name| name.as_bytes() == b"\xff"));
+    assert!(std::fs::write(mountpoint.join("file"), b"bad").is_err());
+    session.umount_and_join().unwrap();
+}

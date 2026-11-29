@@ -61,7 +61,7 @@ fn geometry(encoding: &FileBlock) -> Result<(usize, usize)> {
     Ok((k, m))
 }
 
-fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+pub(super) fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, Vec<Vec<u8>>)> {
     let k = layout.data_shards;
     let m = layout.parity_shards;
     let count = k
@@ -168,7 +168,7 @@ fn decode(encoding: &FileBlock, shards: Vec<Option<Vec<u8>>>) -> Result<Vec<u8>>
     Ok(data)
 }
 
-fn decode_full(encoding: &FileBlock, shards: &[Vec<u8>]) -> Result<Vec<u8>> {
+pub(super) fn decode_full(encoding: &FileBlock, shards: &[Vec<u8>]) -> Result<Vec<u8>> {
     decode(encoding, shards.iter().cloned().map(Some).collect())
 }
 

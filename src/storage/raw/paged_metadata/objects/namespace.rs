@@ -1,0 +1,665 @@
+//! Replica-neutral immutable namespace tree sharing the object graph's
+//! lifecycle and certified transactions. Namespace and Block roots are
+//! published together in a single View record.
+use super::edit::Edit;
+use super::*;
+
+pub type DirectoryPage = (Vec<(Vec<u8>, u64)>, bool);
+
+const NS_FANOUT: usize = 16;
+const NS_HEIGHT: u8 = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum NamespaceKind {
+    Directory,
+    File,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NamespaceInode {
+    pub id: u64,
+    pub kind: NamespaceKind,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub links: u64,
+    pub parent: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub(super) enum NsKey {
+    Inode(u64),
+    Entry(u64, Vec<u8>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) enum NsValue {
+    Inode(NamespaceInode),
+    Entry(u64),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct NsRef {
+    id: u64,
+    digest: [u8; 32],
+    min: NsKey,
+    max: NsKey,
+    level: u8,
+    records: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum NsBody {
+    Leaf(Vec<(NsKey, NsValue)>),
+    Branch(Vec<NsRef>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct NsNode {
+    body: NsBody,
+    refs: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct NsRetired {
+    pub root: NsRef,
+    pub eligible_after: u64,
+}
+
+pub(super) fn node_key(id: u64) -> TypedKey {
+    let mut suffix = vec![b'S'];
+    suffix.extend_from_slice(&id.to_be_bytes());
+    key(NODE, &suffix)
+}
+
+pub(super) fn node_id(bytes: &[u8]) -> Result<u64> {
+    if bytes.len() != 9 || bytes[0] != b'S' {
+        return Err(corrupt("invalid namespace node key"));
+    }
+    Ok(u64::from_be_bytes(bytes[1..].try_into().unwrap()))
+}
+
+fn name_valid(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != b"."
+        && name != b".."
+        && !name.contains(&0)
+        && !name.contains(&b'/')
+}
+
+impl NsBody {
+    fn descriptor(&self, id: u64) -> Result<NsRef> {
+        let (min, max, level, records) = match self {
+            Self::Leaf(entries) => {
+                if entries.is_empty()
+                    || entries.len() > NS_FANOUT
+                    || entries.windows(2).any(|p| p[0].0 >= p[1].0)
+                {
+                    return Err(corrupt("invalid namespace leaf order"));
+                }
+                for (key, value) in entries {
+                    match (key, value) {
+                        (NsKey::Inode(id), NsValue::Inode(inode))
+                            if *id != 0
+                                && *id == inode.id
+                                && inode.links > 0
+                                && inode.parent != 0
+                                && (inode.kind == NamespaceKind::File || inode.size == 0) => {}
+                        (NsKey::Entry(parent, name), NsValue::Entry(child))
+                            if *parent != 0 && *child != 0 && name_valid(name) => {}
+                        _ => return Err(corrupt("invalid namespace key/value")),
+                    }
+                }
+                (
+                    entries[0].0.clone(),
+                    entries.last().unwrap().0.clone(),
+                    0,
+                    entries.len() as u64,
+                )
+            }
+            Self::Branch(children) => {
+                if children.is_empty()
+                    || children.len() > NS_FANOUT
+                    || children.iter().any(|c| {
+                        c.id == 0 || c.min > c.max || c.records == 0 || c.level != children[0].level
+                    })
+                    || children.windows(2).any(|p| p[0].max >= p[1].min)
+                {
+                    return Err(corrupt("invalid namespace branch"));
+                }
+                (
+                    children[0].min.clone(),
+                    children.last().unwrap().max.clone(),
+                    children[0]
+                        .level
+                        .checked_add(1)
+                        .filter(|l| *l <= NS_HEIGHT)
+                        .ok_or_else(|| corrupt("namespace height exhausted"))?,
+                    children.iter().try_fold(0u64, |n, c| {
+                        n.checked_add(c.records)
+                            .ok_or_else(|| corrupt("namespace rank overflow"))
+                    })?,
+                )
+            }
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"ArgosFS/V3/NamespaceNode/v1\0");
+        digest.update(id.to_be_bytes());
+        digest.update(serde_json::to_vec(self)?);
+        Ok(NsRef {
+            id,
+            digest: digest.finalize().into(),
+            min,
+            max,
+            level,
+            records,
+        })
+    }
+}
+
+pub(super) fn initial_root() -> Result<(NsRef, NsNode)> {
+    let inode = NamespaceInode {
+        id: 1,
+        kind: NamespaceKind::Directory,
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        links: 1,
+        parent: 1,
+    };
+    let body = NsBody::Leaf(vec![(NsKey::Inode(1), NsValue::Inode(inode))]);
+    let ptr = body.descriptor(2)?;
+    Ok((ptr, NsNode { body, refs: 1 }))
+}
+
+impl Edit<'_> {
+    fn ns_node(&self, ptr: &NsRef) -> Result<NsNode> {
+        let node: NsNode = self.require(node_key(ptr.id))?;
+        if node.body.descriptor(ptr.id)? != *ptr {
+            return Err(corrupt("namespace node identity mismatch"));
+        }
+        Ok(node)
+    }
+    pub(super) fn ns_add_ref(&mut self, ptr: &NsRef) -> Result<()> {
+        let mut node = self.ns_node(ptr)?;
+        node.refs = node
+            .refs
+            .checked_add(1)
+            .ok_or_else(|| corrupt("namespace reference overflow"))?;
+        self.put(node_key(ptr.id), &node)
+    }
+    pub(super) fn ns_retire(&mut self, root: NsRef) -> Result<()> {
+        let id = self.id()?;
+        let eligible_after = self
+            .tree
+            .txid()
+            .checked_add(2)
+            .ok_or_else(|| corrupt("namespace retirement epoch overflow"))?;
+        self.put(
+            retirement_key(b'S', id),
+            &NsRetired {
+                root,
+                eligible_after,
+            },
+        )
+    }
+    pub(super) fn ns_release(&mut self, ptr: &NsRef) -> Result<()> {
+        let mut node = self.ns_node(ptr)?;
+        node.refs = node
+            .refs
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("namespace reference underflow"))?;
+        if node.refs > 0 {
+            return self.put(node_key(ptr.id), &node);
+        }
+        self.remove(node_key(ptr.id));
+        if let NsBody::Branch(children) = node.body {
+            for child in children {
+                self.ns_retire(child)?;
+            }
+        }
+        Ok(())
+    }
+    fn ns_create(&mut self, body: NsBody) -> Result<NsRef> {
+        let id = self.id()?;
+        let ptr = body.descriptor(id)?;
+        if let NsBody::Branch(children) = &body {
+            for child in children {
+                self.ns_add_ref(child)?;
+            }
+        }
+        self.put(node_key(id), &NsNode { body, refs: 0 })?;
+        Ok(ptr)
+    }
+    fn ns_parts(&mut self, body: NsBody) -> Result<Vec<NsRef>> {
+        match body {
+            NsBody::Leaf(mut entries) => {
+                if entries.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let right = if entries.len() > NS_FANOUT {
+                    Some(entries.split_off(entries.len() / 2))
+                } else {
+                    None
+                };
+                let mut out = vec![self.ns_create(NsBody::Leaf(entries))?];
+                if let Some(right) = right {
+                    out.push(self.ns_create(NsBody::Leaf(right))?);
+                }
+                Ok(out)
+            }
+            NsBody::Branch(mut children) => {
+                if children.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let right = if children.len() > NS_FANOUT {
+                    Some(children.split_off(children.len() / 2))
+                } else {
+                    None
+                };
+                let mut out = vec![self.ns_create(NsBody::Branch(children))?];
+                if let Some(right) = right {
+                    out.push(self.ns_create(NsBody::Branch(right))?);
+                }
+                Ok(out)
+            }
+        }
+    }
+    fn ns_update(
+        &mut self,
+        root: &NsRef,
+        key: NsKey,
+        value: Option<NsValue>,
+    ) -> Result<Vec<NsRef>> {
+        let node = self.ns_node(root)?;
+        if node.refs == 0 {
+            return Err(corrupt("unowned namespace node"));
+        }
+        match node.body {
+            NsBody::Leaf(mut entries) => {
+                match (entries.binary_search_by(|(k, _)| k.cmp(&key)), value) {
+                    (Ok(i), Some(value)) if entries[i].1 == value => return Ok(vec![root.clone()]),
+                    (Ok(i), Some(value)) => entries[i].1 = value,
+                    (Ok(i), None) => {
+                        entries.remove(i);
+                    }
+                    (Err(i), Some(value)) => entries.insert(i, (key, value)),
+                    (Err(_), None) => return Ok(vec![root.clone()]),
+                }
+                self.ns_parts(NsBody::Leaf(entries))
+            }
+            NsBody::Branch(mut children) => {
+                let index = children
+                    .partition_point(|child| child.max < key)
+                    .min(children.len() - 1);
+                let child = children[index].clone();
+                if value.is_none() && (key < child.min || key > child.max) {
+                    return Ok(vec![root.clone()]);
+                }
+                let changed = self.ns_update(&child, key, value)?;
+                if changed.as_slice() == std::slice::from_ref(&child) {
+                    return Ok(vec![root.clone()]);
+                }
+                children.splice(index..index + 1, changed);
+                self.ns_parts(NsBody::Branch(children))
+            }
+        }
+    }
+    pub(super) fn ns_set(&mut self, view: &str, key: NsKey, value: Option<NsValue>) -> Result<()> {
+        let mut view_record = self.view(view)?;
+        if !view_record.writable {
+            return Err(ArgosError::PermissionDenied(
+                "immutable namespace view".into(),
+            ));
+        }
+        let roots = match (&view_record.namespace, value) {
+            (Some(root), value) => self.ns_update(root, key, value)?,
+            (None, Some(value)) => self.ns_parts(NsBody::Leaf(vec![(key, value)]))?,
+            (None, None) => return Ok(()),
+        };
+        let root = match roots.as_slice() {
+            [] => None,
+            [root] => Some(root.clone()),
+            _ => Some(self.ns_create(NsBody::Branch(roots))?),
+        };
+        if root == view_record.namespace {
+            return Ok(());
+        }
+        if let Some(root) = &root {
+            self.ns_add_ref(root)?;
+        }
+        if let Some(old) = view_record.namespace.take() {
+            self.ns_retire(old)?;
+        }
+        view_record.namespace = root;
+        self.put(view_key(view)?, &view_record)
+    }
+    pub(super) fn ns_get(&self, view: &str, key: &NsKey) -> Result<Option<NsValue>> {
+        let mut next = self.view(view)?.namespace;
+        while let Some(ptr) = next {
+            let node = self.ns_node(&ptr)?;
+            if node.refs == 0 {
+                return Err(corrupt("unowned namespace node"));
+            }
+            match node.body {
+                NsBody::Leaf(entries) => {
+                    return Ok(entries
+                        .binary_search_by(|(k, _)| k.cmp(key))
+                        .ok()
+                        .map(|i| entries[i].1.clone()))
+                }
+                NsBody::Branch(children) => {
+                    next = children
+                        .into_iter()
+                        .find(|child| child.min <= *key && *key <= child.max)
+                }
+            }
+        }
+        Ok(None)
+    }
+    /// Rank of the first key greater than or equal to the requested key.
+    /// Child counts are authenticated in parent descriptors.
+    fn ns_rank(&self, root: &NsRef, key: &NsKey) -> Result<u64> {
+        if *key <= root.min {
+            return Ok(0);
+        }
+        if *key > root.max {
+            return Ok(root.records);
+        }
+        let node = self.ns_node(root)?;
+        if node.refs == 0 {
+            return Err(corrupt("unowned ranked namespace node"));
+        }
+        match node.body {
+            NsBody::Leaf(entries) => Ok(entries.partition_point(|(k, _)| k < key) as u64),
+            NsBody::Branch(children) => {
+                let mut count = 0u64;
+                for child in children {
+                    if child.max < *key {
+                        count = count
+                            .checked_add(child.records)
+                            .ok_or_else(|| corrupt("namespace rank overflow"))?;
+                    } else {
+                        return count
+                            .checked_add(self.ns_rank(&child, key)?)
+                            .ok_or_else(|| corrupt("namespace rank overflow"));
+                    }
+                }
+                Ok(count)
+            }
+        }
+    }
+    fn ns_select(&self, root: &NsRef, mut index: u64) -> Result<Option<(NsKey, NsValue)>> {
+        if index >= root.records {
+            return Ok(None);
+        }
+        let node = self.ns_node(root)?;
+        if node.refs == 0 {
+            return Err(corrupt("unowned ranked namespace node"));
+        }
+        match node.body {
+            NsBody::Leaf(entries) => Ok(entries.get(index as usize).cloned()),
+            NsBody::Branch(children) => {
+                for child in children {
+                    if index < child.records {
+                        return self.ns_select(&child, index);
+                    }
+                    index -= child.records;
+                }
+                Err(corrupt("namespace rank outside children"))
+            }
+        }
+    }
+    pub(super) fn ns_page_at(
+        &self,
+        view: &str,
+        parent: u64,
+        offset: u64,
+        limit: usize,
+    ) -> Result<DirectoryPage> {
+        let root = self
+            .view(view)?
+            .namespace
+            .ok_or_else(|| corrupt("missing namespace root"))?;
+        let start = self.ns_rank(&root, &NsKey::Entry(parent, Vec::new()))?;
+        let end = self.ns_rank(&root, &NsKey::Entry(parent, vec![255; 256]))?;
+        let Some(index) = start.checked_add(offset).filter(|index| *index < end) else {
+            return Ok((Vec::new(), false));
+        };
+        let (key, _) = self
+            .ns_select(&root, index)?
+            .ok_or_else(|| corrupt("directory rank missing"))?;
+        let NsKey::Entry(dir, name) = key else {
+            return Err(corrupt("directory rank type mismatch"));
+        };
+        if dir != parent {
+            return Err(corrupt("directory rank parent mismatch"));
+        }
+        if !(1..=1024).contains(&limit) {
+            return Err(invalid("directory page budget must be 1..1024"));
+        }
+        let value = match self.ns_get(view, &NsKey::Entry(dir, name.clone()))? {
+            Some(NsValue::Entry(child)) => child,
+            _ => return Err(corrupt("directory rank entry missing")),
+        };
+        if limit == 1 {
+            return Ok((vec![(name, value)], index + 1 < end));
+        }
+        let (tail, more) = self.ns_page(view, parent, Some(&name), limit - 1)?;
+        let mut page = vec![(name, value)];
+        page.extend(tail);
+        Ok((page, more))
+    }
+
+    pub(super) fn ns_page(
+        &self,
+        view: &str,
+        parent: u64,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<DirectoryPage> {
+        if !(1..=1024).contains(&limit) {
+            return Err(invalid("directory page budget must be 1..1024"));
+        }
+        if after.is_some_and(|name| !name_valid(name)) {
+            return Err(invalid("invalid directory cursor"));
+        }
+        let lower = NsKey::Entry(parent, after.unwrap_or_default().to_vec());
+        let upper = NsKey::Entry(parent, vec![255; 256]);
+        let mut pending = self.view(view)?.namespace.into_iter().collect::<Vec<_>>();
+        let mut result = Vec::new();
+        while let Some(ptr) = pending.pop() {
+            if ptr.max <= lower || ptr.min >= upper {
+                continue;
+            }
+            let node = self.ns_node(&ptr)?;
+            if node.refs == 0 {
+                return Err(corrupt("unowned namespace node"));
+            }
+            match node.body {
+                NsBody::Branch(children) => pending.extend(children.into_iter().rev()),
+                NsBody::Leaf(entries) => {
+                    for (key, value) in entries {
+                        if key <= lower || key >= upper {
+                            continue;
+                        }
+                        let (NsKey::Entry(_, name), NsValue::Entry(child)) = (key, value) else {
+                            return Err(corrupt("directory range type mismatch"));
+                        };
+                        if result.len() == limit {
+                            return Ok((result, true));
+                        }
+                        result.push((name, child));
+                    }
+                }
+            }
+        }
+        Ok((result, false))
+    }
+}
+
+pub(super) fn audit_nodes(
+    nodes: &BTreeMap<u64, NsNode>,
+    roots: impl Iterator<Item = NsRef>,
+) -> Result<()> {
+    let mut pending = roots.collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    let mut counts = BTreeMap::<u64, u64>::new();
+    while let Some(ptr) = pending.pop() {
+        let count = counts.entry(ptr.id).or_default();
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| corrupt("namespace audit count overflow"))?;
+        let node = nodes
+            .get(&ptr.id)
+            .ok_or_else(|| corrupt("dangling namespace reference"))?;
+        if node.body.descriptor(ptr.id)? != ptr {
+            return Err(corrupt("namespace audit identity mismatch"));
+        }
+        if !seen.insert(ptr.id) {
+            continue;
+        }
+        if let NsBody::Branch(children) = &node.body {
+            pending.extend(children.iter().cloned());
+        }
+    }
+    if nodes.len() != counts.len()
+        || nodes
+            .iter()
+            .any(|(id, node)| counts.get(id) != Some(&node.refs) || node.refs == 0)
+    {
+        return Err(corrupt("namespace reference ledger mismatch"));
+    }
+    Ok(())
+}
+
+/// Exhaustive semantic audit of a published view. Intermediate retired
+/// namespace roots need not describe a complete namespace transaction.
+pub(super) fn audit_view(
+    nodes: &BTreeMap<u64, NsNode>,
+    root: &NsRef,
+) -> Result<BTreeMap<u64, NamespaceInode>> {
+    let mut inodes = BTreeMap::new();
+    let mut entries = Vec::new();
+    let mut pending = vec![root.clone()];
+    let mut seen = BTreeSet::new();
+    while let Some(ptr) = pending.pop() {
+        if !seen.insert(ptr.id) {
+            return Err(corrupt("duplicate namespace node within view"));
+        }
+        let node = nodes
+            .get(&ptr.id)
+            .ok_or_else(|| corrupt("missing namespace audit node"))?;
+        match &node.body {
+            NsBody::Branch(children) => pending.extend(children.iter().cloned()),
+            NsBody::Leaf(records) => {
+                for (key, value) in records {
+                    match (key, value) {
+                        (NsKey::Inode(id), NsValue::Inode(inode)) => {
+                            if inodes.insert(*id, inode.clone()).is_some() {
+                                return Err(corrupt("duplicate namespace inode"));
+                            }
+                        }
+                        (NsKey::Entry(parent, _), NsValue::Entry(child)) => {
+                            entries.push((*parent, *child))
+                        }
+                        _ => return Err(corrupt("invalid namespace audit record")),
+                    }
+                }
+            }
+        }
+    }
+    if !inodes.get(&1).is_some_and(|root| {
+        root.kind == NamespaceKind::Directory && root.parent == 1 && root.links == 1
+    }) {
+        return Err(corrupt("missing valid namespace root inode"));
+    }
+    let mut links = BTreeMap::<u64, u64>::new();
+    let mut children = BTreeMap::<u64, Vec<u64>>::new();
+    for (parent, child) in entries {
+        if !inodes
+            .get(&parent)
+            .is_some_and(|node| node.kind == NamespaceKind::Directory)
+        {
+            return Err(corrupt(
+                "directory entry has missing or non-directory parent",
+            ));
+        }
+        let inode = inodes
+            .get(&child)
+            .ok_or_else(|| corrupt("directory entry references missing inode"))?;
+        if child == 1 || (inode.kind == NamespaceKind::Directory && inode.parent != parent) {
+            return Err(corrupt("invalid directory parent edge"));
+        }
+        let count = links.entry(child).or_default();
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| corrupt("namespace link overflow"))?;
+        children.entry(parent).or_default().push(child);
+    }
+    for (&id, inode) in &inodes {
+        if id != 1
+            && (links.get(&id) != Some(&inode.links)
+                || inode.kind == NamespaceKind::Directory && inode.links != 1)
+        {
+            return Err(corrupt("namespace link ledger mismatch"));
+        }
+    }
+    let mut reachable = BTreeSet::new();
+    let mut pending = vec![1];
+    while let Some(id) = pending.pop() {
+        if !reachable.insert(id) {
+            if inodes[&id].kind == NamespaceKind::Directory {
+                return Err(corrupt("namespace directory cycle"));
+            }
+            continue;
+        }
+        if let Some(children) = children.get(&id) {
+            pending.extend(children);
+        }
+    }
+    if reachable.len() != inodes.len() {
+        return Err(corrupt("unreachable namespace inode"));
+    }
+    Ok(inodes)
+}
+
+pub(super) fn inode(tx: &Edit<'_>, view: &str, id: u64) -> Result<NamespaceInode> {
+    match tx.ns_get(view, &NsKey::Inode(id))? {
+        Some(NsValue::Inode(inode)) => Ok(inode),
+        None => Err(ArgosError::NotFound(format!("inode {id}"))),
+        _ => Err(corrupt("namespace inode type mismatch")),
+    }
+}
+pub(super) fn child(tx: &Edit<'_>, view: &str, parent: u64, name: &[u8]) -> Result<Option<u64>> {
+    if !name_valid(name) {
+        return Err(invalid("invalid directory entry name"));
+    }
+    if inode(tx, view, parent)?.kind != NamespaceKind::Directory {
+        return Err(ArgosError::NotDirectory(format!("inode {parent}")));
+    }
+    match tx.ns_get(view, &NsKey::Entry(parent, name.to_vec()))? {
+        Some(NsValue::Entry(id)) => Ok(Some(id)),
+        None => Ok(None),
+        _ => Err(corrupt("namespace dirent type mismatch")),
+    }
+}
+pub(super) fn set_inode(tx: &mut Edit<'_>, view: &str, inode: NamespaceInode) -> Result<()> {
+    tx.ns_set(view, NsKey::Inode(inode.id), Some(NsValue::Inode(inode)))
+}
+pub(super) fn set_child(
+    tx: &mut Edit<'_>,
+    view: &str,
+    parent: u64,
+    name: &[u8],
+    id: Option<u64>,
+) -> Result<()> {
+    tx.ns_set(
+        view,
+        NsKey::Entry(parent, name.to_vec()),
+        id.map(NsValue::Entry),
+    )
+}

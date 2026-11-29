@@ -28,6 +28,14 @@ snapshot. It must not be advertised or silently imported as one.
 > lease, degraded volume paths, complete namespace and production format
 > remain unimplemented. See the development document.
 
+> The namespace-owning managed wrapper now publishes immutable namespace
+> and Block roots together, with basic file/directory operations, complete
+> paired-root snapshot/clone/rollback, and bounded range removal. A
+> read-only experimental FUSE adapter was tested with a real mounted
+> historical view. This does not yet cover the full POSIX metadata model,
+> writable FUSE, pool leases, production migration or final feature
+> negotiation. See the development document.
+
 ## 1. Scope and contract
 
 The first production implementation supports atomic, pool-wide read-only

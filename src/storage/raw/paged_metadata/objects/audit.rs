@@ -4,6 +4,7 @@ use super::*;
 pub struct AuditReport {
     pub views: usize,
     pub logical_nodes: usize,
+    pub namespace_nodes: usize,
     pub objects: usize,
     pub retired_edges: usize,
     pub retired_placements: usize,
@@ -87,6 +88,8 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     let mut refs = BTreeMap::<u64, u64>::new();
     let mut views = BTreeMap::<String, View>::new();
     let mut queue = Vec::<RetiredNode>::new();
+    let mut ns_nodes = BTreeMap::<u64, namespace::NsNode>::new();
+    let mut ns_queue = Vec::<namespace::NsRetired>::new();
     let mut retired = Vec::<RetiredPlacement>::new();
     let mut placement = BTreeMap::<TypedKey, PlacementOwner>::new();
     let mut allocator_records = BTreeMap::new();
@@ -103,6 +106,11 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 let view: View = decode_record(&value)?;
                 let id = view.id;
                 views.insert(name, view);
+                Some(id)
+            }
+            NODE if suffix.len() == 9 => {
+                let id = namespace::node_id(suffix)?;
+                ns_nodes.insert(id, decode_record(&value)?);
                 Some(id)
             }
             NODE => {
@@ -152,6 +160,15 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                         }
                         queue.push(record);
                     }
+                    b'S' => {
+                        let record: namespace::NsRetired = decode_record(&value)?;
+                        if record.eligible_after == 0
+                            || record.eligible_after > tree.txid().saturating_add(1)
+                        {
+                            return Err(corrupt("invalid namespace retirement barrier"));
+                        }
+                        ns_queue.push(record);
+                    }
                     b'P' => {
                         let record: RetiredPlacement = decode_record(&value)?;
                         if !valid_id(record.object)
@@ -180,6 +197,13 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     if !views.get("live").is_some_and(|v| v.writable && v.id == 1) {
         return Err(corrupt("missing active live view"));
     }
+    namespace::audit_nodes(
+        &ns_nodes,
+        views
+            .values()
+            .filter_map(|view| view.namespace.clone())
+            .chain(ns_queue.iter().map(|r| r.root.clone())),
+    )?;
     // Count incoming edges even if their target has already been expanded.
     // Outgoing ownership is contributed once per distinct immutable node.
     let mut pending = views
@@ -229,6 +253,48 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     {
         return Err(corrupt("logical object ownership ledger mismatch"));
     }
+    // Cross-check each published namespace against its own Block root,
+    // rather than current placement or another view's inode records.
+    let namespace_mode = views["live"].namespace.is_some();
+    for view in views.values() {
+        if view.namespace.is_some() != namespace_mode {
+            return Err(corrupt("mixed namespace and block-only views"));
+        }
+        if let Some(root) = &view.namespace {
+            let inodes = namespace::audit_view(&ns_nodes, root)?;
+            let mut pending = view.root.into_iter().collect::<Vec<_>>();
+            let mut seen = BTreeSet::new();
+            while let Some(ptr) = pending.pop() {
+                if !seen.insert(ptr.id) {
+                    return Err(corrupt("duplicate Block node within view"));
+                }
+                match &nodes
+                    .get(&ptr.id)
+                    .ok_or_else(|| corrupt("missing namespace Block node"))?
+                    .body
+                {
+                    NodeBody::Branch(children) => pending.extend(children),
+                    NodeBody::Leaf(entries) => {
+                        for (key, mapping) in entries {
+                            let inode = inodes
+                                .get(&key.inode)
+                                .ok_or_else(|| corrupt("Block mapping has no namespace inode"))?;
+                            if inode.kind != NamespaceKind::File
+                                || key.offset % managed::NAMESPACE_BLOCK_SIZE != 0
+                                || mapping.length > managed::NAMESPACE_BLOCK_SIZE
+                                || key
+                                    .offset
+                                    .checked_add(mapping.length)
+                                    .is_none_or(|end| end > inode.size)
+                            {
+                                return Err(corrupt("Block mapping outside namespace file"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut expected = BTreeMap::new();
     let mut versions = BTreeSet::new();
     for object in objects.values() {
@@ -272,8 +338,9 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     Ok(AuditReport {
         views: views.len(),
         logical_nodes: nodes.len(),
+        namespace_nodes: ns_nodes.len(),
         objects: objects.len(),
-        retired_edges: queue.len(),
+        retired_edges: queue.len() + ns_queue.len(),
         retired_placements: retired.len(),
         owned_extents: placement.len(),
         free_extents,

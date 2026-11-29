@@ -8,6 +8,9 @@ use super::*;
 use crate::types::DiskStatus;
 
 mod codec;
+mod filesystem;
+pub use filesystem::ManagedFilesystem;
+pub(super) use filesystem::BLOCK_SIZE as NAMESPACE_BLOCK_SIZE;
 mod free;
 pub use codec::ObjectLayout;
 pub(super) use free::audit_free;
@@ -80,6 +83,14 @@ pub struct ManagedObjectGraph {
 
 impl ManagedObjectGraph {
     pub fn initialize(tree: TypedMetadata, regions: Vec<DataRegion>) -> Result<Self> {
+        Self::initialize_inner(tree, regions, false)
+    }
+
+    fn initialize_inner(
+        tree: TypedMetadata,
+        regions: Vec<DataRegion>,
+        with_namespace: bool,
+    ) -> Result<Self> {
         validate_regions(&tree, &regions)?;
         let mut records = TypedChanges::new();
         for region in &regions {
@@ -92,7 +103,7 @@ impl ManagedObjectGraph {
                 records.insert(key, Some(encode_record(&extent)?));
             }
         }
-        let graph = ObjectGraph::initialize_with(tree, true, records)?;
+        let graph = ObjectGraph::initialize_with(tree, true, records, with_namespace)?;
         Ok(Self {
             graph,
             regions: regions
@@ -103,6 +114,15 @@ impl ManagedObjectGraph {
     }
 
     pub fn open(tree: TypedMetadata) -> Result<Self> {
+        let graph = Self::open_inner(tree)?;
+        let view: View = required(&graph.graph.tree, view_key("live")?)?;
+        if view.namespace.is_some() {
+            return Err(invalid("namespace arena requires ManagedFilesystem"));
+        }
+        Ok(graph)
+    }
+
+    fn open_inner(tree: TypedMetadata) -> Result<Self> {
         let graph = ObjectGraph::open_with(tree, true)?;
         let regions = graph
             .tree
@@ -272,6 +292,18 @@ impl ManagedObjectGraph {
         payloads: &[Vec<u8>],
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
     ) -> Result<u64> {
+        self.write_with_edit(view, key, encoding, payloads, decode, |_| Ok(()))
+    }
+
+    fn write_with_edit(
+        &mut self,
+        view: &str,
+        key: BlockKey,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+        namespace_edit: impl FnOnce(&mut edit::Edit<'_>) -> Result<()>,
+    ) -> Result<u64> {
         self.ensure_data_barrier()?;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
         let encoding = Self::prepare_encoding(&self.regions, &mut tx, encoding, payloads)?;
@@ -297,6 +329,7 @@ impl ManagedObjectGraph {
                 length: object.length,
             }),
         )?;
+        namespace_edit(&mut tx)?;
         let changes = tx.finish()?;
         self.persist_payloads(&object.placement.encoding, payloads)?;
         self.graph.tree.commit(&changes)?;

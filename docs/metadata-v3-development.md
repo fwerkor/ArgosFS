@@ -42,7 +42,7 @@ materialized volume adapter. It is not a new production format or mkfs path.
 - Named immutable and writable Block views share a root without traversing
   its mappings. Clones can diverge; Block-root rollback changes only the
   selected writable root, not the durable ID counter or placement table.
-  This is not yet full namespace snapshots, clone mounts or rollback.
+  The namespace-owning wrapper below extends this to paired roots.
 - Removing a view or displacing a root transfers its reference into a
   certified retirement record. GC processes at most 128 queued edges per
   transaction (each has at most 32 child/object references); work resumes
@@ -61,7 +61,7 @@ feature bit remains unchanged: the materialized volume adapter rejects
 these domains rather than interpreting an incompatible Block mapping.
 Do not enable the final bit 3 yet. The managed variant owns reservations and consumes retired placements; before
 volume integration, the process-level reader/recovery barrier must also be enforced; encryption/key
-registry, namespace roots and stable object AAD still require integration.
+registry and stable object AAD still require integration. The namespace wrapper below adds paired roots but not the full production inode contract.
 The current raw encoding descriptor reuses FileBlock encoding fields.
 The logical-node GC budget is a record/edge bound, not a measured
 wall-clock or physical-I/O limit.
@@ -103,16 +103,61 @@ been added.
   compression and disk placement without changing its historical Block
   root or object ID.
 
-This is a data-plane implementation on the isolated object engine, not
-the live ArgosFs volume or FUSE integration. The managed handle assumes
+This data-plane implementation is used by the experimental namespace and read-only FUSE wrapper below, not by the live ArgosFs production volume. The managed handle assumes
 exclusive ownership of the backend for its lifetime, including quiescing
 old asynchronous I/O before reopen. It conservatively requires all
 configured metadata members for data allocation/reclamation and validates
 data regions against those members. It does not acquire a cross-process
 pool lease, implement degraded mounting/writes, encryption/key lifecycle,
-the final namespace root catalog, or automatic maintenance scheduling.
+the complete production namespace contract, or automatic maintenance scheduling.
 The native codec is unencrypted; the generic payload decoder is a trusted
 internal callback. These limitations remain production release gates.
+
+## Disk-resident namespace and read-only FUSE views
+
+The canonical managed graph now has a namespace-owning
+`ManagedFilesystem` wrapper, separate from the old materialized volume.
+Namespace nodes and Block nodes are authenticated, immutable logical trees.
+Each View publishes both roots in a single certified transaction.
+Initialization publishes the root directory, lifecycle, and data allocator
+atomically; open reads region geometry and the root inode rather than
+materializing the namespace. The block-only API refuses namespace arenas.
+
+- Namespace operations include binary-name lookup, inode attributes,
+  mkdir/create, regular-file hard links, empty-directory removal, unlink,
+  and rename/replacement with directory-cycle protection. Directory
+  enumeration uses bounded ranges, with authenticated subtree record counts
+  to seek directly to a stable ordinal on an immutable view.
+- Fixed 64 KiB logical blocks support sparse reads and writes within a block.
+  An object write publishes the new inode size, Block mapping, ownership
+  and allocator changes together after data readback. Truncation rewrites
+  the final partial block when required; full covered Block subtrees are
+  detached with boundary-path edits, and their outgoing ownership is
+  processed by the persistent GC queue. Last unlink uses the same range
+  removal, without enumerating every file block.
+- Named immutable snapshots and writable clones share both roots. Full
+  rollback switches both roots, without rewinding object placements or
+  durable allocation counters. Namespace node retirement shares the
+  bounded logical GC budget. The exhaustive audit checks each published
+  view's reachability, directory parents, link counts, and Block mappings
+  against the view's file sizes.
+- The experimental `frontend::v3_readonly` adapter owns a managed
+  filesystem handle and exposes a selected view through actual Linux FUSE
+  lookup/getattr/open/read/readdir. It enforces read-only mount options and
+  kernel permission checks. Ranked directory offsets do not require a
+  complete directory cache. The dedicated mount test successfully reads
+  historical data, hard links and binary names through filesystem system
+  calls and rejects writes. The environment emitted a libfuse compatibility
+  warning, but the tested operations succeeded.
+
+This is not the complete production namespace implementation. The
+experimental model still lacks persistent timestamps, POSIX directory
+nlink, symlinks, xattrs, ACLs, quotas, full statfs semantics, arbitrary
+multi-block write transactions, open-unlink lifetime, concurrent mount
+leases and writable FUSE. It has no CLI or production superblock entry.
+The read-only adapter currently reports epoch timestamps and approximate
+allocated block counts. It does not imply production V3 boot/mount
+performance has been qualified. The format and API are still experimental.
 
 ## Experimental snapshot implementation
 

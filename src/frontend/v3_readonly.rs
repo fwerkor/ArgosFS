@@ -1,0 +1,202 @@
+//! Experimental read-only FUSE view of the disk-resident V3 namespace.
+//! Owns the complete managed handle; no mutation or concurrent external
+//! pool handle is permitted. Production raw-device leases are still a
+//! release gate. No user-facing CLI format/mount path is registered here.
+use crate::error::{ArgosError, Result};
+use crate::storage::raw::paged_metadata::objects::{
+    ManagedFilesystem, NamespaceInode, NamespaceKind,
+};
+use fuser::{
+    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
+    Request,
+};
+use std::{
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
+
+const TTL: Duration = Duration::from_secs(60);
+
+pub struct V3Readonly {
+    fs: ManagedFilesystem,
+    view: String,
+}
+
+impl V3Readonly {
+    pub fn new(fs: ManagedFilesystem, view: String) -> Result<Self> {
+        let root = fs.stat(&view, 1)?;
+        if root.kind != NamespaceKind::Directory {
+            return Err(ArgosError::CorruptedMetadata("invalid V3 FUSE root".into()));
+        }
+        Ok(Self { fs, view })
+    }
+}
+
+fn kind(node: &NamespaceInode) -> FileType {
+    match node.kind {
+        NamespaceKind::Directory => FileType::Directory,
+        NamespaceKind::File => FileType::RegularFile,
+    }
+}
+
+fn attr(node: &NamespaceInode) -> FileAttr {
+    // Prototype does not yet persist timestamps or POSIX directory nlink.
+    FileAttr {
+        ino: INodeNo(node.id),
+        size: node.size,
+        blocks: node.size.div_ceil(512),
+        atime: UNIX_EPOCH,
+        mtime: UNIX_EPOCH,
+        ctime: UNIX_EPOCH,
+        crtime: UNIX_EPOCH,
+        kind: kind(node),
+        perm: (node.mode & 0o7777) as u16,
+        nlink: node.links.min(u32::MAX as u64) as u32,
+        uid: node.uid,
+        gid: node.gid,
+        rdev: 0,
+        blksize: 65536,
+        flags: 0,
+    }
+}
+
+fn errno(err: &ArgosError) -> Errno {
+    Errno::from_i32(err.errno())
+}
+
+impl Filesystem for V3Readonly {
+    fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let result = (|| {
+            let id = match name.as_bytes() {
+                b"." => parent.0,
+                b".." => self.fs.stat(&self.view, parent.0)?.parent,
+                name => self
+                    .fs
+                    .lookup(&self.view, parent.0, name)?
+                    .ok_or_else(|| ArgosError::NotFound("directory entry".into()))?,
+            };
+            self.fs.stat(&self.view, id)
+        })();
+        match result {
+            Ok(node) => reply.entry(&TTL, &attr(&node), Generation(0)),
+            Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        match self.fs.stat(&self.view, ino.0) {
+            Ok(node) => reply.attr(&TTL, &attr(&node)),
+            Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        if flags.0 & libc::O_ACCMODE != libc::O_RDONLY || flags.0 & libc::O_TRUNC != 0 {
+            reply.error(Errno::EROFS);
+            return;
+        }
+        match self.fs.stat(&self.view, ino.0) {
+            Ok(node) if node.kind == NamespaceKind::File => {
+                reply.opened(FileHandle(ino.0), FopenFlags::FOPEN_KEEP_CACHE)
+            }
+            Ok(_) => reply.error(Errno::EISDIR),
+            Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn read(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        if fh.0 != ino.0 {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        match self.fs.read_at(&self.view, ino.0, offset, size as usize) {
+            Ok(data) => reply.data(&data),
+            Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+        match self.fs.stat(&self.view, ino.0) {
+            Ok(node) if node.kind == NamespaceKind::Directory => {
+                reply.opened(FileHandle(ino.0), FopenFlags::empty())
+            }
+            Ok(_) => reply.error(Errno::ENOTDIR),
+            Err(err) => reply.error(errno(&err)),
+        }
+    }
+    fn readdir(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectory,
+    ) {
+        if fh.0 != ino.0 {
+            reply.error(Errno::EBADF);
+            return;
+        }
+        let result = (|| -> Result<()> {
+            let node = self.fs.stat(&self.view, ino.0)?;
+            if node.kind != NamespaceKind::Directory {
+                return Err(ArgosError::NotDirectory(ino.0.to_string()));
+            }
+            if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
+                return Ok(());
+            }
+            if offset <= 1 && reply.add(INodeNo(node.parent), 2, FileType::Directory, "..") {
+                return Ok(());
+            }
+            let mut index = offset.saturating_sub(2);
+            loop {
+                let (entries, more) = self.fs.readdir_at(&self.view, ino.0, index, 64)?;
+                if entries.is_empty() {
+                    return Ok(());
+                }
+                for (name, id) in entries {
+                    let child = self.fs.stat(&self.view, id)?;
+                    index = index
+                        .checked_add(1)
+                        .ok_or_else(|| ArgosError::Invalid("directory cookie overflow".into()))?;
+                    let cookie = index
+                        .checked_add(2)
+                        .ok_or_else(|| ArgosError::Invalid("directory cookie overflow".into()))?;
+                    if reply.add(INodeNo(id), cookie, kind(&child), OsStr::from_bytes(&name)) {
+                        return Ok(());
+                    }
+                }
+                if !more {
+                    return Ok(());
+                }
+            }
+        })();
+        match result {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(errno(&err)),
+        }
+    }
+}
+
+/// The caller supplies an exclusively owned, already-open experimental
+/// graph. Enforce read-only/default kernel permissions; no allow_other or
+/// arbitrary user mount options.
+pub fn mount(fs: ManagedFilesystem, view: String, mountpoint: impl AsRef<Path>) -> Result<()> {
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::RO,
+        MountOption::DefaultPermissions,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+        MountOption::FSName("argosfs-v3-experimental".into()),
+    ];
+    fuser::mount2(V3Readonly::new(fs, view)?, mountpoint, &config).map_err(ArgosError::Io)
+}

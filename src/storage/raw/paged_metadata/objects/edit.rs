@@ -3,7 +3,7 @@ use super::*;
 /// The single canonical edit plan is computed before any member-local
 /// physical COW plan. IDs and reference deltas are therefore replica-neutral.
 pub(super) struct Edit<'a> {
-    tree: &'a TypedMetadata,
+    pub(super) tree: &'a TypedMetadata,
     changes: TypedChanges,
     state: Lifecycle,
 }
@@ -262,6 +262,86 @@ impl<'a> Edit<'a> {
             }
         }
     }
+    // Range deletion follows only the two boundary paths. Whole covered
+    // subtrees are disconnected from the new root and retired by the
+    // existing persistent reference queue, never enumerated here.
+    fn remove_range(
+        &mut self,
+        root: NodeRef,
+        lower: BlockKey,
+        upper: BlockKey,
+    ) -> Result<Vec<NodeRef>> {
+        if root.max < lower || root.min > upper {
+            return Ok(vec![root]);
+        }
+        if root.min >= lower && root.max <= upper {
+            return Ok(Vec::new());
+        }
+        let node = self.node(root)?;
+        if node.refs == 0 {
+            return Err(corrupt("unowned range root"));
+        }
+        match node.body {
+            NodeBody::Leaf(mut entries) => {
+                let before = entries.len();
+                entries.retain(|(key, _)| *key < lower || *key > upper);
+                if before == entries.len() {
+                    return Ok(vec![root]);
+                }
+                self.create_leaf_parts(entries)
+            }
+            NodeBody::Branch(children) => {
+                let mut next = Vec::new();
+                for child in &children {
+                    next.extend(self.remove_range(*child, lower, upper)?);
+                }
+                if children == next {
+                    return Ok(vec![root]);
+                }
+                self.create_branch_parts(next)
+            }
+        }
+    }
+
+    pub(super) fn remove_inode_blocks(
+        &mut self,
+        name: &str,
+        inode: u64,
+        offset: u64,
+    ) -> Result<()> {
+        let mut view = self.view(name)?;
+        if !view.writable {
+            return Err(ArgosError::PermissionDenied(
+                "immutable logical view".into(),
+            ));
+        }
+        let Some(old) = view.root else {
+            return Ok(());
+        };
+        let roots = self.remove_range(
+            old,
+            BlockKey { inode, offset },
+            BlockKey {
+                inode,
+                offset: u64::MAX,
+            },
+        )?;
+        let next = match roots.as_slice() {
+            [] => None,
+            [root] => Some(*root),
+            _ => Some(self.create_node(NodeBody::Branch(roots))?),
+        };
+        if next == view.root {
+            return Ok(());
+        }
+        if let Some(root) = next {
+            self.add_node_ref(root)?;
+        }
+        self.retire_node(old)?;
+        view.root = next;
+        self.put(view_key(name)?, &view)
+    }
+
     pub(super) fn replace_mapping(
         &mut self,
         name: &str,
