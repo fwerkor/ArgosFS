@@ -304,6 +304,9 @@ impl ManagedPool {
         }
         Self::finish(fs, &headers, present.into_iter().collect(), epoch, backend)
     }
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend.backend_kind()
+    }
     pub fn label(&self) -> &str {
         &self.headers[0].label
     }

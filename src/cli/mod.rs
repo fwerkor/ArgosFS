@@ -358,6 +358,36 @@ pub fn run() -> Result<()> {
             option,
             metrics_listen,
         } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                if metrics_listen.is_some() {
+                    bail!("managed mount metrics are not yet available");
+                }
+                let mode = if option.iter().flat_map(|s| s.split(',')).any(|s| s == "ro") {
+                    RootMountMode::ReadOnly
+                } else {
+                    RootMountMode::ReadWrite
+                };
+                let report = production::report(&pool, pool.backend_kind(), mode);
+                if !report.ok {
+                    bail!("mount preflight failed: {}", report.errors.join("; "));
+                }
+                let mut options = option;
+                if !options
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .any(|s| matches!(s, "dev" | "nodev"))
+                {
+                    options.push("nodev".into());
+                }
+                if !options
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .any(|s| matches!(s, "suid" | "nosuid"))
+                {
+                    options.push("nosuid".into());
+                }
+                return production::mount_root(pool, mode, &mountpoint, &options);
+            }
             fusefs::mount_with_metrics(
                 root,
                 mountpoint,
@@ -422,6 +452,9 @@ pub fn run() -> Result<()> {
             )?;
         }
         Command::Put { root, local, path } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                return production::put(&mut pool, &local, &path);
+            }
             let fs = ArgosFs::open(root)?;
             let data = fs::read(&local).with_context(|| format!("read {}", local.display()))?;
             let mode = fs::metadata(&local)
@@ -430,6 +463,25 @@ pub fn run() -> Result<()> {
             fs.write_file(&path, &data, mode)?;
         }
         Command::Get { root, path, local } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                // Resolve and check source before creating/truncating host output.
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                if pool.fs.stat("live", id)?.kind
+                    != crate::storage::raw::paged_metadata::objects::NamespaceKind::File
+                {
+                    bail!("get source is not a file");
+                }
+                if let Some(parent) = local.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(local)
+                    .context("get destination must not already exist")?;
+                production::copy_out(&pool, &path, &mut out)?;
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             let data = fs.read_file(&path, true)?;
             if let Some(parent) = local.parent() {
@@ -438,11 +490,17 @@ pub fn run() -> Result<()> {
             fs::write(local, data)?;
         }
         Command::Cat { root, path } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                return production::copy_out(&pool, &path, &mut io::stdout().lock());
+            }
             let fs = ArgosFs::open(root)?;
             let file_bytes = fs.read_file(&path, true)?;
             io::copy(&mut file_bytes.as_slice(), &mut io::stdout().lock())?;
         }
         Command::Ls { root, path } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                return production::list(&pool, &path, json);
+            }
             let fs = ArgosFs::open(root)?;
             let ino = fs.resolve_path(&path, true)?;
             let entries = fs.readdir(ino)?;
@@ -464,6 +522,14 @@ pub fn run() -> Result<()> {
             }
         }
         Command::Stat { root, path } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), false)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&pool.fs.stat("live", id)?)?
+                );
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             println!(
                 "{}",
@@ -471,6 +537,13 @@ pub fn run() -> Result<()> {
             );
         }
         Command::Rm { root, path } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.unlink("live", parent, name)?;
+                pool.fs.maintenance_step()?;
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             match fs.unlink_path(&path) {
                 Ok(()) => {}
@@ -479,6 +552,20 @@ pub fn run() -> Result<()> {
             }
         }
         Command::Mkdir { root, path, mode } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.create(
+                    "live",
+                    parent,
+                    name,
+                    crate::storage::raw::paged_metadata::objects::NamespaceKind::Directory,
+                    mode,
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() },
+                )?;
+                return Ok(());
+            }
             ArgosFs::open(root)?.mkdir(&path, mode)?;
         }
         Command::Mknod {
@@ -487,21 +574,77 @@ pub fn run() -> Result<()> {
             mode,
             rdev,
         } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.mknod(
+                    "live",
+                    parent,
+                    name,
+                    mode,
+                    0,
+                    u32::try_from(rdev)?,
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() },
+                )?;
+                return Ok(());
+            }
             ArgosFs::open(root)?.mknod_path(&path, mode, rdev)?;
         }
         Command::Symlink { root, target, link } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (parent, name) = pool.fs.resolve_parent("live", link.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.symlink(
+                    "live",
+                    parent,
+                    name,
+                    target.as_bytes(),
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() },
+                )?;
+                return Ok(());
+            }
             ArgosFs::open(root)?.symlink_path(&target, &link)?;
         }
         Command::Rename { root, old, new } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (a, old) = pool.fs.resolve_parent("live", old.as_bytes())?;
+                let (b, new) = pool.fs.resolve_parent("live", new.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.rename("live", a, old, b, new)?;
+                return Ok(());
+            }
             ArgosFs::open(root)?.rename_path(&old, &new)?;
         }
         Command::Chmod { root, path, mode } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.set_attributes("live", id, Some(mode), None, None)?;
+                return Ok(());
+            }
             ArgosFs::open(root)?.chmod_path(&path, mode)?;
         }
         Command::Truncate { root, path, size } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.truncate("live", id, size, &pool.layout)?;
+                return Ok(());
+            }
             ArgosFs::open(root)?.truncate_path(&path, size)?;
         }
         Command::Quota { root, path } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                let (limit_bytes, used_bytes) = pool.fs.directory_quota("live", id)?;
+                println!(
+                    "{}",
+                    json!({"path":path,"limit_bytes":limit_bytes,"used_bytes":used_bytes,"available_bytes":limit_bytes.map(|limit|limit.saturating_sub(used_bytes))})
+                );
+                return Ok(());
+            }
             let (limit_bytes, used_bytes) = ArgosFs::open(root)?.directory_quota(&path)?;
             println!(
                 "{}",
@@ -514,6 +657,17 @@ pub fn run() -> Result<()> {
             );
         }
         Command::SetQuota { root, path, size } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.set_directory_quota("live", id, Some(size))?;
+                let (limit_bytes, used_bytes) = pool.fs.directory_quota("live", id)?;
+                println!(
+                    "{}",
+                    json!({"path":path,"limit_bytes":limit_bytes,"used_bytes":used_bytes,"available_bytes":limit_bytes.map(|limit|limit.saturating_sub(used_bytes))})
+                );
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             fs.set_directory_quota(&path, size)?;
             let (_, used_bytes) = fs.directory_quota(&path)?;
@@ -528,6 +682,12 @@ pub fn run() -> Result<()> {
             );
         }
         Command::ClearQuota { root, path } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.set_directory_quota("live", id, None)?;
+                return Ok(());
+            }
             ArgosFs::open(root)?.clear_directory_quota(&path)?;
         }
         Command::ImportTree { storage, args } => {
@@ -644,6 +804,15 @@ pub fn run() -> Result<()> {
             fs.set_disk_health_overrides(&disk_id, health, observations)?;
         }
         Command::Health { root } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"pool_uuid":pool.pool_uuid,"epoch":pool.metadata_epoch(),"members":pool.layout.devices,"available":pool.available,"degraded":pool.available.len()!=pool.layout.devices.len(),"capacity":pool.fs.capacity_usage()?,"metadata_address_bytes":pool.metadata_address_bytes(),"metadata_backed_bytes":pool.metadata_backed_bytes()})
+                    )?
+                );
+                return Ok(());
+            }
             let report = ArgosFs::open(root)?.health_report();
             print_health_report(&report, json, false)?;
         }
@@ -902,6 +1071,12 @@ pub fn run() -> Result<()> {
             thread::sleep(Duration::from_secs(interval));
         },
         Command::Snapshot { root, name } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.fork_view("live", &name, false)?;
+                println!("{name}");
+                return Ok(());
+            }
             let path = ArgosFs::open(root)?.snapshot(&name)?;
             println!("{}", path.display());
         }
@@ -973,6 +1148,22 @@ pub fn run() -> Result<()> {
             acl,
             default_acl,
         } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                let name = if default_acl {
+                    acl::POSIX_ACL_DEFAULT_XATTR
+                } else {
+                    acl::POSIX_ACL_ACCESS_XATTR
+                };
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.setxattr(
+                    "live",
+                    id,
+                    name,
+                    &acl::posix_acl_to_xattr(&acl::parse_posix_acl(&acl)?),
+                )?;
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             fs.set_posix_acl_path(&path, default_acl, acl::parse_posix_acl(&acl)?)?;
         }
@@ -981,6 +1172,21 @@ pub fn run() -> Result<()> {
             path,
             default_acl,
         } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                let name = if default_acl {
+                    acl::POSIX_ACL_DEFAULT_XATTR
+                } else {
+                    acl::POSIX_ACL_ACCESS_XATTR
+                };
+                let acl = match pool.fs.getxattr("live", id, name) {
+                    Ok(bytes) => acl::parse_posix_acl_xattr(&bytes)?,
+                    Err(ArgosError::NoData(_)) => Default::default(),
+                    Err(e) => return Err(e.into()),
+                };
+                println!("{}", acl::format_posix_acl(&acl));
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             let acl = fs
                 .get_posix_acl_path(&path, default_acl)?
@@ -992,11 +1198,34 @@ pub fn run() -> Result<()> {
             path,
             acl_json,
         } => {
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.setxattr(
+                    "live",
+                    id,
+                    acl::NFS4_ACL_XATTR,
+                    &serde_json::to_vec(&acl::parse_nfs4_acl_json(&load_inline_or_file(
+                        &acl_json,
+                    )?)?)?,
+                )?;
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             let acl_json = load_inline_or_file(&acl_json)?;
             fs.set_nfs4_acl_path(&path, acl::parse_nfs4_acl_json(&acl_json)?)?;
         }
         Command::GetNfs4Acl { root, path } => {
+            if let Some(pool) = production::open_location(&root, true)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                let acl = match pool.fs.getxattr("live", id, acl::NFS4_ACL_XATTR) {
+                    Ok(bytes) => serde_json::from_slice(&bytes)?,
+                    Err(ArgosError::NoData(_)) => Default::default(),
+                    Err(e) => return Err(e.into()),
+                };
+                println!("{}", acl::nfs4_to_json(&acl)?);
+                return Ok(());
+            }
             let fs = ArgosFs::open(root)?;
             let acl = fs.get_nfs4_acl_path(&path)?.unwrap_or_default();
             println!("{}", acl::nfs4_to_json(&acl)?);
@@ -1037,6 +1266,14 @@ pub fn run() -> Result<()> {
             }
         }
         Command::CompactJournal { root } => {
+            if let Some(pool) = production::open_location(&root, false)? {
+                let pool = pool.compact_metadata()?;
+                println!(
+                    "{}",
+                    json!({"epoch":pool.metadata_epoch(),"txid":pool.fs.txid(),"metadata_backed_bytes":pool.metadata_backed_bytes()})
+                );
+                return Ok(());
+            }
             journal::compact_journal(&root)?;
             let report = ArgosFs::audit_transactions(root)?;
             print_transaction_report(&report, json)?;

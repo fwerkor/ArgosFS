@@ -613,6 +613,87 @@ impl ManagedFilesystem {
         next.filter(|n| *n < node.size)
             .ok_or_else(|| ArgosError::NoData("no data before EOF".into()))
     }
+    /// Resolve a byte-oriented path within a named view. Relative symlinks
+    /// are interpreted from their containing directory, and absolute links
+    /// never escape the selected filesystem view.
+    pub fn resolve_path(&self, view: &str, path: &[u8], follow_final: bool) -> Result<u64> {
+        use std::collections::VecDeque;
+        if path.is_empty() || path.contains(&0) || path.len() > 4096 {
+            return Err(invalid("invalid namespace path"));
+        }
+        let components = |p: &[u8]| -> VecDeque<Vec<u8>> {
+            let mut parts = p
+                .split(|&b| b == b'/')
+                .filter(|part| !part.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect::<VecDeque<_>>();
+            if p.ends_with(b"/") {
+                parts.push_back(b".".to_vec());
+            }
+            parts
+        };
+        let mut pending = components(path);
+        let mut dir = 1;
+        let mut links = 0;
+        while let Some(part) = pending.pop_front() {
+            let node = self.stat(view, dir)?;
+            if node.kind != NamespaceKind::Directory {
+                return Err(ArgosError::NotDirectory(dir.to_string()));
+            }
+            match part.as_slice() {
+                b"." => continue,
+                b".." => {
+                    dir = node.parent;
+                    continue;
+                }
+                _ => {}
+            }
+            let child = self
+                .lookup(view, dir, &part)?
+                .ok_or_else(|| ArgosError::NotFound(String::from_utf8_lossy(&part).into_owned()))?;
+            let n = self.stat(view, child)?;
+            if n.kind == NamespaceKind::Symlink && (follow_final || !pending.is_empty()) {
+                links += 1;
+                if links > 40 {
+                    return Err(std::io::Error::from_raw_os_error(libc::ELOOP).into());
+                }
+                let target = n
+                    .symlink
+                    .ok_or_else(|| corrupt("missing symbolic-link target"))?;
+                if target.starts_with(b"/") {
+                    dir = 1;
+                }
+                let mut head = components(&target);
+                head.append(&mut pending);
+                if head.iter().map(|part| part.len() + 1).sum::<usize>() > 4096 {
+                    return Err(ArgosError::NameTooLong("expanded path".into()));
+                }
+                pending = head;
+            } else {
+                dir = child;
+            }
+        }
+        Ok(dir)
+    }
+    /// Resolve the containing directory without following the final name.
+    pub fn resolve_parent<'a>(&self, view: &str, path: &'a [u8]) -> Result<(u64, &'a [u8])> {
+        if path.is_empty() || path.len() > 4096 || path.contains(&0) {
+            return Err(invalid("invalid namespace path"));
+        }
+        let (parent, name) = match path.iter().rposition(|&b| b == b'/') {
+            Some(i) => (&path[..i], &path[i + 1..]),
+            None => (b".".as_slice(), path),
+        };
+        if !ns::name_valid(name) {
+            return Err(invalid("invalid final path name"));
+        }
+        let id = self.resolve_path(view, if parent.is_empty() { b"/" } else { parent }, true)?;
+        if self.stat(view, id)?.kind != NamespaceKind::Directory {
+            return Err(ArgosError::NotDirectory(id.to_string()));
+        }
+        Ok((id, name))
+    }
+
     pub fn lookup(&self, view: &str, parent: u64, name: &[u8]) -> Result<Option<u64>> {
         ns::child(&self.edit()?, view, parent, name)
     }

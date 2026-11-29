@@ -652,3 +652,91 @@ fn file_capability_metadata_is_cleared_by_payload_and_owner_changes() {
     assert!(pool.fs.getxattr("live", id, name).is_err());
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn standard_path_commands_use_certified_pool_selector_and_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 1);
+    let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 1, 0, "paths").unwrap();
+    let a = pool
+        .fs
+        .create("live", 1, b"a", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let b = pool
+        .fs
+        .create("live", a, b"b", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    pool.fs
+        .symlink("live", 1, b"absolute", b"/a/b", 0, 0)
+        .unwrap();
+    pool.fs.symlink("live", a, b"relative", b"b", 0, 0).unwrap();
+    pool.fs
+        .symlink("live", b, b"cycle", b"cycle", 0, 0)
+        .unwrap();
+    assert_eq!(
+        pool.fs.resolve_path("live", b"/absolute/..", true).unwrap(),
+        a
+    );
+    assert_eq!(
+        pool.fs.resolve_path("live", b"/a/relative", true).unwrap(),
+        b
+    );
+    assert!(pool.fs.resolve_path("live", b"/a/b/cycle", true).is_err());
+    assert_ne!(
+        pool.fs.resolve_path("live", b"/absolute", false).unwrap(),
+        b
+    );
+    drop(pool);
+    let config = dir.path().join("pool.json");
+    std::fs::write(
+        &config,
+        serde_json::to_vec(
+            &serde_json::json!({"backend":"loop","images":["disk-0.img"],"pool":"paths"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let local = dir.path().join("input");
+    std::fs::write(&local, b"hello certified paths").unwrap();
+    let config = config.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    run(&["mkdir", config, "/absolute/c"]);
+    run(&["put", config, local.to_str().unwrap(), "/absolute/c/file"]);
+    run(&[
+        "rename",
+        config,
+        "/absolute/c/file",
+        "/a/relative/c/renamed",
+    ]);
+    assert_eq!(
+        run(&["cat", config, "/a/b/c/renamed"]),
+        b"hello certified paths"
+    );
+    run(&["snapshot", config, "saved"]);
+    run(&["truncate", config, "/absolute/c/renamed", "5"]);
+    assert_eq!(run(&["cat", config, "/a/b/c/renamed"]), b"hello");
+    let out = dir.path().join("output");
+    run(&["get", config, "/absolute/c/renamed", out.to_str().unwrap()]);
+    assert_eq!(std::fs::read(&out).unwrap(), b"hello");
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    let id = pool
+        .fs
+        .resolve_path("saved", b"/a/b/c/renamed", true)
+        .unwrap();
+    assert_eq!(
+        pool.fs.read_at("saved", id, 0, 64).unwrap(),
+        b"hello certified paths"
+    );
+    pool.fs.audit().unwrap();
+}

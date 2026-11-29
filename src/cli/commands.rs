@@ -449,21 +449,21 @@ pub(super) enum Command {
         #[arg(long)]
         target: PathBuf,
     },
-    #[command(about = "Copy a local file into a host-backend volume")]
+    #[command(about = "Copy a local file into a volume (ROOT or pool selector JSON)")]
     Put {
         root: PathBuf,
         local: PathBuf,
         path: String,
     },
-    #[command(about = "Copy a file from a host-backend volume to the host")]
+    #[command(about = "Copy a file from a volume (ROOT or pool selector JSON) to the host")]
     Get {
         root: PathBuf,
         path: String,
         local: PathBuf,
     },
-    #[command(about = "Write a file from a host-backend volume to stdout")]
+    #[command(about = "Write a file from a volume (ROOT or pool selector JSON) to stdout")]
     Cat { root: PathBuf, path: String },
-    #[command(about = "List a directory in a host-backend volume")]
+    #[command(about = "List a directory in a volume (ROOT or pool selector JSON)")]
     Ls {
         root: PathBuf,
         #[arg(default_value = "/")]

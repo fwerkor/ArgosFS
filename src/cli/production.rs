@@ -537,3 +537,124 @@ pub(super) fn evacuate(pool: &mut ManagedPool, disk: &str) -> Result<u64> {
         }
     }
 }
+
+/// A file operand is an explicit pool selector, not an on-disk migration
+/// marker. Existing directory-only commands can address a block pool
+/// without a second command family.
+pub(super) fn open_location(location: &Path, degraded: bool) -> Result<Option<ManagedPool>> {
+    if location.is_file() {
+        let selector = BackendArgs {
+            pool_config: Some(location.to_owned()),
+            ..Default::default()
+        };
+        return open(selector.resolve(BackendKind::LoopBlock)?, degraded).map(Some);
+    }
+    Ok(None)
+}
+pub(super) fn put(pool: &mut ManagedPool, local: &Path, path: &str) -> Result<()> {
+    let mut file = fs::File::open(local)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("put requires a regular local file");
+    }
+    let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
+    pool.ensure_metadata_headroom(512)?;
+    let id = match pool.fs.lookup("live", parent, name)? {
+        Some(_) => pool.fs.resolve_path("live", path.as_bytes(), true)?,
+        None => pool.fs.create(
+            "live",
+            parent,
+            name,
+            NamespaceKind::File,
+            metadata.mode(),
+            unsafe { libc::geteuid() },
+            unsafe { libc::getegid() },
+        )?,
+    };
+    if pool.fs.stat("live", id)?.kind != NamespaceKind::File {
+        bail!("put target must be a regular file");
+    }
+    // Like an ordinary file copy, each bounded write is durable; a failure
+    // can leave a partially copied destination but cannot expose uncommitted
+    // data or replace other hard links with a different inode.
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut offset = 0u64;
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        pool.ensure_metadata_headroom(512)?;
+        pool.fs
+            .write_at("live", id, offset, &buffer[..n], &pool.layout)?;
+        offset = offset
+            .checked_add(n as u64)
+            .context("file length overflow")?;
+        pool.fs.maintenance_step()?;
+    }
+    pool.fs.truncate("live", id, offset, &pool.layout)?;
+    pool.fs.sync()?;
+    Ok(())
+}
+pub(super) fn copy_out(pool: &ManagedPool, path: &str, out: &mut impl io::Write) -> Result<()> {
+    let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+    let n = pool.fs.stat("live", id)?;
+    if n.kind != NamespaceKind::File {
+        bail!("copy source is not a regular file");
+    }
+    let mut offset = 0;
+    while offset < n.size {
+        let data = pool.fs.read_at(
+            "live",
+            id,
+            offset,
+            (n.size - offset).min(64 * 1024) as usize,
+        )?;
+        if data.is_empty() {
+            bail!("short certified file read");
+        }
+        out.write_all(&data)?;
+        offset += data.len() as u64;
+    }
+    Ok(())
+}
+pub(super) fn list(pool: &ManagedPool, path: &str, json_output: bool) -> Result<()> {
+    let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+    let mut cursor = 0;
+    let mut first = true;
+    if json_output {
+        print!("[");
+    }
+    loop {
+        let (page, more) = pool.fs.readdir_at("live", id, cursor, 64)?;
+        cursor += page.len() as u64;
+        for (name, id) in page {
+            let n = pool.fs.stat("live", id)?;
+            if json_output {
+                if !first {
+                    print!(",");
+                }
+                print!(
+                    "{}",
+                    json!({"name":String::from_utf8_lossy(&name),"name_bytes":name,"inode":n})
+                );
+            } else {
+                println!(
+                    "{}\t{:?}\t{:o}\t{}",
+                    id,
+                    n.kind,
+                    n.mode,
+                    String::from_utf8_lossy(&name)
+                );
+            }
+            first = false;
+        }
+        if !more {
+            break;
+        }
+    }
+    if json_output {
+        println!("]");
+    }
+    Ok(())
+}

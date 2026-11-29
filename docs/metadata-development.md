@@ -19,6 +19,29 @@ the old volume API and must be ported before removal.
 This document also records historical development details below; those are
 not additional supported formats or migration requirements.
 
+## Direct administration of the certified namespace
+
+Standard file-oriented commands accept a pool selector JSON file in place of
+their directory operand. For example, given `pool.json` containing
+`{"backend":"loop","images":["disk-0.img"],"pool":"example"}`, use
+`argosfs put pool.json local-file /file`, `argosfs cat pool.json /file`, or
+`argosfs snapshot pool.json saved`. The selector is resolved relative to
+its own directory and the optional pool identity is checked. No temporary
+mount or materialized inode table is needed.
+
+This applies to put/get/cat/ls/stat/rm/mkdir/mknod/symlink/rename/chmod/truncate,
+quota operations, POSIX and NFSv4 ACL commands, snapshot, health,
+compact-journal and mount. The byte-oriented namespace path resolver follows
+relative and absolute symlinks within the selected view, preserves dot-dot
+semantics after symlink expansion, and bounds link traversal. File copies
+stream bounded buffers; put commits individual writes (a failed copy can
+leave partial content), and get refuses to overwrite existing host paths.
+These are offline administrative commands requiring exclusive member access,
+not a bypass path through a mounted FUSE namespace.
+
+The host-directory backend and remaining policy/encryption/metrics
+interfaces still require conversion before removing the old Volume API.
+
 ## Ordered ACLs and privilege metadata
 
 The namespace persists ordered NFSv4 ALLOW/DENY ACEs, numeric principals and
