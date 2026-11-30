@@ -1130,8 +1130,9 @@ verifier reported 157,328 unverified shards on stopping. The root cause is
 unconfirmed; verifier shutdown alone is not evidence of write fencing.
 
 The dedicated real-FUSE regression is implemented in
-`scripts/qualification/large_mounted_namespace.py` and registered in metadata
-qualification CI. The nine-member small-loop-image regression originally
+`scripts/qualification/large_mounted_namespace.py` and registered in the existing Rust CI mounted-FUSE suite (2,048-entry smoke
+by default; full workload via the `full_mounted_namespace` dispatch input)
+and weekly high-intensity chaos CI (full 333k entries). The nine-member small-loop-image regression originally
 exposed two independent defects: the reclamation reserve was derived from
 virtual arena size rather than backed pages, and no-op reclaim misclassified
 already allocated data ranges as unclaimed metadata. Both are fixed. The
@@ -1173,8 +1174,8 @@ Acceptance checklist (all outstanding until demonstrated on the final engine):
   Exercise interruption during growth, writes and verification and confirm
   safe recovery, with no loss of acknowledged durable data. Document recovery
   guidance that does not require erasing a recoverable pool.
-- [ ] Add a dedicated real-FUSE GitHub Actions regression to metadata
-  qualification, with deterministic fixture generation, explicit assertions,
+- [ ] Run the full real-FUSE GitHub Actions regression in the existing Rust CI
+  manual full mode or weekly chaos workflow, with deterministic fixture generation, explicit assertions,
   recorded resource use and diagnostic artifacts on failure. A skipped FUSE
   test, direct engine benchmark or success on the 18k control alone does not
   satisfy this gate. Report actual SD-card coverage separately from CI.

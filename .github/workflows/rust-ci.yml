@@ -15,6 +15,11 @@ on:
         description: Run CapOS target package compile matrix
         required: false
         default: "true"
+      full_mounted_namespace:
+        description: Run full 333k-entry mounted namespace regression instead of the PR smoke
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -261,6 +266,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --all-targets --all-features
 
+      - name: Certified namespace and fault recovery smoke
+        if: matrix.arch == 'x86_64'
+        env:
+          ARGOSFS_MANAGED_NAMESPACE_FILES: '10000'
+          ARGOSFS_MANAGED_ZTEST_STEPS: '512'
+          ARGOSFS_MANAGED_ZTEST_SEED: '12345'
+        run: |
+          cargo test --release --locked --test managed_pool managed_large_actual_namespace_cold_open_and_snapshot -- --ignored --exact --nocapture
+          cargo test --release --locked --lib managed_randomized_snapshot_fault_recovery_workload -- --ignored --nocapture
+
   cli-feature-matrix:
     name: CLI feature matrix (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -344,7 +359,7 @@ jobs:
   compatibility:
     name: Compatibility and rootfs checks (${{ matrix.suite }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: ${{ matrix.suite == 'mounted-fuse' && (inputs.full_mounted_namespace && 360 || 90) || 55 }}
     strategy:
       fail-fast: false
       matrix:
@@ -389,6 +404,16 @@ jobs:
         with:
           key: compat-${{ matrix.suite }}
 
+      - name: Require real FUSE and loop devices
+        if: matrix.suite == 'mounted-fuse'
+        run: |
+          sudo modprobe fuse
+          sudo modprobe loop
+          test -c /dev/fuse
+          sudo chmod a+rw /dev/fuse
+          sudo sh -c 'grep -qxF user_allow_other /etc/fuse.conf 2>/dev/null || printf "%s\n" user_allow_other >>/etc/fuse.conf'
+          sudo apt-get install -y rsync
+
       - name: Run compatibility suite
         env:
           PJDFSTEST_ROOT: ${{ github.workspace }}/external/pjdfstest
@@ -397,6 +422,38 @@ jobs:
       - name: Kernel writeback cache regressions
         if: matrix.suite == 'mounted-permissions'
         run: sudo python3 tests/fuse_kernel_writeback.py --binary "$PWD/target/release/argosfs"
+
+      - name: Ordered ACL regressions
+        if: matrix.suite == 'mounted-permissions'
+        run: sudo python3 tests/fuse_ordered_acl.py --binary "$PWD/target/release/argosfs"
+
+      - name: Certified FUSE snapshot, unlink and topology regressions
+        if: matrix.suite == 'mounted-fuse'
+        run: |
+          set -euo pipefail
+          binary=$(cargo test --release --locked --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' | tail -n 1)
+          test -x "$binary"
+          for test in managed_namespace_readonly_fuse_snapshot_mount managed_namespace_writable_fuse_open_unlink_and_reopen mounted_configuration_preserves_open_handles_and_history; do
+            "$binary" --list | grep -E "::${test}: test$"
+            sudo "$binary" "$test" --ignored --nocapture
+          done
+
+      - name: Production mount crash recovery
+        if: matrix.suite == 'mounted-fuse'
+        run: sudo python3 scripts/qualification/mounted_crash_recovery.py --binary target/release/argosfs --cycles 12
+
+      - name: Mounted namespace rsync regression (issue 390)
+        if: matrix.suite == 'mounted-fuse'
+        env:
+          FULL_NAMESPACE: ${{ inputs.full_mounted_namespace && 'true' || 'false' }}
+        run: |
+          args=()
+          if [ "$FULL_NAMESPACE" != true ]; then
+            args+=(--entries 2048 --control-entries 256 --min-bytes 80000000)
+          fi
+          sudo python3 scripts/qualification/large_mounted_namespace.py \
+            --binary target/release/argosfs \
+            --artifacts "$RUNNER_TEMP/argosfs-390" "${args[@]}"
 
       - name: Upload compatibility artifacts
         if: always()
@@ -408,6 +465,7 @@ jobs:
             ${{ runner.temp }}/pjdfstest.log
             ${{ runner.temp }}/pjdfstest.build.log
             target/argosfs-test-artifacts
+            ${{ runner.temp }}/argosfs-390
           if-no-files-found: ignore
 
   retained-validation:
