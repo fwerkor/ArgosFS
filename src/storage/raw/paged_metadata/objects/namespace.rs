@@ -65,7 +65,7 @@ pub struct NamespaceInode {
     pub quota_used: u64,
     pub posix_acl_access: Option<crate::types::PosixAcl>,
     pub posix_acl_default: Option<crate::types::PosixAcl>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub nfs4_acl: Option<crate::types::Nfs4Acl>,
     pub boot_critical: bool,
     pub storage_class: crate::types::StorageTier,
@@ -375,9 +375,9 @@ impl NsBody {
             }
         };
         let mut digest = Sha256::new();
-        digest.update(b"ArgosFS/V3/NamespaceNode/v1\0");
+        digest.update(b"ArgosFS/NamespaceNode/binary-v1\0");
         digest.update(id.to_be_bytes());
-        digest.update(serde_json::to_vec(self)?);
+        digest.update(canonical_binary(self)?);
         Ok(NsRef {
             id,
             digest: digest.finalize().into(),

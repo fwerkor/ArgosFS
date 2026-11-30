@@ -83,6 +83,16 @@ impl<K: Ord> ScanWindow<K> {
     }
 }
 
+fn window_empty<K: Ord>(window: &ScanWindow<K>) -> bool {
+    match (&window.start, &window.end) {
+        (Bound::Included(a), Bound::Included(b)) => a > b,
+        (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) => {
+            a >= b
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScanPage<K> {
     pub records: Vec<(K, Vec<u8>)>,
@@ -1134,9 +1144,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 order: ScanOrder::Ascending,
             };
             return Ok(self
-                .scan_durable(&window)?
-                .records
-                .pop()
+                .read_current(|member, slot| member.seek_first(&*self.backend, slot, &window))?
                 .map(|(_, value)| value));
         }
         self.read_current(|member, slot| member.get(&*self.backend, slot, &key))
@@ -1145,6 +1153,84 @@ impl<K: TreeKey> MetadataTree<K> {
     fn scan_durable(&self, window: &ScanWindow<K>) -> Result<ScanPage<K>> {
         self.read_current(|member, slot| member.scan(&*self.backend, slot, window))
     }
+    /// Seek only the next visible record, without traversing additional
+    /// leaves to determine pagination. A closer dirty record bounds the
+    /// durable lookup, and tombstones suppress the old value.
+    pub(super) fn seek_first(&self, window: &ScanWindow<K>) -> Result<Option<(K, Vec<u8>)>> {
+        self.seek_with_overlay(window, &BTreeMap::new())
+    }
+
+    pub(super) fn seek_with_overlay(
+        &self,
+        window: &ScanWindow<K>,
+        local: &TreeChanges<K>,
+    ) -> Result<Option<(K, Vec<u8>)>> {
+        window.validate()?;
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "paged metadata reader must reopen".into(),
+            ));
+        }
+        if window_empty(window) {
+            return Ok(None);
+        }
+        let descending = window.order == ScanOrder::Descending;
+        let nearest = |map: &TreeChanges<K>, skip_local: bool| {
+            let mut range = map
+                .range((window.start.clone(), window.end.clone()))
+                .filter(|(key, value)| {
+                    value.is_some() && (!skip_local || !local.contains_key(*key))
+                });
+            let found = if descending {
+                range.next_back()
+            } else {
+                range.next()
+            };
+            found.map(|(key, value)| (key.clone(), value.as_ref().unwrap().clone()))
+        };
+        let candidate = match (nearest(local, false), nearest(&self.pending, true)) {
+            (Some(a), Some(b)) => Some(
+                if (descending && a.0 >= b.0) || (!descending && a.0 <= b.0) {
+                    a
+                } else {
+                    b
+                },
+            ),
+            (a, b) => a.or(b),
+        };
+        let mut bound = window.clone();
+        if let Some((key, _)) = &candidate {
+            if descending {
+                bound.start = Bound::Excluded(key.clone());
+            } else {
+                bound.end = Bound::Excluded(key.clone());
+            }
+        }
+        while !window_empty(&bound) {
+            let Some((key, value)) =
+                self.read_current(|member, slot| member.seek_first(&*self.backend, slot, &bound))?
+            else {
+                break;
+            };
+            if !local.contains_key(&key) && !self.pending.contains_key(&key) {
+                return Ok(Some((key, value)));
+            }
+            if descending {
+                bound.end = Bound::Excluded(key);
+            } else {
+                bound.start = Bound::Excluded(key);
+            }
+        }
+        if let Some((key, value)) = &candidate {
+            if key.encoded_len().saturating_add(value.len()) > window.max_bytes {
+                return Err(ArgosError::Invalid(
+                    "metadata scan byte budget smaller than next record".into(),
+                ));
+            }
+        }
+        Ok(candidate)
+    }
+
     pub fn scan(&self, window: &ScanWindow<K>) -> Result<ScanPage<K>> {
         window.validate()?;
         if self.pending.is_empty() || self.fenced {

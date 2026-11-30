@@ -5,7 +5,7 @@
 //! the final reserved object domains, but does not advertise final feature
 //! negotiation. ManagedObjectGraph integrates an experimental disk-resident
 //! data allocator without exposing it to the legacy volume adapter.
-use super::typed::{decode_record, encode_record};
+use super::typed::{canonical_binary, decode_record, encode_binary_record, encode_record};
 use super::{ScanOrder, ScanWindow, TypedChanges, TypedKey, TypedMetadata};
 use crate::error::{ArgosError, Result};
 use crate::types::{FileBlock, PhysicalExtent, ShardLocation};
@@ -18,6 +18,7 @@ use std::{
 
 mod audit;
 mod edit;
+mod file_block_wire;
 mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
@@ -52,8 +53,26 @@ fn key(domain: u16, suffix: &[u8]) -> TypedKey {
 fn id_key(domain: u16, id: u64) -> TypedKey {
     key(domain, &id.to_be_bytes())
 }
+fn encode_edit_record(key: &TypedKey, value: &impl Serialize) -> Result<Vec<u8>> {
+    if matches!(
+        key.domain(),
+        VIEW | OBJECT
+            | NODE
+            | NODE_REF
+            | OBJECT_REF
+            | PLACEMENT
+            | RETIRE
+            | managed::REGION
+            | managed::FREE
+    ) || *key == lifecycle_key()
+    {
+        encode_binary_record(value)
+    } else {
+        encode_record(value)
+    }
+}
 fn lifecycle_key() -> TypedKey {
-    key(LIFECYCLE, b"object-graph/v2")
+    key(LIFECYCLE, b"object-graph/v3")
 }
 fn view_key(name: &str) -> Result<TypedKey> {
     if name.is_empty()
@@ -125,6 +144,7 @@ pub struct Placement {
     pub written_txid: u64,
     /// Existing stripe encoding, normalized to raw_offset=0. Placement is
     /// independent of a view/mapping; encryption identity is not rewritten.
+    #[serde(with = "file_block_wire")]
     pub encoding: FileBlock,
 }
 
@@ -241,9 +261,9 @@ impl NodeBody {
             )?,
         };
         let mut digest = Sha256::new();
-        digest.update(b"ArgosFS/V3/BlockNode/v2\0");
+        digest.update(b"ArgosFS/BlockNode/binary-v1\0");
         digest.update(id.to_be_bytes());
-        digest.update(serde_json::to_vec(self)?);
+        digest.update(canonical_binary(self)?);
         Ok(NodeRef {
             id,
             digest: digest.finalize().into(),
@@ -394,10 +414,10 @@ impl ObjectGraph {
         let namespace = if with_namespace {
             let (ptr, node) =
                 namespace::initial_root(unsafe { libc::geteuid() }, unsafe { libc::getegid() })?;
-            changes.insert(namespace::node_key(2), Some(encode_record(&node)?));
+            changes.insert(namespace::node_key(2), Some(encode_binary_record(&node)?));
             changes.insert(
                 namespace::node_ref_key(2),
-                Some(encode_record(&NodeLedger {
+                Some(encode_binary_record(&NodeLedger {
                     pointer: ptr.clone(),
                     refs: 1,
                 })?),
@@ -408,7 +428,7 @@ impl ObjectGraph {
         };
         changes.insert(
             lifecycle_key(),
-            Some(encode_record(&Lifecycle {
+            Some(encode_binary_record(&Lifecycle {
                 next_id: if with_namespace { 3 } else { 2 },
                 managed,
                 block_aggregate_version: 1,
@@ -418,7 +438,7 @@ impl ObjectGraph {
         );
         changes.insert(
             view_key("live")?,
-            Some(encode_record(&View {
+            Some(encode_binary_record(&View {
                 id: 1,
                 writable: true,
                 root: None,

@@ -4,9 +4,32 @@ use crate::error::{ArgosError, Result};
 use serde::{de::DeserializeOwned, Serialize};
 
 const MAGIC: &[u8; 4] = b"ARV3";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const MAX_RECORD: usize = 128 * 1024 * 1024;
 const HEADER: usize = 12;
+
+/// Canonical positional wire encoding for internal hot records. The explicit
+/// schema uses little-endian, varint encoding; enums/fields have fixed order.
+/// Cold records with human-readable serde attributes use the separate JSON codec.
+pub(super) fn canonical_binary(value: &impl Serialize) -> Result<Vec<u8>> {
+    let out = postcard::to_allocvec(value)
+        .map_err(|e| ArgosError::Invalid(format!("binary metadata encode: {e}")))?;
+    if out.len() > MAX_RECORD {
+        return Err(ArgosError::FileTooLarge("certified metadata record".into()));
+    }
+    Ok(out)
+}
+
+pub(super) fn encode_binary_record(value: &impl Serialize) -> Result<Vec<u8>> {
+    let payload = canonical_binary(value)?;
+    let mut out = Vec::with_capacity(HEADER + payload.len());
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
 
 /// A record envelope separates the schema version from page format. Unknown
 /// versions/codecs fail closed. Length is authenticated by the containing tree.
@@ -16,9 +39,13 @@ pub fn encode_record(value: &impl Serialize) -> Result<Vec<u8>> {
         return Err(ArgosError::FileTooLarge("certified metadata record".into()));
     }
     let size = json.len();
-    let compressed = lz4_flex::compress(&json);
-    let (codec, payload) = if compressed.len() < json.len() {
-        (1u16, compressed)
+    let (codec, payload) = if size >= 512 {
+        let compressed = lz4_flex::compress(&json);
+        if compressed.len() < size {
+            (1u16, compressed)
+        } else {
+            (0u16, json)
+        }
     } else {
         (0u16, json)
     };
@@ -58,7 +85,14 @@ pub fn decode_record<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
             }
             Ok(serde_json::from_slice(&decoded)?)
         }
-        0 | 1 => Err(corrupt()),
+        2 if payload.len() == size => {
+            let (value, rest) = postcard::take_from_bytes(payload).map_err(|_| corrupt())?;
+            if !rest.is_empty() {
+                return Err(corrupt());
+            }
+            Ok(value)
+        }
+        0..=2 => Err(corrupt()),
         _ => Err(ArgosError::IncompatibleFormat(format!(
             "certified record codec {codec}"
         ))),

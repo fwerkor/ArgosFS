@@ -837,3 +837,95 @@ fn deferred_verified_cache_tracks_edits_and_reused_pages() {
     assert_eq!(tree.get(key).unwrap(), None);
     assert!(tree.audit_allocators().values().all(Result::is_ok));
 }
+
+#[test]
+fn deferred_seek_matches_three_layer_ordered_model() {
+    use super::typed::Domain;
+    let (_dir, backend, arenas) = fixture(1, 512);
+    let mut tree = TypedMetadata::format(backend, POOL, arenas).unwrap();
+    let key = |n| Domain::Inode.inode_prefix(n);
+    let mut model = BTreeMap::new();
+    let mut base = TypedChanges::new();
+    for n in (0..64).step_by(2) {
+        base.insert(key(n), Some(vec![n as u8]));
+        model.insert(key(n), vec![n as u8]);
+    }
+    tree.commit(&base).unwrap();
+    tree.set_deferred(true).unwrap();
+    let mut pending = TypedChanges::new();
+    for n in 0..64 {
+        if n % 5 == 0 {
+            pending.insert(key(n), None);
+            model.remove(&key(n));
+        } else if n % 3 == 0 {
+            pending.insert(key(n), Some(vec![100 + n as u8]));
+            model.insert(key(n), vec![100 + n as u8]);
+        }
+    }
+    tree.commit_foreground(pending).unwrap();
+    let mut local = TypedChanges::new();
+    for n in 0..64 {
+        if n % 7 == 0 {
+            local.insert(key(n), None);
+            model.remove(&key(n));
+        } else if n % 4 == 0 {
+            local.insert(key(n), Some(vec![180 + n as u8]));
+            model.insert(key(n), vec![180 + n as u8]);
+        }
+    }
+    for start in (0..64).step_by(3) {
+        for end in start..64 {
+            for order in [ScanOrder::Ascending, ScanOrder::Descending] {
+                for inclusive in [true, false] {
+                    let window = ScanWindow {
+                        start: if inclusive {
+                            Bound::Included(key(start))
+                        } else {
+                            Bound::Excluded(key(start))
+                        },
+                        end: Bound::Included(key(end)),
+                        max_records: 1,
+                        max_bytes: 4096,
+                        order,
+                    };
+                    let mut matches = model.iter().filter(|(k, _)| {
+                        (if inclusive {
+                            **k >= key(start)
+                        } else {
+                            **k > key(start)
+                        }) && **k <= key(end)
+                    });
+                    let expected = if order == ScanOrder::Ascending {
+                        matches.next()
+                    } else {
+                        matches.next_back()
+                    };
+                    assert_eq!(
+                        tree.seek_with_overlay(&window, &local).unwrap(),
+                        expected.map(|(k, v)| (k.clone(), v.clone()))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn binary_record_rejects_wrong_version_trailing_and_truncated_bytes() {
+    use super::typed::{decode_record, encode_binary_record};
+    let value = (u128::MAX, vec![0u8, 1, 250, 255], Some(91u64));
+    let record = encode_binary_record(&value).unwrap();
+    assert_eq!(
+        decode_record::<(u128, Vec<u8>, Option<u64>)>(&record).unwrap(),
+        value
+    );
+    let mut malformed = record.clone();
+    malformed[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(decode_record::<(u128, Vec<u8>, Option<u64>)>(&malformed).is_err());
+    let mut malformed = record.clone();
+    malformed.push(0);
+    let len = (malformed.len() - 12) as u32;
+    malformed[8..12].copy_from_slice(&len.to_le_bytes());
+    assert!(decode_record::<(u128, Vec<u8>, Option<u64>)>(&malformed).is_err());
+    assert!(decode_record::<(u128, Vec<u8>, Option<u64>)>(&record[..record.len() - 1]).is_err());
+}

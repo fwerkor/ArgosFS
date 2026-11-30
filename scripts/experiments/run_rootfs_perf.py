@@ -273,6 +273,9 @@ def run_argosfs_loop_variant(
         "none",
         "--force",
     ]
+    chunk_size = os.environ.get("ARGOSFS_EXPERIMENT_CHUNK_SIZE")
+    if chunk_size:
+        mkfs_cmd.extend(["--chunk-size", chunk_size])
     if not default_policy and not defer_flush and not batch_metadata:
         mkfs_cmd.append("--strict-durability")
     if defer_flush:
@@ -329,6 +332,7 @@ def run_argosfs_loop_variant(
                 "scenario": scenario,
                 "status": "passed",
                 "elapsed_sec": time.perf_counter() - started,
+                "chunk_size_override": chunk_size,
                 "reason": (
                     "ArgosFS loop backend mounted through FUSE mount-root"
                     + (

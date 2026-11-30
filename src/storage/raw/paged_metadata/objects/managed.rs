@@ -25,8 +25,8 @@ pub(super) use maintenance::{evacuation_key, scrub_key};
 pub use maintenance::{EvacuationProgress, ScrubFailure, ScrubPage, ScrubProgress};
 pub use replacement::ReplacementReport;
 
-const REGION: u16 = 8;
-const FREE: u16 = 9;
+pub(super) const REGION: u16 = 8;
+pub(super) const FREE: u16 = 9;
 const MAX_SHARDS: usize = 256;
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 
@@ -282,11 +282,14 @@ impl ManagedObjectGraph {
         validate_regions(&tree, &regions, false)?;
         let mut records = TypedChanges::new();
         for region in &regions {
-            records.insert(region_key(&region.disk_id)?, Some(encode_record(region)?));
+            records.insert(
+                region_key(&region.disk_id)?,
+                Some(encode_binary_record(region)?),
+            );
             let capacity = region.capacity()?;
             records.insert(
                 usage_key(&region.disk_id)?,
-                Some(encode_record(&DataUsage {
+                Some(encode_binary_record(&DataUsage {
                     disk_id: region.disk_id.clone(),
                     capacity,
                     free: capacity,
@@ -298,7 +301,7 @@ impl ManagedObjectGraph {
                     length: end - start,
                 };
                 for key in free::range_keys(&region.disk_id, extent)? {
-                    records.insert(key, Some(encode_record(&extent)?));
+                    records.insert(key, Some(encode_binary_record(&extent)?));
                 }
             }
         }
@@ -680,15 +683,49 @@ impl ManagedObjectGraph {
                     .collect::<Vec<_>>();
                 backend.write_batch(disk, &writes)?;
                 backend.flush_device(disk)?;
-                for (offset, length, expected) in batch {
-                    let _ = backend.drop_cache(disk, *offset, *length);
-                    let mut bytes = vec![0; expected.len()];
-                    backend.read_at(disk, *offset, &mut bytes)?;
-                    if bytes.as_slice() != *expected {
-                        return Err(ArgosError::Checksum(
-                            "staged object shard readback mismatch".into(),
-                        ));
+                // The writes are non-overlapping authenticated extents.
+                // Read back contiguous payload runs with bounded buffers;
+                // retain the durability barrier, cache drop and byte-exact
+                // comparison for *every* shard.
+                const MAX_READBACK: usize = 4 * 1024 * 1024;
+                let mut sorted = batch.to_vec();
+                sorted.sort_unstable_by_key(|(offset, _, _)| *offset);
+                let mut start = 0;
+                let mut actual = Vec::new();
+                while start < sorted.len() {
+                    let (offset, length, expected) = sorted[start];
+                    let mut end = start + 1;
+                    let mut extent_end = offset
+                        .checked_add(length)
+                        .ok_or_else(|| corrupt("readback extent overflow"))?;
+                    let mut size = expected.len();
+                    while end < sorted.len() {
+                        let (next_offset, next_length, next_data) = sorted[end];
+                        if next_offset != extent_end
+                            || offset.checked_add(size as u64) != Some(next_offset)
+                            || size.saturating_add(next_data.len()) > MAX_READBACK
+                        {
+                            break;
+                        }
+                        extent_end = next_offset
+                            .checked_add(next_length)
+                            .ok_or_else(|| corrupt("readback extent overflow"))?;
+                        size += next_data.len();
+                        end += 1;
                     }
+                    let _ = backend.drop_cache(disk, offset, extent_end - offset);
+                    actual.resize(size, 0);
+                    backend.read_at(disk, offset, &mut actual)?;
+                    let mut at = 0;
+                    for (_, _, expected) in &sorted[start..end] {
+                        if &actual[at..at + expected.len()] != *expected {
+                            return Err(ArgosError::Checksum(
+                                "staged object shard readback mismatch".into(),
+                            ));
+                        }
+                        at += expected.len();
+                    }
+                    start = end;
                 }
                 Ok(())
             };

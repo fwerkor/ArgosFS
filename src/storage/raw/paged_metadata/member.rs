@@ -118,6 +118,13 @@ impl Arena {
         backend: &dyn StorageBackend,
         value: Value,
     ) -> Result<Vec<u8>> {
+        self.read_value_with(value, |ptr| self.read_node::<K>(backend, ptr))
+    }
+    fn read_value_with<K: TreeKey>(
+        &self,
+        value: Value,
+        mut read_node: impl FnMut(Ptr) -> Result<Node<K>>,
+    ) -> Result<Vec<u8>> {
         match value {
             Value::Inline(bytes) => Ok(bytes),
             Value::Snapshot { txid, root } => {
@@ -136,7 +143,7 @@ impl Arena {
                     let Node::Blob {
                         next: following,
                         data,
-                    } = self.read_node::<K>(backend, ptr)?
+                    } = read_node(ptr)?
                     else {
                         return Err(corrupt("metadata overflow points to tree page"));
                     };
@@ -178,6 +185,16 @@ impl Arena {
         root: Root,
         window: &super::ScanWindow<K>,
     ) -> Result<super::ScanPage<K>> {
+        self.scan_window_with(root, window, false, |ptr| self.read_node::<K>(backend, ptr))
+    }
+
+    fn scan_window_with<K: TreeKey>(
+        &self,
+        root: Root,
+        window: &super::ScanWindow<K>,
+        first_only: bool,
+        mut read_node: impl FnMut(Ptr) -> Result<Node<K>>,
+    ) -> Result<super::ScanPage<K>> {
         struct Task<K> {
             ptr: Ptr,
             level: Option<u8>,
@@ -215,7 +232,7 @@ impl Arena {
             })
             .collect::<Vec<_>>();
         while let Some(task) = pending.pop() {
-            let node = self.read_node::<K>(backend, task.ptr)?;
+            let node = read_node(task.ptr)?;
             if task.catalog != matches!(node, Node::Catalog(_))
                 || (!task.catalog
                     && (node.level().is_none()
@@ -337,9 +354,12 @@ impl Arena {
                             result.more = true;
                             return Ok(result);
                         }
-                        let value = self.read_value::<K>(backend, value)?;
+                        let value = self.read_value_with(value, &mut read_node)?;
                         bytes += cost;
                         result.records.push((key, value));
+                        if first_only {
+                            return Ok(result);
+                        }
                     }
                 }
                 Node::Blob { .. } => unreachable!("validated tree node"),
@@ -1645,7 +1665,25 @@ impl<K: TreeKey> Member<K> {
         window: &super::ScanWindow<K>,
     ) -> Result<super::ScanPage<K>> {
         let root = self.roots[slot].ok_or_else(|| corrupt("missing scan root"))?;
-        self.data.scan_window(backend, root, window)
+        self.data.scan_window_with(root, window, false, |ptr| {
+            self.read_plan_node(backend, ptr).map(|(node, _)| node)
+        })
+    }
+
+    pub(super) fn seek_first(
+        &self,
+        backend: &dyn StorageBackend,
+        slot: usize,
+        window: &super::ScanWindow<K>,
+    ) -> Result<Option<(K, Vec<u8>)>> {
+        let root = self.roots[slot].ok_or_else(|| corrupt("missing seek root"))?;
+        Ok(self
+            .data
+            .scan_window_with(root, window, true, |ptr| {
+                self.read_plan_node(backend, ptr).map(|(node, _)| node)
+            })?
+            .records
+            .pop())
     }
 
     pub(super) fn scan_snapshot(

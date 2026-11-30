@@ -44,55 +44,16 @@ impl<'a> Edit<'a> {
         end: Bound<TypedKey>,
         order: ScanOrder,
     ) -> Result<Option<(TypedKey, Vec<u8>)>> {
-        match (&start, &end) {
-            (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b))
-                if a > b =>
-            {
-                return Ok(None)
-            }
-            (Bound::Excluded(a), Bound::Excluded(b)) if a == b => return Ok(None),
-            _ => {}
-        }
-        let mut overlay = self
-            .changes
-            .range((start.clone(), end.clone()))
-            .filter(|(_, value)| value.is_some());
-        let candidate = match order {
-            ScanOrder::Ascending => overlay.next(),
-            ScanOrder::Descending => overlay.next_back(),
-        }
-        .map(|(key, value)| (key.clone(), value.as_ref().unwrap().clone()));
-        let mut window = ScanWindow {
-            start: start.clone(),
-            end: end.clone(),
-            max_records: 1,
-            max_bytes: SCAN_BYTES,
-            order,
-        };
-        let base = loop {
-            let Some((key, value)) = self.tree.scan(&window)?.records.pop() else {
-                break None;
-            };
-            if !self.changes.contains_key(&key) {
-                break Some((key, value));
-            }
-            match order {
-                ScanOrder::Ascending => window.start = Bound::Excluded(key),
-                ScanOrder::Descending => window.end = Bound::Excluded(key),
-            }
-        };
-        Ok(match (candidate, base) {
-            (Some(a), Some(b)) => Some(
-                if (order == ScanOrder::Ascending && a.0 < b.0)
-                    || (order == ScanOrder::Descending && a.0 > b.0)
-                {
-                    a
-                } else {
-                    b
-                },
-            ),
-            (a, b) => a.or(b),
-        })
+        self.tree.seek_with_overlay(
+            &ScanWindow {
+                start,
+                end,
+                max_records: 1,
+                max_bytes: SCAN_BYTES,
+                order,
+            },
+            &self.changes,
+        )
     }
 
     pub(super) fn has_local_change(&self, key: &TypedKey) -> bool {
@@ -103,7 +64,8 @@ impl<'a> Edit<'a> {
             .ok_or_else(|| corrupt("missing logical edit record"))
     }
     pub(super) fn put(&mut self, key: TypedKey, value: &impl Serialize) -> Result<()> {
-        self.changes.insert(key, Some(encode_record(value)?));
+        let bytes = encode_edit_record(&key, value)?;
+        self.changes.insert(key, Some(bytes));
         Ok(())
     }
     pub(super) fn remove(&mut self, key: TypedKey) {
@@ -682,20 +644,32 @@ impl<'a> Edit<'a> {
                     order: ScanOrder::Ascending,
                 },
             ] {
-                if let Some((key, bytes)) = self.tree.scan(&window)?.records.first() {
-                    let owner: PlacementOwner = decode_record(bytes)?;
-                    if placement_key(&owner.extent)? != *key {
+                if let Some((key, bytes)) = self.tree.seek_first(&window)? {
+                    let owner: PlacementOwner = decode_record(&bytes)?;
+                    if placement_key(&owner.extent)? != key {
                         return Err(corrupt("placement index key mismatch"));
                     }
                     Self::validate_neighbor(extent, &owner)?;
                 }
             }
-            // Only new placement entries are staged here; they cannot
-            // shadow a previously occupied physical address.
-            for (_, value) in self.changes.range((Bound::Included(prefix), upper)) {
-                if let Some(value) = value {
-                    Self::validate_neighbor(extent, &decode_record(value)?)?;
+            // The staged index is disjoint by induction: each insertion
+            // checks its two nearest staged neighbors as well as the base
+            // neighbors. Scanning all staged extents was quadratic.
+            let left = self
+                .changes
+                .range((Bound::Included(prefix), Bound::Included(index.clone())))
+                .rev()
+                .find_map(|(key, v)| v.as_ref().map(|v| (key, v)));
+            let right = self
+                .changes
+                .range((Bound::Excluded(index.clone()), upper))
+                .find_map(|(key, v)| v.as_ref().map(|v| (key, v)));
+            for (key, bytes) in left.into_iter().chain(right) {
+                let owner: PlacementOwner = decode_record(bytes)?;
+                if placement_key(&owner.extent)? != *key {
+                    return Err(corrupt("staged placement index key mismatch"));
                 }
+                Self::validate_neighbor(extent, &owner)?;
             }
             self.put(
                 index,
