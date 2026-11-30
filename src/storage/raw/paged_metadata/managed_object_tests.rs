@@ -303,6 +303,55 @@ fn managed_objects_allocation_failures_do_not_publish_or_overwrite() {
 }
 
 #[test]
+fn managed_foreground_reads_skip_healthy_parity_but_recover_damaged_data() {
+    use super::super::objects::ObjectLayout;
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 32);
+    let fault = Arc::new(FaultBackend::new(backend.clone()));
+    let mut graph = ManagedObjectGraph::initialize(
+        TypedMetadata::format(fault.clone(), POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let data = vec![0x42; 8193];
+    graph.write_plain("live", key(0), &data, &layout).unwrap();
+    let object = graph.resolve("live", key(0)).unwrap().unwrap();
+    let extents = object
+        .placement
+        .encoding
+        .shards
+        .iter()
+        .map(|shard| match shard.location.as_ref().unwrap() {
+            ShardLocation::RawExtent(extent) => extent.clone(),
+            _ => panic!("expected raw extent"),
+        })
+        .collect::<Vec<_>>();
+    fault.reads.lock().clear();
+    assert_eq!(graph.read_plain("live", key(0)).unwrap().unwrap(), data);
+    assert!(!fault
+        .reads
+        .lock()
+        .contains_key(&(extents[2].disk_id.clone(), extents[2].offset)));
+    backend
+        .write_at(&extents[0].disk_id, extents[0].offset, &[0xff])
+        .unwrap();
+    backend.flush_device(&extents[0].disk_id).unwrap();
+    fault.reads.lock().clear();
+    assert_eq!(graph.read_plain("live", key(0)).unwrap().unwrap(), data);
+    assert!(fault
+        .reads
+        .lock()
+        .contains_key(&(extents[2].disk_id.clone(), extents[2].offset)));
+}
+
+#[test]
 fn managed_native_rs_reconstructs_snapshot_only_object_and_reencodes_layout() {
     use super::super::objects::ObjectLayout;
     let (_dir, backend, arenas, regions) = fixture_managed(4, 32);
