@@ -363,6 +363,8 @@ fn mixed_pool(dir: &Path, seed: u64, rounds: usize) -> Result<()> {
             backend.failed_member_ios() > 0,
             "outage never reached storage"
         );
+        // The decorator holds the original exclusive device lease.
+        drop(backend);
         fs = reopen_check(fs, &images, &sentinel, &state)?;
         // Use the certified topology rounds for persistent departure,
         // replacement, return, grow/shrink, snapshot and epoch interruption.

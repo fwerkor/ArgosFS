@@ -569,6 +569,24 @@ impl ManagedObjectGraph {
         if self.degraded {
             tree.ensure_certified_base(None)
         } else {
+            // Metadata-only mutations may commit with a quorum while a
+            // configured member is temporarily unavailable. Before allocating
+            // payload space, bring that replica (including its allocator pair)
+            // back to the certified base. Never reuse extents until it agrees.
+            if tree.members.len() == tree.configured_members
+                && tree.members.iter().any(|member| {
+                    member
+                        .root_slot(tree.current)
+                        .is_none_or(|slot| !member.paired(slot))
+                })
+            {
+                for (disk, result) in tree.repair_stale()? {
+                    result.map_err(|reason| ArgosError::DeviceFailed {
+                        disk_id: disk,
+                        reason,
+                    })?;
+                }
+            }
             tree.confirm_all(tree.configured_members)
         }
     }

@@ -313,7 +313,10 @@ impl FaultBackend {
         {
             self.failed_member_ios.fetch_add(1, Ordering::SeqCst);
             self.event("member_eio", device, offset, bytes);
-            return Err(self.injected_error());
+            return Err(ArgosError::DeviceFailed {
+                disk_id: device.to_owned(),
+                reason: "injected member outage".into(),
+            });
         }
         Ok(())
     }

@@ -1847,6 +1847,49 @@ fn managed_namespace_quota_is_exact_across_hardlinks_moves_and_snapshots() {
 }
 
 #[test]
+fn managed_returning_metadata_member_is_repaired_before_payload_allocation() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 256);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = layout_for(&["disk-0000", "disk-0001", "disk-0002"], 2, 1);
+    let file = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", file, 0, b"original", &layout).unwrap();
+    let before = fs.txid();
+    faults
+        .failures
+        .lock()
+        .insert("disk-0001".into(), Phase::Body);
+    let dir = fs
+        .create("live", 1, b"new-dir", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    assert!(fs.txid() > before);
+    assert_eq!(fs.metadata_replica_health().current, 2);
+    let acknowledged = fs.txid();
+    assert!(fs
+        .write_at("live", file, 0, b"unpublished", &layout)
+        .is_err());
+    assert_eq!(fs.txid(), acknowledged);
+    assert_eq!(fs.read_at("live", file, 0, 32).unwrap(), b"original");
+    faults.failures.lock().clear();
+    fs.write_at("live", file, 0, b"restored", &layout).unwrap();
+    assert_eq!(fs.metadata_replica_health().certified, 3);
+    fs.audit().unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.lookup("live", 1, b"new-dir").unwrap(), Some(dir));
+    assert_eq!(fs.read_at("live", file, 0, 32).unwrap(), b"restored");
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_parallel_payload_batch_failure_does_not_publish() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
