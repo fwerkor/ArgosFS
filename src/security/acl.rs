@@ -333,19 +333,32 @@ pub fn mode_from_access_acl(acl: &PosixAcl, current_mode: u32) -> u32 {
 }
 
 fn evaluate_posix(acl: &PosixAcl, inode: &Inode, uid: u32, gids: &[u32], requested: u16) -> bool {
+    evaluate_posix_permissions(acl, inode.uid, inode.gid, inode.mode, uid, gids, requested)
+}
+
+/// Evaluate the same ACL for both legacy and disk-resident inode records.
+pub(crate) fn evaluate_posix_permissions(
+    acl: &PosixAcl,
+    owner: u32,
+    group: u32,
+    mode: u32,
+    uid: u32,
+    gids: &[u32],
+    requested: u16,
+) -> bool {
     let mask = acl
         .entries
         .iter()
         .find(|entry| entry.tag == PosixAclTag::Mask)
         .map(|entry| entry.perms)
         .unwrap_or(ACL_READ | ACL_WRITE | ACL_EXECUTE);
-    if uid == inode.uid {
+    if uid == owner {
         let perms = acl
             .entries
             .iter()
             .find(|entry| entry.tag == PosixAclTag::UserObj)
             .map(|entry| entry.perms)
-            .unwrap_or(((inode.mode >> 6) & 0o7) as u16);
+            .unwrap_or(((mode >> 6) & 0o7) as u16);
         return perms & requested == requested;
     }
     if let Some(entry) = acl
@@ -357,14 +370,14 @@ fn evaluate_posix(acl: &PosixAcl, inode: &Inode, uid: u32, gids: &[u32], request
     }
     let mut group_matched = false;
     let mut group_perms = 0u16;
-    if gids.contains(&inode.gid) {
+    if gids.contains(&group) {
         group_matched = true;
         group_perms |= acl
             .entries
             .iter()
             .find(|entry| entry.tag == PosixAclTag::GroupObj)
             .map(|entry| entry.perms)
-            .unwrap_or(((inode.mode >> 3) & 0o7) as u16);
+            .unwrap_or(((mode >> 3) & 0o7) as u16);
     }
     for entry in acl.entries.iter().filter(|entry| {
         entry.tag == PosixAclTag::Group && entry.id.is_some_and(|group| gids.contains(&group))
@@ -380,7 +393,7 @@ fn evaluate_posix(acl: &PosixAcl, inode: &Inode, uid: u32, gids: &[u32], request
         .iter()
         .find(|entry| entry.tag == PosixAclTag::Other)
         .map(|entry| entry.perms)
-        .unwrap_or((inode.mode & 0o7) as u16);
+        .unwrap_or((mode & 0o7) as u16);
     other & requested == requested
 }
 

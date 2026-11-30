@@ -499,38 +499,52 @@ impl Filesystem for ManagedWritable {
             let result = (|| {
                 s.metadata_headroom()?;
                 let n = s.stat(ino.0)?;
+                let acl_authorized = n.nfs4_acl.is_some();
+                let owner_or_root = who.uid == 0 || who.uid == n.uid;
                 if mode.is_some() {
                     who.check(&n, WRITE_ACL)?;
                 }
                 if uid.is_some() || gid.is_some() {
                     who.check(&n, WRITE_OWNER)?;
-                }
-                if atime.is_some() || mtime.is_some() {
-                    who.check(&n, WRITE_ATTRIBUTES)?;
-                }
-                if size.is_some() {
-                    who.check(&n, WRITE_DATA)?;
-                }
-                // Ownership is the POSIX requirement, not an NFSv4 one: a
-                // WRITE_ACL or WRITE_ATTRIBUTES grant is sufficient on its own.
-                let acl_authorized = n.nfs4_acl.is_some();
-                if who.uid != 0 {
-                    if !acl_authorized
-                        && (mode.is_some()
-                            || uid.is_some()
-                            || gid.is_some()
-                            || atime.is_some()
-                            || mtime.is_some())
-                        && who.uid != n.uid
-                    {
-                        return Err(ArgosError::PermissionDenied(
-                            "attribute change requires ownership".into(),
-                        ));
-                    }
-                    if uid.is_some_and(|u| u != n.uid && who.uid != n.uid)
-                        || gid.is_some_and(|g| g != n.gid && (g != who.gid || who.uid != n.uid))
+                    // A non-root owner cannot give the inode away. A group
+                    // change must retain the group or select one of the
+                    // caller's authenticated groups.
+                    if who.uid != 0
+                        && (!owner_or_root
+                            || uid.is_some_and(|u| u != n.uid)
+                            || gid.is_some_and(|g| {
+                                g != n.gid
+                                    && g != who.gid
+                                    && !who
+                                        .groups
+                                        .as_ref()
+                                        .is_some_and(|groups| groups.contains(&g))
+                            }))
                     {
                         return Err(ArgosError::PermissionDenied("owner change denied".into()));
+                    }
+                }
+                if atime.is_some() || mtime.is_some() {
+                    if acl_authorized {
+                        who.check(&n, WRITE_ATTRIBUTES)?;
+                    } else if !owner_or_root && !s.kernel_writeback {
+                        // POSIX permits a writable non-owner to set both
+                        // times to now, but never arbitrary explicit times.
+                        let now = matches!(atime, Some(TimeOrNow::Now))
+                            && matches!(mtime, Some(TimeOrNow::Now));
+                        if !now {
+                            return Err(ArgosError::PermissionDenied(
+                                "explicit times require ownership".into(),
+                            ));
+                        }
+                        who.check(&n, WRITE_DATA)?;
+                    } else if !owner_or_root {
+                        // FUSE_POSIX_ACL negotiation enables kernel
+                        // default_permissions, including setattr_prepare.
+                        // Linux writeback can supply concrete timestamps
+                        // for authorized UTIME_NOW and internal writeback.
+                        // Without that negotiation this exception is unsafe.
+                        who.check(&n, WRITE_DATA)?;
                     }
                 }
                 if let Some(fh) = fh {
@@ -542,6 +556,8 @@ impl Filesystem for ManagedWritable {
                             "truncate requires writable handle".into(),
                         ));
                     }
+                } else if size.is_some() {
+                    who.check(&n, WRITE_DATA)?;
                 }
                 let State {
                     fs, view, layout, ..

@@ -61,7 +61,8 @@ impl Identity {
         // write access to the parent, which `Identity::delete` checks. Mapping
         // it onto the execute bit here would make an owner-only file
         // undeletable.
-        let read = mask & (READ_DATA | READ_ATTRIBUTES | READ_ACL | READ_NAMED_ATTRS) != 0;
+        // POSIX stat/getattr and ACL inspection do not require reading file data.
+        let read = mask & (READ_DATA | READ_NAMED_ATTRS) != 0;
         let write = mask & (WRITE_DATA | APPEND_DATA | WRITE_ATTRIBUTES | DELETE_CHILD) != 0;
         let execute = mask & EXECUTE != 0;
         let mut right = 0;
@@ -74,14 +75,11 @@ impl Identity {
         if execute {
             right |= 0o1;
         }
-        if right == 0 {
-            // Only non-DAC rights were requested (e.g. plain SYNCHRONIZE), so
-            // the mode bits have nothing to say and the right is granted.
-            return Ok(true);
-        }
-        // Ownership changes are not a DAC right; callers check them separately.
-        if mask & WRITE_OWNER != 0 && self.uid != 0 && self.uid != node.uid {
+        if mask & (WRITE_OWNER | WRITE_ACL) != 0 && self.uid != node.uid {
             return Ok(false);
+        }
+        if right == 0 {
+            return Ok(true);
         }
         let mode = node.mode & 0o777;
         if self.uid == node.uid {
@@ -90,6 +88,17 @@ impl Identity {
         let groups = self.groups.as_ref().ok_or_else(|| {
             ArgosError::PermissionDenied("cannot authenticate supplementary groups".into())
         })?;
+        if let Some(acl) = &node.posix_acl_access {
+            return Ok(crate::acl::evaluate_posix_permissions(
+                acl,
+                node.uid,
+                node.gid,
+                node.mode,
+                self.uid,
+                groups,
+                right as u16,
+            ));
+        }
         if self.group_member(node.gid, groups) {
             return Ok(mode & (right << 3) == right << 3);
         }
@@ -404,6 +413,32 @@ mod tests {
             groups: None,
         };
         assert!(opaque.check(&n, READ_DATA).is_err());
+    }
+
+    #[test]
+    fn posix_metadata_access_and_named_acl_are_distinct_from_read_data() {
+        let other = Identity {
+            uid: 2000,
+            gid: 2000,
+            groups: Some(vec![2000]),
+        };
+        let mut n = node(0o222, None);
+        assert!(other.check(&n, READ_ATTRIBUTES).is_ok());
+        assert!(other.check(&n, WRITE_DATA).is_ok());
+        assert!(other.check(&n, READ_DATA).is_err());
+        assert!(other.check(&n, WRITE_OWNER).is_err());
+        assert!(other.check(&n, WRITE_ACL).is_err());
+        n.mode = 0o640;
+        n.posix_acl_access =
+            Some(crate::acl::parse_posix_acl("u::rw-,u:2000:r--,g::---,m::r--,o::---").unwrap());
+        assert!(other.check(&n, READ_DATA).is_ok());
+        assert!(other.check(&n, WRITE_DATA).is_err());
+        let unrelated = Identity {
+            uid: 3000,
+            gid: 1000,
+            groups: Some(vec![1000]),
+        };
+        assert!(unrelated.check(&n, READ_DATA).is_err());
     }
 
     #[test]
