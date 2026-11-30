@@ -47,8 +47,8 @@ superblock), optional `replay-journal` and `fsck` when the scan reports the
 pool unclean, `preflight-root`, then `mount-root` with the control socket.
 On the segmented engine a clean scan makes replay a no-op that reports
 `metadata_source: "certified-root"` and fsck a certified-graph audit. The
-`--deferred-commit-*` options no longer exist: commits are certified
-synchronously. `reshape` is gone; membership changes use `managed reconfigure`
+`--deferred-commit-*` tuning options no longer exist. Writable FUSE mounts
+use automatic durability negotiation (see below). `reshape` is gone; membership changes use `managed reconfigure`
 after `drain-device`.
 
 The whole sequence is exercised by an integration test that formats a loop
@@ -1281,3 +1281,22 @@ body before traversing its outgoing edges. Exhaustive audit checks that the
 body and ledger sets match, every descriptor is correct, and every count is
 exact. The object-graph lifecycle key identifies the revised record schema;
 intermediate development images must be reformatted, not silently migrated.
+
+## Writable FUSE metadata durability
+
+Automatic mounts defer certified metadata publication when the kernel offers
+`FUSE_HAS_SYNCFS`. The bounded pending overlay is visible to the mount, but
+the certified on-disk root changes only on successful publication. Periodic
+publication occurs every 500 ms, with pressure thresholds of 32 edits, 2 MiB
+and 8192 keys. File/directory fsync, synchronous writes, control operations
+requiring a durable view and clean unmount drain the overlay. A publication
+failure fences the writer; uncommitted changes may be lost on a crash.
+
+On kernels that do not forward filesystem-wide sync requests, automatic
+mounts certify synchronously to preserve syncfs semantics. Explicit `-o async`
+opts into deferred publication on those kernels; use file/directory fsync
+or clean unmount for durability, because sync/syncfs alone cannot drain the
+userspace overlay. Strict durability selected at mkfs or via sync/dirsync
+mount options overrides asynchronous metadata submission. Offline managed
+operations remain synchronous. See `metadata-performance-plan.md` for
+qualification and performance progress.
