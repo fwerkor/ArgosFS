@@ -123,7 +123,7 @@ fn finish(state: &mut State, job: Job, id: u64) {
 }
 fn individual(state: &mut State, job: Job) {
     let spec = job.spec;
-    match state.fs.create_with_umask(
+    let result = state.fs.create_with_umask(
         &state.view,
         spec.parent,
         &job.name,
@@ -132,9 +132,10 @@ fn individual(state: &mut State, job: Job) {
         spec.umask,
         spec.uid,
         spec.gid,
-    ) {
+    );
+    state.record_create(result.is_ok(), 1);
+    match result {
         Ok(id) => {
-            state.create_transactions = state.create_transactions.saturating_add(1);
             finish(state, job, id);
             state.maintenance();
         }
@@ -190,10 +191,10 @@ fn execute(state: &mut State, mut group: Vec<Job>) {
         )
         .collect::<Vec<_>>();
     let before = state.fs.txid();
-    match state.fs.create_files(&state.view, &requests) {
+    let result = state.fs.create_files(&state.view, &requests);
+    state.record_create(result.is_ok(), group.len());
+    match result {
         Ok(ids) => {
-            state.create_transactions = state.create_transactions.saturating_add(1);
-            state.grouped_creates = state.grouped_creates.saturating_add(ids.len() as u64);
             for (job, id) in group.into_iter().zip(ids) {
                 finish(state, job, id);
             }
@@ -300,7 +301,7 @@ mod tests {
             assert_eq!(node.uid, 1000);
             assert_eq!(node.gid, 1001);
         }
-        assert_eq!(state.create_transactions, 2);
+        assert_eq!(state.counters.lock().create_transactions, 2);
         assert!(state.fs.lookup("live", 1, b"new-a").unwrap().is_some());
         assert!(state.fs.lookup("live", 1, b"new-b").unwrap().is_some());
         state.fs.audit().unwrap();

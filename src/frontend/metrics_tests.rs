@@ -328,8 +328,10 @@ fn certified_metrics_share_the_lease_and_drain_on_shutdown() {
         .unwrap()
         .fs;
     let expected_txid = fs.txid();
-    let server =
-        MountedMetricsServer::start_managed("127.0.0.1:0", move || render_managed(&fs)).unwrap();
+    let server = MountedMetricsServer::start_managed("127.0.0.1:0", move |commit_only| {
+        render_managed(&fs, !commit_only)
+    })
+    .unwrap();
     assert!(ManagedPool::open(BackendKind::LoopBlock, paths, false).is_err());
     let mut client = TcpStream::connect(server.local_addr()).unwrap();
     client

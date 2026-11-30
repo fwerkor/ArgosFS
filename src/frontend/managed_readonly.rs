@@ -366,8 +366,8 @@ pub(crate) fn mount_with_monitor(
     let _metrics = metrics
         .map(|listen| {
             let fs = filesystem.fs.clone();
-            super::metrics::MountedMetricsServer::start_managed(listen, move || {
-                super::metrics::render_managed(&fs)
+            super::metrics::MountedMetricsServer::start_managed(listen, move |commit_only| {
+                super::metrics::render_managed(&fs, !commit_only)
             })
         })
         .transpose()?;

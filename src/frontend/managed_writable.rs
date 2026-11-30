@@ -72,12 +72,40 @@ struct State {
     ops: u64,
     shutting_down: bool,
     kernel_writeback: bool,
-    write_transactions: u64,
-    grouped_writes: u64,
-    create_transactions: u64,
-    grouped_creates: u64,
+    counters: Arc<parking_lot::Mutex<super::metrics::ManagedMountCounters>>,
 }
 impl State {
+    fn record_write(&self, success: bool, requests: usize) {
+        let mut c = self.counters.lock();
+        if success {
+            c.write_transactions = c.write_transactions.saturating_add(1);
+            if requests > 1 {
+                c.grouped_writes = c.grouped_writes.saturating_add(requests as u64);
+            }
+        } else {
+            c.write_errors = c.write_errors.saturating_add(1);
+        }
+    }
+    fn record_create(&self, success: bool, requests: usize) {
+        let mut c = self.counters.lock();
+        if success {
+            c.create_transactions = c.create_transactions.saturating_add(1);
+            if requests > 1 {
+                c.grouped_creates = c.grouped_creates.saturating_add(requests as u64);
+            }
+        } else {
+            c.create_errors = c.create_errors.saturating_add(1);
+        }
+    }
+    fn sync_request(&mut self) -> Result<()> {
+        let result = self.fs.sync();
+        let mut c = self.counters.lock();
+        c.sync_requests = c.sync_requests.saturating_add(1);
+        if result.is_err() {
+            c.sync_errors = c.sync_errors.saturating_add(1);
+        }
+        result
+    }
     fn lookup_ref(&mut self, ino: u64) {
         if ino != 1 {
             let n = self.lookups.entry(ino).or_default();
@@ -307,10 +335,7 @@ impl ManagedWritable {
             ops: 0,
             shutting_down: false,
             kernel_writeback: false,
-            write_transactions: 0,
-            grouped_writes: 0,
-            create_transactions: 0,
-            grouped_creates: 0,
+            counters: Arc::new(parking_lot::Mutex::new(Default::default())),
         }));
         state.read().refresh_statfs()?;
         let writes = write_group::Queue::start(state.clone())?;
@@ -383,7 +408,10 @@ impl Filesystem for ManagedWritable {
                 "kernel writeback is unavailable",
             ));
         }
-        self.state.write().kernel_writeback = enabled;
+        let mut state = self.state.write();
+        state.kernel_writeback = enabled;
+        state.counters.lock().kernel_writeback = enabled;
+        drop(state);
         if enabled {
             eprintln!("argosfs: kernel writeback enabled");
         }
@@ -854,7 +882,7 @@ impl Filesystem for ManagedWritable {
                 reply.error(Errno::EBADF);
                 return;
             }
-            empty(reply, s.fs.sync());
+            empty(reply, s.sync_request());
         });
     }
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
@@ -865,7 +893,7 @@ impl Filesystem for ManagedWritable {
                 reply.error(Errno::EBADF);
                 return;
             }
-            empty(reply, s.fs.sync());
+            empty(reply, s.sync_request());
         });
     }
     fn release(
@@ -1502,12 +1530,18 @@ pub(crate) fn mount_pool_with_config(
     let _metrics = metrics
         .map(|listen| {
             let state = filesystem.state.clone();
-            super::metrics::MountedMetricsServer::start_managed(listen, move || {
-                let state = state.read();
-                if state.shutting_down {
-                    return Err(ArgosError::Conflict("mount is shutting down".into()));
+            let counters = state.read().counters.clone();
+            super::metrics::MountedMetricsServer::start_managed(listen, move |commit_only| {
+                let mut result = super::metrics::render_managed_counters(*counters.lock());
+                // This path never waits on the filesystem transaction lock.
+                if !commit_only {
+                    let state = state.read();
+                    if state.shutting_down {
+                        return Err(ArgosError::Conflict("mount is shutting down".into()));
+                    }
+                    result.push_str(&super::metrics::render_managed(&state.fs, true)?);
                 }
-                super::metrics::render_managed(&state.fs)
+                Ok(result)
             })
         })
         .transpose()?;

@@ -114,8 +114,9 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
         ));
     };
     if matches!(request, ControlRequest::Info) {
+        let counters = *state.counters.lock();
         return Ok(
-            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":pool.fs.minimum_backed_free_pages()?,"fenced":pool.fs.configuration_fenced(),"write_transactions":state.write_transactions,"grouped_writes":state.grouped_writes,"create_transactions":state.create_transactions,"grouped_creates":state.grouped_creates}),
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":pool.fs.minimum_backed_free_pages()?,"fenced":pool.fs.configuration_fenced(),"write_transactions":counters.write_transactions,"grouped_writes":counters.grouped_writes,"create_transactions":counters.create_transactions,"grouped_creates":counters.grouped_creates,"write_transaction_errors":counters.write_errors,"create_transaction_errors":counters.create_errors,"sync_errors":counters.sync_errors,"sync_requests":counters.sync_requests}),
         );
     }
     if pool.fs.configuration_fenced() {

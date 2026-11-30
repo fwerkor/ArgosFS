@@ -128,8 +128,8 @@ fn individual(state: &mut State, job: Job, offset: u64) {
     let result = state
         .fs
         .write_at(&state.view, job.ino.0, offset, &job.data, &state.layout);
+    state.record_write(result.is_ok(), 1);
     if result.is_ok() {
-        state.write_transactions = state.write_transactions.saturating_add(1);
         state.maintenance();
     }
     (job.reply)(result.map_err(|e| errno(&e)));
@@ -164,10 +164,9 @@ fn execute(state: &mut State, group: Vec<Job>) {
         .collect::<Vec<_>>();
     let before = state.fs.txid();
     let result = state.fs.write_many(&state.view, &writes, &state.layout);
+    state.record_write(result.is_ok(), valid.len());
     match result {
         Ok(()) => {
-            state.write_transactions = state.write_transactions.saturating_add(1);
-            state.grouped_writes = state.grouped_writes.saturating_add(valid.len() as u64);
             state.maintenance();
             for (job, _) in valid {
                 (job.reply)(Ok(job.data.len()));

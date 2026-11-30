@@ -34,9 +34,9 @@ impl MountedMetricsServer {
 
     pub(crate) fn start_managed(
         listen: &str,
-        render: impl Fn() -> Result<String> + Send + Sync + 'static,
+        render: impl Fn(bool) -> Result<String> + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::start_renderer(listen, Arc::new(move |_| render()))
+        Self::start_renderer(listen, Arc::new(render))
     }
 
     fn start_renderer(listen: &str, render: Renderer) -> Result<Self> {
@@ -138,12 +138,81 @@ fn serve_listener(listener: TcpListener, render: Renderer) -> Result<()> {
 pub(crate) fn serve_managed(fs: ManagedFilesystem, listen: &str) -> Result<()> {
     serve_listener(
         TcpListener::bind(listen)?,
-        Arc::new(move |_| render_managed(&fs)),
+        Arc::new(move |commit_only| render_managed(&fs, !commit_only)),
     )
 }
 
-/// Read authenticated counters without scanning the namespace or object graph.
-pub(crate) fn render_managed(fs: &ManagedFilesystem) -> Result<String> {
+/// Full tier telemetry may walk the namespace; commit-only scrapes do not.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ManagedMountCounters {
+    pub write_transactions: u64,
+    pub grouped_writes: u64,
+    pub write_errors: u64,
+    pub create_transactions: u64,
+    pub grouped_creates: u64,
+    pub create_errors: u64,
+    pub sync_requests: u64,
+    pub sync_errors: u64,
+    pub kernel_writeback: bool,
+}
+
+pub(crate) fn render_managed_counters(counters: ManagedMountCounters) -> String {
+    let mut out = String::new();
+    let mut emitter = MetricEmitter::new(&mut out);
+    for (name, help, count) in [
+        (
+            "argosfs_write_transactions_total",
+            "Successful certified FUSE write transactions",
+            counters.write_transactions,
+        ),
+        (
+            "argosfs_grouped_writes_total",
+            "Writes included in multi-request certified transactions",
+            counters.grouped_writes,
+        ),
+        (
+            "argosfs_write_transaction_errors_total",
+            "Failed certified write transaction attempts",
+            counters.write_errors,
+        ),
+        (
+            "argosfs_create_transactions_total",
+            "Successful certified FUSE create transactions",
+            counters.create_transactions,
+        ),
+        (
+            "argosfs_grouped_creates_total",
+            "Creates included in multi-request certified transactions",
+            counters.grouped_creates,
+        ),
+        (
+            "argosfs_create_transaction_errors_total",
+            "Failed certified create transaction attempts",
+            counters.create_errors,
+        ),
+        (
+            "argosfs_sync_requests_total",
+            "FUSE flush and fsync requests completed",
+            counters.sync_requests,
+        ),
+        (
+            "argosfs_sync_errors_total",
+            "Failed FUSE flush and fsync requests",
+            counters.sync_errors,
+        ),
+    ] {
+        emitter.typed_metric(name, help, count as f64, &[], "counter");
+    }
+    emitter.metric(
+        "argosfs_kernel_writeback_enabled",
+        "Negotiated kernel writeback cache",
+        u8::from(counters.kernel_writeback) as f64,
+        &[],
+    );
+    out
+}
+
+pub(crate) fn render_managed(fs: &ManagedFilesystem, include_tiers: bool) -> Result<String> {
     if fs.configuration_fenced() {
         return Err(crate::error::ArgosError::IndeterminateCommit(
             "configuration outcome requires reopen".into(),
@@ -194,7 +263,7 @@ pub(crate) fn render_managed(fs: &ManagedFilesystem) -> Result<String> {
     }
     // Live-namespace placement per tier. The audit walks the namespace, so
     // this is reported as a maintenance gauge rather than a hot counter.
-    if let Ok(tiers) = fs.tier_usage() {
+    if let Some(tiers) = include_tiers.then(|| fs.tier_usage().ok()).flatten() {
         for (tier, usage) in tiers {
             let name = match tier {
                 crate::types::StorageTier::Hot => "hot",
