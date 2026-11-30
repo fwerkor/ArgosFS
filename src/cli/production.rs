@@ -153,7 +153,13 @@ pub(super) fn mount_root(
         match option {
             "" => {}
             "default_permissions" => {
-                bail!("default_permissions would disable NFSv4 ACL authorization")
+                // Kernel DAC would run ahead of this filesystem's own
+                // authorization and defeat every ACL grant, so the option
+                // cannot take effect. Refusing the mount would break existing
+                // automation for a request that is a no-op here.
+                eprintln!(
+                    "note: default_permissions is ignored; this filesystem enforces POSIX DAC and NFSv4 ACLs itself"
+                )
             }
             "allow_other" => config.acl = SessionACL::All,
             "allow_root" if config.acl != SessionACL::All => config.acl = SessionACL::RootAndOwner,
