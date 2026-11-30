@@ -185,22 +185,24 @@ impl ManagedPool {
             self.backend.clone()
         };
         if let Some(added) = &added {
+            let added_io = self.io.select(added);
             let catalog = encode_catalog(&self.headers)?;
-            member_header::initialize_member_headers(added, &fresh)?;
+            member_header::initialize_member_headers(&*added_io, &fresh)?;
             for sb in &fresh {
-                epochs::initialize(added, sb)?;
-                added.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
-                added.flush_device(&sb.disk_id)?;
+                epochs::initialize(&*added_io, sb)?;
+                added_io.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
+                added_io.flush_device(&sb.disk_id)?;
             }
         }
+        let union_io = self.io.select(&union);
         let mut mappings = self.epoch.segments.clone();
         mappings.extend(next.segments.iter().cloned());
         let mut staged = self.fs.stage_configuration(
             next.active.clone(),
             &next.regions,
-            Some(super::segmented::wrap(Arc::new(union.clone()), &mappings)),
+            Some(super::segmented::wrap(union_io.clone(), &mappings)),
         )?;
-        epochs::publish(&union, &self.headers, &next)?;
+        epochs::publish(&*union_io, &self.headers, &next)?;
         let active = next
             .members
             .iter()
@@ -208,7 +210,7 @@ impl ManagedPool {
             .collect::<BTreeSet<_>>();
         let backend = union.subset_claimed(&active)?;
         staged.replace_claimed_backend(super::segmented::wrap(
-            Arc::new(backend.clone()),
+            self.io.select(&backend),
             &next.segments,
         ));
         self.fs = staged;

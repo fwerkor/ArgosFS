@@ -111,11 +111,13 @@ impl ManagedPool {
         member_header::preflight_empty(&destination, &fresh, false)?;
         next.replacements = ids.clone();
         epochs::encode(&next, &self.headers)?;
+        let union = self.backend.join_claimed(&destination)?;
+        let union_io = self.io.select(&union);
         // None of the new devices is admitted as a source. In particular,
         // rebuilding the first member cannot mask a second lost shard.
         let mut report = ReplacementReport::default();
         for disk in &ids {
-            let r = self.fs.rebuild_missing_member(disk, &destination)?;
+            let r = self.fs.rebuild_missing_member(disk, &*union_io)?;
             report.objects = report
                 .objects
                 .checked_add(r.objects)
@@ -129,26 +131,22 @@ impl ManagedPool {
                 .checked_add(r.retired_extents_skipped)
                 .ok_or_else(|| bad("replacement count overflow"))?;
         }
-        member_header::initialize_member_headers(&destination, &fresh)?;
+        member_header::initialize_member_headers(&*union_io, &fresh)?;
         let catalog = encode_catalog(&self.headers)?;
         for sb in &fresh {
-            epochs::initialize(&destination, sb)?;
-            destination.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
-            destination.flush_device(&sb.disk_id)?;
+            epochs::initialize(&*union_io, sb)?;
+            union_io.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
+            union_io.flush_device(&sb.disk_id)?;
         }
-        let union = self.backend.join_claimed(&destination)?;
         let mut mappings = self.epoch.segments.clone();
         mappings.extend(next.segments.iter().cloned());
         let mut staged = self.fs.stage_replacement(
             next.active.clone(),
             &next.regions,
-            super::segmented::wrap(Arc::new(union.clone()), &mappings),
+            super::segmented::wrap(union_io.clone(), &mappings),
         )?;
-        epochs::publish(&union, &self.headers, &next)?;
-        staged.replace_claimed_backend(super::segmented::wrap(
-            Arc::new(union.clone()),
-            &next.segments,
-        ));
+        epochs::publish(&*union_io, &self.headers, &next)?;
+        staged.replace_claimed_backend(super::segmented::wrap(union_io, &next.segments));
         self.fs = staged;
         self.backend = union;
         self.epoch = next;

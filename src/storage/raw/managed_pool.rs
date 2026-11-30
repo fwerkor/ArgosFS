@@ -22,6 +22,8 @@ use std::{
 use uuid::Uuid;
 
 mod epochs;
+mod io;
+use io::PoolIo;
 mod replacement;
 mod segmented;
 mod topology;
@@ -164,6 +166,7 @@ pub struct ManagedPool {
     headers: Vec<RawSuperblock>,
     epoch: epochs::Epoch,
     backend: FileBlockBackend,
+    io: PoolIo,
 }
 impl ManagedPool {
     /// Never overwrites a recognized pool or a nonzero protected region.
@@ -220,10 +223,33 @@ impl ManagedPool {
             headers.iter().map(|s| s.disk_id.clone()).collect(),
             epoch,
             backend,
+            PoolIo::default(),
         )
     }
 
     pub fn open(kind: BackendKind, paths: &[PathBuf], degraded: bool) -> Result<Self> {
+        Self::open_impl(kind, paths, degraded, None)
+    }
+
+    /// Install a physical-I/O decorator after member discovery and identity
+    /// verification, before epoch selection, graph recovery and future I/O.
+    /// Intended for fault-injection qualification of the production engine.
+    #[doc(hidden)]
+    pub fn open_with_backend(
+        kind: BackendKind,
+        paths: &[PathBuf],
+        degraded: bool,
+        decorate: impl FnOnce(Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> + 'static,
+    ) -> Result<Self> {
+        Self::open_impl(kind, paths, degraded, Some(Box::new(decorate)))
+    }
+
+    fn open_impl(
+        kind: BackendKind,
+        paths: &[PathBuf],
+        degraded: bool,
+        decorate: Option<io::Decorator>,
+    ) -> Result<Self> {
         let backend = lease(kind, paths)?;
         let mut catalog = None;
         let mut ids = BTreeMap::new();
@@ -262,13 +288,15 @@ impl ManagedPool {
         let headers = catalog.ok_or_else(|| bad("missing managed catalog"))?;
         let pool = headers[0].pool_uuid;
         let union = backend.relabel(ids)?;
+        let io = PoolIo::new(&union, decorate);
+        let union_io = io.select(&union);
         let epochs::Selection {
             epoch,
             votes,
             needs_audit,
             verify_prior,
             damaged,
-        } = epochs::select(&union, &headers, &supplied)?;
+        } = epochs::select(&*union_io, &headers, &supplied)?;
         if let Some(prior) = verify_prior {
             let ids = supplied
                 .iter()
@@ -276,7 +304,7 @@ impl ManagedPool {
                 .map(|s| s.disk_id.clone())
                 .collect::<BTreeSet<_>>();
             let old = TypedMetadata::open(
-                segmented::wrap(Arc::new(union.subset_claimed(&ids)?), &prior.segments),
+                segmented::wrap(io.select(&union.subset_claimed(&ids)?), &prior.segments),
                 *pool.as_bytes(),
                 prior.active,
             )?;
@@ -302,7 +330,7 @@ impl ManagedPool {
         }
         let backend = union.subset_claimed(&present)?;
         let tree = TypedMetadata::open(
-            segmented::wrap(Arc::new(backend.clone()), &epoch.segments),
+            segmented::wrap(io.select(&backend), &epoch.segments),
             *pool.as_bytes(),
             epoch.active.clone(),
         )?;
@@ -319,15 +347,24 @@ impl ManagedPool {
         if needs_audit {
             fs.audit()?;
         }
-        epochs::repair_damaged(&union, &headers, &epoch, &damaged)?;
+        let union_io = io.select(&union);
+        epochs::repair_damaged(&*union_io, &headers, &epoch, &damaged)?;
         if present.len() == epoch.members.len() {
-            epochs::reconcile(&union, &headers, &epoch, &votes)?;
+            epochs::reconcile(&*union_io, &headers, &epoch, &votes)?;
         }
-        epochs::certify(&union, &headers, &epoch, &current)?;
+        epochs::certify(&*union_io, &headers, &epoch, &current)?;
+        io.select(&backend);
         if pending_reclaim && present.len() == epoch.members.len() {
             fs.complete_segment_reclaim(epoch.number, &epoch.regions)?;
         }
-        Self::finish(fs, &headers, present.into_iter().collect(), epoch, backend)
+        Self::finish(
+            fs,
+            &headers,
+            present.into_iter().collect(),
+            epoch,
+            backend,
+            io,
+        )
     }
     /// Device identity and path under the held pool lease.
     pub fn member_devices(&self) -> Result<Vec<crate::backend::BackendDeviceInfo>> {
@@ -556,6 +593,7 @@ impl ManagedPool {
         available: Vec<String>,
         epoch: epochs::Epoch,
         backend: FileBlockBackend,
+        io: PoolIo,
     ) -> Result<Self> {
         let first = &headers[0];
         let (compression, compression_level) = fs.compression_policy()?;
@@ -574,6 +612,7 @@ impl ManagedPool {
             headers: headers.to_vec(),
             epoch,
             backend,
+            io,
         })
     }
 }

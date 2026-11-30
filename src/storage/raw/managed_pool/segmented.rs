@@ -693,9 +693,9 @@ impl ManagedPool {
         }
         next.source = Some(self.fs.metadata_identity());
         let result = (|| {
-            epochs::publish(&self.backend, &self.headers, &next)?;
+            epochs::publish(&*self.io.select(&self.backend), &self.headers, &next)?;
             self.fs
-                .replace_claimed_backend(wrap(Arc::new(self.backend.clone()), &next.segments));
+                .replace_claimed_backend(wrap(self.io.select(&self.backend), &next.segments));
             self.fs
                 .complete_segment_reclaim(next.number, &next.regions)?;
             self.epoch = next;
@@ -769,9 +769,9 @@ impl ManagedPool {
                 region.carve_extent(*start, *length)?;
             }
             next.source = Some(self.fs.metadata_identity());
-            epochs::publish(&self.backend, &self.headers, &next)?;
+            epochs::publish(&*self.io.select(&self.backend), &self.headers, &next)?;
             self.fs
-                .replace_claimed_backend(wrap(Arc::new(self.backend.clone()), &next.segments));
+                .replace_claimed_backend(wrap(self.io.select(&self.backend), &next.segments));
             self.epoch = next;
             return Ok(());
         }
@@ -812,9 +812,9 @@ impl ManagedPool {
         self.fs.reserve_metadata_intervals(&planned)?;
         self.fs.sync()?;
         next.source = Some(self.fs.metadata_identity());
-        epochs::publish(&self.backend, &self.headers, &next)?;
+        epochs::publish(&*self.io.select(&self.backend), &self.headers, &next)?;
         self.fs
-            .replace_claimed_backend(wrap(Arc::new(self.backend.clone()), &next.segments));
+            .replace_claimed_backend(wrap(self.io.select(&self.backend), &next.segments));
         self.epoch = next;
         Ok(())
     }
