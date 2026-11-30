@@ -324,8 +324,10 @@ impl ManagedObjectGraph {
         let (object, payloads) = self.stage_native(&mut tx, view, key, data, layout)?;
         namespace_edit(&mut tx)?;
         let changes = tx.finish()?;
-        self.persist_payloads(&object.placement.encoding, &payloads)?;
-        self.graph.tree.commit_foreground(changes)?;
+        self.commit_foreground_payloads(
+            changes,
+            std::iter::once((&object.placement.encoding, payloads.as_slice())),
+        )?;
         Ok(object.id)
     }
     pub fn write_plain(

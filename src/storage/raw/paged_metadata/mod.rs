@@ -4,6 +4,7 @@
 //! flushes unreachable pages before certifying a new logical root.
 mod member;
 pub mod objects;
+mod payload;
 pub mod physical;
 mod reader;
 pub mod typed;
@@ -157,6 +158,8 @@ pub struct MetadataTree<K: TreeKey> {
     pending: TreeChanges<K>,
     pending_bytes: usize,
     pending_ops: usize,
+    pending_payloads: Vec<payload::PendingPayload>,
+    pending_payload_bytes: usize,
     deferred: bool,
     runtime_cache: bool,
     visible_revision: u64,
@@ -435,6 +438,8 @@ impl<K: TreeKey> MetadataTree<K> {
             pending: BTreeMap::new(),
             pending_bytes: 0,
             pending_ops: 0,
+            pending_payloads: Vec::new(),
+            pending_payload_bytes: 0,
             deferred: false,
             runtime_cache: false,
             visible_revision: 0,
@@ -469,7 +474,7 @@ impl<K: TreeKey> MetadataTree<K> {
         self.visible_revision
     }
     pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.pending_payloads.is_empty()
     }
     pub(crate) fn set_deferred(&mut self, enabled: bool) -> Result<()> {
         if !enabled {
@@ -494,7 +499,25 @@ impl<K: TreeKey> MetadataTree<K> {
     /// All edits in the overlay target the same next certified generation.
     /// The durable identity is not advanced until the entire batch publishes.
     pub(crate) fn commit_foreground(&mut self, changes: TreeChanges<K>) -> Result<()> {
+        self.commit_foreground_with_payloads(changes, Vec::new())
+    }
+
+    fn commit_foreground_with_payloads(
+        &mut self,
+        changes: TreeChanges<K>,
+        payloads: Vec<payload::PendingPayload>,
+    ) -> Result<()> {
+        if changes.is_empty() && !payloads.is_empty() {
+            return Err(ArgosError::Invalid(
+                "deferred payload without metadata ownership edit".into(),
+            ));
+        }
         if !self.deferred {
+            if !payloads.is_empty() {
+                return Err(ArgosError::Invalid(
+                    "unexpected deferred payloads in strict mode".into(),
+                ));
+            }
             self.commit(&changes)?;
             return Ok(());
         }
@@ -528,11 +551,18 @@ impl<K: TreeKey> MetadataTree<K> {
             self.pending_bytes = self.pending_bytes.saturating_add(charge(&value));
             self.pending.insert(key, value);
         }
+        for payload in payloads {
+            self.pending_payload_bytes = self
+                .pending_payload_bytes
+                .saturating_add(payload.bytes.len());
+            self.pending_payloads.push(payload);
+        }
         self.pending_ops += 1;
         self.visible_revision = self.visible_revision.wrapping_add(1);
         if self.pending_ops >= 32
             || self.pending_bytes >= 2 * 1024 * 1024
             || self.pending.len() >= 8192
+            || self.pending_payload_bytes >= 16 * 1024 * 1024
         {
             self.flush_pending()?;
         }
@@ -546,13 +576,19 @@ impl<K: TreeKey> MetadataTree<K> {
                 "metadata writer must reopen".into(),
             ));
         }
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.pending_payloads.is_empty() {
             return Ok(());
         }
         let changes = std::mem::take(&mut self.pending);
+        let payloads = std::mem::take(&mut self.pending_payloads);
+        self.pending_payload_bytes = 0;
         self.pending_bytes = 0;
         self.pending_ops = 0;
-        if let Err(error) = self.commit(&changes) {
+        // All devices must persist and verify every newly written shard
+        // before the metadata body or certificate can be published.
+        let result = payload::verify_pending(&*self.backend, &payloads)
+            .and_then(|()| self.commit(&changes).map(|_| ()));
+        if let Err(error) = result {
             self.fenced = true;
             self.point_cache.get_mut().clear();
             self.decoded_cache.get_mut().clear();

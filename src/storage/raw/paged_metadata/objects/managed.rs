@@ -646,7 +646,8 @@ impl ManagedObjectGraph {
     }
 
     fn persist_payloads(&mut self, encoding: &FileBlock, payloads: &[Vec<u8>]) -> Result<()> {
-        self.persist_payload_batches(std::iter::once((encoding, payloads)))
+        self.persist_payload_batches(std::iter::once((encoding, payloads)), false)
+            .map(|_| ())
     }
 
     /// One data durability barrier per device per compound transaction.
@@ -656,7 +657,8 @@ impl ManagedObjectGraph {
     fn persist_payload_batches<'a>(
         &mut self,
         objects: impl Iterator<Item = (&'a FileBlock, &'a [Vec<u8>])>,
-    ) -> Result<()> {
+        defer: bool,
+    ) -> Result<Vec<super::super::payload::PendingPayload>> {
         let tree = &mut self.graph.tree;
         let result = (|| {
             let mut batches = BTreeMap::<String, Vec<(u64, u64, &[u8])>>::new();
@@ -682,50 +684,8 @@ impl ManagedObjectGraph {
                     .map(|(offset, _, data)| (*offset, *data))
                     .collect::<Vec<_>>();
                 backend.write_batch(disk, &writes)?;
-                backend.flush_device(disk)?;
-                // The writes are non-overlapping authenticated extents.
-                // Read back contiguous payload runs with bounded buffers;
-                // retain the durability barrier, cache drop and byte-exact
-                // comparison for *every* shard.
-                const MAX_READBACK: usize = 4 * 1024 * 1024;
-                let mut sorted = batch.to_vec();
-                sorted.sort_unstable_by_key(|(offset, _, _)| *offset);
-                let mut start = 0;
-                let mut actual = Vec::new();
-                while start < sorted.len() {
-                    let (offset, length, expected) = sorted[start];
-                    let mut end = start + 1;
-                    let mut extent_end = offset
-                        .checked_add(length)
-                        .ok_or_else(|| corrupt("readback extent overflow"))?;
-                    let mut size = expected.len();
-                    while end < sorted.len() {
-                        let (next_offset, next_length, next_data) = sorted[end];
-                        if next_offset != extent_end
-                            || offset.checked_add(size as u64) != Some(next_offset)
-                            || size.saturating_add(next_data.len()) > MAX_READBACK
-                        {
-                            break;
-                        }
-                        extent_end = next_offset
-                            .checked_add(next_length)
-                            .ok_or_else(|| corrupt("readback extent overflow"))?;
-                        size += next_data.len();
-                        end += 1;
-                    }
-                    let _ = backend.drop_cache(disk, offset, extent_end - offset);
-                    actual.resize(size, 0);
-                    backend.read_at(disk, offset, &mut actual)?;
-                    let mut at = 0;
-                    for (_, _, expected) in &sorted[start..end] {
-                        if &actual[at..at + expected.len()] != *expected {
-                            return Err(ArgosError::Checksum(
-                                "staged object shard readback mismatch".into(),
-                            ));
-                        }
-                        at += expected.len();
-                    }
-                    start = end;
+                if !defer {
+                    super::super::payload::verify_batch(backend, disk, batch)?;
                 }
                 Ok(())
             };
@@ -733,29 +693,59 @@ impl ManagedObjectGraph {
                 for (disk, batch) in &batches {
                     persist(disk, batch)?;
                 }
-                return Ok(());
-            }
-            std::thread::scope(|scope| {
-                let workers = batches
-                    .iter()
-                    .map(|(disk, batch)| scope.spawn(|| persist(disk, batch)))
-                    .collect::<Vec<_>>();
-                let mut first = None;
-                for worker in workers {
-                    let result = worker.join().unwrap_or_else(|_| {
-                        Err(ArgosError::Message("managed data worker panicked".into()))
-                    });
-                    if let Err(err) = result {
-                        first.get_or_insert(err);
+            } else {
+                std::thread::scope(|scope| {
+                    let workers = batches
+                        .iter()
+                        .map(|(disk, batch)| scope.spawn(|| persist(disk, batch)))
+                        .collect::<Vec<_>>();
+                    let mut first = None;
+                    for worker in workers {
+                        let result = worker.join().unwrap_or_else(|_| {
+                            Err(ArgosError::Message("managed data worker panicked".into()))
+                        });
+                        if let Err(err) = result {
+                            first.get_or_insert(err);
+                        }
                     }
-                }
-                first.map_or(Ok(()), Err)
-            })
+                    first.map_or(Ok(()), Err)
+                })?;
+            }
+            if !defer {
+                return Ok(Vec::new());
+            }
+            Ok(batches
+                .into_iter()
+                .flat_map(|(disk, batch)| {
+                    batch.into_iter().map(move |(offset, length, bytes)| {
+                        super::super::payload::PendingPayload {
+                            disk: disk.clone(),
+                            offset,
+                            length,
+                            bytes: bytes.to_vec(),
+                        }
+                    })
+                })
+                .collect())
         })();
         if result.is_err() {
             tree.fenced = true;
         }
         result
+    }
+
+    // Only foreground edits participate in deferred data durability. Offline
+    // repairs, relocations and maintenance retain immediate verification.
+    fn commit_foreground_payloads<'a>(
+        &mut self,
+        changes: TypedChanges,
+        objects: impl Iterator<Item = (&'a FileBlock, &'a [Vec<u8>])>,
+    ) -> Result<()> {
+        let defer = self.graph.tree.deferred();
+        let pending = self.persist_payload_batches(objects, defer)?;
+        self.graph
+            .tree
+            .commit_foreground_with_payloads(changes, pending)
     }
 
     /// The engine allocates addresses itself, validates the complete edit,

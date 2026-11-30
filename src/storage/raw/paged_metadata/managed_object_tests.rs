@@ -2662,3 +2662,51 @@ fn managed_deferred_namespace_visible_then_certified_and_reopened() {
     fs.set_strict_durability(true).unwrap();
     assert!(fs.strict_durability().unwrap());
 }
+
+#[test]
+fn managed_deferred_payload_corruption_fences_before_metadata_publication() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use crate::types::ShardLocation;
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 512);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 3,
+        tier: StorageTier::Warm,
+    };
+    let file = fs
+        .create("live", 1, b"payload", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", file, 0, b"durable old", &layout)
+        .unwrap();
+    fs.sync().unwrap();
+    let before = fs.txid();
+    fs.set_deferred_metadata(true).unwrap();
+    fs.write_at("live", file, 0, b"new payload", &layout)
+        .unwrap();
+    assert_eq!(fs.read_at("live", file, 0, 11).unwrap(), b"new payload");
+    assert_eq!(fs.txid(), before);
+    let object = fs.file_object("live", file, 0).unwrap().unwrap();
+    let Some(ShardLocation::RawExtent(extent)) = &object.placement.encoding.shards[0].location
+    else {
+        panic!("missing extent")
+    };
+    backend
+        .write_at(&extent.disk_id, extent.offset, b"X")
+        .unwrap();
+    assert!(matches!(fs.sync(), Err(ArgosError::Checksum(_))));
+    assert_eq!(fs.txid(), before);
+    assert!(fs.configuration_fenced());
+    assert!(fs.sync().is_err());
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("live", file, 0, 11).unwrap(), b"durable old");
+    fs.audit().unwrap();
+}

@@ -1951,12 +1951,12 @@ impl ManagedFilesystem {
         node.xattrs.remove(ns::SECURITY_CAPABILITY);
         ns::set_inode(&mut tx, view, node)?;
         let changes = tx.finish()?;
-        self.inner.persist_payload_batches(
+        self.inner.commit_foreground_payloads(
+            changes,
             staged
                 .iter()
                 .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
         )?;
-        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(ino)
     }
 
@@ -2104,12 +2104,12 @@ impl ManagedFilesystem {
         tx.replace_mappings_batch(view, mappings)?;
         tx.ns_insert_batch(view, inodes)?;
         let changes = tx.finish()?;
-        self.inner.persist_payload_batches(
+        self.inner.commit_foreground_payloads(
+            changes,
             staged
                 .iter()
                 .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
         )?;
-        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     /// Punch a hole without changing the inode size. Whole mapped
@@ -2211,12 +2211,12 @@ impl ManagedFilesystem {
         node.xattrs.remove(ns::SECURITY_CAPABILITY);
         ns::set_inode(&mut tx, view, node)?;
         let changes = tx.finish()?;
-        self.inner.persist_payload_batches(
+        self.inner.commit_foreground_payloads(
+            changes,
             staged
                 .iter()
                 .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
         )?;
-        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     /// Shrink removes whole covered Block subtrees without enumerating
