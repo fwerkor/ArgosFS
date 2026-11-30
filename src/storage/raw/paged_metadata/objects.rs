@@ -358,7 +358,8 @@ impl ObjectGraph {
             return Err(invalid("object graph requires unused metadata arena"));
         }
         let namespace = if with_namespace {
-            let (ptr, node) = namespace::initial_root()?;
+            let (ptr, node) =
+                namespace::initial_root(unsafe { libc::geteuid() }, unsafe { libc::getegid() })?;
             changes.insert(namespace::node_key(2), Some(encode_record(&node)?));
             Some(ptr)
         } else {

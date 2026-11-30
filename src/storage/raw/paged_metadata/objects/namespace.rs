@@ -359,13 +359,16 @@ impl NsBody {
     }
 }
 
-pub(super) fn initial_root() -> Result<(NsRef, NsNode)> {
+/// Build the namespace root. It belongs to the identity that formatted the
+/// pool: a root owned by uid 0 with mode 0755 is unusable on a mount opened by
+/// an unprivileged user, which cannot create anything in it.
+pub(super) fn initial_root(uid: u32, gid: u32) -> Result<(NsRef, NsNode)> {
     let inode = NamespaceInode {
         id: 1,
         kind: NamespaceKind::Directory,
         mode: 0o755,
-        uid: 0,
-        gid: 0,
+        uid,
+        gid,
         size: 0,
         allocated_sectors: 0,
         links: 1,
