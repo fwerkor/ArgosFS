@@ -250,6 +250,7 @@ struct FlushDurationCounters {
 }
 
 impl FlushDurationCounters {
+    #[cfg(test)]
     fn observe(&self, elapsed: Duration) {
         let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
         self.total_ns.fetch_add(ns, Ordering::Relaxed);
@@ -351,6 +352,7 @@ impl CommitMetrics {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn record_writeback_flush(
         &self,
         reason: WritebackFlushReason,
@@ -467,10 +469,6 @@ impl CommitMetrics {
                     self.rollover_member_strategies[index].load(Ordering::Relaxed),
                 )
             })
-    }
-
-    pub(crate) fn observe_read(&self, phase: ReadPhase, duration: Duration) {
-        self.read_phases[phase as usize].observe(duration);
     }
 
     pub(crate) fn read_timer(&self, phase: ReadPhase) -> ReadPhaseTimer<'_> {

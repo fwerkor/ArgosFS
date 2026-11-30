@@ -56,3 +56,20 @@ pub(in crate::frontend) fn parse_status_groups(status: &str) -> Vec<u32> {
         .filter_map(|value| value.parse::<u32>().ok())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proc_status_parsers_handle_missing_invalid_and_live_processes() {
+        assert!(read_proc_status(std::process::id())
+            .unwrap()
+            .contains("Uid:"));
+        assert!(read_proc_status(u32::MAX).is_none());
+        assert!(parse_status_groups_for_identity("Uid:\t1\n", 1, 1).is_none());
+        assert!(parse_status_identity("Uid:\tbad\n", "Uid:").is_none());
+        assert!(parse_status_identity("Name:\ttest\n", "Uid:").is_none());
+        assert!(parse_status_groups("Name:\ttest\n").is_empty());
+        assert_eq!(parse_status_groups("Groups:\t1 bad 2\n"), vec![1, 2]);
+    }
+}

@@ -84,6 +84,7 @@ impl MetadataLock {
     pub(super) fn read(&self) -> RwLockReadGuard<'_, Metadata> {
         self.image.read()
     }
+    #[cfg(test)]
     pub(super) fn try_read(&self) -> Option<RwLockReadGuard<'_, Metadata>> {
         self.image.try_read()
     }

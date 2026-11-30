@@ -773,7 +773,6 @@ impl ArgosFs {
         let mut state = self.deferred_commit.lock();
         *state = DeferredCommitState::new(meta);
         drop(state);
-        self.publish_capacity_snapshot_locked(meta);
         Ok(())
     }
 

@@ -106,7 +106,6 @@ const INLINE_DATA_MAX: usize = 512;
 pub(crate) const MAX_IN_MEMORY_IO_BYTES: usize = 256 * 1024 * 1024;
 
 mod autopilot;
-pub(crate) mod capacity;
 mod data_plane;
 mod decode_flights;
 mod lifecycle;
@@ -149,7 +148,6 @@ mod tests;
 mod stripe_fanout_tests;
 
 pub use autopilot::{AutopilotConfig, ReshapeReport};
-pub(crate) use capacity::CapacitySnapshot;
 use helpers::*;
 pub use member_balance::{MemberBalanceOptions, MemberBalanceReport};
 use namespace::*;
@@ -290,7 +288,6 @@ pub struct ArgosFs {
     /// Advisory statfs view republished after durable metadata commits.  It is
     /// intentionally independent of `meta` so statfs cannot block on a slow
     /// checkpoint that holds the metadata writer lock.
-    capacity_snapshot: Arc<RwLock<Option<CapacitySnapshot>>>,
     quota_runtime: Arc<RwLock<QuotaRuntime>>,
     deferred_commit: Arc<Mutex<DeferredCommitState>>,
     quarantined_devices: Arc<Mutex<BTreeSet<String>>>,
@@ -312,7 +309,6 @@ impl Clone for ArgosFs {
             raw_superblocks: self.raw_superblocks.clone(),
             paged_metadata: self.paged_metadata.clone(),
             meta: self.meta.clone(),
-            capacity_snapshot: self.capacity_snapshot.clone(),
             quota_runtime: self.quota_runtime.clone(),
             deferred_commit: self.deferred_commit.clone(),
             quarantined_devices: self.quarantined_devices.clone(),
@@ -441,31 +437,13 @@ impl ArgosFs {
 
     /// Nonblocking metadata observation for advisory queries such as statfs.
     /// A checkpoint may hold the writer lock for slow device I/O.
+    #[cfg(test)]
     pub(crate) fn try_metadata_snapshot(&self) -> Option<Metadata> {
         self.meta.try_read().map(|meta| {
             let mut snapshot = meta.clone();
             self.runtime.read_advisory.project(&mut snapshot);
             snapshot
         })
-    }
-
-    /// Last capacity published by a durable metadata commit.  statfs falls
-    /// back to this without taking the metadata lock, so a long checkpoint
-    /// cannot keep `df` frozen at a mount-time value.
-    pub(crate) fn published_capacity_snapshot(&self) -> Option<CapacitySnapshot> {
-        self.capacity_snapshot.read().clone()
-    }
-
-    /// Republish advisory capacity from `meta`, which the caller must hold for
-    /// writing.  Host volumes keep their existing statfs path: their fallback
-    /// accounting may scan every inode, which must not run on each mutation.
-    fn publish_capacity_snapshot_locked(&self, meta: &Metadata) {
-        if meta.backend == BackendKind::Host {
-            return;
-        }
-        let unavailable = self.runtime_unavailable_devices();
-        let snapshot = CapacitySnapshot::from_metadata(self.root.as_path(), meta, unavailable);
-        *self.capacity_snapshot.write() = Some(snapshot);
     }
 
     #[cfg(test)]
@@ -620,10 +598,6 @@ impl ArgosFs {
                 Err(ArgosError::CommittedDurabilityLoss(err.to_string()))
             }
         }
-    }
-
-    pub(crate) fn runtime_unavailable_devices(&self) -> BTreeSet<String> {
-        self.quarantined_devices.lock().clone()
     }
 
     fn fence_on_quorum_loss(&self, err: &ArgosError) {

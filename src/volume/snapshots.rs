@@ -146,7 +146,6 @@ impl ArgosFs {
         *meta = next;
         let durability = self.apply_quorum_write_report(&meta, report);
         *self.deferred_commit.lock() = DeferredCommitState::new(&meta);
-        self.publish_capacity_snapshot_locked(&meta);
         durability
     }
 

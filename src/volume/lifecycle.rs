@@ -164,7 +164,6 @@ impl ArgosFs {
             write_fence: Arc::new(Mutex::new(None)),
             quota_runtime: Arc::new(RwLock::new(QuotaRuntime::from_metadata(&meta)?)),
             meta: Arc::new(MetadataLock::new(meta)),
-            capacity_snapshot: Arc::new(RwLock::new(None)),
             cache: Arc::new(cache),
             verify_written: None,
             runtime: Arc::new(MountRuntime::new()),
@@ -648,11 +647,6 @@ impl ArgosFs {
             && !meta.read().integrity.meta_hash.is_empty();
         let deferred_commit = Arc::new(Mutex::new(state));
         let quota_runtime = Arc::new(RwLock::new(QuotaRuntime::from_metadata(&meta.read())?));
-        let capacity_snapshot = Arc::new(RwLock::new(Some(CapacitySnapshot::from_metadata(
-            &root,
-            &meta.read(),
-            BTreeSet::new(),
-        ))));
         let verify_written = if backend_writable && meta.read().backend != BackendKind::Host {
             VerifyAfterWrite::configured_delay().map(|delay| {
                 VerifyAfterWrite::start(
@@ -679,7 +673,6 @@ impl ArgosFs {
             write_fence,
             quota_runtime,
             meta,
-            capacity_snapshot,
             cache: Arc::new(cache),
             verify_written,
             runtime: Arc::new(MountRuntime::new()),

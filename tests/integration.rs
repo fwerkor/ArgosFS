@@ -13,13 +13,12 @@ use argosfs::types::{
 };
 use argosfs::util::{content_hash_hex, directory_size, sha256_hex};
 use argosfs::{ArgosError, ArgosFs, AutopilotConfig, AutopilotPolicy};
-use serde::Serialize;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use tempfile::TempDir;
 

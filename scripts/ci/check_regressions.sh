@@ -41,15 +41,15 @@ fi
 echo "[3/9] mounted FUSE compatibility checks"
 bash scripts/compat/run_mounted_fuse_compat.sh
 
-echo "[4/9] block lossy xattr/FUSE regressions"
-require_absent 'name\.to_string_lossy\(\)' src/frontend/fusefs.rs \
+echo "[4/9] byte-safe namespace and FUSE regressions"
+cargo test --locked --test volume namespace_names_links_and_read_transactions
+cargo test --locked --test volume rename_and_open_orphans_preserve_inode_identity
+require_absent 'name\.to_string_lossy\(\)' src/frontend/managed_writable.rs \
   "FUSE xattr/name handling must not use to_string_lossy"
-require_present 'fn xattr_name\(name: &OsStr\) -> Result<&str>' src/frontend/fusefs.rs \
-  "FUSE should use explicit UTF-8 xattr validation helper"
-require_present 'unsupported setxattr position' src/frontend/fusefs.rs \
+require_present 'let Some\(name\) = name\.to_str\(\)' src/frontend/managed_writable.rs \
+  "FUSE xattrs must explicitly validate UTF-8 names"
+require_present 'position != 0' src/frontend/managed_writable.rs \
   "FUSE setxattr must reject nonzero position"
-require_present 'flags & !supported' src/frontend/fusefs.rs \
-  "FUSE setxattr/rename should reject unsupported flags"
 
 echo "[5/9] import/export metadata guard"
 require_present 'iter_path_bytes' src/cli/tree.rs \

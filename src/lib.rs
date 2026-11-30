@@ -36,7 +36,7 @@ pub use control::autopilot::AutopilotPolicy;
 pub use control::{autopilot, health};
 pub use data::{advanced_io, cache, compression, crypto, erasure};
 pub use error::{ArgosError, Result};
-pub use frontend::{fusefs, metrics, rootfs};
+pub use frontend::{metrics, rootfs};
 pub use metadata::inode_ops::{DirEntry, NodeAttr, RenamePolicy};
 pub use metadata::{inode_ops, journal, store as metadata_store};
 pub use model::types;

@@ -139,6 +139,26 @@ else:
             finally:
                 os.close(fd)
                 sparse.unlink()
+            # Overlapping non-EOF dirty writes, truncate and sparse extension
+            # must remain visible through a separate reader before the barrier.
+            overlay = mount / "dirty-overlap"
+            model = bytearray(b"A" * (128 * 1024))
+            with overlay.open("w+b") as handle:
+                handle.write(model)
+                handle.flush()
+                for offset, patch in [(65521, b"B" * 4099), (66000, b"C" * 173), (200000, b"D" * 11)]:
+                    assert os.pwrite(handle.fileno(), patch, offset) == len(patch)
+                    if offset + len(patch) > len(model):
+                        model.extend(b"\0" * (offset + len(patch) - len(model)))
+                    model[offset:offset + len(patch)] = patch
+                    assert overlay.read_bytes() == model
+                os.ftruncate(handle.fileno(), 70001)
+                del model[70001:]
+                os.ftruncate(handle.fileno(), 131072)
+                model.extend(b"\0" * (131072 - len(model)))
+                assert overlay.read_bytes() == model
+                os.fsync(handle.fileno())
+            assert overlay.read_bytes() == model
             file.chmod(0o600)
             assert file.read_bytes() == expected
             with file.open("r+b") as handle:
@@ -182,6 +202,7 @@ else:
             stop(server)
         server = start(False)
         try:
+            assert (mount / "dirty-overlap").read_bytes() == model
             assert file.read_bytes() == expected
         finally:
             stop(server)

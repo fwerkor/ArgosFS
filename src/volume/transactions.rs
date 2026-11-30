@@ -1,13 +1,6 @@
 use super::*;
 
 impl ArgosFs {
-    /// Check that this mount can still persist writes. Used by frontend write
-    /// coalescing before acknowledging a buffered write.
-    pub(crate) fn ensure_backend_writable(&self) -> Result<()> {
-        let meta = self.meta.read();
-        self.ensure_block_backend_writable_locked(&meta)
-    }
-
     pub(super) fn ensure_block_backend_writable_locked(&self, meta: &Metadata) -> Result<()> {
         if meta.backend != BackendKind::Host && !self.backend_writable {
             return Err(ArgosError::ReadonlyRequired(
@@ -457,7 +450,6 @@ impl ArgosFs {
         state.dirty_transactions = 0;
         state.dirty_since = None;
         state.pending_reclaims.clear();
-        self.publish_capacity_snapshot_locked(meta);
         state.last_error = durability.as_ref().err().map(ToString::to_string);
         durability.map(|()| true)
     }
@@ -679,7 +671,6 @@ impl ArgosFs {
                         state.last_error = Some(err.to_string());
                         drop(state);
                         self.rebuild_quota_runtime_locked(meta)?;
-                        self.publish_capacity_snapshot_locked(meta);
                         return Err(err);
                     }
                 }
@@ -696,7 +687,6 @@ impl ArgosFs {
                         state.durability_cache = None;
                         drop(state);
                         self.rebuild_quota_runtime_locked(meta)?;
-                        self.publish_capacity_snapshot_locked(meta);
                     }
                     let should_restore = !Self::transaction_error_is_committed(&commit_err)
                         && (previous_metadata.is_none()
@@ -724,7 +714,6 @@ impl ArgosFs {
             state.raw_uncommitted_metadata_dirty = false;
             state.raw_advisory_metadata_dirty = false;
             drop(state);
-            self.publish_capacity_snapshot_locked(meta);
             return Ok(());
         }
         let result = journal::append_transaction_checked(
@@ -784,7 +773,6 @@ impl ArgosFs {
         state.raw_checkpoint_required = true;
         state.raw_mount_reanchor_pending = false;
         drop(state);
-        self.publish_capacity_snapshot_locked(meta);
         Ok(())
     }
 
@@ -1009,7 +997,6 @@ impl ArgosFs {
             state.raw_checkpoint_required = false;
             state.raw_mount_reanchor_pending = false;
             drop(state);
-            self.publish_capacity_snapshot_locked(&meta);
             durability?;
             return Ok(());
         }

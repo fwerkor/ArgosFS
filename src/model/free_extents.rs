@@ -132,6 +132,7 @@ impl FreeExtents {
     /// allocator operations. Avoid revisiting every fragmented extent on
     /// each statfs publication. Invalid/unordered legacy lists use the old
     /// scan and therefore retain its accounting semantics.
+    #[cfg(test)]
     pub(crate) fn aligned_free_bytes(&self, block: u64) -> u64 {
         let block = block.max(1);
         if let Some(index) = self.fit_index() {
