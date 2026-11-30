@@ -16,12 +16,14 @@ const LIVE: &str = "live";
 #[derive(Clone)]
 pub struct Volume {
     pool: Arc<Mutex<ManagedPool>>,
+    readonly: bool,
 }
 
 impl Volume {
     pub fn from_pool(pool: ManagedPool) -> Self {
         Self {
             pool: Arc::new(Mutex::new(pool)),
+            readonly: false,
         }
     }
 
@@ -41,6 +43,28 @@ impl Volume {
         Ok(Self::from_pool(ManagedPool::open(kind, paths, degraded)?))
     }
 
+    /// Open and recover the certified pool, then expose a read-only handle.
+    /// Recovery may finish previously published certificates; no subsequent
+    /// user mutation or ownership transfer is permitted through this handle.
+    pub fn open_readonly(kind: BackendKind, paths: &[PathBuf], degraded: bool) -> Result<Self> {
+        let mut volume = Self::open(kind, paths, degraded)?;
+        volume.readonly = true;
+        Ok(volume)
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    fn require_writable(&self) -> Result<()> {
+        if self.readonly {
+            return Err(ArgosError::ReadonlyRequired(
+                "read-only volume handle".into(),
+            ));
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn open_with_backend(
         kind: BackendKind,
@@ -58,10 +82,12 @@ impl Volume {
     }
 
     pub fn transact<T>(&self, f: impl FnOnce(&mut ManagedPool) -> Result<T>) -> Result<T> {
+        self.require_writable()?;
         f(&mut self.pool.lock())
     }
 
     pub fn into_pool(self) -> Result<ManagedPool> {
+        self.require_writable()?;
         Arc::try_unwrap(self.pool)
             .map(Mutex::into_inner)
             .map_err(|_| ArgosError::Conflict("other volume handles still hold the lease".into()))
@@ -346,12 +372,11 @@ impl Volume {
         })
     }
     pub fn unlock(&self, passphrase: &str) -> Result<()> {
-        self.transact(|p| {
-            for epoch in p.fs.locked_key_epochs()? {
-                p.fs.unlock_epoch(epoch, passphrase)?;
-            }
-            Ok(())
-        })
+        let mut pool = self.pool.lock();
+        for epoch in pool.fs.locked_key_epochs()? {
+            pool.fs.unlock_epoch(epoch, passphrase)?;
+        }
+        Ok(())
     }
     pub fn file_object(
         &self,

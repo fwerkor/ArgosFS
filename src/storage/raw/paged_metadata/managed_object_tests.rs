@@ -1912,6 +1912,7 @@ fn managed_parallel_payload_batch_failure_does_not_publish() {
         .unwrap();
     fs.write_at("live", file, 0, b"old", &layout).unwrap();
     let before = fs.txid();
+    let capacity_before = serde_json::to_value(fs.capacity_usage().unwrap()).unwrap();
     faults
         .failures
         .lock()
@@ -1923,6 +1924,10 @@ fn managed_parallel_payload_batch_failure_does_not_publish() {
     faults.failures.lock().clear();
     let fs = ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
     assert_eq!(fs.txid(), before);
+    assert_eq!(
+        serde_json::to_value(fs.capacity_usage().unwrap()).unwrap(),
+        capacity_before
+    );
     assert_eq!(fs.read_at("live", file, 0, 20).unwrap(), b"old");
     fs.audit().unwrap();
 }
