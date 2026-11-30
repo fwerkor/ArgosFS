@@ -186,7 +186,6 @@ pub(super) fn mount_root(
 }
 
 #[allow(clippy::too_many_arguments)] // format policy
-#[allow(clippy::too_many_arguments)]
 pub(super) fn mkfs(
     storage: commands::ResolvedBackendArgs,
     k: usize,
