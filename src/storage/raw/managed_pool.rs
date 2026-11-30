@@ -124,7 +124,7 @@ fn lease(kind: BackendKind, paths: &[PathBuf]) -> Result<FileBlockBackend> {
         // Host members are ordinary local files created under the volume
         // directory, so they take the same exclusive advisory lease as loop
         // images. Nothing about the metadata format depends on which it is.
-        BackendKind::Host => FileBlockBackend::open_loop_exclusive(ids),
+        BackendKind::Host => FileBlockBackend::open_host_exclusive(ids),
         BackendKind::LoopBlock => FileBlockBackend::open_loop_exclusive(ids),
         BackendKind::RawBlock => FileBlockBackend::open_raw_exclusive(ids),
     }
@@ -616,6 +616,7 @@ impl ManagedPool {
         backend: FileBlockBackend,
         io: PoolIo,
     ) -> Result<Self> {
+        backend.harden_host_members()?;
         let first = &headers[0];
         let (compression, compression_level) = fs.compression_policy()?;
         Ok(Self {

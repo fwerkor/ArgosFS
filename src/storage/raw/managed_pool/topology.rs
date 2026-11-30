@@ -131,8 +131,8 @@ impl ManagedPool {
         } else {
             Some(match kind {
                 BackendKind::LoopBlock => FileBlockBackend::open_loop_exclusive(ids)?,
+                BackendKind::Host => FileBlockBackend::open_host_exclusive(ids)?,
                 BackendKind::RawBlock => FileBlockBackend::open_raw_exclusive(ids)?,
-                _ => return Err(bad("invalid topology backend")),
             })
         };
         let mut fresh = Vec::new();

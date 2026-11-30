@@ -92,8 +92,8 @@ impl ManagedPool {
         super::segmented::plan_stage(&self.epoch, &mut next, None)?;
         let destination = match self.backend.backend_kind() {
             BackendKind::LoopBlock => FileBlockBackend::open_loop_exclusive(replacements)?,
+            BackendKind::Host => FileBlockBackend::open_host_exclusive(replacements)?,
             BackendKind::RawBlock => FileBlockBackend::open_raw_exclusive(replacements)?,
-            _ => return Err(bad("unsupported replacement backend")),
         };
         let mut fresh = Vec::new();
         for sb in next

@@ -288,3 +288,55 @@ fn import_tree_rejects_dotdot_destination_without_side_effects() {
         b"clean import"
     );
 }
+
+#[test]
+fn host_metadata_is_private_and_reopen_hardens_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let volume = dir.path().join("volume");
+    fs::create_dir(&volume).unwrap();
+    let binary = argosfs_binary();
+    segmented_host_volume(&volume, &binary);
+    let system = volume.join(".argosfs");
+    let members = system.join("host");
+    let image = members.join("disk-0000.img");
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&system), 0o700);
+    assert_eq!(mode(&members), 0o700);
+    assert_eq!(mode(&image), 0o600);
+    let file = dir.path().join("payload");
+    fs::write(&file, b"private contents").unwrap();
+    assert!(Command::new(&binary)
+        .arg("put")
+        .arg(&volume)
+        .arg(&file)
+        .arg("/file")
+        .status()
+        .unwrap()
+        .success());
+    for path in [&system, &members] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        segmented_cat(&binary, &volume, "/file"),
+        b"private contents"
+    );
+    assert_eq!(mode(&system), 0o700);
+    assert_eq!(mode(&members), 0o700);
+    assert_eq!(mode(&image), 0o600);
+    // Reject symlinked internal directories rather than modifying another tree.
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let evil = dir.path().join("invalid-volume");
+    fs::create_dir(&evil).unwrap();
+    std::os::unix::fs::symlink(&other, evil.join(".argosfs")).unwrap();
+    assert!(!Command::new(&binary)
+        .arg("mkfs")
+        .arg(&evil)
+        .args(["--disks", "1", "--k", "1", "--m", "0"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(fs::read_dir(other).unwrap().next().is_none());
+}

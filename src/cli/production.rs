@@ -684,10 +684,10 @@ pub(super) fn unlock_from_environment(pool: &mut ManagedPool) -> Result<()> {
 
 /// Member images of a host volume, or `None` when the directory is not one.
 pub(super) fn host_pool_members(root: &Path) -> Result<Option<Vec<PathBuf>>> {
-    let dir = crate::storage::backend::HostMemberBackend::directory(root);
-    if !dir.is_dir() {
+    let Some(dir) = crate::storage::backend::HostMemberBackend::private_directory(root, false)?
+    else {
         return Ok(None);
-    }
+    };
     let mut paths = Vec::new();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;

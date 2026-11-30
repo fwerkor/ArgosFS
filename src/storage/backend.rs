@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{
+    DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -131,6 +133,40 @@ impl HostMemberBackend {
         root.as_ref().join(".argosfs/host")
     }
 
+    /// The internal directories must be real, owner-only directories.
+    /// Never follow a symlink for the reserved metadata directory itself.
+    pub(crate) fn private_directory(root: &Path, create: bool) -> Result<Option<PathBuf>> {
+        let mut parent = root.to_path_buf();
+        for name in [".argosfs", "host"] {
+            parent.push(name);
+            if create {
+                let result = std::fs::DirBuilder::new().mode(0o700).create(&parent);
+                if let Err(err) = result {
+                    if err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(err.into());
+                    }
+                }
+            }
+            let dir = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(&parent)
+            {
+                Ok(dir) => dir,
+                Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            let meta = dir.metadata()?;
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return Err(ArgosError::UnsafeMount(
+                    "host metadata directory owner mismatch".into(),
+                ));
+            }
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Some(parent))
+    }
+
     /// Create (or reopen) `count` member files under the host member
     /// directory. Existing members are never resized or truncated.
     pub fn ensure(root: impl AsRef<Path>, count: usize, member_bytes: u64) -> Result<Self> {
@@ -139,8 +175,8 @@ impl HostMemberBackend {
                 "host members need at least 16 MiB each".into(),
             ));
         }
-        let dir = Self::directory(&root);
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(root.as_ref())?;
+        let dir = Self::private_directory(root.as_ref(), true)?.expect("created host directory");
         let mut members = BTreeMap::new();
         for index in 0..count {
             let id = format!("disk-{index:04}");
@@ -151,6 +187,7 @@ impl HostMemberBackend {
                 .create(true)
                 .truncate(false)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)?;
             let length = file.metadata()?.len();
             if length == 0 {
@@ -364,6 +401,27 @@ impl FileBlockBackend {
     /// device aliases and other hosts require stronger fencing.
     pub fn open_loop_exclusive(devices: Vec<(DeviceId, PathBuf)>) -> Result<Self> {
         Self::open_with_ids_mode(BackendKind::LoopBlock, devices, true, true)
+    }
+
+    pub(crate) fn open_host_exclusive(devices: Vec<(DeviceId, PathBuf)>) -> Result<Self> {
+        Self::open_with_ids_mode(BackendKind::Host, devices, true, true)
+    }
+
+    pub(crate) fn harden_host_members(&self) -> Result<()> {
+        if self.kind == BackendKind::Host {
+            for device in self.devices.values() {
+                let meta = device.file.metadata()?;
+                if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(ArgosError::UnsafeMount(
+                        "host member owner/type mismatch".into(),
+                    ));
+                }
+                device
+                    .file
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Ok(())
     }
 
     /// Linux kernel exclusive block-device claim, held for the complete
