@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tomllib
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 REPO = Path(__file__).resolve().parents[2]
 STABLE_VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z")
@@ -28,6 +32,30 @@ def verify_version(requested: str) -> str:
     if manifest_version() != version:
         raise ValueError(f"Cargo.toml is {manifest_version()}, not {version}")
     return version
+
+
+def require_unpublished(tag: str) -> None:
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    repo = os.environ["GITHUB_REPOSITORY"]
+    request = Request(
+        f"{api}/repos/{repo}/releases/tags/{quote(tag, safe='')}",
+        headers={
+            "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "release-workflow",
+        },
+    )
+    try:
+        with urlopen(request, timeout=30):
+            pass
+    except HTTPError as exc:
+        if exc.code == 404:
+            return
+        raise
+    raise ValueError(
+        f"A GitHub Release already exists for {tag}. "
+        "For a partial publication, re-run failed jobs in the original workflow run."
+    )
 
 
 def sha256(path: Path) -> str:
@@ -128,6 +156,7 @@ def main() -> None:
     check = subparsers.add_parser("check")
     check.add_argument("--version", default="")
     check.add_argument("--git-sha", default="")
+    check.add_argument("--check-unpublished", action="store_true")
     aur = subparsers.add_parser("aur")
     aur.add_argument("--version", required=True)
     aur.add_argument("--dist", type=Path, required=True)
@@ -136,6 +165,8 @@ def main() -> None:
 
     version = verify_version(args.version)
     if args.action == "check":
+        if args.check_unpublished:
+            require_unpublished(f"v{version}")
         if args.git_sha:
             sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
             if sha != args.git_sha:
