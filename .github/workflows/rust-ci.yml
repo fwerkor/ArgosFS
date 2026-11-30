@@ -112,7 +112,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         if: needs.release-packaging-changes.outputs.run == 'true'
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         if: needs.release-packaging-changes.outputs.run == 'true'
       - name: Validate Nix flake output structure
         if: needs.release-packaging-changes.outputs.run == 'true'
