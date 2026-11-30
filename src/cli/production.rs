@@ -712,7 +712,12 @@ pub(super) fn add_host_member(
     directory: Option<&Path>,
     capacity: Option<u64>,
     rebalance: bool,
+    tier: Option<StorageTier>,
+    weight: Option<f64>,
 ) -> Result<String> {
+    if weight.is_some_and(|w| !w.is_finite() || w <= 0.0) {
+        bail!("member placement weight must be finite and positive");
+    }
     use std::os::unix::fs::{symlink, OpenOptionsExt};
     if !root.is_dir() {
         bail!("add-disk requires a host volume directory; use managed reconfigure for block pools");
@@ -765,6 +770,9 @@ pub(super) fn add_host_member(
         .find(|id| !before.contains(*id))
         .context("certified topology did not add a member")?
         .clone();
+    if tier.is_some() || weight.is_some() {
+        pool.set_member_placement(&new, tier, weight)?;
+    }
     if rebalance {
         reencode(&mut pool, None)?;
     }
@@ -976,7 +984,9 @@ pub(super) fn reencode(pool: &mut ManagedPool, member: Option<&str>) -> Result<u
                 continue;
             }
             pool.ensure_metadata_headroom(512)?;
-            pool.fs.reencode_object(object.id, &pool.layout)?;
+            let mut layout = pool.layout.clone();
+            layout.tier = object.placement.encoding.storage_class;
+            pool.fs.reencode_object(object.id, &layout)?;
             migrated += 1;
         }
         pool.fs.maintenance_step()?;

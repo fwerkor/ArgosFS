@@ -586,6 +586,15 @@ pub(super) enum Command {
         #[arg(long)]
         rebalance: bool,
     },
+    #[command(about = "Configure a member's physical placement tier or weight")]
+    SetDiskPlacement {
+        root: PathBuf,
+        disk_id: String,
+        #[arg(long)]
+        tier: Option<StorageTier>,
+        #[arg(long)]
+        weight: Option<f64>,
+    },
     #[command(about = "Refresh host-backend device class and capacity observations")]
     ProbeDisks {
         root: PathBuf,

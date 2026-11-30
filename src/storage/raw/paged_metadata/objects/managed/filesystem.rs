@@ -1,7 +1,5 @@
-//! Experimental namespace-owning managed filesystem. Explicit view handles
-//! (also used by the experimental read-only FUSE frontend); point/range reads do not materialize the
-//! namespace. Fixed block size and bounded compound operations are part of
-//! this prototype, not a final POSIX contract.
+//! Production certified namespace. Explicit view handles and bounded
+//! point/range reads never materialize the namespace on mount.
 use super::*;
 use crate::storage::backend::{FileBlockBackend, StorageBackend};
 use crate::storage::raw::paged_metadata::objects::namespace::{
@@ -82,12 +80,17 @@ pub(crate) struct MemberObservation {
     pub status: crate::types::DiskStatus,
     pub probe: crate::types::DiskProbe,
     pub health: crate::types::HealthCounters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<crate::types::StorageTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<f64>,
 }
 
 impl MemberObservation {
     pub(crate) fn validate(&self) -> Result<()> {
         let h = &self.health;
         if self.device_uuid.is_nil()
+            || self.weight.is_some_and(|w| !w.is_finite() || w <= 0.0)
             || !matches!(
                 self.status,
                 crate::types::DiskStatus::Online
@@ -114,6 +117,64 @@ impl MemberObservation {
         }
         Ok(())
     }
+}
+
+fn preferred_layout(
+    base: &ObjectLayout,
+    observations: &BTreeMap<String, MemberObservation>,
+    tier: crate::types::StorageTier,
+    inode: u64,
+) -> ObjectLayout {
+    use sha2::{Digest, Sha256};
+    let mut result = base.clone();
+    result.tier = tier;
+    if !base
+        .devices
+        .iter()
+        .any(|id| observations.get(id).is_some_and(|o| o.tier.is_some()))
+    {
+        return result;
+    }
+    let member_tier = |id: &String| {
+        observations
+            .get(id)
+            .and_then(|o| o.tier)
+            .unwrap_or_default()
+    };
+    let preferred = base
+        .devices
+        .iter()
+        .filter(|id| member_tier(id) == tier)
+        .count();
+    if preferred == 0 || base.devices.len() <= base.parity_shards {
+        return result;
+    }
+    let width = preferred
+        .max(base.parity_shards + 1)
+        .min(base.devices.len());
+    if width == base.devices.len() {
+        return result;
+    }
+    let score = |id: &String| {
+        let mut digest = Sha256::new();
+        digest.update(inode.to_le_bytes());
+        digest.update(id.as_bytes());
+        let hash = digest.finalize();
+        let bits = u64::from_le_bytes(hash[..8].try_into().unwrap()) >> 11;
+        let uniform = (bits as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
+        let weight = observations.get(id).and_then(|o| o.weight).unwrap_or(1.0);
+        -uniform.ln() / weight
+    };
+    result.devices.sort_by(|a, b| {
+        (member_tier(a) != tier)
+            .cmp(&(member_tier(b) != tier))
+            .then_with(|| score(a).total_cmp(&score(b)))
+            .then_with(|| a.cmp(b))
+    });
+    result.devices.truncate(width);
+    result.devices.sort();
+    result.data_shards = width - result.parity_shards;
+    result
 }
 
 pub(in crate::storage::raw::paged_metadata::objects) fn observations_key() -> TypedKey {
@@ -1758,6 +1819,7 @@ impl ManagedFilesystem {
             return Err(invalid("atomic replacement exceeds 4 MiB"));
         }
         self.inner.ensure_data_barrier()?;
+        let observations = self.member_observations()?;
         let mut tx = self.edit()?;
         let ino = match ns::child(&tx, view, parent, name)? {
             Some(ino) => ino,
@@ -1778,6 +1840,7 @@ impl ManagedFilesystem {
         if node.kind != NamespaceKind::File {
             return Err(ArgosError::IsDirectory(ino.to_string()));
         }
+        let placement = preferred_layout(layout, &observations, node.storage_class, ino);
         ns::quota::resize(&mut tx, view, ino, node.size, data.len() as u64)?;
         tx.remove_inode_blocks(view, ino, 0)?;
         let mut staged = Vec::new();
@@ -1787,7 +1850,9 @@ impl ManagedFilesystem {
                 inode: ino,
                 offset: index as u64 * BLOCK_SIZE,
             };
-            let (object, payloads) = self.inner.stage_native(&mut tx, view, key, block, layout)?;
+            let (object, payloads) = self
+                .inner
+                .stage_native(&mut tx, view, key, block, &placement)?;
             for payload in &payloads {
                 total_payload = total_payload
                     .checked_add(payload.len())
@@ -1883,6 +1948,7 @@ impl ManagedFilesystem {
             return Ok(());
         }
         self.inner.ensure_data_barrier()?;
+        let observations = self.member_observations()?;
         let mut tx = self.edit()?;
         let mut staged = Vec::new();
         let mut total_payload = 0usize;
@@ -1894,6 +1960,7 @@ impl ManagedFilesystem {
             if data.is_empty() {
                 continue;
             }
+            let placement = preferred_layout(layout, &observations, node.storage_class, ino);
             let logical_end = offset
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| invalid("file offset overflow"))?;
@@ -1917,7 +1984,7 @@ impl ManagedFilesystem {
                 bytes[within..within + amount].copy_from_slice(&data[done..done + amount]);
                 let (object, payloads) = self
                     .inner
-                    .stage_native(&mut tx, view, key, &bytes, layout)?;
+                    .stage_native(&mut tx, view, key, &bytes, &placement)?;
                 for payload in &payloads {
                     total_payload = total_payload
                         .checked_add(payload.len())
@@ -1961,6 +2028,12 @@ impl ManagedFilesystem {
             .checked_add(length)
             .ok_or_else(|| invalid("hole range overflow"))?;
         let mut node = ns::inode(&self.edit()?, view, ino)?;
+        let placement = preferred_layout(
+            layout,
+            &self.member_observations()?,
+            node.storage_class,
+            ino,
+        );
         if node.kind != NamespaceKind::File {
             return Err(ArgosError::IsDirectory(ino.to_string()));
         }
@@ -2027,7 +2100,7 @@ impl ManagedFilesystem {
         for (key, bytes) in rewrite {
             let (object, payloads) = self
                 .inner
-                .stage_native(&mut tx, view, key, &bytes, layout)?;
+                .stage_native(&mut tx, view, key, &bytes, &placement)?;
             staged.push((object.placement.encoding, payloads));
         }
         node.mtime_ns = ns::now_ns();
@@ -2116,8 +2189,14 @@ impl ManagedFilesystem {
             if let Some(mut bytes) = self.inner.read_plain(view, key)? {
                 if bytes.len() > within {
                     bytes.truncate(within);
+                    let placement = preferred_layout(
+                        layout,
+                        &self.member_observations()?,
+                        inode.storage_class,
+                        ino,
+                    );
                     self.inner
-                        .write_native_with_edit(view, key, &bytes, layout, |tx| {
+                        .write_native_with_edit(view, key, &bytes, &placement, |tx| {
                             if let Some(offset) = remove_from {
                                 tx.remove_inode_blocks(view, ino, offset)?;
                             }
@@ -2262,6 +2341,10 @@ impl ManagedFilesystem {
         base: &ObjectLayout,
     ) -> Result<TierMigrationReport> {
         let mut report = TierMigrationReport::default();
+        let observations = self.member_observations()?;
+        let configured = observations
+            .values()
+            .any(|o| o.tier.is_some() || o.weight.is_some());
         // Collect the candidate set before mutating, so an inode is only
         // visited once and a relocation cannot shift the walk underneath it.
         let mut targets = Vec::new();
@@ -2289,19 +2372,38 @@ impl ManagedFilesystem {
                 inode.atime_ns,
                 inode.mtime_ns,
             );
-            if next == inode.storage_class || inode.kind != NamespaceKind::File {
+            if inode.kind != NamespaceKind::File || (next == inode.storage_class && !configured) {
                 continue;
             }
-            targets.push((inode.id, next));
+            targets.push((inode.id, inode.storage_class, next));
         }
-        for (id, to) in targets {
-            let Some(next) = policy.tier_layout(to, base) else {
+        for (id, from, to) in targets {
+            let Some(template) = policy.tier_layout(to, base) else {
                 report.skipped = report.skipped.saturating_add(1);
                 continue;
             };
+            let next = preferred_layout(&template, &observations, to, id);
             let objects = self.inner.inode_objects(id)?;
             let mut failed = false;
+            let mut changed = from != to;
             for object in objects {
+                let current: Object = required(&self.inner.graph.tree, id_key(OBJECT, object))?;
+                let encoding = &current.placement.encoding;
+                let expected = (next.data_shards, next.parity_shards);
+                let actual = codec::geometry(encoding)?;
+                let disks = encoding
+                    .shards
+                    .iter()
+                    .map(|s| s.disk_id.as_str())
+                    .collect::<BTreeSet<_>>();
+                let desired = next
+                    .devices
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>();
+                if actual == expected && disks == desired && encoding.storage_class == to {
+                    continue;
+                }
                 if let Err(err) = self.inner.reencode_object(object, &next) {
                     if self.inner.fenced() {
                         return Err(err);
@@ -2310,11 +2412,14 @@ impl ManagedFilesystem {
                     failed = true;
                     break;
                 }
+                changed = true;
             }
-            if failed {
+            if failed || !changed {
                 continue;
             }
-            self.inner.set_storage_class(id, to)?;
+            if from != to {
+                self.inner.set_storage_class(id, to)?;
+            }
             report.migrated = report.migrated.saturating_add(1);
         }
         Ok(report)

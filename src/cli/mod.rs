@@ -694,13 +694,30 @@ pub fn run() -> Result<()> {
             capacity_bytes,
             rebalance,
         } => {
-            if tier.is_some() || weight.is_some() {
-                bail!("the certified all-member layout does not support per-member tier or weight");
-            }
             println!(
                 "{}",
-                production::add_host_member(&root, path.as_deref(), capacity_bytes, rebalance)?
+                production::add_host_member(
+                    &root,
+                    path.as_deref(),
+                    capacity_bytes,
+                    rebalance,
+                    tier,
+                    weight
+                )?
             );
+        }
+        Command::SetDiskPlacement {
+            root,
+            disk_id,
+            tier,
+            weight,
+        } => {
+            if tier.is_none() && weight.is_none() {
+                bail!("specify --tier or --weight");
+            }
+            let mut pool =
+                production::open_location(&root, false)?.context("not a certified pool")?;
+            pool.set_member_placement(&disk_id, tier, weight)?;
         }
         Command::ProbeDisks { root, disk_id } => {
             let mut pool =

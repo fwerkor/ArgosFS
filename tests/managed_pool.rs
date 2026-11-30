@@ -1477,3 +1477,121 @@ fn tier_migration_preserves_configured_parity_and_compression_on_missing_member(
     assert_eq!(pool.fs.read_at("before", id, 0, data.len()).unwrap(), data);
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn member_placement_persists_and_preserves_redundancy_on_writes_and_migration() {
+    use argosfs::control::autopilot::{PlacementPolicy, TierPolicy};
+    use argosfs::types::{Compression, StorageTier};
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = images(&tmp, 3);
+    let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "placement").unwrap();
+    let ids = pool.available.clone();
+    let hot = &ids[0];
+    let preferred = &ids[1];
+    let other = &ids[2];
+    pool.set_member_placement(hot, Some(StorageTier::Hot), None)
+        .unwrap();
+    pool.set_member_placement(preferred, Some(StorageTier::Warm), Some(1e9))
+        .unwrap();
+    pool.set_member_placement(other, Some(StorageTier::Warm), Some(1e-9))
+        .unwrap();
+    assert!(pool.set_member_placement(hot, None, Some(0.0)).is_err());
+    assert!(pool
+        .set_member_placement(hot, None, Some(f64::NAN))
+        .is_err());
+    pool.fs
+        .set_compression_policy(Compression::None, 0)
+        .unwrap();
+    pool.layout.compression = Compression::None;
+    pool.layout.compression_level = 0;
+    let id = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let mut data = vec![23; 65536];
+    pool.fs
+        .write_at("live", id, 0, &data, &pool.layout)
+        .unwrap();
+    let block = pool.fs.file_block("live", id, 0).unwrap().unwrap();
+    assert_eq!(block.layout_id, "managed-rs-v1:1:1");
+    assert_eq!(
+        block
+            .shards
+            .iter()
+            .map(|s| s.disk_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        [preferred.as_str(), other.as_str()].into_iter().collect()
+    );
+    pool.fs.fork_view("live", "before", false).unwrap();
+    let policy = TierPolicy {
+        policies: PlacementPolicy {
+            hot_max_bytes: Some(65536),
+            ..Default::default()
+        },
+        paths: Default::default(),
+    };
+    assert_eq!(
+        pool.fs
+            .apply_tier_policy(&policy, &pool.layout)
+            .unwrap()
+            .migrated,
+        1
+    );
+    assert_eq!(
+        pool.fs
+            .apply_tier_policy(&policy, &pool.layout)
+            .unwrap()
+            .migrated,
+        0
+    );
+    let block = pool.fs.file_block("live", id, 0).unwrap().unwrap();
+    assert_eq!(block.layout_id, "managed-rs-v1:1:1");
+    assert_eq!(block.storage_class, StorageTier::Hot);
+    assert_eq!(
+        block
+            .shards
+            .iter()
+            .map(|s| s.disk_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        [hot.as_str(), preferred.as_str()].into_iter().collect()
+    );
+    let before = data.clone();
+    data[0] = 42;
+    pool.fs
+        .write_at("live", id, 0, &data[..1], &pool.layout)
+        .unwrap();
+    let block = pool.fs.file_block("live", id, 0).unwrap().unwrap();
+    assert_eq!(block.layout_id, "managed-rs-v1:1:1");
+    assert_eq!(block.storage_class, StorageTier::Hot);
+    assert_eq!(
+        block
+            .shards
+            .iter()
+            .map(|s| s.disk_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>(),
+        [hot.as_str(), preferred.as_str()].into_iter().collect()
+    );
+    pool.fs.audit().unwrap();
+    let missing_path = pool
+        .member_devices()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.device_id == *hot)
+        .unwrap()
+        .path;
+    drop(pool);
+    let remaining: Vec<_> = paths
+        .iter()
+        .filter(|path| **path != missing_path)
+        .cloned()
+        .collect();
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &remaining, true).unwrap();
+    let health = pool.member_health().unwrap();
+    assert!(health.iter().any(|d| d.id == *preferred && d.weight == 1e9));
+    assert_eq!(pool.fs.read_at("live", id, 0, data.len()).unwrap(), data);
+    assert_eq!(
+        pool.fs.read_at("before", id, 0, before.len()).unwrap(),
+        before
+    );
+    pool.fs.audit().unwrap();
+}

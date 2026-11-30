@@ -421,6 +421,8 @@ impl ManagedPool {
                 status: Default::default(),
                 probe: Default::default(),
                 health: Default::default(),
+                tier: None,
+                weight: None,
             }))
     }
 
@@ -451,8 +453,8 @@ impl ManagedPool {
         Ok(Disk {
             id: disk.to_owned(),
             path: device.map_or_else(PathBuf::new, |d| d.path),
-            tier: self.layout.tier,
-            weight: 1.0,
+            tier: observation.tier.unwrap_or_default(),
+            weight: observation.weight.unwrap_or(1.0),
             status,
             manually_offline: false,
             offline_since: None,
@@ -555,6 +557,28 @@ impl ManagedPool {
         }
         self.ensure_metadata_headroom(512)?;
         self.fs.set_member_observation(disk, observation)
+    }
+
+    /// Configure physical member placement without modifying the voting
+    /// set. Tier-specific encodings preserve the configured parity count.
+    pub fn set_member_placement(
+        &mut self,
+        disk: &str,
+        tier: Option<StorageTier>,
+        weight: Option<f64>,
+    ) -> Result<()> {
+        if weight.is_some_and(|w| !w.is_finite() || w <= 0.0) {
+            return Err(bad("member placement weight must be finite and positive"));
+        }
+        let mut record = self.observation(disk)?;
+        if let Some(tier) = tier {
+            record.tier = Some(tier);
+        }
+        if let Some(weight) = weight {
+            record.weight = Some(weight);
+        }
+        self.ensure_metadata_headroom(512)?;
+        self.fs.set_member_observation(disk, record)
     }
 
     /// Administrative risk annotations never silently alter the voting set.

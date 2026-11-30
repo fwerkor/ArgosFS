@@ -163,7 +163,9 @@ impl ManagedObjectGraph {
             match self.decode_object_mode(object.id, encoding, shards, rekey_epoch.is_some()) {
                 Ok(data) => {
                     if let Some(layout) = repair_layout.filter(|_| damaged || rekey) {
-                        let result = self.reencode_data(&object, &data, layout);
+                        let mut layout = layout.clone();
+                        layout.tier = object.placement.encoding.storage_class;
+                        let result = self.reencode_data(&object, &data, &layout);
                         match result {
                             Ok(()) => {
                                 if damaged {
@@ -420,7 +422,9 @@ impl ManagedObjectGraph {
                         }) {
                             return Err(corrupt("member reverse index disagrees with object"));
                         }
-                        self.reencode_object(object.id, &p.layout)?;
+                        let mut layout = p.layout.clone();
+                        layout.tier = object.placement.encoding.storage_class;
+                        self.reencode_object(object.id, &layout)?;
                         p.migrated = p
                             .migrated
                             .checked_add(1)

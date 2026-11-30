@@ -1012,8 +1012,19 @@ persisted; replacement never inherits the old device's evidence. Autopilot
 uses real member health and respects the require-degraded condition.
 Administrative mark-disk accepts online/degraded/draining risk annotations;
 offline, failed and removed require explicit certified topology operations.
-The all-member coding layout intentionally rejects per-member tier/weight
-overrides until a placement policy for subset layouts is defined.
+Member tier and weight overrides are authenticated observations. With no
+explicit tier assignments the default remains full-width encoding. If a
+requested tier has members, normal writes and tier migration select a subset
+containing all preferred-tier members and at least one data shard in addition
+to the configured parity count. Missing positions are chosen with weighted,
+deterministic rendezvous scoring by inode. Weights affect selection only
+when there is a choice of subset members. Missing tiers fall back to full
+width. Explicit reshape, repair and evacuation can use wider layouts to
+satisfy their topology requirements and preserve the object's tier label.
+Capacity exhaustion does not silently reduce parity; the present selection
+policy has not been qualified under sustained heterogeneous capacity pressure.
+The local placement regression verifies migration, subsequent writes, a
+one-member loss and snapshot recovery in a 2+1 pool.
 
 The production FUSE SIGKILL test writes/fsyncs a temporary file, atomically
 replaces a committed record, kills the mount during the next operation and
@@ -1052,19 +1063,20 @@ The 4+4 physical replacement benchmark passed a three-file smoke.
 
 Remaining gates, stated plainly:
 
-1. The retired public `ArgosFs`, `volume`, `journal`, `store` and old image
-   conversion implementations still compile. Remaining legacy unit and
-   integration consumers need migration before removing those source
-   files; production CLI/FUSE, standalone ztest, fuzz and the replacement
-   benchmark no longer depend on them. Do not delete behavior regressions
-   merely to make the old modules unreferenced. Old journal/writeback
-   instrumentation is not a substitute for certified-engine I/O,
-   cache and commit-phase performance telemetry.
+1. The retired public `ArgosFs`, `volume`, `journal`, `store`, image
+   conversion and materialized metadata implementations have been removed.
+   All production paths use the certified engine. The numeric tree codec is
+   compiled only for algorithm tests. Relevant legacy behavior regressions
+   have been transferred in part; historical performance/behavior coverage
+   has not yet been established as equivalent. Old journal/writeback
+   instrumentation is not a substitute for certified-engine I/O, cache and
+   commit-phase performance telemetry.
 2. A full NFSv4 VFS/protocol qualification remains open. Linux native POSIX
    ACL and authoritative ordered ACL negotiation are distinct mount policies.
 3. Certified stateful operations remain serialized; nonblocking statfs and
    commit metrics do not imply lock-free commits or nonblocking topology.
-   Per-member tier/weight placement requires a defined subset-layout policy.
+   Tier placement has a defined parity-preserving subset policy; sustained
+   capacity pressure and maintenance/placement interaction remain to qualify.
 4. Million-inode, 333k-entry raw-loop, sustained fault injection, physical
    power loss and complete QEMU boot qualification remain release gates.
    Neither the three-file repair smoke nor bounded local fuzz executions
