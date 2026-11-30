@@ -95,18 +95,11 @@ pub fn run() -> Result<()> {
             defer_data_flush,
             deferred_commit_interval_ms,
             deferred_commit_max_transactions,
-            paged_metadata,
-            legacy_metadata,
             force,
         } => {
             let storage = storage.resolve(BackendKind::Host)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
             if storage.backend != BackendKind::Host {
-                if legacy_metadata || paged_metadata {
-                    bail!(
-                        "obsolete metadata format selector; only segmented metadata is supported"
-                    );
-                }
                 if disks.is_some()
                     || defer_journal_flush
                     || defer_metadata_commit
@@ -144,8 +137,6 @@ pub fn run() -> Result<()> {
                 defer_data_flush,
             );
             let _ = (defer_journal_flush, defer_metadata_commit, defer_data_flush);
-            reject_option(paged_metadata, "--paged-metadata", BackendKind::Host)?;
-            reject_option(legacy_metadata, "--legacy-metadata", BackendKind::Host)?;
             reject_option(image_size.is_some(), "--image-size", BackendKind::Host)?;
             reject_option(
                 pool_name.is_some() || storage.pool.is_some(),
@@ -180,9 +171,6 @@ pub fn run() -> Result<()> {
                 compression_level,
                 force,
             )?;
-        }
-        Command::UpgradeIntegrity { .. } | Command::UpgradePagedMetadata { .. } => {
-            bail!("old-format upgrades have been removed; format a fresh segmented pool");
         }
         Command::Scan { storage } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;

@@ -44,23 +44,65 @@ base=/tmp/argosfs-crash-base
 out=/tmp/argosfs-crash-out
 rm -rf "$base" "$out"
 mkdir -p "$base/data" "$out"
-printf 'before crash journal replay\n' >"$base/data/crash.txt"
+printf 'before certified recovery\n' >"$base/data/crash.txt"
 devs=/dev/vdb,/dev/vdc,/dev/vdd
 all_devs=$devs,/dev/vde
-argosfs mkfs --legacy-metadata --backend raw --devices "$devs" --k 2 --m 1 --chunk-size 65536 --compression zstd --force --pool-name crash-root >/tmp/argosfs-crash-mkfs.json
+argosfs mkfs --backend raw --devices "$devs" --k 2 --m 1 --compression zstd --pool-name crash-root >/tmp/argosfs-crash-mkfs.json
 argosfs import-tree --backend raw --devices "$devs" "$base" /
-if ARGOSFS_CRASH_POINT=after-journal-commit-before-metadata-commit argosfs add-device --backend raw --devices "$devs" --device /dev/vde --force >/tmp/argosfs-crash-injected.log 2>&1; then
-  echo expected injected crash failure >&2
-  exit 1
-fi
+mnt=/tmp/argosfs-raw-crash-mount
+mkdir -p "$mnt"
+argosfs managed mount --devices "$devs" --write "$mnt" >/tmp/argosfs-raw-crash-mount.log 2>&1 &
+mount_pid=$!
+for i in $(seq 1 60); do
+  grep -q " $mnt " /proc/mounts && break
+  kill -0 "$mount_pid"
+  sleep 1
+done
+grep -q " $mnt " /proc/mounts
+# Confirm a durable atomic replacement before killing the actual raw mount.
+printf 'acknowledged raw replacement\n' >"$mnt/data/next"
+sync
+mv "$mnt/data/next" "$mnt/data/ack"
+sync
+(
+  i=0
+  while true; do
+    dd if=/dev/zero of="$mnt/data/dirty-$((i % 4))" bs=64K count=32 conv=fsync 2>/dev/null || exit 1
+    echo "$i" >/tmp/argosfs-raw-crash-progress
+    i=$((i + 1))
+  done
+) &
+writer_pid=$!
+for i in $(seq 1 60); do
+  [ -s /tmp/argosfs-raw-crash-progress ] && break
+  kill -0 "$writer_pid"
+  sleep 1
+done
+test -s /tmp/argosfs-raw-crash-progress
+kill -0 "$mount_pid"
+kill -KILL "$mount_pid"
+status=0
+wait "$mount_pid" || status=$?
+test "$status" -eq 137
+kill "$writer_pid" 2>/dev/null || true
+wait "$writer_pid" 2>/dev/null || true
+umount -l "$mnt"
 echo ARGOSFS_RAW_CRASH_INJECTED_OK
-argosfs replay-journal --backend raw --devices "$all_devs" >/tmp/argosfs-crash-replay.json
-argosfs list-devices --backend raw --devices "$all_devs" >/tmp/argosfs-crash-devices-after-replay.json
-grep -q '"id": "disk-0003"' /tmp/argosfs-crash-devices-after-replay.json
-argosfs fsck --backend raw --devices "$all_devs" --repair --remove-orphans >/tmp/argosfs-crash-fsck.json
+# Reopen and verify the durable prefix before any topology operation.
+argosfs fsck --backend raw --devices "$devs" >/tmp/argosfs-crash-fsck-before-add.json
+argosfs export-tree --backend raw --devices "$devs" "$out"
+grep -q 'before certified recovery' "$out/data/crash.txt"
+grep -q 'acknowledged raw replacement' "$out/data/ack"
+rm -rf "$out"
+mkdir "$out"
+argosfs add-device --backend raw --devices "$devs" --device /dev/vde >/tmp/argosfs-crash-add.json
+argosfs list-devices --backend raw --devices "$all_devs" >/tmp/argosfs-crash-devices-after-recovery.json
+grep -q '"disk-0003"' /tmp/argosfs-crash-devices-after-recovery.json
+argosfs fsck --backend raw --devices "$all_devs" >/tmp/argosfs-crash-fsck.json
 argosfs export-tree --backend raw --devices "$all_devs" "$out"
-grep -q 'before crash journal replay' "$out/data/crash.txt"
-echo ARGOSFS_RAW_JOURNAL_REPLAY_OK
+grep -q 'before certified recovery' "$out/data/crash.txt"
+grep -q 'acknowledged raw replacement' "$out/data/ack"
+echo ARGOSFS_RAW_CERTIFIED_RECOVERY_OK
 mkdir -p /root/argosfs-hardkill
 printf 'hardkill persistent baseline\n' | dd of=/root/argosfs-hardkill/marker.txt conv=fsync 2>/dev/null
 echo ARGOSFS_READY_FOR_HOST_KILL
@@ -209,8 +251,8 @@ while true; do
   echo "QEMU crash recovery arm64 console did not become ready; retrying phase1 ($phase1_attempt/$phase1_attempts)" >&2
   phase1_attempt=$((phase1_attempt + 1))
 done
-if ! argosfs_qemu_log_has_marker "$log1" ARGOSFS_RAW_CRASH_INJECTED_OK || ! argosfs_qemu_log_has_marker "$log1" ARGOSFS_RAW_JOURNAL_REPLAY_OK; then
-  echo "QEMU crash recovery phase1 missed raw journal markers" >&2
+if ! argosfs_qemu_log_has_marker "$log1" ARGOSFS_RAW_CRASH_INJECTED_OK || ! argosfs_qemu_log_has_marker "$log1" ARGOSFS_RAW_CERTIFIED_RECOVERY_OK; then
+  echo "QEMU crash recovery phase1 missed raw certified recovery markers" >&2
   tail -n 500 "$log1" >&2 || true
   exit 1
 fi
