@@ -68,8 +68,10 @@ fn decode_catalog(bytes: &[u8]) -> Result<Vec<RawSuperblock>> {
         return Err(bad("invalid managed catalog padding"));
     }
     let headers = bytes[16..end]
-        .chunks_exact(SUPERBLOCK_SIZE)
-        .map(RawSuperblock::decode)
+        .as_chunks::<{ SUPERBLOCK_SIZE }>()
+        .0
+        .iter()
+        .map(|value| RawSuperblock::decode(value))
         .collect::<Result<Vec<_>>>()?;
     validate_catalog(&headers)?;
     Ok(headers)

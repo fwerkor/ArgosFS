@@ -283,14 +283,18 @@ impl AllocationMap {
         }
         let node = if level == 0 {
             Node::Leaf(
-                body.chunks_exact(4)
-                    .map(|value| u32::from_le_bytes(value.try_into().unwrap()))
+                body.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|value| u32::from_le_bytes(*value))
                     .collect(),
             )
         } else {
             Node::Branch(
-                body.chunks_exact(PTR)
-                    .map(decode_ref)
+                body.as_chunks::<{ PTR }>()
+                    .0
+                    .iter()
+                    .map(|value| decode_ref(value.as_slice()))
                     .collect::<Result<_>>()?,
             )
         };
@@ -311,13 +315,23 @@ impl AllocationMap {
         bytes[32..40].copy_from_slice(&free.to_le_bytes());
         match node {
             Node::Leaf(counts) => {
-                for (dst, count) in bytes[HEADER..].chunks_exact_mut(4).zip(counts) {
-                    dst.copy_from_slice(&count.to_le_bytes());
+                for (dst, count) in bytes[HEADER..]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(counts)
+                {
+                    *dst = count.to_le_bytes();
                 }
             }
             Node::Branch(children) => {
-                for (dst, reference) in bytes[HEADER..].chunks_exact_mut(PTR).zip(children) {
-                    dst.copy_from_slice(&encode_ref(*reference));
+                for (dst, reference) in bytes[HEADER..]
+                    .as_chunks_mut::<{ PTR }>()
+                    .0
+                    .iter_mut()
+                    .zip(children)
+                {
+                    *dst = encode_ref(*reference);
                 }
             }
         }

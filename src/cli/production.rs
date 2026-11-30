@@ -26,6 +26,7 @@ pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Re
             bail!("pool identity mismatch: expected {requested}");
         }
     }
+    let mut explicitly_unlocked = BTreeSet::new();
     for (epoch, path) in storage.key_files {
         let pass = zeroize::Zeroizing::new(
             fs::read_to_string(&path)
@@ -33,6 +34,17 @@ pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Re
         );
         pool.fs
             .unlock_epoch(epoch, pass.trim_end_matches(['\r', '\n']))?;
+        explicitly_unlocked.insert(epoch);
+    }
+    // Rely on the environment only for epochs an explicit selector did not
+    // already unlock, so the selector always wins.
+    if pool
+        .fs
+        .locked_key_epochs()?
+        .iter()
+        .any(|epoch| !explicitly_unlocked.contains(epoch))
+    {
+        unlock_from_environment(&mut pool)?;
     }
     Ok(pool)
 }
@@ -478,7 +490,9 @@ fn import_attributes(pool: &mut ManagedPool, path: &Path, id: u64) -> Result<()>
 /// destination symlink or replace unrelated files.
 pub(super) fn export_tree(pool: &ManagedPool, dest: &Path) -> Result<()> {
     if !dest.exists() {
-        fs::create_dir(dest)?;
+        // The destination's parent may not exist yet; an operator naming
+        // `exports/run-1` should not have to create `exports` first.
+        fs::create_dir_all(dest)?;
     }
     if !fs::symlink_metadata(dest)?.is_dir() || fs::read_dir(dest)?.next().is_some() {
         bail!("export destination must be a real empty directory");
@@ -657,11 +671,34 @@ pub(super) fn open_location(location: &Path, degraded: bool) -> Result<Option<Ma
     }
     // A host volume is a directory whose members live under `.argosfs/host`.
     if let Some(paths) = host_pool_members(location)? {
-        return ManagedPool::open(BackendKind::Host, &paths, degraded)
-            .map(Some)
-            .map_err(Into::into);
+        let mut pool = ManagedPool::open(BackendKind::Host, &paths, degraded)?;
+        unlock_from_environment(&mut pool)?;
+        return Ok(Some(pool));
     }
     Ok(None)
+}
+
+/// `ARGOSFS_KEY_FILE` has always supplied the CLI payload passphrase. Unlock
+/// every still-locked epoch from it so existing automation keeps working.
+pub(super) fn unlock_from_environment(pool: &mut ManagedPool) -> Result<()> {
+    let Ok(path) = std::env::var("ARGOSFS_KEY_FILE") else {
+        return Ok(());
+    };
+    if path.is_empty() {
+        return Ok(());
+    }
+    let locked = pool.fs.locked_key_epochs()?;
+    if locked.is_empty() {
+        return Ok(());
+    }
+    let pass = zeroize::Zeroizing::new(
+        fs::read_to_string(&path).with_context(|| format!("read key file {path}"))?,
+    );
+    for epoch in locked {
+        pool.fs
+            .unlock_epoch(epoch, pass.trim_end_matches(['\r', '\n']))?;
+    }
+    Ok(())
 }
 
 /// Member images of a host volume, or `None` when the directory is not one.
