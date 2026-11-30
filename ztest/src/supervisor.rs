@@ -1,15 +1,16 @@
 //! Supervisor: create a pool, repeatedly kill a workload child, and verify
 //! crash recovery plus parity repair from a host-side oracle.
 
+use crate::certified;
 use crate::fault::{FaultBackend, FaultConfig, FaultStats, RecoveryFault};
 use crate::oracle::Oracle;
 use crate::workload::{
     cleanup_unpublished_checked, ensure_dir, remove_tree_checked, verify_oracle, WorkerConfig,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use argosfs::storage::backend::StorageBackend;
-use argosfs::types::{BackendKind, Compression, FsckReport, Metadata, ShardLocation, VolumeConfig};
-use argosfs::{ArgosError, ArgosFs};
+use argosfs::types::{BackendKind, Compression, ShardLocation, VolumeConfig};
+use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -55,7 +56,6 @@ pub struct ParityDrillReport {
 pub struct RunConfig {
     pub work_dir: Option<PathBuf>,
     pub keep_work_dir: bool,
-    pub paged_metadata: bool,
     pub cycles: usize,
     pub seed: u64,
     pub devices: usize,
@@ -142,19 +142,8 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
         ..VolumeConfig::default()
     };
     {
-        let create = if config.paged_metadata {
-            ArgosFs::create_loop
-        } else {
-            ArgosFs::create_loop_legacy
-        };
-        let fs = create(
-            &images,
-            volume_config,
-            config.image_size,
-            "argosfs-ztest",
-            false,
-        )
-        .context("create ztest loop pool")?;
+        let fs = certified::create(&images, volume_config, config.image_size, "argosfs-ztest")
+            .context("create certified ztest loop pool")?;
         ensure_dir(&fs, "/committed")?;
         ensure_dir(&fs, "/scratch")?;
         fs.sync()?;
@@ -163,8 +152,11 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     let data_floor = images
         .iter()
         .map(|image| {
-            argosfs::raw_store::inspect_device(BackendKind::LoopBlock, image.clone())
-                .map(|(superblock, _)| superblock.data.offset)
+            argosfs::storage::raw::member_scan::inspect_device(
+                BackendKind::LoopBlock,
+                image.clone(),
+            )
+            .map(|(superblock, _)| superblock.data.offset)
         })
         .collect::<argosfs::Result<Vec<_>>>()?
         .into_iter()
@@ -343,12 +335,8 @@ fn validate(config: &RunConfig) -> Result<()> {
         bail!("at most 64 recovery cuts and 64 recovery EIO attempts per cycle");
     }
     let shards = config.k.checked_add(config.m).context("k+m overflow")?;
-    if config.devices < shards {
-        bail!(
-            "--devices {} is smaller than k+m {}",
-            config.devices,
-            shards
-        );
+    if config.devices != shards {
+        bail!("--devices {} must equal k+m {}", config.devices, shards);
     }
     if config.k == 0 {
         bail!("--k must be positive");
@@ -400,7 +388,7 @@ pub fn run_recovery_worker(config: RecoveryConfig) -> Result<()> {
     );
     // The normal stochastic fault stream remains disarmed; only the
     // selected one-shot boundary fault is active, including during open.
-    let fs = ArgosFs::open_loop_with_backend(&config.images, true, move |inner| {
+    let fs = certified::open_with_backend(&config.images, move |inner| {
         fault.set_inner(inner);
         fault.clone() as Arc<dyn StorageBackend>
     })?;
@@ -408,7 +396,8 @@ pub fn run_recovery_worker(config: RecoveryConfig) -> Result<()> {
     discard_disposable_state(&fs, &oracle)?;
     // Do not retire committed data here. The final clean recovery classifies
     // all remaining damage against the original durable oracle.
-    fs.scrub()?;
+    certified::collect(&fs)?;
+    certified::scrub(&fs, true)?;
     fs.sync()?;
     Ok(())
 }
@@ -474,14 +463,14 @@ fn open_and_clean_recovered_pool(
     images: &[PathBuf],
     oracle: &Oracle,
     cycle: usize,
-) -> Result<ArgosFs> {
+) -> Result<Volume> {
     with_cleanup_retries(
         3,
         |attempt| {
-            let fs = ArgosFs::open_loop(images, true).with_context(|| {
+            let fs = certified::open(images).with_context(|| {
                 format!("open pool after cycle {cycle} crash (attempt {attempt})")
             })?;
-            crate::invariants::verify_structure(&fs)
+            certified::verify_structure(&fs)
                 .with_context(|| format!("cycle {cycle}: recovered namespace before cleanup"))?;
             Ok(fs)
         },
@@ -547,26 +536,29 @@ fn verify_recovery(
     // scratch file is not mistaken for durable data loss. The worker performs
     // the same cleanup before it starts.
     let fs = open_and_clean_recovered_pool(images, &oracle, cycle)?;
-    crate::invariants::verify_structure(&fs)?;
-    let mut oracle_inodes = BTreeMap::new();
+    certified::verify_structure(&fs)?;
+    let mut oracle_objects = BTreeMap::<u64, BTreeSet<String>>::new();
     for (path, _) in oracle.all_files() {
-        let inode = fs
+        let ino = fs
             .resolve_path(path, true)
             .with_context(|| format!("resolve committed path {path}"))?;
-        oracle_inodes.insert(inode, path.clone());
+        let size = fs.attr_inode(ino)?.size;
+        for offset in (0..size).step_by(65536) {
+            if let Some(object) = fs.file_object(ino, offset)? {
+                oracle_objects
+                    .entry(object.id)
+                    .or_default()
+                    .insert(path.clone());
+            }
+        }
     }
-    // Remove unreferenced data left by the epoch that was in flight. This is
-    // the same offline repair a user would run after a power loss.
-    let report = fs
-        .scrub()
-        .with_context(|| format!("scrub after cycle {cycle} crash"))?;
-    // An unrecoverable committed stripe is only a test failure when the
-    // injected faults did not exceed the pool's parity budget. If more than
-    // `m` shards in one stripe were hit by destructive faults, data loss is
-    // the expected outcome of the fault model, not a filesystem bug.
-    let meta = fs.metadata_snapshot();
-    let classification = classify_scrub_failures(&meta, &oracle_inodes, fault_log, &report)
-        .with_context(|| format!("cycle {cycle}: classify scrub failures against the fault log"))?;
+    certified::collect(&fs)?;
+    let report =
+        certified::scrub(&fs, true).with_context(|| format!("scrub after cycle {cycle} crash"))?;
+    let classification = classify_scrub_failures(&fs, &oracle_objects, fault_log, &report)
+        .with_context(|| {
+            format!("cycle {cycle}: classify scrub failures against physical fault evidence")
+        })?;
     if !classification.unexpected.is_empty() {
         bail!(
             "cycle {cycle}: scrub reported unexpected damage:\n{}",
@@ -602,10 +594,11 @@ fn verify_recovery(
             failures.join("\n")
         );
     }
-    fs.mark_clean_unmount()?;
+    certified::collect(&fs)?;
+    fs.sync()?;
     drop(fs);
-    let reopened = ArgosFs::open_loop(images, false).context("reopen recovered pool read-only")?;
-    crate::invariants::verify_clean(&reopened)?;
+    let reopened = certified::open(images).context("reopen recovered pool read-only")?;
+    certified::verify_clean(&reopened)?;
     let failures = verify_oracle(&reopened, &oracle);
     if !failures.is_empty() {
         bail!("cycle {cycle}: persisted repair/oracle verification failed: {failures:#?}");
@@ -617,7 +610,7 @@ fn verify_recovery(
 /// name. They are allowed to be absent, partial, or damaged after a crash, so
 /// leaving them in the pool makes scrub report damage that no caller ever
 /// promised to keep.
-fn discard_disposable_state(fs: &ArgosFs, oracle: &Oracle) -> Result<()> {
+fn discard_disposable_state(fs: &Volume, oracle: &Oracle) -> Result<()> {
     cleanup_unpublished_checked(fs, oracle).context("remove unpublished epochs")?;
     remove_tree_checked(fs, "/scratch").context("remove /scratch")?;
     fs.sync().context("sync after disposable-state cleanup")?;
@@ -629,12 +622,12 @@ fn discard_disposable_state(fs: &ArgosFs, oracle: &Oracle) -> Result<()> {
     let committed = fs
         .resolve_path("/committed", true)
         .context("resolve /committed during disposable-state cleanup")?;
-    for entry in fs
+    for (name, _) in fs
         .readdir(committed)
         .context("read /committed during disposable-state cleanup")?
     {
-        let Some(epoch) = entry
-            .name
+        let name = String::from_utf8(name)?;
+        let Some(epoch) = name
             .strip_prefix("epoch-")
             .and_then(|digits| digits.parse::<u64>().ok())
         else {
@@ -643,7 +636,7 @@ fn discard_disposable_state(fs: &ArgosFs, oracle: &Oracle) -> Result<()> {
         if !oracle.epochs.contains_key(&epoch) {
             bail!(
                 "/committed/{} still exists after disposable-state cleanup",
-                entry.name
+                name
             );
         }
     }
@@ -696,52 +689,38 @@ fn read_destructive_faults(path: &Path) -> Result<Vec<DestructiveFault>> {
     Ok(faults)
 }
 
-/// Parse the scrub detail `inode N: stripe S ...`.
-fn parse_unrecoverable_stripe(message: &str) -> Option<(u64, &str)> {
-    let rest = message.strip_prefix("inode ")?;
-    let (inode, rest) = rest.split_once(": stripe ")?;
-    let inode = inode.parse::<u64>().ok()?;
-    let stripe = rest
-        .split([' ', ':'])
-        .next()
-        .filter(|stripe| !stripe.is_empty())?;
-    Some((inode, stripe))
-}
-
-/// Return the shard slots in `stripe_id` that received a destructive injected
-/// fault. A fault matches a shard when its device and I/O start offset fall in
-/// the shard's raw extent.
-fn stripe_damaged_slots(
-    meta: &Metadata,
-    inode_id: u64,
-    stripe_id: &str,
+/// Match actual checksum-failing extents to logged destructive faults.
+fn evidence_damaged_slots(
+    block: &argosfs::types::FileBlock,
+    devices: &BTreeMap<String, PathBuf>,
     faults: &[DestructiveFault],
-) -> Option<BTreeSet<usize>> {
-    let inode = meta.inodes.get(&inode_id)?;
+) -> Result<BTreeSet<usize>> {
     let mut damaged = BTreeSet::new();
-    let mut found = false;
-    for block in &inode.blocks {
-        if block.stripe_id != stripe_id {
+    for shard in &block.shards {
+        let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+            bail!("non-physical shard in certified placement");
+        };
+        let end = extent
+            .offset
+            .checked_add(extent.length)
+            .context("extent overflow")?;
+        if !faults.iter().any(|fault| {
+            fault.device == extent.disk_id && fault.offset >= extent.offset && fault.offset < end
+        }) {
             continue;
         }
-        found = true;
-        for shard in &block.shards {
-            let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
-                continue;
-            };
-            let end = extent
-                .offset
-                .saturating_add(extent.length.max(shard.size as u64));
-            if faults.iter().any(|fault| {
-                fault.device == extent.disk_id
-                    && fault.offset >= extent.offset
-                    && fault.offset < end
-            }) {
-                damaged.insert(shard.slot);
-            }
+        let path = devices
+            .get(&extent.disk_id)
+            .context("missing physical member")?;
+        let file = File::open(path)?;
+        let mut bytes = vec![0; shard.size];
+        if file.read_exact_at(&mut bytes, extent.offset).is_err()
+            || argosfs::util::sha256_hex(&bytes) != shard.sha256
+        {
+            damaged.insert(shard.slot);
         }
     }
-    found.then_some(damaged)
+    Ok(damaged)
 }
 
 #[derive(Debug, Default)]
@@ -758,54 +737,72 @@ struct ScrubClassification {
 /// distinct shards in it received destructive faults; with at most `m` damaged
 /// shards, erasure coding should still have reconstructed it.
 fn classify_scrub_failures(
-    meta: &Metadata,
-    oracle_inodes: &BTreeMap<u64, String>,
+    fs: &Volume,
+    oracle_objects: &BTreeMap<u64, BTreeSet<String>>,
     fault_log: &Path,
-    report: &FsckReport,
+    report: &certified::ScrubReport,
 ) -> Result<ScrubClassification> {
-    if report.unrecoverable_files as usize > report.errors.len() {
-        bail!(
-            "scrub reported {} unrecoverable file(s) but only {} error message(s)",
-            report.unrecoverable_files,
-            report.errors.len()
-        );
-    }
-    if report.errors.is_empty() {
+    ensure!(
+        report.unrecoverable_files == report.failures.len()
+            && report.errors.len() == report.failures.len(),
+        "inconsistent scrub report"
+    );
+    if report.failures.is_empty() {
         return Ok(ScrubClassification::default());
     }
     let faults = read_destructive_faults(fault_log)?;
+    let devices = fs
+        .inspect(|p| p.member_devices())?
+        .into_iter()
+        .map(|d| (d.device_id, d.path))
+        .collect::<BTreeMap<_, _>>();
     let mut classification = ScrubClassification::default();
     let mut expected_loss = BTreeSet::new();
-    for message in &report.errors {
-        let Some((inode_id, stripe_id)) = parse_unrecoverable_stripe(message) else {
-            classification.unexpected.push(message.clone());
+    let mut cursor = None;
+    let mut objects = BTreeMap::new();
+    let failed = report
+        .failures
+        .iter()
+        .map(|f| f.object)
+        .collect::<BTreeSet<_>>();
+    loop {
+        let (page, more) = fs.inspect(|p| p.fs.objects_page(cursor, 64))?;
+        for object in page {
+            cursor = Some(object.id);
+            if failed.contains(&object.id) {
+                objects.insert(object.id, object);
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    for failure in &report.failures {
+        let message = format!("object {}: {}", failure.object, failure.error);
+        let Some(paths) = oracle_objects.get(&failure.object) else {
+            classification.unexpected.push(message);
             continue;
         };
-        let Some(path) = oracle_inodes.get(&inode_id) else {
-            // Cleanup has already removed known disposable paths. Any
-            // remaining error is unexplained and must fail the run.
-            classification.unexpected.push(message.clone());
-            continue;
-        };
-        let Some(damaged_slots) = stripe_damaged_slots(meta, inode_id, stripe_id, &faults) else {
+        let Some(object) = objects.get(&failure.object) else {
             classification
                 .unexpected
-                .push(format!("{message} (stripe layout not found)"));
+                .push(format!("{message} (missing object)"));
             continue;
         };
-        if damaged_slots.len() > meta.config.m {
-            eprintln!(
-                "ztest: expected loss: {path} inode {inode_id} stripe {stripe_id} had {} destructive injected fault shard(s), m={} (slots {:?})",
-                damaged_slots.len(),
-                meta.config.m,
-                damaged_slots
-            );
-            expected_loss.insert(path.clone());
+        let block = &object.placement.encoding;
+        let (_, m) = block
+            .layout_id
+            .strip_prefix("managed-rs-v1:")
+            .and_then(|s| s.split_once(':'))
+            .context("invalid certified stripe layout")?;
+        let m: usize = m.parse()?;
+        let damaged = evidence_damaged_slots(block, &devices, &faults)?;
+        if damaged.len() > m {
+            expected_loss.extend(paths.iter().cloned());
         } else {
             classification.unexpected.push(format!(
-                "{message} (only {} shard(s) had destructive injected faults, m={})",
-                damaged_slots.len(),
-                meta.config.m
+                "{message} ({} fault-evidenced bad shards, m={m})",
+                damaged.len()
             ));
         }
     }
@@ -820,44 +817,49 @@ fn classify_scrub_failures(
 /// scrub to detect, reconstruct from parity, and keep the oracle intact.
 fn run_parity_drill(images: &[PathBuf], oracle_path: &Path) -> Result<Option<ParityDrillReport>> {
     let (path, disk_id, disk_path, offset, length) = {
-        let fs = ArgosFs::open_loop(images, true).context("open pool for parity drill")?;
+        let fs = certified::open(images).context("open pool for parity drill")?;
         let oracle = Oracle::load(oracle_path)?;
         if oracle.all_files().next().is_none() {
             return Ok(None);
         }
-        let meta = fs.metadata_snapshot();
-        if meta.config.m == 0 {
-            return Ok(None);
-        }
+        let devices = fs
+            .inspect(|p| p.member_devices())?
+            .into_iter()
+            .map(|d| (d.device_id, d.path))
+            .collect::<BTreeMap<_, _>>();
         let mut candidate = None;
         'paths: for (path, _) in oracle.all_files() {
-            let Ok(ino) = fs.resolve_path(path, true) else {
-                continue;
-            };
-            let Some(inode) = meta.inodes.get(&ino) else {
-                continue;
-            };
-            for block in &inode.blocks {
+            let ino = fs.resolve_path(path, true)?;
+            for block in certified::blocks(&fs, ino)? {
+                let Some((k, m)) = block
+                    .layout_id
+                    .strip_prefix("managed-rs-v1:")
+                    .and_then(|s| s.split_once(':'))
+                else {
+                    bail!("invalid physical stripe geometry");
+                };
+                let (k, m): (usize, usize) = (k.parse()?, m.parse()?);
+                if m == 0 {
+                    continue;
+                }
                 for shard in &block.shards {
-                    if shard.slot >= meta.config.k {
+                    if shard.slot >= k {
                         continue;
                     }
-                    let Some(argosfs::types::ShardLocation::RawExtent(extent)) = &shard.location
-                    else {
+                    let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
                         continue;
                     };
                     if extent.length == 0 || shard.size == 0 {
                         continue;
                     }
-                    let Some(disk) = meta.disks.get(&extent.disk_id) else {
-                        continue;
-                    };
-                    // Only corrupt a backing file created by this run, never
-                    // an arbitrary path read from recovered metadata.
-                    let disk_path = fs::canonicalize(&disk.path)?;
+                    let disk_path = fs::canonicalize(
+                        devices
+                            .get(&extent.disk_id)
+                            .context("missing member path")?,
+                    )?;
                     if !images.contains(&disk_path) {
                         bail!(
-                            "parity drill selected a path outside the test pool: {}",
+                            "parity drill selected path outside the test pool: {}",
                             disk_path.display()
                         );
                     }
@@ -901,13 +903,13 @@ fn run_parity_drill(images: &[PathBuf], oracle_path: &Path) -> Result<Option<Par
         file.sync_all()?;
     }
 
-    let fs = ArgosFs::open_loop(images, true).context("reopen pool for parity drill")?;
-    let report = fs.scrub().context("scrub after parity drill damage")?;
-    if report.damaged_files == 0 || report.repaired_files == 0 || report.reconstructed_shards == 0 {
+    let fs = certified::open(images).context("reopen pool for parity drill")?;
+    let report = certified::scrub(&fs, true).context("scrub after parity drill damage")?;
+    if report.damaged == 0 || report.repaired == 0 {
         bail!(
             "parity drill damage was not detected and repaired: damaged={} repaired={} errors={:#?}",
-            report.damaged_files,
-            report.repaired_files,
+            report.damaged,
+            report.repaired,
             report.errors
         );
     }
@@ -927,16 +929,11 @@ fn run_parity_drill(images: &[PathBuf], oracle_path: &Path) -> Result<Option<Par
             failures.join("\n")
         );
     }
-    fs.mark_clean_unmount()?;
+    certified::collect(&fs)?;
+    fs.sync()?;
     drop(fs);
-    let reopened = ArgosFs::open_loop(images, false).context("reopen parity-repaired pool")?;
-    let persisted = reopened.fsck(false, false)?;
-    if persisted.damaged_files != 0
-        || persisted.unrecoverable_files != 0
-        || !persisted.errors.is_empty()
-    {
-        bail!("parity repair did not persist: {persisted:#?}");
-    }
+    let reopened = certified::open(images).context("reopen parity-repaired pool")?;
+    certified::verify_clean(&reopened).context("parity repair did not persist")?;
     let failures = verify_oracle(&reopened, &oracle);
     if !failures.is_empty() {
         bail!("persisted parity repair violated oracle: {failures:#?}");
@@ -945,10 +942,10 @@ fn run_parity_drill(images: &[PathBuf], oracle_path: &Path) -> Result<Option<Par
         path,
         disk_id,
         offset: damage_offset,
-        damaged_files: report.damaged_files,
-        repaired_files: report.repaired_files,
-        reconstructed_shards: report.reconstructed_shards,
-        unrecoverable_files: report.unrecoverable_files,
+        damaged_files: report.damaged as u64,
+        repaired_files: report.repaired as u64,
+        reconstructed_shards: report.repaired as u64,
+        unrecoverable_files: report.unrecoverable_files as u64,
     }))
 }
 
@@ -997,7 +994,7 @@ mod tests {
         let scratch = vec![0xA5u8; 8192];
         let mut extents = Vec::new();
         {
-            let fs = ArgosFs::create_loop_legacy(
+            let fs = certified::create(
                 &images,
                 VolumeConfig {
                     k: 2,
@@ -1009,7 +1006,6 @@ mod tests {
                 },
                 32 * 1024 * 1024,
                 "argosfs-ztest-unit",
-                false,
             )
             .unwrap();
             ensure_dir(&fs, "/committed").unwrap();
@@ -1029,15 +1025,19 @@ mod tests {
             );
             oracle.save(&oracle_path).unwrap();
 
-            let meta = fs.metadata_snapshot();
             let ino = fs.resolve_path("/scratch/bad.bin", true).unwrap();
-            let inode = meta.inodes.get(&ino).unwrap();
-            for shard in inode.blocks[0].shards.iter().take(3) {
+            let block = fs.file_block(ino, 0).unwrap().unwrap();
+            let devices = fs
+                .inspect(|p| p.member_devices())
+                .unwrap()
+                .into_iter()
+                .map(|d| (d.device_id, d.path))
+                .collect::<BTreeMap<_, _>>();
+            for shard in block.shards.iter().take(3) {
                 let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
                     panic!("scratch shard is not a raw extent");
                 };
-                let disk = meta.disks.get(&extent.disk_id).unwrap();
-                extents.push((disk.path.clone(), extent.offset));
+                extents.push((devices[&extent.disk_id].clone(), extent.offset));
             }
         }
         assert_eq!(extents.len(), 3);
@@ -1076,7 +1076,7 @@ mod tests {
         let oracle_path = temp.path().join("oracle.json");
         let fault_log = temp.path().join("cycle-000.faults.jsonl");
         let committed = vec![0x5Au8; 8192];
-        let fs = ArgosFs::create_loop_legacy(
+        let fs = certified::create(
             &images,
             VolumeConfig {
                 k: 2,
@@ -1088,7 +1088,6 @@ mod tests {
             },
             32 * 1024 * 1024,
             "argosfs-ztest-unit",
-            false,
         )
         .unwrap();
         ensure_dir(&fs, "/committed").unwrap();
@@ -1106,40 +1105,48 @@ mod tests {
         );
         oracle.save(&oracle_path).unwrap();
 
-        let meta = fs.metadata_snapshot();
         let ino = fs.resolve_path("/committed/keep.bin", true).unwrap();
-        let inode = meta.inodes.get(&ino).unwrap();
-        let block = &inode.blocks[0];
-        let stripe = block.stripe_id.clone();
-        let shards = block
+        let object = fs.file_object(ino, 0).unwrap().unwrap();
+        let devices = fs
+            .inspect(|p| p.member_devices())
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.device_id, d.path))
+            .collect::<BTreeMap<_, _>>();
+        let shards = object
+            .placement
+            .encoding
             .shards
             .iter()
-            .filter_map(|shard| match &shard.location {
-                Some(ShardLocation::RawExtent(extent)) => {
-                    Some((extent.disk_id.clone(), extent.offset))
-                }
-                _ => None,
+            .map(|shard| {
+                let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                    panic!("not a physical shard")
+                };
+                (extent.disk_id.clone(), extent.offset)
             })
             .collect::<Vec<_>>();
-        assert!(shards.len() >= 3);
-        let report = FsckReport {
-            unrecoverable_files: 1,
-            errors: vec![format!(
-                "inode {ino}: stripe {stripe} has 1/2 verified shards available"
-            )],
-            ..FsckReport::default()
-        };
-
+        // Real damage is required in addition to the log, even in this unit case.
+        for (device, offset) in shards.iter().take(3) {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&devices[device])
+                .unwrap();
+            let mut byte = [0u8; 1];
+            file.read_exact_at(&mut byte, *offset).unwrap();
+            byte[0] ^= 0xff;
+            file.write_all_at(&byte, *offset).unwrap();
+            file.sync_all().unwrap();
+        }
+        let report = certified::scrub(&fs, false).unwrap();
+        assert_eq!(report.failures.len(), 1);
         let write_log = |count: usize| {
             let lines = shards
                 .iter()
                 .take(count)
                 .map(|(device, offset)| {
                     serde_json::json!({
-                        "kind": "durable_bit_rot",
-                        "device": device,
-                        "offset": offset,
-                        "bytes": 2,
+                        "kind": "durable_bit_rot", "device": device, "offset": offset, "bytes": 1
                     })
                     .to_string()
                 })
@@ -1147,13 +1154,14 @@ mod tests {
                 .join("\n");
             std::fs::write(&fault_log, format!("{lines}\n")).unwrap();
         };
-
-        let oracle_inodes = BTreeMap::from([(ino, "/committed/keep.bin".to_string())]);
-
+        let oracle_objects = BTreeMap::from([(
+            object.id,
+            BTreeSet::from(["/committed/keep.bin".to_string()]),
+        )]);
         // m + 1 damaged shards: expected loss, not a filesystem failure.
         write_log(3);
         let classification =
-            classify_scrub_failures(&meta, &oracle_inodes, &fault_log, &report).unwrap();
+            classify_scrub_failures(&fs, &oracle_objects, &fault_log, &report).unwrap();
         assert!(
             classification.unexpected.is_empty(),
             "more than m damaged shards should be expected loss: {:?}",
@@ -1167,7 +1175,7 @@ mod tests {
         // m damaged shards: parity should have recovered the stripe.
         write_log(2);
         let classification =
-            classify_scrub_failures(&meta, &oracle_inodes, &fault_log, &report).unwrap();
+            classify_scrub_failures(&fs, &oracle_objects, &fault_log, &report).unwrap();
         assert!(
             !classification.unexpected.is_empty(),
             "damage within the parity budget must still fail the run"
@@ -1188,7 +1196,7 @@ mod tests {
         let committed = vec![0x5Au8; 8192];
         let mut extents = Vec::new();
         {
-            let fs = ArgosFs::create_loop_legacy(
+            let fs = certified::create(
                 &images,
                 VolumeConfig {
                     k: 2,
@@ -1200,7 +1208,6 @@ mod tests {
                 },
                 32 * 1024 * 1024,
                 "argosfs-ztest-unit",
-                false,
             )
             .unwrap();
             ensure_dir(&fs, "/committed").unwrap();
@@ -1218,16 +1225,23 @@ mod tests {
             );
             oracle.save(&oracle_path).unwrap();
 
-            let meta = fs.metadata_snapshot();
             let ino = fs.resolve_path("/committed/keep.bin", true).unwrap();
-            let inode = meta.inodes.get(&ino).unwrap();
-            let block = &inode.blocks[0];
+            let block = fs.file_block(ino, 0).unwrap().unwrap();
+            let devices = fs
+                .inspect(|p| p.member_devices())
+                .unwrap()
+                .into_iter()
+                .map(|d| (d.device_id, d.path))
+                .collect::<BTreeMap<_, _>>();
             for shard in block.shards.iter().take(3) {
                 let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
                     panic!("committed shard is not a raw extent");
                 };
-                let disk = meta.disks.get(&extent.disk_id).unwrap();
-                extents.push((disk.path.clone(), extent.disk_id.clone(), extent.offset));
+                extents.push((
+                    devices[&extent.disk_id].clone(),
+                    extent.disk_id.clone(),
+                    extent.offset,
+                ));
             }
         }
         assert_eq!(extents.len(), 3);
@@ -1269,7 +1283,7 @@ mod tests {
             0,
             "expected-loss path must be removed from the oracle"
         );
-        let fs = ArgosFs::open_loop(&images, false).unwrap();
+        let fs = certified::open(&images).unwrap();
         assert!(
             fs.resolve_path("/committed/keep.bin", true).is_err(),
             "expected-loss file must be removed from the pool"

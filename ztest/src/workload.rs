@@ -4,8 +4,8 @@ use crate::fault::{FaultBackend, FaultConfig, FaultStats};
 use crate::oracle::{FileRecord, Oracle};
 use anyhow::{anyhow, Context, Result};
 use argosfs::storage::backend::StorageBackend;
-use argosfs::types::NodeKind;
-use argosfs::{ArgosError, ArgosFs};
+use argosfs::storage::raw::paged_metadata::objects::NamespaceKind;
+use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -117,7 +117,7 @@ pub fn run_worker(config: WorkerConfig) -> Result<()> {
 
     let fs = {
         let fault = fault.clone();
-        ArgosFs::open_loop_with_backend(&config.images, true, move |inner| {
+        crate::certified::open_with_backend(&config.images, move |inner| {
             fault.set_inner(inner);
             fault.clone() as Arc<dyn StorageBackend>
         })
@@ -164,7 +164,7 @@ pub fn run_worker(config: WorkerConfig) -> Result<()> {
     }
 }
 
-fn bootstrap_oracle(fs: &ArgosFs, config: &WorkerConfig) -> Result<()> {
+fn bootstrap_oracle(fs: &Volume, config: &WorkerConfig) -> Result<()> {
     let mut oracle = Oracle::load(&config.oracle)?;
     let epoch = oracle.next_epoch();
     let dir = epoch_dir(epoch);
@@ -183,7 +183,7 @@ fn bootstrap_oracle(fs: &ArgosFs, config: &WorkerConfig) -> Result<()> {
     Ok(())
 }
 
-fn committed_loop(fs: ArgosFs, oracle_path: PathBuf, config: WorkerConfig) -> Result<()> {
+fn committed_loop(fs: Volume, oracle_path: PathBuf, config: WorkerConfig) -> Result<()> {
     let mut oracle = Oracle::load(&oracle_path)?;
     let mut rng = LocalRng::new(config.seed ^ 0xC0DE_1234_5678_9ABC);
     loop {
@@ -213,7 +213,7 @@ fn committed_loop(fs: ArgosFs, oracle_path: PathBuf, config: WorkerConfig) -> Re
 }
 
 fn write_epoch(
-    fs: &ArgosFs,
+    fs: &Volume,
     dir: &str,
     _epoch: u64,
     config: &WorkerConfig,
@@ -240,7 +240,7 @@ fn write_epoch(
     Ok(records)
 }
 
-fn chaos_loop(fs: ArgosFs, config: WorkerConfig, thread_index: usize, stats: Arc<FaultStats>) -> ! {
+fn chaos_loop(fs: Volume, config: WorkerConfig, thread_index: usize, stats: Arc<FaultStats>) -> ! {
     let mut rng = LocalRng::new(
         config
             .seed
@@ -384,7 +384,7 @@ fn chaos_loop(fs: ArgosFs, config: WorkerConfig, thread_index: usize, stats: Arc
             }
             10 => {
                 let name = model.name("dir");
-                let _ = fs.mkdir(&format!("{root}/{name}"), 0o755);
+                let _ = fs.mkdir(format!("{root}/{name}"), 0o755);
             }
             _ => {
                 if let Some(path) = pick(&model.files, &mut rng) {
@@ -406,7 +406,7 @@ fn pick(values: &BTreeMap<String, Vec<u8>>, rng: &mut LocalRng) -> Option<String
     values.keys().nth(index).cloned()
 }
 
-pub fn ensure_dir(fs: &ArgosFs, path: &str) -> Result<()> {
+pub fn ensure_dir(fs: &Volume, path: &str) -> Result<()> {
     match fs.mkdir(path, 0o755) {
         Ok(_) | Err(ArgosError::AlreadyExists(_)) => Ok(()),
         Err(err) => Err(anyhow!("mkdir {path}: {err}")),
@@ -420,27 +420,27 @@ pub fn epoch_dir(epoch: u64) -> String {
 /// Remove committed epoch directories that the durable oracle does not name.
 /// This cleans up partial epochs from a crash and retired epochs from a crash
 /// between the oracle rename and the delete loop.
-pub fn cleanup_unpublished(fs: &ArgosFs, oracle: &Oracle) {
+pub fn cleanup_unpublished(fs: &Volume, oracle: &Oracle) {
     let _ = cleanup_unpublished_inner(fs, oracle, true);
 }
 
-pub fn cleanup_unpublished_checked(fs: &ArgosFs, oracle: &Oracle) -> Result<()> {
+pub fn cleanup_unpublished_checked(fs: &Volume, oracle: &Oracle) -> Result<()> {
     cleanup_unpublished_inner(fs, oracle, false)
 }
 
-fn cleanup_unpublished_inner(fs: &ArgosFs, oracle: &Oracle, best_effort: bool) -> Result<()> {
+fn cleanup_unpublished_inner(fs: &Volume, oracle: &Oracle, best_effort: bool) -> Result<()> {
     let root = "/committed";
     let ino = fs.resolve_path(root, true)?;
-    for entry in fs.readdir(ino)? {
-        let Some(epoch) = entry
-            .name
+    for (name, _) in fs.readdir(ino)? {
+        let name = String::from_utf8(name)?;
+        let Some(epoch) = name
             .strip_prefix("epoch-")
             .and_then(|digits| digits.parse::<u64>().ok())
         else {
             continue;
         };
         if !oracle.epochs.contains_key(&epoch) {
-            let result = remove_tree_inner(fs, &format!("{root}/{}", entry.name), best_effort);
+            let result = remove_tree_inner(fs, &format!("{root}/{name}"), best_effort);
             if !best_effort {
                 result?;
             }
@@ -449,39 +449,37 @@ fn cleanup_unpublished_inner(fs: &ArgosFs, oracle: &Oracle, best_effort: bool) -
     Ok(())
 }
 
-pub fn remove_tree(fs: &ArgosFs, path: &str) {
+pub fn remove_tree(fs: &Volume, path: &str) {
     let _ = remove_tree_inner(fs, path, true);
 }
 
-pub fn remove_tree_checked(fs: &ArgosFs, path: &str) -> Result<()> {
+pub fn remove_tree_checked(fs: &Volume, path: &str) -> Result<()> {
     remove_tree_inner(fs, path, false)
 }
 
-fn remove_tree_inner(fs: &ArgosFs, path: &str, best_effort: bool) -> Result<()> {
+fn remove_tree_inner(fs: &Volume, path: &str, best_effort: bool) -> Result<()> {
     let attr = match fs.attr_path(path, false) {
         Ok(attr) => attr,
         Err(ArgosError::NotFound(_)) => return Ok(()),
         Err(err) => return Err(err.into()),
     };
     match attr.kind {
-        NodeKind::Directory => {
-            let entries = match fs.readdir(attr.ino) {
+        NamespaceKind::Directory => {
+            let entries = match fs.readdir(attr.id) {
                 Ok(entries) => entries,
                 Err(_) if best_effort => Vec::new(),
                 Err(err) => return Err(err.into()),
             };
-            for entry in entries {
-                if entry.name == "." || entry.name == ".." {
-                    continue;
-                }
-                let result = remove_tree_inner(fs, &format!("{path}/{}", entry.name), best_effort);
+            for (name, _) in entries {
+                let name = String::from_utf8(name)?;
+                let result = remove_tree_inner(fs, &format!("{path}/{name}"), best_effort);
                 if !best_effort {
                     result?;
                 }
             }
             fs.rmdir_path(path)?;
         }
-        NodeKind::File | NodeKind::Symlink | NodeKind::Special => {
+        _ => {
             fs.unlink_path(path)?;
         }
     }
@@ -489,7 +487,7 @@ fn remove_tree_inner(fs: &ArgosFs, path: &str, best_effort: bool) -> Result<()> 
 }
 
 /// Verify the durable oracle after a crash. Returns a list of violated paths.
-pub fn verify_oracle(fs: &ArgosFs, oracle: &Oracle) -> Vec<String> {
+pub fn verify_oracle(fs: &Volume, oracle: &Oracle) -> Vec<String> {
     let mut failures = Vec::new();
     for (path, record) in oracle.all_files() {
         match fs.read_file(path, false) {

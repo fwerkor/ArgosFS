@@ -44,12 +44,6 @@ struct RunArgs {
     work_dir: Option<PathBuf>,
     #[arg(long)]
     keep_work_dir: bool,
-    /// Explicitly select authenticated paged metadata (the default).
-    #[arg(long, conflicts_with = "legacy_metadata")]
-    paged_metadata: bool,
-    /// Exercise the original checkpoint/journal format instead.
-    #[arg(long)]
-    legacy_metadata: bool,
     /// Number of crash/recover cycles.
     #[arg(long, default_value_t = 5)]
     cycles: usize,
@@ -155,10 +149,6 @@ struct ModelArgs {
     seed: u64,
     #[arg(long, default_value_t = 64)]
     operations: usize,
-    #[arg(long, conflicts_with = "legacy_metadata")]
-    paged_metadata: bool,
-    #[arg(long)]
-    legacy_metadata: bool,
     #[arg(long)]
     topology: bool,
     /// Combine feature checks with a varied pool configuration and repeated topology rounds.
@@ -186,16 +176,12 @@ struct MixedArgs {
     seed: u64,
     #[arg(long, default_value_t = 2)]
     rounds: usize,
-    #[arg(long)]
-    legacy_metadata: bool,
 }
 
 #[derive(Parser)]
 struct SweepArgs {
     #[arg(long)]
     work_dir: PathBuf,
-    #[arg(long)]
-    legacy_metadata: bool,
     #[arg(long, default_value_t = 512)]
     max_boundaries: u64,
     /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr.
@@ -223,12 +209,7 @@ fn dispatch() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
         }
-        Command::Mixed(args) => argosfs_ztest::mixed::run(
-            &args.work_dir,
-            !args.legacy_metadata,
-            args.seed,
-            args.rounds,
-        ),
+        Command::Mixed(args) => argosfs_ztest::mixed::run(&args.work_dir, args.seed, args.rounds),
         Command::Sweep(args) => {
             use argosfs_ztest::atomic::Mutation;
             let ops = if args.operations.is_empty() {
@@ -244,12 +225,7 @@ fn dispatch() -> Result<()> {
                     })
                     .collect::<Result<Vec<_>>>()?
             };
-            argosfs_ztest::atomic::sweep(
-                &args.work_dir,
-                !args.legacy_metadata,
-                args.max_boundaries,
-                &ops,
-            )
+            argosfs_ztest::atomic::sweep(&args.work_dir, args.max_boundaries, &ops)
         }
         Command::Model(args) => {
             let trace = if let Some(path) = args.replay {
@@ -257,7 +233,6 @@ fn dispatch() -> Result<()> {
             } else {
                 let trace = argosfs_ztest::model::Trace::generate(
                     args.seed,
-                    !args.legacy_metadata,
                     args.operations,
                     args.topology,
                 );
@@ -352,7 +327,6 @@ fn run_config(args: RunArgs) -> Result<RunConfig> {
     Ok(RunConfig {
         work_dir: args.work_dir,
         keep_work_dir: args.keep_work_dir,
-        paged_metadata: !args.legacy_metadata,
         cycles: args.cycles,
         seed: args.seed,
         devices: args.devices,

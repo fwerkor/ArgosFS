@@ -159,7 +159,7 @@ jobs:
           cargo clippy --manifest-path ztest/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path ztest/Cargo.toml --locked
           cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 356 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
-          cargo run --manifest-path ztest/Cargo.toml --locked -- run --legacy-metadata --seed 356 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
+          cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 357 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
 
       - name: Check strict ztest model and interrupted recovery
         run: |
@@ -167,19 +167,19 @@ jobs:
           bin="$(cargo metadata --manifest-path ztest/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/argosfs-ztest"
           root="$RUNNER_TEMP/ztest-extended"
           mkdir -p "$root"
-          "$bin" model --work-dir "$root/legacy-model" --seed 356 --operations 32 --legacy-metadata --topology
-          "$bin" model --work-dir "$root/paged-model" --seed 356 --operations 32 --paged-metadata --topology
-          "$bin" model --work-dir "$root/replay" --replay "$root/paged-model/trace.json"
-          "$bin" mixed --work-dir "$root/mixed-legacy" --legacy-metadata --seed 356 --rounds 1
-          "$bin" mixed --work-dir "$root/mixed-paged" --seed 356 --rounds 1
-          "$bin" sweep --work-dir "$root/sweep-legacy" --legacy-metadata --operations rename,range
-          "$bin" sweep --work-dir "$root/sweep-paged" --operations rename,range
-          for format in --legacy-metadata --paged-metadata; do
-            "$bin" model --work-dir "$root/combined-$format" "$format" --seed 356 --operations 72 --topology --profile zstd-deferred --directory-entries 12
+          "$bin" model --work-dir "$root/model-357" --seed 357 --operations 32 --topology
+          "$bin" model --work-dir "$root/model-356" --seed 356 --operations 32 --topology
+          "$bin" model --work-dir "$root/replay" --replay "$root/model-356/trace.json"
+          "$bin" mixed --work-dir "$root/mixed-357" --seed 357 --rounds 1
+          "$bin" mixed --work-dir "$root/mixed-356" --seed 356 --rounds 1
+          "$bin" sweep --work-dir "$root/sweep-other" --operations delete,overwrite
+          "$bin" sweep --work-dir "$root/sweep" --operations rename,range
+          for seed in 356 357; do
+            "$bin" model --work-dir "$root/combined-$seed" --seed "$seed" --operations 72 --topology --profile zstd-deferred --directory-entries 12
           done
-          "$bin" model --work-dir "$root/capacity" --paged-metadata --seed 356 --operations 0 --profile uncompressed
-          for format in --legacy-metadata --paged-metadata; do
-            "$bin" run --work-dir "$root/recovery-$format" "$format" --seed 356 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0 --reorder-pending --recovery-cuts 2 --recovery-eios 1
+          "$bin" model --work-dir "$root/capacity" --seed 356 --operations 0 --profile uncompressed
+          for seed in 356 357; do
+            "$bin" run --work-dir "$root/recovery-$seed" --seed "$seed" --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0 --reorder-pending --recovery-cuts 2 --recovery-eios 1
           done
 
       - name: Upload extended ztest failure artifacts

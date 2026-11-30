@@ -295,6 +295,10 @@ impl FaultBackend {
         *self.failed_member.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
     }
 
+    pub fn restore_member(&self) {
+        *self.failed_member.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     pub fn failed_member_ios(&self) -> u64 {
         self.failed_member_ios.load(Ordering::SeqCst)
     }
