@@ -132,7 +132,7 @@ fn tier_policy_reencodes_objects_and_reports_per_tier_usage() {
         },
         paths: Default::default(),
     };
-    let report = fs.apply_tier_policy(&policy).unwrap();
+    let report = fs.apply_tier_policy(&policy, &layout).unwrap();
     assert_eq!(
         report.migrated, 1,
         "only the small file is within the hot cap"
@@ -176,7 +176,7 @@ fn tier_policy_demotes_idle_candidates_to_cold() {
         },
         paths: Default::default(),
     };
-    let report = fs.apply_tier_policy(&policy).unwrap();
+    let report = fs.apply_tier_policy(&policy, &layout).unwrap();
     assert_eq!(report.migrated, 1);
     assert_eq!(
         fs.stat("live", id).unwrap().storage_class,
@@ -184,6 +184,6 @@ fn tier_policy_demotes_idle_candidates_to_cold() {
     );
     assert_eq!(fs.read_at("live", id, 0, 16).unwrap(), b"payload");
     // Applying it again is a no-op: the tier already matches.
-    assert_eq!(fs.apply_tier_policy(&policy).unwrap().migrated, 0);
+    assert_eq!(fs.apply_tier_policy(&policy, &layout).unwrap().migrated, 0);
     fs.audit().unwrap();
 }

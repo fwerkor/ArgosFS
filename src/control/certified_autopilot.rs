@@ -137,7 +137,7 @@ pub fn run(
                     policies: policy.placement.clone(),
                     paths: policy.paths.clone(),
                 };
-                result = json!(pool.fs.apply_tier_policy(&tier)?);
+                result = json!(pool.fs.apply_tier_policy(&tier, &pool.layout)?);
             }
             "collect-retired" => {}
             _ => unreachable!(),

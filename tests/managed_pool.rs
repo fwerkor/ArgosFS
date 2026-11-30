@@ -1428,3 +1428,52 @@ fn atomic_whole_file_replacement_retains_quota_links_and_snapshots() {
     assert_eq!(pool.fs.read_at("saved", id, 0, old.len()).unwrap(), old);
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn tier_migration_preserves_configured_parity_and_compression_on_missing_member() {
+    use argosfs::control::autopilot::{PlacementPolicy, TierPolicy};
+    use argosfs::types::{Compression, StorageTier};
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = images(&tmp, 3);
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "tier-parity").unwrap();
+    pool.fs
+        .set_compression_policy(Compression::None, 0)
+        .unwrap();
+    pool.layout.compression = Compression::None;
+    pool.layout.compression_level = 0;
+    let id = pool
+        .fs
+        .create("live", 1, b"hot", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let data: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+    pool.fs
+        .write_at("live", id, 0, &data, &pool.layout)
+        .unwrap();
+    pool.fs.fork_view("live", "before", false).unwrap();
+    let policy = TierPolicy {
+        policies: PlacementPolicy {
+            hot_max_bytes: Some(65536),
+            ..Default::default()
+        },
+        paths: Default::default(),
+    };
+    assert_eq!(
+        pool.fs
+            .apply_tier_policy(&policy, &pool.layout)
+            .unwrap()
+            .migrated,
+        1
+    );
+    let block = pool.fs.file_block("live", id, 0).unwrap().unwrap();
+    assert_eq!(block.layout_id, "managed-rs-v1:2:1");
+    assert_eq!(block.codec, Compression::None);
+    assert_eq!(block.shards.len(), 3);
+    assert_eq!(block.storage_class, StorageTier::Hot);
+    pool.fs.audit().unwrap();
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+    assert_eq!(pool.fs.read_at("live", id, 0, data.len()).unwrap(), data);
+    assert_eq!(pool.fs.read_at("before", id, 0, data.len()).unwrap(), data);
+    pool.fs.audit().unwrap();
+}

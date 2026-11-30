@@ -2259,6 +2259,7 @@ impl ManagedFilesystem {
     pub fn apply_tier_policy(
         &mut self,
         policy: &crate::control::autopilot::TierPolicy,
+        base: &ObjectLayout,
     ) -> Result<TierMigrationReport> {
         let mut report = TierMigrationReport::default();
         // Collect the candidate set before mutating, so an inode is only
@@ -2294,7 +2295,7 @@ impl ManagedFilesystem {
             targets.push((inode.id, next));
         }
         for (id, to) in targets {
-            let Some(next) = policy.tier_layout(to, &self.inner.layout_template()?) else {
+            let Some(next) = policy.tier_layout(to, base) else {
                 report.skipped = report.skipped.saturating_add(1);
                 continue;
             };

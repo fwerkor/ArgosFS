@@ -533,20 +533,6 @@ impl ManagedObjectGraph {
         self.graph.tree.commit(&changes).map(|_| ())
     }
 
-    /// Layout template for a tier: the pool's shard geometry with the tier
-    /// recorded on it. `None` means no language defines that tier yet.
-    pub(super) fn layout_template(&self) -> Result<ObjectLayout> {
-        let (data_shards, parity_shards) = (self.regions.len(), 0);
-        Ok(ObjectLayout {
-            data_shards,
-            parity_shards,
-            devices: self.regions.keys().cloned().collect(),
-            compression: crate::types::Compression::Lz4,
-            compression_level: 3,
-            tier: crate::types::StorageTier::Warm,
-        })
-    }
-
     pub(super) fn fenced(&self) -> bool {
         self.graph.tree.fenced
     }

@@ -51,7 +51,7 @@ impl Arena {
         Ok(())
     }
 
-    /// V3 reserves a deterministic tail for its self-contained physical
+    /// certified reserves a deterministic tail for its self-contained physical
     /// allocation map. Existing numeric-key arenas retain their exact layout.
     pub(super) fn views<K: TreeKey>(
         &self,
@@ -75,7 +75,7 @@ impl Arena {
         }
         if low < RESERVED_PAGES + 2 {
             return Err(ArgosError::Invalid(
-                "V3 arena too small for physical allocator".into(),
+                "certified arena too small for physical allocator".into(),
             ));
         }
         let mut data = self.clone();
@@ -575,7 +575,7 @@ impl<K: TreeKey> Scanner<'_, K> {
     fn catalog(&mut self, ptr: Ptr, allow_snapshots: bool) -> Result<()> {
         let node = self.visit(ptr)?;
         let ScanNode::Catalog(roots) = &*node else {
-            return Err(corrupt("V3 root is not a catalog"));
+            return Err(corrupt("certified root is not a catalog"));
         };
         self.prefetch(roots.iter().map(|(_, ptr)| *ptr));
         for (domain, ptr) in roots {
@@ -907,18 +907,18 @@ impl<K: TreeKey> Member<K> {
         let map = self
             .allocation
             .as_ref()
-            .ok_or_else(|| corrupt("missing V3 allocator"))?;
+            .ok_or_else(|| corrupt("missing certified allocator"))?;
         let slot = self
             .root_slot(current)
-            .ok_or_else(|| corrupt("member has no current V3 root"))?;
+            .ok_or_else(|| corrupt("member has no current certified root"))?;
         if !self.paired(slot) {
             return Err(corrupt(
-                "V3 allocator/alternate root pairing needs recovery",
+                "certified allocator/alternate root pairing needs recovery",
             ));
         }
         let (roots, graph) = self.scan_graph(backend)?;
         if roots != self.headers {
-            return Err(corrupt("V3 retained logical root is damaged"));
+            return Err(corrupt("certified retained logical root is damaged"));
         }
         let mut expected = BTreeMap::new();
         for (page, entry) in graph {
@@ -930,7 +930,7 @@ impl<K: TreeKey> Member<K> {
         }
         if map.allocated_entries(backend, self.allocator_root(slot))? != expected {
             return Err(corrupt(
-                "V3 physical allocator differs from reachable root graph",
+                "certified physical allocator differs from reachable root graph",
             ));
         }
         Ok(())
@@ -1046,7 +1046,7 @@ impl<K: TreeKey> Member<K> {
         backend: &dyn StorageBackend,
         keep: usize,
         txid: u64,
-        features: Option<V3Features>,
+        features: Option<MetadataFeatures>,
         allow_reserve: bool,
         build: impl FnOnce(&mut Plan<'_, K>) -> Result<Option<Ptr>>,
     ) -> Result<Prepared> {
@@ -1216,7 +1216,7 @@ impl<K: TreeKey> Member<K> {
         }
         let load = |counts: &mut BTreeMap<u64, u32>, page: u64| -> Result<u32> {
             if page < RESERVED_PAGES || page >= self.data.pages() {
-                return Err(corrupt("logical pointer outside V3 data arena"));
+                return Err(corrupt("logical pointer outside certified data arena"));
             }
             if let Some(&count) = counts.get(&page) {
                 return Ok(count);
@@ -1232,7 +1232,9 @@ impl<K: TreeKey> Member<K> {
         let mut identities = BTreeMap::new();
         for (&page, staged) in &plan.pages {
             if staged.ptr.page != page || load(&mut counts, page)? != 0 {
-                return Err(corrupt("V3 plan attempted to overwrite referenced page"));
+                return Err(corrupt(
+                    "certified plan attempted to overwrite referenced page",
+                ));
             }
             identities.insert(page, staged.ptr.hash);
         }
@@ -1249,15 +1251,17 @@ impl<K: TreeKey> Member<K> {
                 .insert(ptr.page, ptr.hash)
                 .is_some_and(|hash| hash != ptr.hash)
             {
-                return Err(corrupt("V3 plan has conflicting physical page identities"));
+                return Err(corrupt(
+                    "certified plan has conflicting physical page identities",
+                ));
             }
             let count = load(&mut counts, ptr.page)?;
             if let Some(staged) = plan.pages.get(&ptr.page) {
                 if staged.ptr != ptr {
-                    return Err(corrupt("V3 staged reference mismatch"));
+                    return Err(corrupt("certified staged reference mismatch"));
                 }
             } else if count == 0 {
-                return Err(corrupt("V3 plan references an unallocated page"));
+                return Err(corrupt("certified plan references an unallocated page"));
             }
             counts.insert(
                 ptr.page,
@@ -1271,7 +1275,7 @@ impl<K: TreeKey> Member<K> {
             .keys()
             .any(|page| counts.get(page).copied().unwrap_or(0) == 0)
         {
-            return Err(corrupt("V3 plan has unreachable staged page"));
+            return Err(corrupt("certified plan has unreachable staged page"));
         }
         // Release only the overwritten root after adding the new edges.
         // A zero transition is the only reason to read/release descendants.
@@ -1284,7 +1288,7 @@ impl<K: TreeKey> Member<K> {
                 .insert(ptr.page, ptr.hash)
                 .is_some_and(|hash| hash != ptr.hash)
             {
-                return Err(corrupt("V3 retired page identity mismatch"));
+                return Err(corrupt("certified retired page identity mismatch"));
             }
             let count = load(&mut counts, ptr.page)?
                 .checked_sub(1)
@@ -1312,7 +1316,7 @@ impl<K: TreeKey> Member<K> {
             features: plan
                 .root
                 .physical
-                .ok_or_else(|| corrupt("missing V3 feature set"))?
+                .ok_or_else(|| corrupt("missing certified feature set"))?
                 .features,
         });
         plan.allocation = Some(allocation);
@@ -1442,7 +1446,7 @@ impl<K: TreeKey> Member<K> {
         if let Some(allocation) = &plan.allocation {
             self.allocation
                 .as_ref()
-                .ok_or_else(|| corrupt("missing V3 allocation map"))?
+                .ok_or_else(|| corrupt("missing certified allocation map"))?
                 .write_prepared(backend, allocation)?;
         }
         Ok(())
@@ -1616,7 +1620,7 @@ impl<K: TreeKey> Member<K> {
             return Err(ArgosError::NotFound("snapshot".into()));
         };
         let Node::Catalog(roots) = self.data.read_node::<K>(backend, ptr)? else {
-            return Err(corrupt("missing V3 catalog"));
+            return Err(corrupt("missing certified catalog"));
         };
         let mut next = roots
             .into_iter()
@@ -2012,7 +2016,7 @@ impl<K: TreeKey> Plan<'_, K> {
         let mut roots = match root {
             Some(ptr) => match self.read(ptr)? {
                 Node::Catalog(roots) => roots.into_iter().collect::<BTreeMap<_, _>>(),
-                _ => return Err(corrupt("V3 transaction root is not a catalog")),
+                _ => return Err(corrupt("certified transaction root is not a catalog")),
             },
             None => BTreeMap::new(),
         };
@@ -2021,7 +2025,7 @@ impl<K: TreeKey> Plan<'_, K> {
         for (key, value) in changes {
             let domain = key
                 .domain_id()
-                .ok_or_else(|| corrupt("V3 key missing domain"))?;
+                .ok_or_else(|| corrupt("certified key missing domain"))?;
             grouped.entry(domain).or_default().push((key, value));
         }
         for (domain, changes) in grouped {
@@ -2092,7 +2096,9 @@ impl<K: TreeKey> Plan<'_, K> {
             return Ok(None);
         }
         if roots.len() > NODE_CAPACITY / 42 {
-            return Err(ArgosError::FileTooLarge("V3 root catalog capacity".into()));
+            return Err(ArgosError::FileTooLarge(
+                "certified root catalog capacity".into(),
+            ));
         }
         self.store(Node::Catalog(roots.into_iter().collect()), root)
             .map(Some)

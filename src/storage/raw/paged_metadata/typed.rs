@@ -13,7 +13,7 @@ const HEADER: usize = 12;
 pub fn encode_record(value: &impl Serialize) -> Result<Vec<u8>> {
     let json = serde_json::to_vec(value)?;
     if json.len() > MAX_RECORD {
-        return Err(ArgosError::FileTooLarge("V3 metadata record".into()));
+        return Err(ArgosError::FileTooLarge("certified metadata record".into()));
     }
     let size = json.len();
     let compressed = lz4_flex::compress(&json);
@@ -32,14 +32,15 @@ pub fn encode_record(value: &impl Serialize) -> Result<Vec<u8>> {
 }
 
 pub fn decode_record<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let corrupt = || ArgosError::CorruptedMetadata("invalid V3 metadata record envelope".into());
+    let corrupt =
+        || ArgosError::CorruptedMetadata("invalid certified metadata record envelope".into());
     if bytes.len() < HEADER || &bytes[..4] != MAGIC {
         return Err(corrupt());
     }
     let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
     if version != VERSION {
         return Err(ArgosError::IncompatibleFormat(format!(
-            "V3 record version {version}"
+            "certified record version {version}"
         )));
     }
     let codec = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
@@ -59,7 +60,7 @@ pub fn decode_record<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
         }
         0 | 1 => Err(corrupt()),
         _ => Err(ArgosError::IncompatibleFormat(format!(
-            "V3 record codec {codec}"
+            "certified record codec {codec}"
         ))),
     }
 }

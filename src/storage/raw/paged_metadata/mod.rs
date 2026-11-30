@@ -1,12 +1,7 @@
-//! Experimental persistent metadata engine for an explicitly reserved raw
-//! region. This is the opt-in raw paged format, separate from legacy
-//! checkpoint storage. Fixed membership is authenticated by the manifest.
-//!
-//! Fixed membership, majority quorum, one serialized writer. Each device has
-//! a private page allocator and two checksummed root slots. Commit writes
-//! unreachable COW pages and flushes them before publishing the new root.
-//! Reopening verifies both root graphs and reconstructs free space; steady
-//! state commits update reference counts only on changed paths.
+//! Authenticated copy-on-write metadata tree used by every pool.
+//! The ordered compound-key codec, quorum certificates and per-member
+//! persistent allocator are the sole production format. Publication
+//! flushes unreachable pages before certifying a new logical root.
 mod member;
 pub mod objects;
 pub mod physical;
@@ -16,7 +11,7 @@ mod typed_cache;
 pub use reader::CertifiedReader;
 pub use typed_cache::{CacheInfo, RecordCache};
 mod wire;
-pub use wire::{TreeKey, TypedKey, V3Features};
+pub use wire::{MetadataFeatures, TreeKey, TypedKey};
 
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
@@ -51,8 +46,10 @@ pub(super) enum SnapshotEdit<K> {
 
 /// Sorted, unique changes. None deletes a record; Some(empty) is a value.
 pub type TreeChanges<K> = BTreeMap<K, Option<Vec<u8>>>;
+#[cfg(test)]
 pub type Changes = TreeChanges<u64>;
 pub type TypedChanges = TreeChanges<TypedKey>;
+#[cfg(test)]
 pub type PagedMetadata = MetadataTree<u64>;
 pub type TypedMetadata = MetadataTree<TypedKey>;
 
@@ -1041,7 +1038,7 @@ impl MetadataTree<TypedKey> {
             || !Arc::ptr_eq(&self.backend, &source.backend)
         {
             return Err(ArgosError::Conflict(
-                "V3 graph transfer requires empty same-pool disjoint staging".into(),
+                "certified graph transfer requires empty same-pool disjoint staging".into(),
             ));
         }
         for target in &self.members {
@@ -1053,7 +1050,7 @@ impl MetadataTree<TypedKey> {
                     && b.offset < a.offset.saturating_add(a.length)
                 {
                     return Err(ArgosError::Conflict(
-                        "V3 graph transfer arenas overlap".into(),
+                        "certified graph transfer arenas overlap".into(),
                     ));
                 }
             }
@@ -1081,7 +1078,7 @@ impl MetadataTree<TypedKey> {
             } else {
                 failures.insert(
                     target.arena.disk_id.clone(),
-                    last.unwrap_or_else(|| "no verified V3 transfer source".into()),
+                    last.unwrap_or_else(|| "no verified certified transfer source".into()),
                 );
             }
         }

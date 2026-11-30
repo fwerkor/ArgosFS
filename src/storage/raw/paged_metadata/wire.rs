@@ -15,7 +15,7 @@ pub(super) const MAX_VALUE: usize = 1024 * 1024 * 1024;
 pub(super) type Hash = [u8; 32];
 pub(super) type Bytes = [u8; PAGE_SIZE];
 
-/// The legacy numeric codec and the new ordered compound-key codec share
+/// The test-only numeric codec and production ordered compound-key codec share
 /// the COW machinery, but deliberately have disjoint wire magics.
 pub trait TreeKey: sealed::Sealed + Clone + Ord + std::fmt::Debug + Send + Sync {
     const PAGE_MAGIC: &'static [u8; 8];
@@ -32,9 +32,11 @@ pub trait TreeKey: sealed::Sealed + Clone + Ord + std::fmt::Debug + Send + Sync 
 }
 mod sealed {
     pub trait Sealed {}
+    #[cfg(test)]
     impl Sealed for u64 {}
     impl Sealed for super::TypedKey {}
 }
+#[cfg(test)]
 impl TreeKey for u64 {
     const PAGE_MAGIC: &'static [u8; 8] = b"ARGPG001";
     const ROOT_MAGIC: &'static [u8; 8] = b"ARGRT001";
@@ -504,13 +506,13 @@ impl<K: TreeKey> Node<K> {
 /// compatible feature is preserved; unknown read-only-compatible features
 /// prevent writes; unknown incompatible features prevent all access.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct V3Features {
+pub struct MetadataFeatures {
     pub compat: u64,
     pub ro_compat: u64,
     pub incompat: u64,
 }
 
-impl Default for V3Features {
+impl Default for MetadataFeatures {
     fn default() -> Self {
         Self {
             compat: 0,
@@ -520,21 +522,20 @@ impl Default for V3Features {
     }
 }
 
-impl V3Features {
-    // Bit 3 is reserved for the final logical object/ownership format.
-    // Bit 63 marks this incompatible, unshipped extent-pin prototype.
+impl MetadataFeatures {
+    // Keep the established authenticated feature bitmap unchanged.
     const REQUIRED: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 63);
 
     pub fn validate(self, writable: bool) -> Result<()> {
         if self.incompat != Self::REQUIRED {
             return Err(ArgosError::IncompatibleFormat(format!(
-                "unsupported V3 incompatible features: {:#x}",
+                "unsupported certified incompatible features: {:#x}",
                 self.incompat
             )));
         }
         if writable && self.ro_compat != 0 {
             return Err(ArgosError::ReadonlyRequired(format!(
-                "unsupported V3 read-only features: {:#x}",
+                "unsupported certified read-only features: {:#x}",
                 self.ro_compat
             )));
         }
@@ -556,7 +557,7 @@ impl V3Features {
 pub(super) struct PhysicalState {
     pub(super) allocator: super::physical::AllocatorRoot,
     pub(super) retained: Hash,
-    pub(super) features: V3Features,
+    pub(super) features: MetadataFeatures,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -616,7 +617,7 @@ impl Root {
         if K::PERSISTENT_ALLOCATOR {
             let physical = self
                 .physical
-                .expect("V3 root requires physical allocation state");
+                .expect("certified root requires physical allocation state");
             out[96..144].copy_from_slice(&physical.allocator.encode());
             out[144..176].copy_from_slice(&physical.retained);
             out[176..178].copy_from_slice(&1u16.to_le_bytes());
@@ -658,11 +659,11 @@ impl Root {
             let version = u16::from_le_bytes(bytes[176..178].try_into().unwrap());
             if version != 1 {
                 return Err(ArgosError::IncompatibleFormat(format!(
-                    "V3 root envelope version {version}"
+                    "certified root envelope version {version}"
                 )));
             }
             if bytes[178..184].iter().any(|&byte| byte != 0) {
-                return Err(corrupt("invalid V3 root envelope padding"));
+                return Err(corrupt("invalid certified root envelope padding"));
             }
             (
                 Some(PhysicalState {
@@ -670,7 +671,7 @@ impl Root {
                         bytes[96..144].try_into().unwrap(),
                     )?,
                     retained: bytes[144..176].try_into().unwrap(),
-                    features: V3Features {
+                    features: MetadataFeatures {
                         compat: u64::from_le_bytes(bytes[184..192].try_into().unwrap()),
                         ro_compat: u64::from_le_bytes(bytes[192..200].try_into().unwrap()),
                         incompat: u64::from_le_bytes(bytes[200..208].try_into().unwrap()),

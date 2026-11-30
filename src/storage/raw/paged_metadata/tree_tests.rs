@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn v3_compound_keys_fast_reader_and_bounded_range() {
+fn certified_compound_keys_fast_reader_and_bounded_range() {
     use super::typed::{decode_record, encode_record, Domain};
     let (_dir, backend, arenas) = fixture(3, 8192);
     let faults = Arc::new(FaultBackend::new(backend));
@@ -76,7 +76,7 @@ fn v3_compound_keys_fast_reader_and_bounded_range() {
 }
 
 #[test]
-fn v3_certified_reader_does_not_fall_back_after_certified_corruption() {
+fn certified_certified_reader_does_not_fall_back_after_certified_corruption() {
     let (_dir, backend, arenas) = fixture(3, 128);
     let key = TypedKey::new(1, b"test").unwrap();
     let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
@@ -107,7 +107,7 @@ fn v3_certified_reader_does_not_fall_back_after_certified_corruption() {
 }
 
 #[test]
-fn v3_certified_reader_requires_recovery_for_new_prepared_quorum() {
+fn certified_certified_reader_requires_recovery_for_new_prepared_quorum() {
     let (_dir, backend, arenas) = fixture(3, 128);
     let faults = Arc::new(FaultBackend::new(backend));
     let key = TypedKey::new(1, b"test").unwrap();
@@ -133,7 +133,7 @@ fn v3_certified_reader_requires_recovery_for_new_prepared_quorum() {
 }
 
 #[test]
-fn v3_variable_length_keys_survive_splits_merges_and_reopen() {
+fn certified_variable_length_keys_survive_splits_merges_and_reopen() {
     let (_dir, backend, arenas) = fixture(1, 4096);
     let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
     let mut expected = BTreeMap::new();
@@ -167,7 +167,7 @@ fn v3_variable_length_keys_survive_splits_merges_and_reopen() {
 }
 
 #[test]
-fn v3_record_envelope_and_atomic_parent_index() {
+fn certified_record_envelope_and_atomic_parent_index() {
     use super::typed::{decode_record, encode_record, Domain};
     let (_dir, backend, arenas) = fixture(1, 128);
     let mut tree = TypedMetadata::format(backend, POOL, arenas).unwrap();
@@ -252,7 +252,7 @@ fn managed_writable_cold_open_is_bounded_and_allocation_audit_matches() {
 }
 
 #[test]
-fn v3_reference_counts_reclaim_after_random_edits_and_reopens() {
+fn certified_reference_counts_reclaim_after_random_edits_and_reopens() {
     let (_dir, backend, arenas) = fixture(1, 192);
     let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
     let mut oracle = BTreeMap::new();
@@ -299,7 +299,7 @@ fn v3_reference_counts_reclaim_after_random_edits_and_reopens() {
 }
 
 #[test]
-fn v3_crash_boundaries_recover_exact_allocator_and_repair_returned_member() {
+fn certified_crash_boundaries_recover_exact_allocator_and_repair_returned_member() {
     let (_dir, backend, arenas) = fixture(3, 192);
     let faults = Arc::new(FaultBackend::new(backend));
     let key = TypedKey::new(1, b"data").unwrap();
@@ -345,7 +345,7 @@ fn v3_crash_boundaries_recover_exact_allocator_and_repair_returned_member() {
 }
 
 #[test]
-fn v3_corrupt_allocator_does_not_permit_unsafe_writes() {
+fn certified_corrupt_allocator_does_not_permit_unsafe_writes() {
     let (_dir, backend, arenas) = fixture(3, 128);
     let key = TypedKey::new(1, b"data").unwrap();
     let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
@@ -373,7 +373,7 @@ fn v3_corrupt_allocator_does_not_permit_unsafe_writes() {
 }
 
 #[test]
-fn v3_feature_negotiation_is_bound_to_latest_certified_root() {
+fn certified_feature_negotiation_is_bound_to_latest_certified_root() {
     for (ro, incompatible) in [(true, false), (false, true)] {
         let (_dir, backend, arenas) = fixture(3, 128);
         let key = TypedKey::new(1, b"key").unwrap();
@@ -427,7 +427,7 @@ fn v3_feature_negotiation_is_bound_to_latest_certified_root() {
 }
 
 #[test]
-fn v3_record_cache_is_bounded_and_reuses_positive_and_negative_lookups() {
+fn certified_record_cache_is_bounded_and_reuses_positive_and_negative_lookups() {
     use super::typed::RecordRead;
     let (_dir, backend, arenas) = fixture(1, 128);
     let faults = Arc::new(FaultBackend::new(backend));
@@ -463,7 +463,7 @@ fn v3_record_cache_is_bounded_and_reuses_positive_and_negative_lookups() {
 
 #[test]
 #[ignore = "large V3 standalone metadata engine cold-open regression"]
-fn v3_294k_records_writable_mount_is_path_bounded() {
+fn certified_294k_records_writable_mount_is_path_bounded() {
     use super::typed::Domain;
     let (_dir, backend, arenas) = fixture(1, 32768);
     let faults = Arc::new(FaultBackend::new(backend));
@@ -504,7 +504,7 @@ fn v3_294k_records_writable_mount_is_path_bounded() {
 
 #[test]
 #[ignore = "million-record V3 standalone metadata engine cold-open regression"]
-fn v3_million_records_writable_mount_is_path_bounded() {
+fn certified_million_records_writable_mount_is_path_bounded() {
     use super::typed::Domain;
     let (_dir, backend, arenas) = fixture(1, 131072);
     let faults = Arc::new(FaultBackend::new(backend));
@@ -544,7 +544,7 @@ fn v3_million_records_writable_mount_is_path_bounded() {
 }
 
 #[test]
-fn v3_catalog_independent_domains_and_atomic_cross_domain_updates() {
+fn certified_catalog_independent_domains_and_atomic_cross_domain_updates() {
     use super::typed::Domain;
     let (_dir, backend, arenas) = fixture(3, 4096);
     let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
@@ -601,7 +601,7 @@ fn v3_catalog_independent_domains_and_atomic_cross_domain_updates() {
 }
 
 #[test]
-fn v3_runtime_cache_retains_unchanged_keys_and_invalidates_mutations() {
+fn certified_runtime_cache_retains_unchanged_keys_and_invalidates_mutations() {
     use super::typed::Domain;
     let (_dir, backend, arenas) = fixture(3, 256);
     let faults = Arc::new(FaultBackend::new(backend));
@@ -650,7 +650,7 @@ fn v3_runtime_cache_retains_unchanged_keys_and_invalidates_mutations() {
 }
 
 #[test]
-fn v3_repair_current_root_with_abandoned_alternate_preserves_identity() {
+fn certified_repair_current_root_with_abandoned_alternate_preserves_identity() {
     use super::typed::Domain;
     let (_dir, backend, arenas) = fixture(3, 256);
     let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();

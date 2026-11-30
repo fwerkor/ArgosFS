@@ -446,7 +446,7 @@ fn tiering(dir: &Path, seed: u64) -> Result<()> {
         },
         paths: Default::default(),
     };
-    let report = fs.transact(|p| p.fs.apply_tier_policy(&policy))?;
+    let report = fs.transact(|p| p.fs.apply_tier_policy(&policy, &p.layout))?;
     ensure!(
         report.migrated > 0 && report.skipped == 0,
         "tier policy failed"
