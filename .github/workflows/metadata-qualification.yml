@@ -87,6 +87,9 @@ jobs:
           cargo build --release --locked --bin argosfs
           sudo python3 tests/fuse_ordered_acl.py --binary target/release/argosfs
           sudo python3 tests/fuse_kernel_writeback.py --binary target/release/argosfs
+      - name: Kill production mounts during certified namespace publication
+        run: |
+          sudo python3 scripts/qualification/mounted_crash_recovery.py --binary target/release/argosfs --cycles 12
 
   mounted-namespace-390:
     name: Issue 390 real mounted 333k-entry rsync

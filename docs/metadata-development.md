@@ -997,23 +997,47 @@ stale members and first retained member failures. Recoverable ENOSPC retains
 the previous certified generation, and a subsequent successful commit clears
 the corresponding failure diagnostic.
 
+The certified member envelope and physical device discovery no longer call
+the retired raw store. Host member addition, probing, removal and rebalance
+now use the same certified topology and allocation protocols as raw/loop pools.
+An addition publishes a durable pending discovery entry before initialization;
+reopen discovers initialized pending members and the certified epoch decides
+which are active. Removal evacuates first and retains detached images under
+a retired name. The integration regression exercises external host images,
+interrupted discovery-name publication and byte-exact recovery.
+
+Member observations are authenticated lifecycle records keyed by logical
+member and physical device UUID. SMART refresh and user health counters are
+persisted; replacement never inherits the old device's evidence. Autopilot
+uses real member health and respects the require-degraded condition.
+Administrative mark-disk accepts online/degraded/draining risk annotations;
+offline, failed and removed require explicit certified topology operations.
+The all-member coding layout intentionally rejects per-member tier/weight
+overrides until a placement policy for subset layouts is defined.
+
+The production FUSE SIGKILL test writes/fsyncs a temporary file, atomically
+replaces a committed record, kills the mount during the next operation and
+checks the recovered value against acknowledged and attempted generations.
+It also verifies an earlier snapshot and runs audit and payload scrub.
+The three-cycle local smoke passed; CI runs twelve cycles.
+
 Remaining gates, stated plainly:
 
-1. All unreachable legacy CLI fallback bodies have been removed. The
-   retired `volume`, `journal` and `store` modules and their public/test
-   consumers still require migration or deletion; shared superblock/member
-   helpers must move to the final engine first. Legacy Host administrative
-   commands for disk probing, SMART refresh, health overrides and some
-   topology operations still lack equivalent certified-engine adapters.
+1. All unreachable legacy CLI fallback bodies have been removed; member
+   headers, inspection and scanning are independent of the retired store.
+   Host topology and health adapters now use the certified engine.
+   The retired public `ArgosFs`, `volume`, `journal` and `store` implementations
+   still have library/test consumers, notably the standalone ztest and
+   legacy image-format harnesses. Migrate their behavioral coverage before
+   deleting the old source; a passing legacy workload is not proof of the
+   final engine's durability. Do not simply delete behavioral regressions.
 2. A full NFSv4 VFS/protocol qualification remains open. Linux native POSIX
-   ACL and authoritative ordered ACL negotiation are distinct mount policies;
-   neither implies that every other VFS access pattern has been tested.
-3. The retained validation must cover production-path faults and recovery
-   without depending on the retired data plane. Certification still serializes
-   stateful operations; the nonblocking statfs/commit-metrics paths do not
-   imply lock-free commits or online topology changes without pauses.
-4. Million-inode, 333k-entry raw-loop, sustained fault injection, real
-   power-loss and complete QEMU boot qualification remain release gates.
+   ACL and authoritative ordered ACL negotiation are distinct mount policies.
+3. Certified stateful operations remain serialized; nonblocking statfs and
+   commit metrics do not imply lock-free commits or nonblocking topology.
+   Per-member tier/weight placement requires a defined subset-layout policy.
+4. Million-inode, 333k-entry raw-loop, sustained fault injection, physical
+   power loss and complete QEMU boot qualification remain release gates.
 
 ## Mandatory mounted large-namespace regression ([#390](https://github.com/fwerkor/ArgosFS/issues/390))
 
