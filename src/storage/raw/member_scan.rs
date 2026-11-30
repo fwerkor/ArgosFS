@@ -242,16 +242,6 @@ pub(crate) fn scan_one_path_once(kind: BackendKind, path: &PathBuf) -> ScannedDe
     }
 }
 
-pub(crate) fn superblock_from_path(
-    kind: BackendKind,
-    path: &PathBuf,
-) -> Result<(RawSuperblock, &'static str)> {
-    let backend = guarded_single_device(kind, path, false, "host backend has no raw superblock")?;
-    let id = "disk-0000".to_string();
-    let capacity = backend.capacity(&id)?;
-    read_superblock_with_backup(&*backend, &id, capacity)
-}
-
 pub(crate) fn validate_label_matches_superblock(
     superblock: &RawSuperblock,
     label: &RawDeviceLabel,

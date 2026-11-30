@@ -1,41 +1,49 @@
 use super::*;
 use std::collections::BTreeMap;
 
-fn inode(kind: NodeKind, mode: u32, uid: u32, gid: u32) -> Inode {
-    Inode {
+use crate::frontend::managed_permissions::{access_mask, Identity};
+use crate::storage::raw::paged_metadata::objects::{NamespaceInode, NamespaceKind as NodeKind};
+use crate::types::{Nfs4Ace, Nfs4AceType};
+
+fn inode(kind: NodeKind, mode: u32, uid: u32, gid: u32) -> NamespaceInode {
+    NamespaceInode {
         id: 2,
         kind,
         mode,
         uid,
         gid,
-        nlink: 1,
         size: 0,
-        rdev: 0,
-        atime: 0.0,
-        mtime: 0.0,
-        ctime: 0.0,
-        entries: Default::default(),
-        target: None,
-        inline_data: None,
-        inline_sha256: String::new(),
-        blocks: Default::default(),
+        allocated_sectors: 0,
+        links: 1,
+        parent: 1,
+        subdirs: 0,
+        atime_ns: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        symlink: None,
         xattrs: BTreeMap::new(),
-        quota_bytes: None,
+        rdev: 0,
+        quota_limit: None,
+        quota_used: 0,
         posix_acl_access: None,
         posix_acl_default: None,
         nfs4_acl: None,
-        access_count: 0,
-        write_count: 0,
-        read_bytes: 0,
-        write_bytes: 0,
-        storage_class: crate::types::StorageTier::Warm,
         boot_critical: false,
-        workload_score: 0.0,
-        last_accessed_at: 0.0,
-        last_written_at: 0.0,
+        storage_class: crate::types::StorageTier::Warm,
     }
 }
-
+fn evaluate_access_with_groups(inode: &NamespaceInode, uid: u32, gids: &[u32], mask: i32) -> bool {
+    Identity {
+        uid,
+        gid: gids.first().copied().unwrap_or(u32::MAX),
+        groups: Some(gids.to_vec()),
+    }
+    .check(inode, access_mask(mask))
+    .is_ok()
+}
+fn evaluate_access(inode: &NamespaceInode, uid: u32, gid: u32, mask: i32) -> bool {
+    evaluate_access_with_groups(inode, uid, &[gid], mask)
+}
 #[test]
 fn textual_and_binary_posix_acl_round_trip() {
     let acl =
@@ -137,6 +145,7 @@ fn posix_acl_evaluation_covers_named_user_groups_mask_and_other() {
         parse_posix_acl("user::rw-,user:3000:rwx,group::r--,group:4000:-w-,mask::rw-,other::--x")
             .unwrap(),
     );
+    file.mode = mode_from_access_acl(file.posix_acl_access.as_ref().unwrap(), file.mode);
     assert!(evaluate_access_with_groups(
         &file,
         1000,
@@ -184,10 +193,10 @@ fn posix_acl_evaluation_covers_named_user_groups_mask_and_other() {
 }
 
 #[test]
-fn nfs4_evaluation_covers_ordering_principals_permissions_and_fallback() {
+fn nfs4_evaluation_covers_ordering_principals_and_distinct_append_right() {
     let mut file = inode(NodeKind::File, 0o004, 1000, 2000);
     file.nfs4_acl = Some(Nfs4Acl::default());
-    assert!(evaluate_access(&file, 3000, 4000, libc::R_OK));
+    assert!(!evaluate_access(&file, 3000, 4000, libc::R_OK));
 
     file.nfs4_acl = Some(Nfs4Acl {
         entries: vec![
@@ -218,7 +227,7 @@ fn nfs4_evaluation_covers_ordering_principals_permissions_and_fallback() {
             Nfs4Ace {
                 ace_type: Nfs4AceType::Allow,
                 principal: "EVERYONE@".to_string(),
-                permissions: vec!["r".to_string(), "unknown".to_string()],
+                permissions: vec!["r".to_string()],
                 flags: Vec::new(),
             },
         ],
@@ -235,12 +244,19 @@ fn nfs4_evaluation_covers_ordering_principals_permissions_and_fallback() {
         &[2000],
         libc::R_OK
     ));
-    assert!(evaluate_access_with_groups(
+    assert!(!evaluate_access_with_groups(
         &file,
         5000,
         &[4000],
-        libc::W_OK | libc::X_OK
+        libc::W_OK
     ));
+    assert!(Identity {
+        uid: 5000,
+        gid: 4000,
+        groups: Some(vec![4000])
+    }
+    .check(&file, nfs4::APPEND_DATA | nfs4::EXECUTE)
+    .is_ok());
     assert!(!evaluate_access_with_groups(
         &file,
         5000,
@@ -252,10 +268,8 @@ fn nfs4_evaluation_covers_ordering_principals_permissions_and_fallback() {
 #[test]
 fn inherited_acl_and_mode_updates_preserve_extended_entries() {
     let acl = parse_posix_acl("user::rwx,user:3000:rwx,group::rwx,mask::rwx,other::rwx").unwrap();
-    let mut parent = inode(NodeKind::Directory, 0o777, 1000, 2000);
-    parent.posix_acl_default = Some(acl.clone());
-    assert_eq!(inherited_directory_acl(&parent), Some(acl.clone()));
-    let inherited = inherited_access_acl(&parent, 0o640).unwrap();
+    let mut inherited = acl.clone();
+    apply_mode_to_access_acl(&mut inherited, 0o640);
     assert_eq!(
         format_posix_acl(&inherited),
         "user::rw-,user:3000:rwx,group::rwx,mask::r--,other::---"
@@ -264,10 +278,6 @@ fn inherited_acl_and_mode_updates_preserve_extended_entries() {
         mode_from_access_acl(&inherited, libc::S_IFREG | 0o777),
         libc::S_IFREG | 0o640
     );
-
-    let file = inode(NodeKind::File, 0o777, 1000, 2000);
-    assert!(inherited_directory_acl(&file).is_none());
-    assert!(inherited_access_acl(&file, 0o600).is_none());
 
     let mut minimal = parse_posix_acl("user::rwx,group::rwx,other::rwx").unwrap();
     apply_mode_to_access_acl(&mut minimal, 0o751);

@@ -1,9 +1,7 @@
 #[path = "nfs4.rs"]
 pub mod nfs4;
 use crate::error::{ArgosError, Result};
-use crate::types::{
-    Inode, Nfs4Ace, Nfs4AceType, Nfs4Acl, NodeKind, PosixAcl, PosixAclEntry, PosixAclTag,
-};
+use crate::types::{Nfs4Acl, PosixAcl, PosixAclEntry, PosixAclTag};
 use std::collections::BTreeSet;
 
 pub const ACL_READ: u16 = 0b100;
@@ -245,47 +243,6 @@ pub fn nfs4_to_json(acl: &Nfs4Acl) -> Result<String> {
     serde_json::to_string_pretty(acl).map_err(ArgosError::Json)
 }
 
-pub fn evaluate_access(inode: &Inode, uid: u32, gid: u32, mask: i32) -> bool {
-    evaluate_access_with_groups(inode, uid, &[gid], mask)
-}
-
-pub fn evaluate_access_with_groups(inode: &Inode, uid: u32, gids: &[u32], mask: i32) -> bool {
-    let requested = (((mask & libc::R_OK) != 0) as u16 * ACL_READ)
-        | (((mask & libc::W_OK) != 0) as u16 * ACL_WRITE)
-        | (((mask & libc::X_OK) != 0) as u16 * ACL_EXECUTE);
-    if requested == 0 {
-        return true;
-    }
-    if uid == 0 {
-        return requested & ACL_EXECUTE == 0
-            || inode.kind == NodeKind::Directory
-            || inode.mode & 0o111 != 0;
-    }
-    if let Some(nfs4) = &inode.nfs4_acl {
-        if let Some(allowed) = evaluate_nfs4(nfs4, inode, uid, gids, requested) {
-            return allowed;
-        }
-    }
-    if let Some(acl) = &inode.posix_acl_access {
-        return evaluate_posix(acl, inode, uid, gids, requested);
-    }
-    evaluate_mode(inode, uid, gids, requested)
-}
-
-pub fn inherited_directory_acl(parent: &Inode) -> Option<PosixAcl> {
-    if parent.kind == NodeKind::Directory {
-        parent.posix_acl_default.clone()
-    } else {
-        None
-    }
-}
-
-pub fn inherited_access_acl(parent: &Inode, mode: u32) -> Option<PosixAcl> {
-    let mut acl = inherited_directory_acl(parent)?;
-    apply_mode_to_access_acl(&mut acl, mode);
-    Some(acl)
-}
-
 pub fn apply_mode_to_access_acl(acl: &mut PosixAcl, mode: u32) {
     let owner = ((mode >> 6) & 0o7) as u16;
     let group = ((mode >> 3) & 0o7) as u16;
@@ -332,11 +289,7 @@ pub fn mode_from_access_acl(acl: &PosixAcl, current_mode: u32) -> u32 {
     (current_mode & !0o777) | (owner << 6) | (group << 3) | other
 }
 
-fn evaluate_posix(acl: &PosixAcl, inode: &Inode, uid: u32, gids: &[u32], requested: u16) -> bool {
-    evaluate_posix_permissions(acl, inode.uid, inode.gid, inode.mode, uid, gids, requested)
-}
-
-/// Evaluate the same ACL for both legacy and disk-resident inode records.
+/// Evaluate POSIX permissions for the certified namespace.
 pub(crate) fn evaluate_posix_permissions(
     acl: &PosixAcl,
     owner: u32,
@@ -395,75 +348,6 @@ pub(crate) fn evaluate_posix_permissions(
         .map(|entry| entry.perms)
         .unwrap_or((mode & 0o7) as u16);
     other & requested == requested
-}
-
-fn evaluate_mode(inode: &Inode, uid: u32, gids: &[u32], requested: u16) -> bool {
-    let shift = if uid == inode.uid {
-        6
-    } else if gids.contains(&inode.gid) {
-        3
-    } else {
-        0
-    };
-    let perms = ((inode.mode >> shift) & 0o7) as u16;
-    perms & requested == requested
-}
-
-fn evaluate_nfs4(
-    acl: &Nfs4Acl,
-    inode: &Inode,
-    uid: u32,
-    gids: &[u32],
-    requested: u16,
-) -> Option<bool> {
-    if acl.entries.is_empty() {
-        return None;
-    }
-    let mut remaining = requested;
-    for ace in &acl.entries {
-        if ace.flags.iter().any(|flag| flag == "inherit-only")
-            || !nfs4_principal_matches(ace, inode, uid, gids)
-        {
-            continue;
-        }
-        let affected = nfs4_perm_bits(ace) & remaining;
-        if affected == 0 {
-            continue;
-        }
-        match ace.ace_type {
-            Nfs4AceType::Deny => return Some(false),
-            Nfs4AceType::Allow => {
-                remaining &= !affected;
-                if remaining == 0 {
-                    return Some(true);
-                }
-            }
-        }
-    }
-    Some(false)
-}
-
-fn nfs4_principal_matches(ace: &Nfs4Ace, inode: &Inode, uid: u32, gids: &[u32]) -> bool {
-    let principal = ace.principal.as_str();
-    principal == "EVERYONE@"
-        || (principal == "OWNER@" && uid == inode.uid)
-        || (principal == "GROUP@" && gids.contains(&inode.gid))
-        || principal == format!("uid:{uid}")
-        || gids.iter().any(|gid| principal == format!("gid:{gid}"))
-}
-
-fn nfs4_perm_bits(ace: &Nfs4Ace) -> u16 {
-    ace.permissions.iter().fold(0u16, |mut acc, perm| {
-        match perm.as_str() {
-            "r" | "read" | "read-data" | "list-directory" => acc |= ACL_READ,
-            "w" | "write" | "write-data" | "append-data" | "add-file" | "add-subdirectory" => {
-                acc |= ACL_WRITE
-            }
-            "x" | "execute" => acc |= ACL_EXECUTE,
-            _ => {}
-        }
-        acc
-    })
 }
 
 fn parse_perm_bits(value: &str) -> Result<u16> {

@@ -371,17 +371,6 @@ impl FileBlockBackend {
     pub fn open_raw_exclusive(devices: Vec<(DeviceId, PathBuf)>) -> Result<Self> {
         Self::open_with_ids_mode(BackendKind::RawBlock, devices, true, true)
     }
-    pub(crate) fn open_exclusive_read(
-        kind: BackendKind,
-        devices: Vec<(DeviceId, PathBuf)>,
-    ) -> Result<Self> {
-        if !matches!(kind, BackendKind::LoopBlock | BackendKind::RawBlock) {
-            return Err(ArgosError::Unsupported(
-                "exclusive source requires block backend".into(),
-            ));
-        }
-        Self::open_with_ids_mode(kind, devices, false, true)
-    }
     /// Remap already locked file descriptions to their verified disk IDs.
     /// Never release/reopen between identity discovery and metadata open.
     pub(crate) fn relabel(self, ids: BTreeMap<DeviceId, DeviceId>) -> Result<Self> {

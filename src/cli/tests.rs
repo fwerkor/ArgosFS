@@ -1,7 +1,6 @@
 use super::*;
 use crate::autopilot::AutopilotMode;
 #[allow(unused_imports)]
-use crate::types::VolumeConfig;
 use clap::error::ErrorKind;
 use tempfile::TempDir;
 
@@ -346,10 +345,6 @@ fn policy_passphrase_inline_and_kind_helpers_cover_inputs_and_files() {
         "from-file"
     );
     assert!(load_inline_or_file("@/definitely/missing").is_err());
-    assert_eq!(kind_name(&NodeKind::File), "file");
-    assert_eq!(kind_name(&NodeKind::Directory), "dir");
-    assert_eq!(kind_name(&NodeKind::Symlink), "symlink");
-    assert_eq!(kind_name(&NodeKind::Special), "special");
 }
 
 #[test]
@@ -374,28 +369,6 @@ fn autopilot_action_summary_and_json_print_helpers_cover_missing_fields() {
     print_autopilot_report(&report, true).unwrap();
     assert!(structured_json_requested(true));
 
-    let temp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(
-        temp.path(),
-        VolumeConfig {
-            k: 1,
-            m: 0,
-            ..VolumeConfig::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    print_health_report(&fs.health_report(), true, false).unwrap();
-    print_transaction_report(
-        &TransactionReport {
-            raw_journal_quorum: Some(true),
-            errors: vec!["example".to_string()],
-            ..TransactionReport::default()
-        },
-        true,
-    )
-    .unwrap();
     print_preflight_report(
         &rootfs::RootPreflightReport {
             ok: false,

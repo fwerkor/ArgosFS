@@ -120,6 +120,14 @@ impl Identity {
         let Some(acl) = node.nfs4_acl.as_ref() else {
             // Root override applies only to the plain DAC path.
             if self.uid == 0 {
+                if mask & EXECUTE != 0
+                    && node.kind != NamespaceKind::Directory
+                    && node.mode & 0o111 == 0
+                {
+                    return Err(ArgosError::PermissionDenied(
+                        "regular file has no execute permission".into(),
+                    ));
+                }
                 return Ok(());
             }
             return if self.posix(node, mask)? {

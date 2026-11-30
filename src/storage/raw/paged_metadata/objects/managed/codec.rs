@@ -167,7 +167,7 @@ fn decode_with(
     if shards.len() != k + m {
         return Err(corrupt("managed RS shard count mismatch"));
     }
-    let recovered = RsCodec::new(k, m)?.reconstruct(shards)?;
+    let recovered = RsCodec::reconstruct_cached(k, m, shards)?;
     for (i, bytes) in recovered.iter().enumerate() {
         if bytes.len() != encoding.shard_size
             || hex::encode(Sha256::digest(bytes)) != encoding.shards[i].sha256

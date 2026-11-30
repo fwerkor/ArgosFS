@@ -197,3 +197,178 @@ fn rename_and_open_orphans_preserve_inode_identity() {
     assert!(fs.attr_inode(ino).is_err());
     fs.inspect(|p| p.fs.audit()).unwrap();
 }
+
+#[test]
+fn bounded_range_updates_preserve_other_objects_and_sparse_contents() {
+    let (_tmp, paths, fs) = fixture();
+    fs.set_compression(argosfs::Compression::None, 0).unwrap();
+    let data: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+    fs.write_file("/data", &data, 0o644).unwrap();
+    let ino = fs.resolve_path("/data", false).unwrap();
+    let before = fs.file_object(ino, 0).unwrap().unwrap();
+    let tail = fs.file_object(ino, 393216).unwrap().unwrap();
+    assert_ne!(before.id, tail.id);
+    let tx = fs.txid();
+    assert_eq!(fs.write_inode_range(ino, 900000, b"").unwrap(), 0);
+    assert_eq!(fs.txid(), tx);
+    assert_eq!(fs.attr_inode(ino).unwrap().size, data.len() as u64);
+    let mut expected = data;
+    fs.write_inode_range(ino, 17, b"patched").unwrap();
+    expected[17..24].copy_from_slice(b"patched");
+    assert_ne!(fs.file_object(ino, 0).unwrap().unwrap(), before);
+    assert_eq!(fs.file_object(ino, 393216).unwrap().unwrap(), tail);
+    assert_eq!(fs.read_inode(ino).unwrap(), expected);
+    fs.truncate_inode(ino, 400001).unwrap();
+    expected.truncate(400001);
+    assert_eq!(fs.read_inode(ino).unwrap(), expected);
+    let old = fs.attr_inode(ino).unwrap().allocated_sectors;
+    fs.truncate_inode(ino, 64 * 1024 * 1024).unwrap();
+    assert_eq!(fs.attr_inode(ino).unwrap().allocated_sectors, old);
+    fs.write_inode_range(ino, 63 * 1024 * 1024, b"end").unwrap();
+    fs.inspect(|p| {
+        assert_eq!(
+            p.fs.read_at("live", ino, 400000, 8)?,
+            [expected[400000], 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            p.fs.read_at("live", ino, 63 * 1024 * 1024 - 2, 7)?,
+            b"\0\0end\0\0"
+        );
+        p.fs.audit()
+    })
+    .unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let fs = Volume::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    fs.inspect(|p| {
+        assert_eq!(p.fs.read_at("live", ino, 0, expected.len())?, expected);
+        assert_eq!(
+            p.fs.read_at("live", ino, 63 * 1024 * 1024 - 2, 7)?,
+            b"\0\0end\0\0"
+        );
+        p.fs.audit()
+    })
+    .unwrap();
+}
+
+#[test]
+fn certified_setgid_inheritance_native_symlinks_and_special_nodes() {
+    let (_tmp, paths, fs) = fixture();
+    fs.transact(|p| {
+        let dir = p.fs.create(
+            "live",
+            1,
+            b"shared",
+            NamespaceKind::Directory,
+            0o2770,
+            1234,
+            5678,
+        )?;
+        let child = p.fs.create(
+            "live",
+            dir,
+            b"child",
+            NamespaceKind::Directory,
+            0o750,
+            1111,
+            2222,
+        )?;
+        let file =
+            p.fs.create("live", dir, b"file", NamespaceKind::File, 0o640, 1111, 2222)?;
+        let link = p.fs.symlink("live", dir, b"link", b"file", 1111, 2222)?;
+        let fifo = p.fs.mknod(
+            "live",
+            dir,
+            b"fifo",
+            libc::S_IFIFO | 0o640,
+            0,
+            0,
+            1111,
+            2222,
+        )?;
+        for id in [child, file, link, fifo] {
+            let node = p.fs.stat("live", id)?;
+            assert_eq!((node.uid, node.gid), (1111, 5678));
+        }
+        assert_eq!(p.fs.stat("live", child)?.mode & 0o2000, 0o2000);
+        assert_eq!(p.fs.stat("live", file)?.mode & 0o2000, 0);
+        assert_eq!(p.fs.stat("live", fifo)?.kind, NamespaceKind::Fifo);
+        assert_eq!(p.fs.readlink("live", link)?, b"file");
+        assert_eq!(p.fs.resolve_path("live", b"/shared/link", true)?, file);
+        assert_eq!(p.fs.resolve_path("live", b"/shared/child/..", true)?, dir);
+        let tx = p.fs.txid();
+        assert!(p.fs.write_at("live", fifo, 0, b"x", &p.layout).is_err());
+        assert!(p.fs.write_at("live", dir, 0, b"x", &p.layout).is_err());
+        assert_eq!(p.fs.txid(), tx);
+        p.fs.audit()
+    })
+    .unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let fs = Volume::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(
+        fs.attr_path("/shared/fifo", false).unwrap().kind,
+        NamespaceKind::Fifo
+    );
+    assert_eq!(fs.attr_path("/shared/child", false).unwrap().gid, 5678);
+    fs.inspect(|p| p.fs.audit()).unwrap();
+}
+
+#[test]
+fn raw_format_refuses_unknown_or_existing_data_and_duplicate_members() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.img");
+    let b = tmp.path().join("b.img");
+    for path in [&a, &b] {
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(128 * 1024 * 1024)
+            .unwrap();
+    }
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::OpenOptions::new().write(true).open(&a).unwrap();
+    file.write_all_at(b"LUKS\xba\xbe", 0).unwrap();
+    file.sync_all().unwrap();
+    assert!(Volume::format(
+        BackendKind::LoopBlock,
+        std::slice::from_ref(&a),
+        1,
+        0,
+        "unsafe"
+    )
+    .is_err());
+    let mut signature = [0; 6];
+    std::fs::File::open(&a)
+        .unwrap()
+        .read_exact_at(&mut signature, 0)
+        .unwrap();
+    assert_eq!(&signature, b"LUKS\xba\xbe");
+    assert!(Volume::format(
+        BackendKind::LoopBlock,
+        &[b.clone(), b.clone()],
+        1,
+        1,
+        "duplicate"
+    )
+    .is_err());
+    let fs = Volume::format(
+        BackendKind::LoopBlock,
+        std::slice::from_ref(&b),
+        1,
+        0,
+        "safe",
+    )
+    .unwrap();
+    fs.write_file("/kept", b"kept", 0o600).unwrap();
+    drop(fs);
+    assert!(Volume::format(
+        BackendKind::LoopBlock,
+        std::slice::from_ref(&b),
+        1,
+        0,
+        "overwrite"
+    )
+    .is_err());
+    let fs = Volume::open(BackendKind::LoopBlock, &[b], false).unwrap();
+    assert_eq!(fs.read_file("/kept", false).unwrap(), b"kept");
+}

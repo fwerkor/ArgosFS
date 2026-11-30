@@ -168,30 +168,29 @@ fn v3_variable_length_keys_survive_splits_merges_and_reopen() {
 
 #[test]
 fn v3_record_envelope_and_atomic_parent_index() {
-    use super::typed::{decode_record, encode_record, Domain, RecordTransaction};
+    use super::typed::{decode_record, encode_record, Domain};
     let (_dir, backend, arenas) = fixture(1, 128);
     let mut tree = TypedMetadata::format(backend, POOL, arenas).unwrap();
-    let mut tx = RecordTransaction::begin(&tree);
-    tx.set_dirent(1, b"file", None, Some(2)).unwrap();
-    let stale = RecordTransaction::begin(&tree);
-    tx.commit(&mut tree).unwrap();
-    assert!(stale.commit(&mut tree).is_err());
-    let mut tx = RecordTransaction::begin(&tree);
-    tx.set_dirent(1, b"file", Some(2), Some(3)).unwrap();
-    tx.commit(&mut tree).unwrap();
-    assert!(tree
-        .get(Domain::parent(2, 1, b"file").unwrap())
-        .unwrap()
-        .is_none());
-    assert!(tree
-        .get(Domain::parent(3, 1, b"file").unwrap())
-        .unwrap()
-        .is_some());
-    let entry = tree
-        .get(Domain::Dirent.inode_name(1, b"file").unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(decode_record::<u64>(&entry).unwrap(), 3);
+    let dirent = Domain::Dirent.inode_name(1, b"file").unwrap();
+    let old = Domain::parent(2, 1, b"file").unwrap();
+    let new = Domain::parent(3, 1, b"file").unwrap();
+    tree.commit(&TypedChanges::from([
+        (dirent.clone(), Some(encode_record(&2u64).unwrap())),
+        (old.clone(), Some(encode_record(&()).unwrap())),
+    ]))
+    .unwrap();
+    tree.commit(&TypedChanges::from([
+        (dirent.clone(), Some(encode_record(&3u64).unwrap())),
+        (old.clone(), None),
+        (new.clone(), Some(encode_record(&()).unwrap())),
+    ]))
+    .unwrap();
+    assert!(tree.get(old).unwrap().is_none());
+    assert!(tree.get(new).unwrap().is_some());
+    assert_eq!(
+        decode_record::<u64>(&tree.get(dirent).unwrap().unwrap()).unwrap(),
+        3
+    );
     let mut record = encode_record(&vec![42; 4096]).unwrap();
     assert_eq!(decode_record::<Vec<i32>>(&record).unwrap(), vec![42; 4096]);
     record[4] = 255;
@@ -428,76 +427,6 @@ fn v3_feature_negotiation_is_bound_to_latest_certified_root() {
 }
 
 #[test]
-fn v3_import_and_typed_access_preserve_non_utf8_names_and_sparse_extent_lookup() {
-    use super::typed::{import_image, Domain, RecordTransaction, RecordView};
-    use std::os::unix::ffi::OsStrExt;
-    let host = tempfile::tempdir().unwrap();
-    let fs = crate::ArgosFs::create(
-        host.path(),
-        crate::VolumeConfig {
-            k: 1,
-            m: 0,
-            chunk_size: 4096,
-            compression: crate::types::Compression::None,
-            ..Default::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    fs.write_file("/payload", &vec![9; 32_768], 0o600).unwrap();
-    let name = std::ffi::OsStr::from_bytes(b"binary-\xff");
-    fs.create_file_at(1, name, 0o600).unwrap();
-    let meta = fs.metadata_snapshot();
-    let payload = fs.resolve_path("/payload", true).unwrap();
-    let expected_binary = fs.lookup(1, name).unwrap().ino;
-    let (_dir, backend, arenas) = fixture(1, 4096);
-    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
-    tree.commit(&import_image(&meta).unwrap()).unwrap();
-    {
-        let view = RecordView::new(&tree);
-        assert_eq!(view.inode(payload).unwrap().unwrap().size, 32_768);
-        assert_eq!(
-            view.lookup(1, b"binary-\xff").unwrap(),
-            Some(expected_binary)
-        );
-        let (first, more) = view.directory_page(1, None, 1, 4096).unwrap();
-        assert!(more);
-        let (second, more) = view.directory_page(1, Some(&first[0].0), 10, 4096).unwrap();
-        assert!(!more);
-        assert!(first
-            .iter()
-            .chain(second.iter())
-            .any(|(name, ino)| name == b"binary-\xff" && *ino == expected_binary));
-        for offset in [0, 4095, 4096, 15_000, 32_767] {
-            let actual = view.block_at(payload, offset).unwrap().unwrap();
-            assert!(
-                actual.raw_offset <= offset && offset < actual.raw_offset + actual.raw_size as u64
-            );
-        }
-        assert!(view.block_at(payload, 32_768).unwrap().is_none());
-    }
-    let mut tx = RecordTransaction::begin(&tree);
-    tx.set_dirent(1, b"payload", Some(expected_binary), None)
-        .unwrap();
-    assert!(matches!(tx.commit(&mut tree), Err(ArgosError::Conflict(_))));
-    assert_eq!(
-        RecordView::new(&tree).lookup(1, b"payload").unwrap(),
-        Some(payload)
-    );
-    assert!(tree
-        .get(Domain::parent(payload, 1, b"payload").unwrap())
-        .unwrap()
-        .is_some());
-    drop(tree);
-    let reader = CertifiedReader::<TypedKey>::open(backend, POOL, arenas).unwrap();
-    assert_eq!(
-        RecordView::new(&reader).lookup(1, b"binary-\xff").unwrap(),
-        Some(expected_binary)
-    );
-}
-
-#[test]
 fn v3_record_cache_is_bounded_and_reuses_positive_and_negative_lookups() {
     use super::typed::RecordRead;
     let (_dir, backend, arenas) = fixture(1, 128);
@@ -669,262 +598,6 @@ fn v3_catalog_independent_domains_and_atomic_cross_domain_updates() {
     assert!(tree.get(keys[2].clone()).unwrap().is_none());
     assert!(tree.get(keys[3].clone()).unwrap().is_some());
     assert!(tree.audit_allocators().values().all(Result::is_ok));
-}
-
-#[test]
-fn v3_import_quota_hardlinks_statistics_events_and_member_index() {
-    use super::typed::{
-        decode_record, import_image_with_events, Domain, RecordTransaction, RecordView,
-    };
-    let host = tempfile::tempdir().unwrap();
-    let fs = crate::ArgosFs::create(
-        host.path(),
-        crate::VolumeConfig {
-            k: 1,
-            m: 0,
-            chunk_size: 4096,
-            compression: crate::types::Compression::None,
-            ..Default::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    let dir = fs.mkdir("/quota", 0o755).unwrap();
-    fs.write_file("/quota/file", &vec![9; 16_384], 0o600)
-        .unwrap();
-    let ino = fs.resolve_path("/quota/file", true).unwrap();
-    fs.link_at(ino, dir, std::ffi::OsStr::new("alias")).unwrap();
-    fs.set_directory_quota("/quota", 32_768).unwrap();
-    let meta = fs.metadata_snapshot();
-    let event = crate::types::PagedAuditEvent {
-        sequence: 1,
-        txid: meta.txid,
-        time: 0.0,
-        action: "test".into(),
-        details: serde_json::json!({"x":1}),
-        advisory: false,
-    };
-    let (_dir, backend, arenas) = fixture(1, 4096);
-    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
-    tree.commit(&import_image_with_events(&meta, std::slice::from_ref(&event)).unwrap())
-        .unwrap();
-    let view = RecordView::new(&tree);
-    let quota = view.quota(dir).unwrap().unwrap();
-    assert_eq!(quota.limit, 32_768);
-    assert_eq!(quota.used, 16_384);
-    assert_eq!(view.quota_membership(ino, dir).unwrap(), Some(2));
-    let stats = view.statistics().unwrap().unwrap();
-    assert_eq!(stats.files, 1);
-    assert_eq!(stats.logical_bytes, 16_384);
-    assert_eq!(stats.inodes, meta.inodes.len() as u64);
-    let block = view.block_at(ino, 0).unwrap().unwrap();
-    let disk = block.shards[0].disk_id.clone();
-    let refs = view
-        .member_reference_page(&disk, None, 128, 64 * 1024)
-        .unwrap();
-    assert_eq!(
-        refs.records.len(),
-        meta.inodes.get(&ino).unwrap().blocks.len()
-    );
-    assert_eq!(
-        decode_record::<crate::types::PagedAuditEvent>(
-            &tree.get(Domain::Event.inode_prefix(1)).unwrap().unwrap()
-        )
-        .unwrap()
-        .action,
-        "test"
-    );
-    let mut new = block.clone();
-    new.shards[0].disk_id = "replacement".into();
-    let mut tx = RecordTransaction::begin(&tree);
-    tx.set_block(ino, 0, Some(&block), Some(&new)).unwrap();
-    tx.commit(&mut tree).unwrap();
-    assert!(tree
-        .get(Domain::member_block(&disk, ino, 0).unwrap())
-        .unwrap()
-        .is_none());
-    assert!(tree
-        .get(Domain::member_block("replacement", ino, 0).unwrap())
-        .unwrap()
-        .is_some());
-    let mut stale = RecordTransaction::begin(&tree);
-    stale.set_block(ino, 0, Some(&block), None).unwrap();
-    assert!(matches!(
-        stale.commit(&mut tree),
-        Err(ArgosError::Conflict(_))
-    ));
-    drop(tree);
-    let tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
-    assert_eq!(
-        RecordView::new(&tree).block_at(ino, 0).unwrap().unwrap(),
-        new
-    );
-    assert!(tree.audit_allocators().values().all(Result::is_ok));
-}
-
-#[test]
-fn v3_staged_migration_resumes_after_ambiguous_commit_and_verifies_all_records() {
-    use super::migration::MigrationSource;
-    use super::typed::{import_image, RecordView};
-    let host = tempfile::tempdir().unwrap();
-    let fs = crate::ArgosFs::create(
-        host.path(),
-        crate::VolumeConfig {
-            k: 1,
-            m: 0,
-            ..Default::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    fs.mkdir("/dir", 0o755).unwrap();
-    for i in 0..24 {
-        fs.create_file_path(&format!("/dir/file-{i:02}"), 0o600)
-            .unwrap();
-    }
-    let meta = fs.metadata_snapshot();
-    let pool = *uuid::Uuid::parse_str(&meta.uuid).unwrap().as_bytes();
-    let source = MigrationSource::from_image(&meta, &[]).unwrap();
-    let (_dir, backend, arenas) = fixture(3, 4096);
-    let faults = Arc::new(FaultBackend::new(backend));
-    let mut target = TypedMetadata::format(faults.clone(), pool, arenas.clone()).unwrap();
-    let first = source.begin(&mut target).unwrap();
-    assert_eq!(first.copied_records, 0);
-    assert!(source.verify(&mut target, 10, 64 * 1024).is_err());
-    let first = source.copy_step(&mut target, 7, 64 * 1024).unwrap();
-    assert_eq!(first.copied_records, 7);
-    *faults.failures.lock() = arenas
-        .iter()
-        .map(|arena| (arena.disk_id.clone(), Phase::Certificate))
-        .collect();
-    assert!(matches!(
-        source.copy_step(&mut target, 7, 64 * 1024),
-        Err(ArgosError::IndeterminateCommit(_))
-    ));
-    drop(target);
-    faults.failures.lock().clear();
-    let mut target = TypedMetadata::open(faults.clone(), pool, arenas.clone()).unwrap();
-    let mut progress = source.begin(&mut target).unwrap();
-    assert_eq!(progress.copied_records, 14);
-    let mut changed = meta.clone();
-    changed.txid += 1;
-    assert!(MigrationSource::from_image(&changed, &[])
-        .unwrap()
-        .begin(&mut target)
-        .is_err());
-    while progress.copied_records < progress.total_records {
-        progress = source.copy_step(&mut target, 7, 64 * 1024).unwrap();
-    }
-    let progress = source.verify(&mut target, 5, 64 * 1024).unwrap();
-    assert!(progress.verified);
-    drop(target);
-    let mut target = TypedMetadata::open(faults, pool, arenas).unwrap();
-    assert_eq!(source.begin(&mut target).unwrap(), progress);
-    assert_eq!(source.verify(&mut target, 8, 64 * 1024).unwrap(), progress);
-    let actual = target.records().unwrap();
-    for (key, value) in import_image(&meta).unwrap() {
-        assert_eq!(actual.get(&key), value.as_ref());
-    }
-    assert_eq!(actual.len(), progress.total_records as usize + 1);
-    let dir = RecordView::new(&target).lookup(1, b"dir").unwrap().unwrap();
-    assert_eq!(
-        RecordView::new(&target)
-            .directory_page(dir, None, 100, 64 * 1024)
-            .unwrap()
-            .0
-            .len(),
-        24
-    );
-    assert_eq!(fs.metadata_snapshot().txid, meta.txid);
-}
-
-#[test]
-fn v3_staged_migration_refuses_unmarked_or_wrong_pool_destination() {
-    use super::migration::MigrationSource;
-    let host = tempfile::tempdir().unwrap();
-    let fs = crate::ArgosFs::create(
-        host.path(),
-        crate::VolumeConfig {
-            k: 1,
-            m: 0,
-            ..Default::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    let meta = fs.metadata_snapshot();
-    let source = MigrationSource::from_image(&meta, &[]).unwrap();
-    let (_dir, backend, arenas) = fixture(1, 256);
-    let mut target = TypedMetadata::format(backend, POOL, arenas).unwrap();
-    assert!(source.begin(&mut target).is_err());
-    let pool = *uuid::Uuid::parse_str(&meta.uuid).unwrap().as_bytes();
-    let (_dir, backend, arenas) = fixture(1, 256);
-    let mut target = TypedMetadata::format(backend, pool, arenas).unwrap();
-    target
-        .commit(&TypedChanges::from([(
-            TypedKey::new(1, b"data").unwrap(),
-            Some(b"existing".to_vec()),
-        )]))
-        .unwrap();
-    assert!(source.begin(&mut target).is_err());
-}
-
-#[test]
-fn v3_file_core_accounting_updates_nested_quotas_once_and_rejects_overflow_atomically() {
-    use super::typed::{import_image, RecordTransaction, RecordView};
-    let host = tempfile::tempdir().unwrap();
-    let fs = crate::ArgosFs::create(
-        host.path(),
-        crate::VolumeConfig {
-            k: 1,
-            m: 0,
-            chunk_size: 4096,
-            compression: crate::types::Compression::None,
-            ..Default::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    let outer = fs.mkdir("/outer", 0o755).unwrap();
-    let inner = fs.mkdir("/outer/inner", 0o755).unwrap();
-    fs.write_file("/outer/inner/file", &vec![7; 16_384], 0o600)
-        .unwrap();
-    let ino = fs.resolve_path("/outer/inner/file", true).unwrap();
-    fs.link_at(ino, inner, std::ffi::OsStr::new("alias"))
-        .unwrap();
-    fs.set_directory_quota("/outer", 65_536).unwrap();
-    fs.set_directory_quota("/outer/inner", 32_768).unwrap();
-    let meta = fs.metadata_snapshot();
-    let (_dir, backend, arenas) = fixture(1, 256);
-    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
-    tree.commit(&import_image(&meta).unwrap()).unwrap();
-    let mut inode = RecordView::new(&tree).inode(ino).unwrap().unwrap();
-    inode.size = 20_480;
-    let mut tx = RecordTransaction::begin(&tree);
-    tx.update_file_core(&tree, &inode).unwrap();
-    inode.size = 24_576;
-    tx.update_file_core(&tree, &inode).unwrap();
-    inode.size = 32_769;
-    assert!(
-        matches!(tx.update_file_core(&tree,&inode),Err(ArgosError::QuotaExceeded{inode, ..}) if inode==inner)
-    );
-    tx.commit(&mut tree).unwrap();
-    let view = RecordView::new(&tree);
-    assert_eq!(view.inode(ino).unwrap().unwrap().size, 24_576);
-    assert_eq!(view.quota(outer).unwrap().unwrap().used, 24_576);
-    assert_eq!(view.quota(inner).unwrap().unwrap().used, 24_576);
-    assert_eq!(view.quota_membership(ino, inner).unwrap(), Some(2));
-    assert_eq!(view.statistics().unwrap().unwrap().logical_bytes, 24_576);
-    drop(tree);
-    let tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
-    assert_eq!(
-        RecordView::new(&tree).quota(inner).unwrap().unwrap().used,
-        24_576
-    );
 }
 
 #[test]

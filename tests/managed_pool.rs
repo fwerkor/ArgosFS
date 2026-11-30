@@ -1,7 +1,6 @@
 use argosfs::{
     storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::NamespaceKind},
     types::BackendKind,
-    ArgosFs,
 };
 use std::path::PathBuf;
 
@@ -34,7 +33,6 @@ fn managed_pool_header_catalog_legacy_fence_and_degraded_reopen() {
     pool.fs.fork_view("live", "saved", false).unwrap();
     assert!(ManagedPool::open(BackendKind::LoopBlock, &paths, false).is_err());
     drop(pool);
-    assert!(ArgosFs::open_loop(&paths, false).is_err());
     assert!(ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "overwrite").is_err());
     let reversed = paths.iter().rev().cloned().collect::<Vec<_>>();
     let pool = ManagedPool::open(BackendKind::LoopBlock, &reversed, false).unwrap();
@@ -122,7 +120,6 @@ fn managed_pool_corrupt_catalog_and_wrong_device_type_fail_closed() {
     file.sync_all().unwrap();
     drop(file);
     assert!(ManagedPool::open(BackendKind::LoopBlock, &paths, false).is_err());
-    assert!(ArgosFs::open_loop(&paths, false).is_err());
 }
 
 #[test]

@@ -7,10 +7,6 @@ use crate::types::{
     BackendKind, Compression, DiskStatus, IoMode, StorageTier, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
     DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
 };
-#[cfg(test)]
-use crate::types::{HealthReport, NodeKind, TransactionReport};
-#[cfg(test)]
-use crate::ArgosFs;
 use crate::{ArgosError, AutopilotPolicy};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -1502,16 +1498,6 @@ fn load_inline_or_file(value: &str) -> Result<String> {
     }
 }
 
-#[cfg(test)]
-fn kind_name(kind: &NodeKind) -> &'static str {
-    match kind {
-        NodeKind::File => "file",
-        NodeKind::Directory => "dir",
-        NodeKind::Symlink => "symlink",
-        NodeKind::Special => "special",
-    }
-}
-
 fn print_autopilot_report(report: &serde_json::Value, explicit_json: bool) -> Result<()> {
     if explicit_json {
         println!("{}", serde_json::to_string(report)?);
@@ -1623,77 +1609,6 @@ fn autopilot_summary_lines(report: &serde_json::Value) -> Vec<String> {
 
 fn structured_json_requested(explicit_json: bool) -> bool {
     explicit_json || !io::stdout().is_terminal()
-}
-
-#[cfg(test)]
-fn print_health_report(
-    report: &HealthReport,
-    explicit_json: bool,
-    json_when_redirected: bool,
-) -> Result<()> {
-    if explicit_json || (json_when_redirected && !io::stdout().is_terminal()) {
-        println!("{}", serde_json::to_string_pretty(report)?);
-        return Ok(());
-    }
-    println!(
-        "volume {}: txid={} files={} directories={} devices={} io={:?} encryption={}",
-        report.volume_uuid,
-        report.txid,
-        report.files,
-        report.directories,
-        report.disks.len(),
-        report.io_mode,
-        report.encryption_enabled
-    );
-    println!(
-        "  metadata inodes={} estimated_rss={} MiB inode_limit={}",
-        report.metadata_inodes,
-        report.metadata_estimated_rss_bytes / (1024 * 1024),
-        report
-            .metadata_inode_limit
-            .map_or_else(|| "unlimited".to_string(), |n| n.to_string())
-    );
-    for disk in &report.disks {
-        println!(
-            "  {} status={:?} tier={:?} used={}/{} risk={:.2} predicted_failure={}",
-            disk.id,
-            disk.status,
-            disk.tier,
-            disk.used_bytes,
-            disk.capacity_bytes,
-            disk.risk_score,
-            disk.predicted_failure
-        );
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn print_transaction_report(
-    report: &crate::types::TransactionReport,
-    explicit_json: bool,
-) -> Result<()> {
-    if structured_json_requested(explicit_json) {
-        println!("{}", serde_json::to_string_pretty(report)?);
-        return Ok(());
-    }
-    println!(
-        "journal valid={} invalid={} last_txid={} generation={} replayed={} metadata_source={} quorum={}",
-        report.valid_entries,
-        report.invalid_entries,
-        report.last_valid_txid,
-        report.last_valid_generation,
-        report.replayed,
-        report.selected_metadata_source,
-        report
-            .raw_journal_quorum
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "n/a".to_string())
-    );
-    for error in &report.errors {
-        eprintln!("error: {error}");
-    }
-    Ok(())
 }
 
 fn print_preflight_report(report: &rootfs::RootPreflightReport, explicit_json: bool) -> Result<()> {

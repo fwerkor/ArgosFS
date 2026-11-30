@@ -82,6 +82,7 @@ impl RsCodec {
 
     /// Decode data shards only. Reuse the immutable generator matrix and
     /// reconstruction scratch on the current thread, not once per stripe.
+    #[cfg(test)]
     pub(crate) fn reconstruct_data_cached(
         k: usize,
         m: usize,

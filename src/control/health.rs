@@ -1,7 +1,6 @@
 use crate::error::{ArgosError, Result};
 use crate::types::{
-    Disk, DiskClass, DiskProbe, DiskStatus, HealthCounters, HealthDiskReport, Inode, NodeKind,
-    StorageTier,
+    Disk, DiskClass, DiskProbe, DiskStatus, HealthCounters, HealthDiskReport, StorageTier,
 };
 use crate::util::{ensure_dir, now_f64};
 use serde_json::Value;
@@ -22,6 +21,7 @@ pub(crate) struct SmartCounterObservations {
 }
 
 impl SmartCounterObservations {
+    #[cfg(test)]
     pub(crate) const fn all() -> Self {
         Self {
             reallocated_sectors: true,
@@ -246,33 +246,6 @@ pub fn risk_report(disk: &Disk, _disk_path: &Path) -> HealthDiskReport {
         reasons,
         health: disk.health.clone(),
     }
-}
-
-pub fn classify_inode(inode: &mut Inode) -> StorageTier {
-    if inode.kind != NodeKind::File {
-        return StorageTier::Warm;
-    }
-    let now = now_f64();
-    let read_age_hours =
-        ((now - inode.last_accessed_at.max(inode.atime)).max(0.0) / 3600.0).min(720.0);
-    let write_age_hours =
-        ((now - inode.last_written_at.max(inode.mtime)).max(0.0) / 3600.0).min(720.0);
-    let read_decay = 0.5_f64.powf(read_age_hours / 24.0);
-    let write_decay = 0.5_f64.powf(write_age_hours / 24.0);
-    let score = inode.workload_score * 0.70
-        + inode.access_count as f64 * read_decay
-        + inode.write_count as f64 * 2.0 * write_decay;
-    inode.workload_score = score;
-    let class =
-        if inode.boot_critical || score >= 8.0 || (score >= 3.0 && inode.size <= 8 * 1024 * 1024) {
-            StorageTier::Hot
-        } else if score < 0.5 && inode.size >= 1024 * 1024 {
-            StorageTier::Cold
-        } else {
-            StorageTier::Warm
-        };
-    inode.storage_class = class;
-    class
 }
 
 pub fn probe_disk_path(path: &Path, benchmark_bytes: usize) -> DiskProbe {

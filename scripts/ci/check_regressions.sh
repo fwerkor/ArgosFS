@@ -72,20 +72,19 @@ require_absent 'Some\(libc::EACCES\).*return Ok\(Vec::new\(\)\)' src/cli/tree.rs
   "import must not treat xattr EACCES as no xattrs"
 
 echo "[6/9] device number / mknod guard"
-require_present 'rdev: u64' src/model/types.rs \
-  "Inode/NodeAttr rdev must be u64"
-require_present 'rdev: u64' src/volume/mod.rs \
-  "mknod paths must carry u64 rdev"
-require_present 'parse_u64_auto' src/cli/mod.rs \
-  "CLI mknod --rdev must parse u64"
+require_present 'rdev: u32' src/storage/raw/paged_metadata/objects/namespace.rs \
+  "certified device metadata must retain the full FUSE wire device number"
+require_present 'u32::try_from\(rdev\)' src/cli/mod.rs \
+  "CLI must reject overflowing device numbers instead of truncating"
 
 echo "[7/9] transaction and durability guard"
-require_present 'load_or_recover' src/volume/mod.rs \
-  "failed uncommitted/conflict commits should reload metadata"
-require_present 'before-journal' src/metadata/journal.rs \
-  "commit failure handling must distinguish before-journal"
-require_present 'file\.sync_all\(\)\?' src/volume/mod.rs \
-  "ArgosFs::sync must flush shard file contents"
+cargo test --locked --test certified_durability
+cargo test --locked --lib managed_objects_certificate_failure_recovery_keeps_allocator_and_payload_atomic
+cargo test --locked --lib managed_namespace_atomic_write_and_rename_recover_lost_certificate
+cargo test --locked --lib managed_parallel_payload_batch_failure_does_not_publish
+if [[ -e src/volume/mod.rs || -e src/metadata/journal.rs || -e src/storage/raw/store.rs ]]; then
+  fail "retired metadata engines must not return"
+fi
 
 echo "[8/9] compat script guard"
 require_present 'cd "\$mountpoint"' scripts/compat/run_pjdfstest.sh \
