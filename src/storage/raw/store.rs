@@ -45,10 +45,9 @@ use crate::commit_metrics::{CheckpointReason, CommitMetrics, CommitPhase, RawWri
 use crate::error::{ArgosError, Result};
 use crate::journal;
 use crate::raw_format::{
-    align_down, align_up, RawDeviceLabel, RawSuperblock, BACKUP_REGION_SIZE, DEVICE_LABEL_OFFSET,
-    DEVICE_LABEL_SIZE, PRIMARY_SUPERBLOCK_OFFSET, PROTECTIVE_HEADER_OFFSET,
-    REQUIRED_FEATURE_ARRAY_SPLICE, REQUIRED_FEATURE_DELTA_INTEGRITY,
-    REQUIRED_FEATURE_JOURNAL_COMPRESSION, SUPERBLOCK_SIZE,
+    align_up, RawDeviceLabel, RawSuperblock, BACKUP_REGION_SIZE, DEVICE_LABEL_OFFSET,
+    DEVICE_LABEL_SIZE, PRIMARY_SUPERBLOCK_OFFSET, REQUIRED_FEATURE_ARRAY_SPLICE,
+    REQUIRED_FEATURE_DELTA_INTEGRITY, REQUIRED_FEATURE_JOURNAL_COMPRESSION, SUPERBLOCK_SIZE,
 };
 use crate::storage::guard::GuardedBackend;
 use crate::types::{
@@ -64,7 +63,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
 
-const PROTECTIVE_MAGIC: &[u8; 16] = b"ARGOSFS-RAW-HD\0\0";
 const METADATA_MAGIC: &[u8; 16] = b"ARGOSFS-RAW-MD\0\0";
 const JOURNAL_MAGIC: &[u8; 16] = b"ARGOSFS-RAW-JN\0\0";
 const RAW_STORE_VERSION: u32 = 1;
@@ -206,24 +204,14 @@ pub(crate) fn initialize_member_headers(
     backend: &dyn StorageBackend,
     superblocks: &[RawSuperblock],
 ) -> Result<()> {
-    for sb in superblocks {
-        let device_id = sb.disk_id.clone();
-        let mut header = [0u8; 4096];
-        header[..16].copy_from_slice(PROTECTIVE_MAGIC);
-        backend.write_at(&device_id, PROTECTIVE_HEADER_OFFSET, &header)?;
-        backend.write_at(&device_id, PRIMARY_SUPERBLOCK_OFFSET, &sb.encode())?;
-        backend.write_at(&device_id, DEVICE_LABEL_OFFSET, &sb.device_label().encode())?;
-        backend.write_at(&device_id, sb.backup_superblock_offset, &sb.encode())?;
-        backend.write_at(
-            &device_id,
-            sb.backup_superblock_offset + SUPERBLOCK_SIZE as u64,
-            &sb.device_label().encode(),
-        )?;
-        if !paged::uses_paged(superblocks) {
-            initialize_journal_region(backend, &device_id, sb)?;
+    super::member_header::initialize_member_headers(backend, superblocks)?;
+    if !paged::uses_paged(superblocks) {
+        for sb in superblocks {
+            initialize_journal_region(backend, &sb.disk_id, sb)?;
         }
+        backend.flush_all()?;
     }
-    backend.flush_all()
+    Ok(())
 }
 
 pub(crate) use paged::{
@@ -1261,11 +1249,3 @@ fn get_fixed_hex(bytes: &[u8], offset: usize, len: usize) -> Result<String> {
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
-
-pub(super) fn read_managed_superblock(
-    backend: &dyn StorageBackend,
-    id: &str,
-    capacity: u64,
-) -> Result<(RawSuperblock, &'static str)> {
-    device::read_superblock_with_backup(backend, id, capacity)
-}

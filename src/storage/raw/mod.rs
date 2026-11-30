@@ -1,5 +1,6 @@
 pub mod allocator;
 pub mod format;
+pub(crate) mod member_header;
 pub mod store;
 mod wire;
 

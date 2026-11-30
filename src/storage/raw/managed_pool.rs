@@ -2,11 +2,11 @@
 //! replicated in an immutable catalog, read under exclusive local leases.
 use super::{
     format::*,
+    member_header,
     paged_metadata::{
         objects::{DataRegion, ManagedFilesystem, ObjectLayout},
         Arena, TypedMetadata,
     },
-    store,
 };
 use crate::{
     backend::{FileBlockBackend, StorageBackend},
@@ -199,10 +199,10 @@ impl ManagedPool {
         }
         let epoch = epochs::Epoch::initial(&headers)?;
         let catalog = encode_catalog(&headers)?;
-        store::preflight_devices_empty(&backend, &headers, false)?;
+        member_header::preflight_empty(&backend, &headers, false)?;
         // Fence legacy open before touching any object arena. Partial
         // initialization cannot open because the new root is absent.
-        store::initialize_member_headers(&backend, &headers)?;
+        member_header::initialize_member_headers(&backend, &headers)?;
         for sb in &headers {
             epochs::initialize(&backend, sb)?;
             backend.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
@@ -231,8 +231,11 @@ impl ManagedPool {
         let mut supplied = Vec::new();
         let mut uuids = BTreeSet::new();
         for device in backend.list_devices()? {
-            let (sb, _) =
-                store::read_managed_superblock(&backend, &device.device_id, device.capacity)?;
+            let (sb, _) = member_header::read_superblock_with_backup(
+                &backend,
+                &device.device_id,
+                device.capacity,
+            )?;
             if !valid_flags(sb.required_feature_flags) || sb.allocator.length < CATALOG_BYTES as u64
             {
                 return Err(bad("not a managed metadata member"));

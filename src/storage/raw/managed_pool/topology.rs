@@ -158,7 +158,7 @@ impl ManagedPool {
                 super::segmented::provision_header(&mut sb)?;
                 fresh.push(sb);
             }
-            store::preflight_devices_empty(added, &fresh, false)?;
+            member_header::preflight_empty(added, &fresh, false)?;
         }
         next.members.extend(fresh.iter().cloned());
         next.members.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
@@ -186,7 +186,7 @@ impl ManagedPool {
         };
         if let Some(added) = &added {
             let catalog = encode_catalog(&self.headers)?;
-            store::initialize_member_headers(added, &fresh)?;
+            member_header::initialize_member_headers(added, &fresh)?;
             for sb in &fresh {
                 epochs::initialize(added, sb)?;
                 added.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;

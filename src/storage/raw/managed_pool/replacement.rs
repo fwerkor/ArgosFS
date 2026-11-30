@@ -108,7 +108,7 @@ impl ManagedPool {
             sb.device_uuid = Uuid::new_v4();
             fresh.push(sb.clone());
         }
-        store::preflight_devices_empty(&destination, &fresh, false)?;
+        member_header::preflight_empty(&destination, &fresh, false)?;
         next.replacements = ids.clone();
         epochs::encode(&next, &self.headers)?;
         // None of the new devices is admitted as a source. In particular,
@@ -129,7 +129,7 @@ impl ManagedPool {
                 .checked_add(r.retired_extents_skipped)
                 .ok_or_else(|| bad("replacement count overflow"))?;
         }
-        store::initialize_member_headers(&destination, &fresh)?;
+        member_header::initialize_member_headers(&destination, &fresh)?;
         let catalog = encode_catalog(&self.headers)?;
         for sb in &fresh {
             epochs::initialize(&destination, sb)?;
