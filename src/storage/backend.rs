@@ -868,18 +868,20 @@ fn open_block_device(
         // A newly attached block device can briefly be held by udev/blkid.
         // A bounded retry still requires the real exclusive lease; ordinary
         // image locks and permanent contention remain fail-closed.
-        for attempt in 0..=20 {
+        let block = metadata.file_type().is_block_device();
+        // A parallel subprocess may also briefly inherit an image's
+        // close-on-exec file description during fork/exec. Keep that
+        // tolerance short; a live second writer still cannot acquire it.
+        let (attempts, delay) = if block { (20, 100) } else { (5, 20) };
+        for attempt in 0..=attempts {
             if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
                 break;
             }
             let error = std::io::Error::last_os_error();
-            if !metadata.file_type().is_block_device()
-                || error.kind() != std::io::ErrorKind::WouldBlock
-                || attempt == 20
-            {
+            if error.kind() != std::io::ErrorKind::WouldBlock || attempt == attempts {
                 return Err(ArgosError::Io(error));
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(delay));
         }
     }
     let shard_file = if random_data_reads && !exclusive {
