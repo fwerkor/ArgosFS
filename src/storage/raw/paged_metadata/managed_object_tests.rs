@@ -909,6 +909,58 @@ fn managed_maintenance_batches_reclamation_without_redundant_rotation() {
 }
 
 #[test]
+fn managed_snapshot_changes_ownership_without_rewriting_immutable_nodes() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", ino, 0, b"contents", &layout).unwrap();
+    drop(fs);
+    let tree = TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap();
+    let before = tree.records().unwrap();
+    let mut fs = ManagedFilesystem::open(tree).unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.audit().unwrap();
+    drop(fs);
+    let tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    let after = tree.records().unwrap();
+    let immutable = |records: &BTreeMap<TypedKey, Vec<u8>>| {
+        records
+            .iter()
+            .filter(|(k, _)| k.domain() == 20)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let ownership = |records: &BTreeMap<TypedKey, Vec<u8>>| {
+        records
+            .iter()
+            .filter(|(k, _)| k.domain() == 22)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert!(!immutable(&before).is_empty());
+    assert_eq!(immutable(&before), immutable(&after));
+    assert_ne!(ownership(&before), ownership(&after));
+    let fs = ManagedFilesystem::open(tree).unwrap();
+    assert_eq!(fs.read_at("saved", ino, 0, 8).unwrap(), b"contents");
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_large_compound_write_does_not_publish_intermediate_block_roots() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(1, 4096);

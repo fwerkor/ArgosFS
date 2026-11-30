@@ -1272,3 +1272,12 @@ Local phase profiling on a tmpfs-backed loop image showed that COW planning
 and logical staging, not the actual durability barrier, dominated small-file
 latency. The performance qualification therefore checks both planning
 amplification and end-to-end throughput, without changing fsync semantics.
+
+The final object-graph schema separates immutable namespace/block node bodies
+from their authenticated incoming-edge ledgers. Each ledger binds the full
+node descriptor and the count. Updating a shared reference no longer decodes,
+compresses, and stages the node body; the last release still validates that
+body before traversing its outgoing edges. Exhaustive audit checks that the
+body and ledger sets match, every descriptor is correct, and every count is
+exact. The object-graph lifecycle key identifies the revised record schema;
+intermediate development images must be reformatted, not silently migrated.

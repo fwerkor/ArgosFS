@@ -121,20 +121,29 @@ impl<'a> Edit<'a> {
         self.get(view_key(name)?)?
             .ok_or_else(|| ArgosError::NotFound(name.into()))
     }
+    fn node_ledger(&self, ptr: NodeRef) -> Result<NodeLedger<NodeRef>> {
+        let ledger: NodeLedger<NodeRef> = self.require(id_key(NODE_REF, ptr.id))?;
+        if ledger.pointer != ptr {
+            return Err(corrupt("logical node ledger identity mismatch"));
+        }
+        Ok(ledger)
+    }
     fn node(&self, ptr: NodeRef) -> Result<Node> {
-        let node: Node = self.require(id_key(NODE, ptr.id))?;
+        let mut node: Node = self.require(id_key(NODE, ptr.id))?;
+        let ledger = self.node_ledger(ptr)?;
         if node.body.descriptor(ptr.id)? != ptr {
             return Err(corrupt("logical node descriptor mismatch"));
         }
+        node.refs = ledger.refs;
         Ok(node)
     }
     pub(super) fn add_node_ref(&mut self, ptr: NodeRef) -> Result<()> {
-        let mut node = self.node(ptr)?;
-        node.refs = node
+        let mut ledger = self.node_ledger(ptr)?;
+        ledger.refs = ledger
             .refs
             .checked_add(1)
             .ok_or_else(|| corrupt("logical node count overflow"))?;
-        self.put(id_key(NODE, ptr.id), &node)
+        self.put(id_key(NODE_REF, ptr.id), &ledger)
     }
     fn add_object_ref(&mut self, mapping: Mapping) -> Result<()> {
         let object: Object = self.require(id_key(OBJECT, mapping.object))?;
@@ -166,6 +175,13 @@ impl<'a> Edit<'a> {
             }
         }
         self.put(id_key(NODE, id), &Node { body, refs: 0 })?;
+        self.put(
+            id_key(NODE_REF, id),
+            &NodeLedger {
+                pointer: ptr,
+                refs: 0,
+            },
+        )?;
         Ok(ptr)
     }
     fn create_leaf_parts(&mut self, mut entries: Vec<(BlockKey, Mapping)>) -> Result<Vec<NodeRef>> {
@@ -549,19 +565,22 @@ impl<'a> Edit<'a> {
         )
     }
     pub(super) fn release_node(&mut self, ptr: NodeRef) -> Result<()> {
-        let mut node = self.node(ptr)?;
-        node.refs = node
+        let mut ledger = self.node_ledger(ptr)?;
+        ledger.refs = ledger
             .refs
             .checked_sub(1)
             .ok_or_else(|| corrupt("logical node refcount underflow"))?;
-        if node.refs != 0 {
-            return self.put(id_key(NODE, ptr.id), &node);
+        if ledger.refs != 0 {
+            return self.put(id_key(NODE_REF, ptr.id), &ledger);
         }
+        let node = self.node(ptr)?;
         let transient = self.is_new_id(ptr.id);
         if transient {
             self.discard_new(id_key(NODE, ptr.id))?;
+            self.discard_new(id_key(NODE_REF, ptr.id))?;
         } else {
             self.remove(id_key(NODE, ptr.id));
+            self.remove(id_key(NODE_REF, ptr.id));
         }
         match node.body {
             NodeBody::Branch(children) => {

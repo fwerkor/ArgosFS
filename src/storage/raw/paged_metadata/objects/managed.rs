@@ -467,7 +467,10 @@ impl ManagedObjectGraph {
                     continue;
                 }
                 let id = namespace::node_id(&record.as_bytes()[2..])?;
-                nodes.insert(id, decode_record(value)?);
+                let mut node = decode_record(value)?;
+                let ledger = required(&self.graph.tree, namespace::node_ref_key(id))?;
+                namespace::attach_ledger(id, &mut node, ledger)?;
+                nodes.insert(id, node);
             }
             let Some(last) = page.records.last().map(|(k, _)| k.clone()) else {
                 break;
@@ -493,10 +496,7 @@ impl ManagedObjectGraph {
             if inode < ptr.min.inode || inode > ptr.max.inode || !seen.insert(ptr.id) {
                 continue;
             }
-            let node: Node = required(&self.graph.tree, id_key(NODE, ptr.id))?;
-            if node.refs == 0 || node.body.descriptor(ptr.id)? != ptr {
-                return Err(corrupt("logical block node identity mismatch"));
-            }
+            let node = verified_node(&self.graph.tree, ptr)?;
             match node.body {
                 NodeBody::Branch(children) => pending.extend(children),
                 NodeBody::Leaf(items) => {

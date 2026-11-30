@@ -125,6 +125,8 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     let mut queue = Vec::<RetiredNode>::new();
     let mut ns_nodes = BTreeMap::<u64, namespace::NsNode>::new();
     let mut ns_queue = Vec::<namespace::NsRetired>::new();
+    let mut node_ledgers = BTreeMap::<u64, NodeLedger<NodeRef>>::new();
+    let mut ns_ledgers = BTreeMap::<u64, NodeLedger<namespace::NsRef>>::new();
     let mut retired = Vec::<RetiredPlacement>::new();
     let mut placement = BTreeMap::<TypedKey, PlacementOwner>::new();
     let mut allocator_records = BTreeMap::new();
@@ -154,6 +156,16 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 node.body.descriptor(id)?;
                 nodes.insert(id, node);
                 Some(id)
+            }
+            NODE_REF if suffix.len() == 9 => {
+                let id = namespace::node_id(suffix)?;
+                ns_ledgers.insert(id, decode_record(&value)?);
+                None
+            }
+            NODE_REF => {
+                let id = number(suffix)?;
+                node_ledgers.insert(id, decode_record(&value)?);
+                None
             }
             OBJECT => {
                 let id = number(suffix)?;
@@ -279,6 +291,24 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     }
     if !views.get("live").is_some_and(|v| v.writable && v.id == 1) {
         return Err(corrupt("missing active live view"));
+    }
+    if nodes.len() != node_ledgers.len() || ns_nodes.len() != ns_ledgers.len() {
+        return Err(corrupt("node ownership ledger count mismatch"));
+    }
+    for (&id, node) in &mut nodes {
+        let ledger = node_ledgers
+            .remove(&id)
+            .ok_or_else(|| corrupt("missing block ownership ledger"))?;
+        if ledger.pointer != node.body.descriptor(id)? || ledger.refs == 0 {
+            return Err(corrupt("block ownership ledger identity mismatch"));
+        }
+        node.refs = ledger.refs;
+    }
+    for (&id, node) in &mut ns_nodes {
+        let ledger = ns_ledgers
+            .remove(&id)
+            .ok_or_else(|| corrupt("missing namespace ownership ledger"))?;
+        namespace::attach_ledger(id, node, ledger)?;
     }
     namespace::audit_nodes(
         &ns_nodes,

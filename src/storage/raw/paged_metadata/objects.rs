@@ -33,6 +33,7 @@ const OBJECT: u16 = 18;
 const OBJECT_REF: u16 = 19;
 const NODE: u16 = 20;
 const RETIRE: u16 = 21;
+const NODE_REF: u16 = 22;
 const LIFECYCLE: u16 = 23;
 const PLACEMENT: u16 = 12;
 const FANOUT: usize = 32;
@@ -52,7 +53,7 @@ fn id_key(domain: u16, id: u64) -> TypedKey {
     key(domain, &id.to_be_bytes())
 }
 fn lifecycle_key() -> TypedKey {
-    key(LIFECYCLE, b"object-graph/v1")
+    key(LIFECYCLE, b"object-graph/v2")
 }
 fn view_key(name: &str) -> Result<TypedKey> {
     if name.is_empty()
@@ -259,7 +260,26 @@ impl NodeBody {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Node {
     body: NodeBody,
+    #[serde(skip)]
     refs: u64,
+}
+
+/// Independently authenticated small ownership record. The immutable node
+/// body is not rewritten merely to add or remove an incoming edge.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NodeLedger<P> {
+    pointer: P,
+    refs: u64,
+}
+
+fn verified_node(tree: &TypedMetadata, ptr: NodeRef) -> Result<Node> {
+    let mut node: Node = required(tree, id_key(NODE, ptr.id))?;
+    let ledger: NodeLedger<NodeRef> = required(tree, id_key(NODE_REF, ptr.id))?;
+    if ledger.pointer != ptr || ledger.refs == 0 || node.body.descriptor(ptr.id)? != ptr {
+        return Err(corrupt("logical block node identity mismatch"));
+    }
+    node.refs = ledger.refs;
+    Ok(node)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -367,6 +387,13 @@ impl ObjectGraph {
             let (ptr, node) =
                 namespace::initial_root(unsafe { libc::geteuid() }, unsafe { libc::getegid() })?;
             changes.insert(namespace::node_key(2), Some(encode_record(&node)?));
+            changes.insert(
+                namespace::node_ref_key(2),
+                Some(encode_record(&NodeLedger {
+                    pointer: ptr.clone(),
+                    refs: 1,
+                })?),
+            );
             Some(ptr)
         } else {
             None
@@ -413,10 +440,7 @@ impl ObjectGraph {
             return Err(corrupt("invalid object graph lifecycle or allocator mode"));
         }
         if let Some(root) = live.root {
-            let node: Node = required(&tree, id_key(NODE, root.id))?;
-            if node.refs == 0 || node.body.descriptor(root.id)? != root {
-                return Err(corrupt("invalid live logical root"));
-            }
+            verified_node(&tree, root)?;
         }
         Ok(Self { tree })
     }
@@ -432,10 +456,7 @@ impl ObjectGraph {
             .ok_or_else(|| ArgosError::NotFound("logical view".into()))?;
         let mut next = view.root;
         while let Some(ptr) = next {
-            let node: Node = required(&self.tree, id_key(NODE, ptr.id))?;
-            if node.refs == 0 || node.body.descriptor(ptr.id)? != ptr {
-                return Err(corrupt("logical block node identity mismatch"));
-            }
+            let node = verified_node(&self.tree, ptr)?;
             match node.body {
                 NodeBody::Leaf(items) => {
                     return Ok(items
@@ -453,10 +474,7 @@ impl ObjectGraph {
         Ok(None)
     }
     fn verified_block_node(&self, ptr: NodeRef) -> Result<NodeBody> {
-        let node: Node = required(&self.tree, id_key(NODE, ptr.id))?;
-        if node.refs == 0 || node.body.descriptor(ptr.id)? != ptr {
-            return Err(corrupt("logical block node identity mismatch"));
-        }
+        let node = verified_node(&self.tree, ptr)?;
         Ok(node.body)
     }
     fn view_block_root(&self, view: &str) -> Result<Option<NodeRef>> {

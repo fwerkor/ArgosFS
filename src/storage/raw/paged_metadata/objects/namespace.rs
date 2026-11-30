@@ -263,7 +263,16 @@ enum NsBody {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct NsNode {
     body: NsBody,
+    #[serde(skip)]
     refs: u64,
+}
+
+pub(super) fn attach_ledger(id: u64, node: &mut NsNode, ledger: NodeLedger<NsRef>) -> Result<()> {
+    if ledger.refs == 0 || node.body.descriptor(id)? != ledger.pointer {
+        return Err(corrupt("namespace ownership ledger identity mismatch"));
+    }
+    node.refs = ledger.refs;
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -276,6 +285,13 @@ pub(super) fn node_key(id: u64) -> TypedKey {
     let mut suffix = vec![b'S'];
     suffix.extend_from_slice(&id.to_be_bytes());
     key(NODE, &suffix)
+}
+
+pub(super) fn node_ref_key(id: u64) -> TypedKey {
+    let mut suffix = [0; 9];
+    suffix[0] = b'S';
+    suffix[1..].copy_from_slice(&id.to_be_bytes());
+    key(NODE_REF, &suffix)
 }
 
 pub(super) fn node_id(bytes: &[u8]) -> Result<u64> {
@@ -408,20 +424,29 @@ pub(super) fn initial_root(uid: u32, gid: u32) -> Result<(NsRef, NsNode)> {
 }
 
 impl Edit<'_> {
+    fn ns_ledger(&self, ptr: &NsRef) -> Result<NodeLedger<NsRef>> {
+        let ledger: NodeLedger<NsRef> = self.require(node_ref_key(ptr.id))?;
+        if ledger.pointer != *ptr {
+            return Err(corrupt("namespace ledger identity mismatch"));
+        }
+        Ok(ledger)
+    }
     fn ns_node(&self, ptr: &NsRef) -> Result<NsNode> {
-        let node: NsNode = self.require(node_key(ptr.id))?;
+        let mut node: NsNode = self.require(node_key(ptr.id))?;
+        let ledger = self.ns_ledger(ptr)?;
         if node.body.descriptor(ptr.id)? != *ptr {
             return Err(corrupt("namespace node identity mismatch"));
         }
+        node.refs = ledger.refs;
         Ok(node)
     }
     pub(super) fn ns_add_ref(&mut self, ptr: &NsRef) -> Result<()> {
-        let mut node = self.ns_node(ptr)?;
-        node.refs = node
+        let mut ledger = self.ns_ledger(ptr)?;
+        ledger.refs = ledger
             .refs
             .checked_add(1)
             .ok_or_else(|| corrupt("namespace reference overflow"))?;
-        self.put(node_key(ptr.id), &node)
+        self.put(node_ref_key(ptr.id), &ledger)
     }
     pub(super) fn ns_retire(&mut self, root: NsRef) -> Result<()> {
         // An intermediate COW root has never been visible to any
@@ -445,19 +470,22 @@ impl Edit<'_> {
         )
     }
     pub(super) fn ns_release(&mut self, ptr: &NsRef) -> Result<()> {
-        let mut node = self.ns_node(ptr)?;
-        node.refs = node
+        let mut ledger = self.ns_ledger(ptr)?;
+        ledger.refs = ledger
             .refs
             .checked_sub(1)
             .ok_or_else(|| corrupt("namespace reference underflow"))?;
-        if node.refs > 0 {
-            return self.put(node_key(ptr.id), &node);
+        if ledger.refs > 0 {
+            return self.put(node_ref_key(ptr.id), &ledger);
         }
+        let node = self.ns_node(ptr)?;
         let transient = self.is_new_id(ptr.id);
         if transient {
             self.discard_new(node_key(ptr.id))?;
+            self.discard_new(node_ref_key(ptr.id))?;
         } else {
             self.remove(node_key(ptr.id));
+            self.remove(node_ref_key(ptr.id));
         }
         if let NsBody::Branch(children) = node.body {
             for child in children {
@@ -481,6 +509,13 @@ impl Edit<'_> {
             }
         }
         self.put(node_key(id), &NsNode { body, refs: 0 })?;
+        self.put(
+            node_ref_key(id),
+            &NodeLedger {
+                pointer: ptr.clone(),
+                refs: 0,
+            },
+        )?;
         Ok(ptr)
     }
     fn ns_parts(&mut self, body: NsBody) -> Result<Vec<NsRef>> {
