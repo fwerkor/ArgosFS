@@ -138,10 +138,23 @@ fn offset(state: &State, job: &Job) -> std::result::Result<u64, Errno> {
         Ok(job.offset)
     }
 }
+fn sync_if_requested(state: &mut State, ino: INodeNo, fh: FileHandle) -> Result<()> {
+    if state
+        .get(ino, fh, false)
+        .is_some_and(|h| h.flags & libc::O_DSYNC != 0 || h.flags & libc::O_SYNC != 0)
+    {
+        state.sync_request()?;
+    }
+    Ok(())
+}
 fn individual(state: &mut State, job: Job, offset: u64) {
     let result = state
         .fs
-        .write_at(&state.view, job.ino.0, offset, &job.data, &state.layout);
+        .write_at(&state.view, job.ino.0, offset, &job.data, &state.layout)
+        .and_then(|n| {
+            sync_if_requested(state, job.ino, job.fh)?;
+            Ok(n)
+        });
     state.record_write(result.is_ok(), 1);
     if result.is_ok() {
         state.maintenance();
@@ -192,7 +205,11 @@ fn execute_contiguous(state: &mut State, group: Vec<Job>) {
     let before = state.fs.txid();
     let result = state
         .fs
-        .write_at(&state.view, group[0].ino.0, start, &data, &state.layout);
+        .write_at(&state.view, group[0].ino.0, start, &data, &state.layout)
+        .and_then(|n| {
+            sync_if_requested(state, group[0].ino, group[0].fh)?;
+            Ok(n)
+        });
     state.record_write(result.is_ok(), group.len());
     match result {
         Ok(_) => {
@@ -256,7 +273,15 @@ fn execute(state: &mut State, group: Vec<Job>) {
         .map(|(job, offset)| (job.ino.0, *offset, job.data.as_slice()))
         .collect::<Vec<_>>();
     let before = state.fs.txid();
-    let result = state.fs.write_many(&state.view, &writes, &state.layout);
+    let result = state
+        .fs
+        .write_many(&state.view, &writes, &state.layout)
+        .and_then(|()| {
+            for (job, _) in &valid {
+                sync_if_requested(state, job.ino, job.fh)?;
+            }
+            Ok(())
+        });
     state.record_write(result.is_ok(), valid.len());
     match result {
         Ok(()) => {

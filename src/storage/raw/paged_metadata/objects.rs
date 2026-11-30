@@ -299,6 +299,8 @@ struct Lifecycle {
     #[serde(default)]
     block_aggregate_version: u8,
     namespace_block_size: Option<u64>,
+    #[serde(default)]
+    strict_durability: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -405,6 +407,7 @@ impl ObjectGraph {
                 managed,
                 block_aggregate_version: 1,
                 namespace_block_size,
+                strict_durability: false,
             })?),
         );
         changes.insert(

@@ -186,6 +186,7 @@ pub(super) fn mount_root(
 }
 
 #[allow(clippy::too_many_arguments)] // format policy
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mkfs(
     storage: commands::ResolvedBackendArgs,
     k: usize,
@@ -195,6 +196,7 @@ pub(super) fn mkfs(
     compression: Compression,
     compression_level: i32,
     block_size: u64,
+    strict_durability: bool,
 ) -> Result<()> {
     let kind = storage.backend;
     if !storage.key_files.is_empty() {
@@ -235,6 +237,7 @@ pub(super) fn mkfs(
     )?;
     pool.fs
         .set_compression_policy(compression, compression_level)?;
+    pool.fs.set_strict_durability(strict_durability)?;
     pool.fs.sync()?;
     println!(
         "{}",

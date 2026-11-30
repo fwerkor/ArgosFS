@@ -127,6 +127,11 @@ pub struct MetadataTree<K: TreeKey> {
     members: Vec<Member<K>>,
     current: (u64, Hash),
     fenced: bool,
+    pending: TreeChanges<K>,
+    pending_bytes: usize,
+    pending_ops: usize,
+    deferred: bool,
+    visible_revision: u64,
     point_budget: usize,
     point_cache: parking_lot::Mutex<typed_cache::State<K>>,
     capacity_alerted: bool,
@@ -398,6 +403,11 @@ impl<K: TreeKey> MetadataTree<K> {
             members,
             current,
             fenced: false,
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+            pending_ops: 0,
+            deferred: false,
+            visible_revision: 0,
             point_budget: 0,
             point_cache: parking_lot::Mutex::new(typed_cache::State::default()),
             capacity_alerted: false,
@@ -419,6 +429,92 @@ impl<K: TreeKey> MetadataTree<K> {
     }
     pub fn root_hash(&self) -> [u8; 32] {
         self.current.1
+    }
+
+    pub(crate) fn visible_revision(&self) -> u64 {
+        self.visible_revision
+    }
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    pub(crate) fn set_deferred(&mut self, enabled: bool) -> Result<()> {
+        if !enabled {
+            self.flush_pending()?;
+        }
+        self.deferred = enabled;
+        Ok(())
+    }
+    pub(crate) fn deferred(&self) -> bool {
+        self.deferred
+    }
+
+    /// Accept one already validated foreground edit into a bounded overlay.
+    /// All edits in the overlay target the same next certified generation.
+    /// The durable identity is not advanced until the entire batch publishes.
+    pub(crate) fn commit_foreground(&mut self, changes: TreeChanges<K>) -> Result<()> {
+        if !self.deferred {
+            self.commit(&changes)?;
+            return Ok(());
+        }
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "metadata writer must reopen".into(),
+            ));
+        }
+        if self.current.0 == u64::MAX {
+            return Err(ArgosError::Invalid(
+                "metadata transaction ID exhausted".into(),
+            ));
+        }
+        let changes = changes
+            .into_iter()
+            .map(|(key, value)| {
+                let absent = value.is_none() && self.get_durable(key.clone())?.is_none();
+                Ok((key, value, absent))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (key, value, absent) in changes {
+            let charge =
+                |v: &Option<Vec<u8>>| key.encoded_len() + v.as_ref().map_or(0, Vec::len) + 64;
+            if let Some(old) = self.pending.remove(&key) {
+                self.pending_bytes -= charge(&old);
+            }
+            if absent {
+                continue;
+            }
+            self.pending_bytes = self.pending_bytes.saturating_add(charge(&value));
+            self.pending.insert(key, value);
+        }
+        self.pending_ops += 1;
+        self.visible_revision = self.visible_revision.wrapping_add(1);
+        if self.pending_ops >= 32
+            || self.pending_bytes >= 2 * 1024 * 1024
+            || self.pending.len() >= 8192
+        {
+            self.flush_pending()?;
+        }
+        Ok(())
+    }
+    /// A failed deferred publication cannot be retried as an ordinary edit:
+    /// acknowledged writes may already depend on it. Fence and report EIO.
+    pub(crate) fn flush_pending(&mut self) -> Result<()> {
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "metadata writer must reopen".into(),
+            ));
+        }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let changes = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        self.pending_ops = 0;
+        if let Err(error) = self.commit(&changes) {
+            self.fenced = true;
+            self.point_cache.get_mut().clear();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Page reads/writes count the engine's operations, excluding recovery
@@ -459,6 +555,11 @@ impl<K: TreeKey> MetadataTree<K> {
         {
             return Err(ArgosError::Invalid(
                 "snapshot domain requires the snapshot transaction API".into(),
+            ));
+        }
+        if self.has_pending() {
+            return Err(ArgosError::Conflict(
+                "drain pending metadata before certified control transaction".into(),
             ));
         }
         if self.fenced {
@@ -535,6 +636,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 }
             }
         }
+        self.visible_revision = self.visible_revision.wrapping_add(1);
         Ok(report)
     }
 
@@ -918,6 +1020,15 @@ impl<K: TreeKey> MetadataTree<K> {
         self.point_cache.lock().info(self.point_budget)
     }
     pub fn get(&self, key: K) -> Result<Option<Vec<u8>>> {
+        if !self.fenced {
+            if let Some(value) = self.pending.get(&key) {
+                return Ok(value.clone());
+            }
+        }
+        self.get_durable(key)
+    }
+
+    pub(super) fn get_durable(&self, key: K) -> Result<Option<Vec<u8>>> {
         if self.point_budget == 0 || self.fenced {
             return self.get_uncached(key);
         }
@@ -940,18 +1051,129 @@ impl<K: TreeKey> MetadataTree<K> {
                 max_bytes: wire::MAX_VALUE + 4096,
                 order: ScanOrder::Ascending,
             };
-            return Ok(self.scan(&window)?.records.pop().map(|(_, value)| value));
+            return Ok(self
+                .scan_durable(&window)?
+                .records
+                .pop()
+                .map(|(_, value)| value));
         }
         self.read_current(|member, slot| member.get(&*self.backend, slot, &key))
     }
 
+    fn scan_durable(&self, window: &ScanWindow<K>) -> Result<ScanPage<K>> {
+        self.read_current(|member, slot| member.scan(&*self.backend, slot, window))
+    }
     pub fn scan(&self, window: &ScanWindow<K>) -> Result<ScanPage<K>> {
         window.validate()?;
-        self.read_current(|member, slot| member.scan(&*self.backend, slot, window))
+        if self.pending.is_empty() || self.fenced {
+            return self.scan_durable(window);
+        }
+        match (&window.start, &window.end) {
+            (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b))
+                if a > b =>
+            {
+                return Ok(ScanPage {
+                    records: Vec::new(),
+                    more: false,
+                })
+            }
+            (Bound::Excluded(a), Bound::Excluded(b)) if a == b => {
+                return Ok(ScanPage {
+                    records: Vec::new(),
+                    more: false,
+                })
+            }
+            _ => {}
+        }
+        let descending = window.order == ScanOrder::Descending;
+        let mut overlay = self
+            .pending
+            .range((window.start.clone(), window.end.clone()));
+        let mut next_overlay = if descending {
+            overlay.next_back()
+        } else {
+            overlay.next()
+        };
+        let mut base_window = window.clone();
+        base_window.max_records = window.max_records.min(128);
+        base_window.max_bytes = window.max_bytes.max(wire::MAX_VALUE + 4096);
+        let mut base = std::collections::VecDeque::new();
+        let mut base_more = true;
+        let mut result = ScanPage {
+            records: Vec::new(),
+            more: false,
+        };
+        let mut bytes = 0usize;
+        loop {
+            if base.is_empty() && base_more {
+                let page = self.scan_durable(&base_window)?;
+                base_more = page.more;
+                if let Some((last, _)) = page.records.last() {
+                    if descending {
+                        base_window.end = Bound::Excluded(last.clone());
+                    } else {
+                        base_window.start = Bound::Excluded(last.clone());
+                    }
+                } else {
+                    base_more = false;
+                }
+                base = page.records.into();
+            }
+            let take_overlay = match (next_overlay, base.front()) {
+                (Some((key, _)), Some((other, _))) => {
+                    if descending {
+                        key >= other
+                    } else {
+                        key <= other
+                    }
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let next = if take_overlay {
+                let (key, value) = next_overlay.take().unwrap();
+                if base.front().is_some_and(|(other, _)| other == key) {
+                    base.pop_front();
+                }
+                next_overlay = if descending {
+                    overlay.next_back()
+                } else {
+                    overlay.next()
+                };
+                value.as_ref().map(|v| (key.clone(), v.clone()))
+            } else if let Some(item) = base.pop_front() {
+                Some(item)
+            } else {
+                break;
+            };
+            let Some((key, value)) = next else {
+                continue;
+            };
+            let cost = key.encoded_len().saturating_add(value.len());
+            if result.records.len() == window.max_records
+                || cost > window.max_bytes.saturating_sub(bytes)
+            {
+                if result.records.is_empty() {
+                    return Err(ArgosError::Invalid(
+                        "metadata scan byte budget smaller than next record".into(),
+                    ));
+                }
+                result.more = true;
+                break;
+            }
+            bytes += cost;
+            result.records.push((key, value));
+        }
+        Ok(result)
     }
 
     /// Full traversal for recovery, migration and offline verification only.
     pub fn records(&self) -> Result<BTreeMap<K, Vec<u8>>> {
+        if self.has_pending() {
+            return Err(ArgosError::Conflict(
+                "drain pending metadata before full traversal".into(),
+            ));
+        }
         self.read_current(|member, slot| member.records(&*self.backend, slot))
     }
 

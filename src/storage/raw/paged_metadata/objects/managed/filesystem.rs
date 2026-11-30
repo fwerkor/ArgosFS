@@ -896,8 +896,40 @@ impl ManagedFilesystem {
     /// caches. Do not report success if a required member or root has failed
     /// since the last data transaction.
     pub fn sync(&mut self) -> Result<()> {
+        self.flush_pending_metadata()?;
         self.finish_committed()?;
         self.inner.graph.tree.backend.flush_all()
+    }
+    /// The on-disk mount policy affects writable FUSE mounts, not explicit
+    /// offline transactions, which remain synchronous.
+    pub fn strict_durability(&self) -> Result<bool> {
+        Ok(self.edit()?.state.strict_durability)
+    }
+    pub fn set_strict_durability(&mut self, strict: bool) -> Result<()> {
+        self.flush_pending_metadata()?;
+        let mut edit = self.edit()?;
+        if edit.state.strict_durability == strict {
+            return Ok(());
+        }
+        edit.state.strict_durability = strict;
+        let changes = edit.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+    pub(crate) fn set_deferred_metadata(&mut self, enabled: bool) -> Result<()> {
+        self.inner.graph.tree.set_deferred(enabled)
+    }
+    pub(crate) fn deferred_metadata(&self) -> bool {
+        self.inner.graph.tree.deferred()
+    }
+    pub(crate) fn has_pending_metadata(&self) -> bool {
+        self.inner.graph.tree.has_pending()
+    }
+    pub(crate) fn flush_pending_metadata(&mut self) -> Result<()> {
+        self.inner.graph.tree.flush_pending()
+    }
+    pub(crate) fn visible_revision(&self) -> u64 {
+        self.inner.graph.tree.visible_revision()
     }
     /// FUSE FLUSH follows completed writes. Payloads and roots were already
     /// flushed before acknowledgment; only replica certification may remain.
@@ -907,6 +939,7 @@ impl ManagedFilesystem {
     /// Bounded maintenance after foreground transactions. Rotate only
     /// when retirement records exist, so idle mounts do not write roots.
     pub fn maintenance_step(&mut self) -> Result<usize> {
+        self.flush_pending_metadata()?;
         let tree = &self.inner.graph.tree;
         let pending = tree.scan(&prefix_window(key(RETIRE, b""), 1))?;
         if pending.records.is_empty() {
@@ -1186,7 +1219,7 @@ impl ManagedFilesystem {
             &mut tx, view, parent, name, kind, mode, umask, owner, target, rdev,
         )?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(id)
     }
     /// Atomic batch of regular empty files under a single parent. Uses
@@ -1320,7 +1353,7 @@ impl ManagedFilesystem {
         }
         tx.ns_insert_batch(view, updates)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(ids)
     }
     #[allow(clippy::too_many_arguments)]
@@ -1511,7 +1544,7 @@ impl ManagedFilesystem {
         inode.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, inode)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     pub fn removexattr(&mut self, view: &str, id: u64, name: &str) -> Result<()> {
@@ -1529,7 +1562,7 @@ impl ManagedFilesystem {
         inode.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, inode)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     pub fn set_attributes(
@@ -1558,7 +1591,7 @@ impl ManagedFilesystem {
         inode.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, inode)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     pub fn directory_quota(&self, view: &str, dir: u64) -> Result<(Option<u64>, u64)> {
@@ -1572,7 +1605,7 @@ impl ManagedFilesystem {
         let mut tx = self.edit()?;
         ns::quota::set_limit(&mut tx, view, dir, limit)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     pub fn link(&mut self, view: &str, ino: u64, parent: u64, name: &[u8]) -> Result<()> {
@@ -1597,7 +1630,7 @@ impl ManagedFilesystem {
         ns::set_child(&mut tx, view, parent, name, Some(ino))?;
         Self::touch_dir(&mut tx, view, parent, 0)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     fn remove_link(
@@ -1661,7 +1694,7 @@ impl ManagedFilesystem {
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))?;
         Self::remove_link(&mut tx, view, parent, name, id, preserve)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     pub fn rename(&mut self, view: &str, from: u64, old: &[u8], to: u64, new: &[u8]) -> Result<()> {
@@ -1738,7 +1771,7 @@ impl ManagedFilesystem {
         node.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, node)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     /// Atomically exchange two existing directory entries, including
@@ -1806,7 +1839,7 @@ impl ManagedFilesystem {
         ns::set_inode(&mut tx, view, a)?;
         ns::set_inode(&mut tx, view, b)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
 
@@ -1825,7 +1858,7 @@ impl ManagedFilesystem {
         tx.ns_set(view, NsKey::Inode(id), None)?;
         tx.ns_set(view, NsKey::Orphan(id), None)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(true)
     }
     pub fn pending_orphans(&self, view: &str, limit: usize) -> Result<Vec<u64>> {
@@ -1920,7 +1953,7 @@ impl ManagedFilesystem {
                 .iter()
                 .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
         )?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(ino)
     }
 
@@ -2073,7 +2106,7 @@ impl ManagedFilesystem {
                 .iter()
                 .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
         )?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     /// Punch a hole without changing the inode size. Whole mapped
@@ -2180,7 +2213,7 @@ impl ManagedFilesystem {
                 .iter()
                 .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
         )?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
     /// Shrink removes whole covered Block subtrees without enumerating
@@ -2282,7 +2315,7 @@ impl ManagedFilesystem {
         ns::quota::resize(&mut tx, view, ino, old_size, size)?;
         ns::set_inode(&mut tx, view, inode)?;
         let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
+        self.inner.graph.tree.commit_foreground(changes)?;
         Ok(())
     }
 
@@ -2321,6 +2354,7 @@ impl ManagedFilesystem {
     }
     /// Whole view operation, both roots published in one certified commit.
     pub fn fork_view(&mut self, source: &str, name: &str, writable: bool) -> Result<u64> {
+        self.flush_pending_metadata()?;
         if !self.pending_orphans(source, 1)?.is_empty() {
             return Err(ArgosError::Conflict(
                 "snapshot requires no open orphan inodes".into(),
@@ -2329,6 +2363,7 @@ impl ManagedFilesystem {
         self.inner.fork_view(source, name, writable)
     }
     pub fn delete_view(&mut self, name: &str) -> Result<()> {
+        self.flush_pending_metadata()?;
         if !self.pending_orphans(name, 1)?.is_empty() {
             return Err(ArgosError::Conflict(
                 "view deletion requires no open orphan inodes".into(),
@@ -2339,6 +2374,7 @@ impl ManagedFilesystem {
     /// Atomically publish the verified live staging root and all named
     /// historical roots. Every staging view is isolated until this commit.
     pub fn rollback(&mut self, destination: &str, source: &str) -> Result<()> {
+        self.flush_pending_metadata()?;
         let mut tx = self.edit()?;
         if !tx.ns_orphans(source, 1)?.is_empty() || !tx.ns_orphans(destination, 1)?.is_empty() {
             return Err(ArgosError::Conflict(
@@ -2378,12 +2414,15 @@ impl ManagedFilesystem {
         Ok(())
     }
     pub fn rotate(&mut self) -> Result<()> {
+        self.flush_pending_metadata()?;
         self.inner.rotate()
     }
     pub fn collect_nodes(&mut self, budget: usize) -> Result<usize> {
+        self.flush_pending_metadata()?;
         self.inner.collect_nodes(budget)
     }
     pub fn collect_placements(&mut self, budget: usize) -> Result<usize> {
+        self.flush_pending_metadata()?;
         self.inner.collect_placements(budget)
     }
     pub fn audit(&self) -> Result<audit::AuditReport> {

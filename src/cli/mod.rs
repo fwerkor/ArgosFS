@@ -119,6 +119,7 @@ pub fn run() -> Result<()> {
                     compression,
                     compression_level,
                     chunk_size as u64,
+                    strict_durability,
                 )?;
                 return Ok(());
             }

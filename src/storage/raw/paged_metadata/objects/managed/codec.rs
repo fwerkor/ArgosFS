@@ -325,7 +325,7 @@ impl ManagedObjectGraph {
         namespace_edit(&mut tx)?;
         let changes = tx.finish()?;
         self.persist_payloads(&object.placement.encoding, &payloads)?;
-        self.graph.tree.commit(&changes)?;
+        self.graph.tree.commit_foreground(changes)?;
         Ok(object.id)
     }
     pub fn write_plain(

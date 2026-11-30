@@ -5,17 +5,27 @@ use super::*;
 pub(super) struct Edit<'a> {
     pub(super) tree: &'a TypedMetadata,
     changes: TypedChanges,
-    state: Lifecycle,
+    pub(super) state: Lifecycle,
     first_id: u64,
 }
 
 impl<'a> Edit<'a> {
     pub(super) fn new(tree: &'a TypedMetadata) -> Result<Self> {
         let state: Lifecycle = required(tree, lifecycle_key())?;
+        let first_id = if tree.has_pending() {
+            let durable: Lifecycle = decode_record(
+                &tree
+                    .get_durable(lifecycle_key())?
+                    .ok_or_else(|| corrupt("missing durable lifecycle"))?,
+            )?;
+            durable.next_id
+        } else {
+            state.next_id
+        };
         Ok(Self {
             tree,
             changes: TypedChanges::new(),
-            first_id: state.next_id,
+            first_id,
             state,
         })
     }
@@ -100,10 +110,14 @@ impl<'a> Edit<'a> {
         id >= self.first_id && id < self.state.next_id
     }
     pub(super) fn discard_new(&mut self, key: TypedKey) -> Result<()> {
-        if !matches!(self.changes.remove(&key), Some(Some(_))) {
-            return Err(corrupt("unpublished node is absent from edit overlay"));
+        match self.changes.remove(&key) {
+            Some(Some(_)) if self.tree.get(key.clone())?.is_none() => Ok(()),
+            Some(Some(_)) | None if self.tree.get(key.clone())?.is_some() => {
+                self.changes.insert(key, None);
+                Ok(())
+            }
+            _ => Err(corrupt("unpublished node is absent from edit overlay")),
         }
-        Ok(())
     }
     pub(super) fn id(&mut self) -> Result<u64> {
         let id = self.state.next_id;

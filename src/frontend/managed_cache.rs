@@ -15,14 +15,14 @@ type Page = (Vec<(Vec<u8>, u64)>, bool);
 
 #[derive(Default)]
 struct GenerationCache {
-    root: Option<[u8; 32]>,
+    root: Option<([u8; 32], u64)>,
     inodes: BTreeMap<u64, NamespaceInode>,
     pages: BTreeMap<(u64, u64), Arc<Page>>,
     names: BTreeMap<(u64, Vec<u8>), Option<u64>>,
 }
 
 impl GenerationCache {
-    fn select(&mut self, root: [u8; 32]) {
+    fn select(&mut self, root: ([u8; 32], u64)) {
         if self.root != Some(root) {
             self.root = Some(root);
             self.inodes.clear();
@@ -39,13 +39,13 @@ impl GenerationCache {
 pub(super) struct NamespaceCache(Mutex<GenerationCache>);
 
 impl NamespaceCache {
-    fn root(fs: &ManagedFilesystem) -> Result<[u8; 32]> {
+    fn root(fs: &ManagedFilesystem) -> Result<([u8; 32], u64)> {
         if fs.configuration_fenced() {
             return Err(ArgosError::IndeterminateCommit(
                 "mounted namespace requires reopen".into(),
             ));
         }
-        Ok(fs.root_hash())
+        Ok((fs.root_hash(), fs.visible_revision()))
     }
 
     pub(super) fn stat(

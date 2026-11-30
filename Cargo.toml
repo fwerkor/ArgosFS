@@ -29,7 +29,7 @@ blake3 = "1.5"
 chacha20poly1305 = "0.11"
 zeroize = "1.8"
 clap = { version = "4.5", features = ["derive"] }
-fuser_crate = { package = "fuser", version = "0.18", features = ["libfuse3"] }
+fuser_crate = { package = "fuser", version = "0.18", path = "third_party/fuser", features = ["libfuse3"] }
 hex = "0.4"
 io-uring = "0.7"
 imbl = { version = "7.0.2", features = ["serde"] }
@@ -59,4 +59,4 @@ strip = "symbols"
 [workspace]
 # The standalone libFuzzer package and the out-of-tree ztest harness are not
 # workspace members.
-exclude = ["fuzz", "ztest"]
+exclude = ["fuzz", "ztest", "third_party/fuser"]

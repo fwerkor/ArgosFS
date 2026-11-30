@@ -159,6 +159,11 @@ impl State {
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))
     }
     fn metadata_headroom(&mut self) -> Result<()> {
+        // The next dirty group was admitted against the reserve at its start.
+        // Never resize the physical allocator underneath an unpublished edit.
+        if self.fs.has_pending_metadata() {
+            return Ok(());
+        }
         if let MountedFilesystem::Pool(pool) = &mut self.fs {
             pool.ensure_metadata_headroom(512)?;
         }
@@ -200,6 +205,9 @@ impl State {
         }
     }
     fn maintenance(&mut self) {
+        if self.fs.deferred_metadata() {
+            return;
+        }
         self.ops = self.ops.wrapping_add(1);
         if self.ops.is_multiple_of(8) {
             if let Err(e) = self
@@ -240,12 +248,73 @@ pub struct ManagedWritable {
     /// the state lock for a certified commit.
     statfs: Arc<parking_lot::Mutex<StatfsCache>>,
     writes: write_group::Queue,
+    deferred_worker: Option<DeferredWorker>,
+    strict_durability: bool,
     creates: create_group::Queue,
     /// State-locking requests run on workers; the receiver returns immediately
     /// after dispatch except when applying bounded-queue backpressure.
     workers: WorkerPool,
     cache_mode: CacheMode,
     kernel_posix_acl: bool,
+}
+
+// Own the thread and join it before the final sync/unmount.
+struct DeferredWorker {
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl DeferredWorker {
+    fn start(state: Arc<RwLock<State>>) -> std::io::Result<Self> {
+        let (stop, receiver) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("argosfs-deferred-commit".into())
+            .spawn(move || {
+                let mut maintenance_tick = 0u64;
+                while matches!(
+                    receiver.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let mut s = state.write();
+                    if s.shutting_down || s.fs.configuration_fenced() {
+                        continue;
+                    }
+                    let dirty = s.fs.has_pending_metadata();
+                    if dirty {
+                        if let Err(e) = s.fs.flush_pending_metadata() {
+                            eprintln!("deferred metadata publication failed: {e}");
+                            continue;
+                        }
+                    }
+                    maintenance_tick = maintenance_tick.wrapping_add(1);
+                    if maintenance_tick.is_multiple_of(4) {
+                        if let Err(e) = s.metadata_headroom().and_then(|_| s.fs.maintenance_step())
+                        {
+                            eprintln!("background metadata maintenance: {e}");
+                        }
+                    }
+                    if dirty || maintenance_tick.is_multiple_of(4) {
+                        if let Err(e) = s.refresh_statfs() {
+                            eprintln!("refresh committed capacity: {e}");
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+    fn shutdown(&mut self) {
+        self.stop.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+impl Drop for DeferredWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// The kernel bounds background writeback; this queue also bounds synchronous
@@ -342,6 +411,7 @@ impl ManagedWritable {
         }
         // No old mount handles can survive exclusive acquisition.
         while fs.recover_orphans(&view, 128)? != 0 {}
+        let strict_durability = fs.strict_durability()?;
         let state = Arc::new(RwLock::new(State {
             fs,
             view,
@@ -376,6 +446,8 @@ impl ManagedWritable {
             writes,
             creates,
             workers,
+            deferred_worker: None,
+            strict_durability,
             cache_mode: CacheMode::Auto,
             kernel_posix_acl: true,
         })
@@ -428,10 +500,22 @@ impl Filesystem for ManagedWritable {
                 "kernel writeback is unavailable",
             ));
         }
+        if cfg.kernel_abi() < fuser_crate::Version(7, 36) || cfg!(target_os = "macos") {
+            self.strict_durability = true;
+        }
         let mut state = self.state.write();
         state.kernel_writeback = enabled;
         state.counters.lock().kernel_writeback = enabled;
+        if !self.strict_durability {
+            state
+                .fs
+                .set_deferred_metadata(true)
+                .map_err(std::io::Error::other)?;
+        }
         drop(state);
+        if !self.strict_durability {
+            self.deferred_worker = Some(DeferredWorker::start(self.state.clone())?);
+        }
         if enabled {
             eprintln!("argosfs: kernel writeback enabled");
         }
@@ -454,13 +538,21 @@ impl Filesystem for ManagedWritable {
         self.writes.shutdown();
         self.creates.shutdown();
         self.workers.shutdown();
+        if let Some(mut worker) = self.deferred_worker.take() {
+            worker.shutdown();
+        }
         let mut s = self.state.write();
         s.shutting_down = true;
         s.lookups.get_mut().clear();
         s.handles.clear();
+        if let Err(e) = s.fs.set_deferred_metadata(false) {
+            eprintln!("unmount deferred metadata: {e}");
+        }
         let State { fs, view, .. } = &mut *s;
         while matches!(fs.recover_orphans(view,128),Ok(n) if n>0) {}
-        let _ = s.fs.sync();
+        if let Err(e) = s.fs.sync() {
+            eprintln!("unmount sync: {e}");
+        }
     }
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let who = Identity::request(req);
@@ -488,7 +580,7 @@ impl Filesystem for ManagedWritable {
                     // change on the parent while this mount is active.
                     reply.entry_with_ttls(
                         &attribute_ttl(kernel_posix_acl, &n),
-                        &TTL,
+                        &attribute_ttl(kernel_posix_acl, &n),
                         &attr(&n),
                         Generation(0),
                     );
@@ -918,13 +1010,37 @@ impl Filesystem for ManagedWritable {
                 reply.error(Errno::EBADF);
                 return;
             }
-            // Kernel writeback has delivered dirty pages before FLUSH. All
-            // successful write replies already certify their payload and root.
-            // Retain replica repair/error reporting, without a second global
-            // device flush for each close (including duplicate descriptors).
-            let result = s.fs.finish_committed();
+            // Close is not a durability boundary. Synchronous handles and
+            // fsync explicitly drain; delayed failures fence all later calls.
+            let result = if s.fs.deferred_metadata() {
+                if s.fs.configuration_fenced() {
+                    Err(ArgosError::IndeterminateCommit(
+                        "deferred metadata publication failed".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            } else {
+                s.fs.finish_committed()
+            };
             empty(reply, result);
         });
+    }
+    fn fsyncdir(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
+        let state = self.state.clone();
+        self.workers.submit(move || {
+            let mut s = state.write();
+            if s.get(ino, fh, true).is_none() {
+                reply.error(Errno::EBADF);
+                return;
+            }
+            empty(reply, s.sync_request());
+        });
+    }
+    fn syncfs(&self, _: &Request, _: INodeNo, reply: ReplyEmpty) {
+        let state = self.state.clone();
+        self.workers
+            .submit(move || empty(reply, state.write().sync_request()));
     }
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
         let state = self.state.clone();
@@ -969,6 +1085,7 @@ impl Filesystem for ManagedWritable {
         reply: ReplyCreate,
     ) {
         let open_flags = self.cache_mode.open_flags(flags);
+        let kernel_posix_acl = self.kernel_posix_acl;
         self.creates.submit(
             create_group::Spec {
                 parent: parent.0,
@@ -981,7 +1098,13 @@ impl Filesystem for ManagedWritable {
             flags,
             Identity::request(req),
             move |result| match result {
-                Ok((n, h)) => reply.created(&TTL, &attr(&n), Generation(0), h, open_flags),
+                Ok((n, h)) => reply.created(
+                    &attribute_ttl(kernel_posix_acl, &n),
+                    &attr(&n),
+                    Generation(0),
+                    h,
+                    open_flags,
+                ),
                 Err(e) => reply.error(e),
             },
         );
@@ -1586,6 +1709,10 @@ pub(crate) fn mount_pool_with_config(
     let mut filesystem = ManagedWritable::new_pool(pool, view, layout)?;
     filesystem.cache_mode = services.cache_mode;
     filesystem.kernel_posix_acl = services.kernel_posix_acl;
+    filesystem.strict_durability |= config
+        .mount_options
+        .iter()
+        .any(|o| matches!(o, MountOption::Sync | MountOption::DirSync));
     let MountServices {
         monitor_only,
         metrics,
@@ -1618,9 +1745,12 @@ pub(crate) fn mount_pool_with_config(
             if monitor_only {
                 let state = filesystem.state.clone();
                 control::Server::start_handler(path, move |request| {
-                    let state = state.read();
+                    let mut state = state.write();
                     if state.shutting_down {
                         return Err(ArgosError::Conflict("mount is shutting down".into()));
+                    }
+                    if matches!(request, ControlRequest::Audit) {
+                        state.fs.flush_pending_metadata()?;
                     }
                     control::monitor_mounted(&state.fs, &state.view, request)
                 })

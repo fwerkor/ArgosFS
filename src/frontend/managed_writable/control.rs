@@ -132,6 +132,9 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
     if state.shutting_down {
         return Err(ArgosError::Conflict("mount is shutting down".into()));
     }
+    if !matches!(request, ControlRequest::Info | ControlRequest::Health) {
+        state.fs.flush_pending_metadata()?;
+    }
     if matches!(request, ControlRequest::Health | ControlRequest::Audit) {
         return monitor_mounted(&state.fs, &state.view, request);
     }

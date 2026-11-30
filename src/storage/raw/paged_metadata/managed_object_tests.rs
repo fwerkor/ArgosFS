@@ -2591,3 +2591,74 @@ fn managed_punch_hole_is_atomic_preserves_history_and_reclaims_full_windows() {
     assert_eq!(fs.stat("live", id).unwrap().allocated_sectors, 0);
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_deferred_namespace_visible_then_certified_and_reopened() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 512);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::None,
+        compression_level: 3,
+        tier: StorageTier::Warm,
+    };
+    let before = fs.txid();
+    fs.set_deferred_metadata(true).unwrap();
+    let dir = fs
+        .create("live", 1, b"dir", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let file = fs
+        .create("live", dir, b"file", NamespaceKind::File, 0o644, 0, 0)
+        .unwrap();
+    fs.write_at("live", file, 0, b"first", &layout).unwrap();
+    fs.write_at("live", file, 5, b"second", &layout).unwrap();
+    assert_eq!(fs.read_at("live", file, 0, 11).unwrap(), b"firstsecond");
+    assert_eq!(fs.lookup("live", dir, b"file").unwrap(), Some(file));
+    assert_eq!(fs.txid(), before);
+    assert!(fs.has_pending_metadata());
+    fs.sync().unwrap();
+    assert_eq!(fs.txid(), before + 1);
+    fs.audit().unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.write_at("live", file, 0, b"other", &layout).unwrap();
+    fs.sync().unwrap();
+    assert_eq!(fs.read_at("saved", file, 0, 11).unwrap(), b"firstsecond");
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs = ManagedFilesystem::open(
+        TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs.read_at("live", file, 0, 11).unwrap(), b"othersecond");
+    assert_eq!(fs.read_at("saved", file, 0, 11).unwrap(), b"firstsecond");
+    fs.audit().unwrap();
+    fs.set_deferred_metadata(true).unwrap();
+    let gone = fs
+        .create(
+            "live",
+            dir,
+            b"uncommitted",
+            NamespaceKind::File,
+            0o600,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(fs.lookup("live", dir, b"uncommitted").unwrap(), Some(gone));
+    // Drop without sync models process loss before root publication.
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.lookup("live", dir, b"uncommitted").unwrap(), None);
+    fs.audit().unwrap();
+    assert!(!fs.strict_durability().unwrap());
+    fs.set_strict_durability(true).unwrap();
+    assert!(fs.strict_durability().unwrap());
+}

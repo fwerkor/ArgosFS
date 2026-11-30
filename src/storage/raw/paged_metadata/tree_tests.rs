@@ -730,3 +730,72 @@ fn certified_repair_current_root_with_abandoned_alternate_preserves_identity() {
     assert_eq!(tree.get(key).unwrap().unwrap(), b"next");
     assert!(tree.audit_allocators().values().all(Result::is_ok));
 }
+
+#[test]
+fn deferred_overlay_scan_publication_and_failure() {
+    use super::typed::Domain;
+    let (_dir, backend, arenas) = fixture(3, 512);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut tree = TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap();
+    let k = |i| Domain::Inode.inode_prefix(i);
+    tree.commit(&TypedChanges::from([
+        (k(1), Some(vec![1])),
+        (k(3), Some(vec![3])),
+        (k(5), Some(vec![5])),
+    ]))
+    .unwrap();
+    let before = tree.txid();
+    let hash = tree.root_hash();
+    tree.set_point_cache_budget(4096);
+    tree.set_deferred(true).unwrap();
+    tree.commit_foreground(TypedChanges::from([
+        (k(1), None),
+        (k(2), Some(vec![2])),
+        (k(3), Some(vec![33])),
+        (k(4), Some(vec![4])),
+    ]))
+    .unwrap();
+    assert_eq!(tree.txid(), before);
+    assert_eq!(tree.root_hash(), hash);
+    assert_eq!(tree.get(k(1)).unwrap(), None);
+    assert_eq!(tree.get(k(3)).unwrap(), Some(vec![33]));
+    assert_eq!(tree.get_durable(k(3)).unwrap(), Some(vec![3]));
+    let mut w = ScanWindow {
+        start: Bound::Included(k(1)),
+        end: Bound::Included(k(5)),
+        max_records: 2,
+        max_bytes: 4096,
+        order: ScanOrder::Ascending,
+    };
+    let page = tree.scan(&w).unwrap();
+    assert_eq!(page.records, vec![(k(2), vec![2]), (k(3), vec![33])]);
+    assert!(page.more);
+    w.order = ScanOrder::Descending;
+    assert_eq!(
+        tree.scan(&w).unwrap().records,
+        vec![(k(5), vec![5]), (k(4), vec![4])]
+    );
+    tree.commit_foreground(TypedChanges::from([(k(2), None), (k(6), Some(vec![6]))]))
+        .unwrap();
+    assert_eq!(tree.get(k(2)).unwrap(), None);
+    tree.flush_pending().unwrap();
+    assert_eq!(tree.txid(), before + 1);
+    assert_eq!(tree.get(k(3)).unwrap(), Some(vec![33]));
+    assert_eq!(tree.get(k(1)).unwrap(), None);
+    tree.commit_foreground(TypedChanges::from([(k(3), Some(vec![99]))]))
+        .unwrap();
+    *faults.failures.lock() = arenas
+        .iter()
+        .map(|a| (a.disk_id.clone(), Phase::Certificate))
+        .collect();
+    assert!(tree.flush_pending().is_err());
+    assert!(tree.get(k(3)).is_err());
+    faults.failures.lock().clear();
+    drop(tree);
+    let tree = TypedMetadata::open(faults, POOL, arenas).unwrap();
+    assert!(matches!(
+        tree.get(k(3)).unwrap().as_deref(),
+        Some([33]) | Some([99])
+    ));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
