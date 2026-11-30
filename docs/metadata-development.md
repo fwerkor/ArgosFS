@@ -984,30 +984,36 @@ frontend, all measured on a real mount:
   qualification is pending. Backpressure can block request dispatch when
   a bounded queue fills. This is not a claim of lock-free commit publication.
 
+The writable mount exports certified write/create transaction, grouped-request
+and synchronization counters at `/commit-metrics` without waiting for the
+filesystem transaction lock. These count actual certified-engine operations,
+not the retired daemon dirty-extent cache. A two-request/two-commit-worker
+real-FUSE regression passed 12 rounds with 3,041 statvfs samples and 1.66 ms
+maximum latency; the 500 ms threshold was unchanged. Observing xattrs or
+reading between certified writes does not trigger extra write transactions;
+fsync executes one synchronization barrier. Mounted health includes the
+configured, present, current and certified replica counts, fencing state,
+stale members and first retained member failures. Recoverable ENOSPC retains
+the previous certified generation, and a subsequent successful commit clears
+the corresponding failure diagnostic.
+
 Remaining gates, stated plainly:
 
-1. The retired `volume`, `journal` and `store` modules are still compiled.
-   `store` is not vestigial: `inspect-device`, `scan` and the segmented
-   engine's own member-header and superblock helpers use it, and the offline
-   V3 image/migration shim still refers to `InodeCorePage` and the quota
-   runtime. Deleting the modules requires moving those helpers first, which
-   is a separate, mechanical change that this branch does not claim to have
-   made.
-2. Portions of the retained validation harness and several compat scripts
-   asserted the retired model: a journal crash point, a parsed `meta.json`, and
-   per-disk health commands. The retained validation now explicitly runs
-   certified-engine fault, shard corruption, degraded I/O and evacuation
-   fixtures. Equivalent production-path fault and recovery coverage remains
-   required.
-3. Under sustained concurrent writers, `statfs` is now fast but other
-   management requests still wait behind commits on a small worker pool. The
-   original probe is required; certification still serializes stateful work.
-4. A small number of excluded concurrency tests in the legacy data plane are
-   timing sensitive under high parallelism. They fail on the base commit as
-   well; the suite is stable at two threads and serial. They are not used to
-   claim qualification.
-5. Million-inode, sustained fault injection, real power loss and QEMU boot
-   qualification run in GitHub Actions, not locally.
+1. All unreachable legacy CLI fallback bodies have been removed. The
+   retired `volume`, `journal` and `store` modules and their public/test
+   consumers still require migration or deletion; shared superblock/member
+   helpers must move to the final engine first. Legacy Host administrative
+   commands for disk probing, SMART refresh, health overrides and some
+   topology operations still lack equivalent certified-engine adapters.
+2. A full NFSv4 VFS/protocol qualification remains open. Linux native POSIX
+   ACL and authoritative ordered ACL negotiation are distinct mount policies;
+   neither implies that every other VFS access pattern has been tested.
+3. The retained validation must cover production-path faults and recovery
+   without depending on the retired data plane. Certification still serializes
+   stateful operations; the nonblocking statfs/commit-metrics paths do not
+   imply lock-free commits or online topology changes without pauses.
+4. Million-inode, 333k-entry raw-loop, sustained fault injection, real
+   power-loss and complete QEMU boot qualification remain release gates.
 
 ## Mandatory mounted large-namespace regression ([#390](https://github.com/fwerkor/ArgosFS/issues/390))
 

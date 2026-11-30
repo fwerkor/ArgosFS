@@ -345,6 +345,7 @@ impl ArgosFs {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn set_disk_health_overrides(
         &self,
         disk_id: &str,

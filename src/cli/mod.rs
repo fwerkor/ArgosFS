@@ -3,12 +3,12 @@ use crate::crypto;
 use crate::metrics;
 use crate::rootfs::{self, RootMountMode};
 use crate::scan;
-#[cfg(test)]
-use crate::types::TransactionReport;
 use crate::types::{
-    BackendKind, Compression, DiskStatus, HealthReport, IoMode, NodeKind, StorageTier,
-    DEFAULT_DEFERRED_COMMIT_INTERVAL_MS, DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
+    BackendKind, Compression, DiskStatus, IoMode, StorageTier, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
+    DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
 };
+#[cfg(test)]
+use crate::types::{HealthReport, NodeKind, TransactionReport};
 use crate::{ArgosError, ArgosFs, AutopilotPolicy};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -475,12 +475,7 @@ pub fn run() -> Result<()> {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 return production::put(&mut pool, &local, &path);
             }
-            let fs = legacy_unreachable(&root)?;
-            let data = fs::read(&local).with_context(|| format!("read {}", local.display()))?;
-            let mode = fs::metadata(&local)
-                .map(|m| m.permissions().mode() & 0o7777)
-                .unwrap_or(0o644);
-            fs.write_file(&path, &data, mode)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Get { root, path, local } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -502,44 +497,19 @@ pub fn run() -> Result<()> {
                 production::copy_out(&pool, &path, &mut out)?;
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            let data = fs.read_file(&path, true)?;
-            if let Some(parent) = local.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(local, data)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Cat { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
                 return production::copy_out(&pool, &path, &mut io::stdout().lock());
             }
-            let fs = legacy_unreachable(&root)?;
-            let file_bytes = fs.read_file(&path, true)?;
-            io::copy(&mut file_bytes.as_slice(), &mut io::stdout().lock())?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Ls { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
                 return production::list(&pool, &path, json);
             }
-            let fs = legacy_unreachable(&root)?;
-            let ino = fs.resolve_path(&path, true)?;
-            let entries = fs.readdir(ino)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&entries)?);
-            } else {
-                for entry in entries
-                    .into_iter()
-                    .filter(|entry| entry.name != "." && entry.name != "..")
-                {
-                    println!(
-                        "{}\t{}\t{:o}\t{}",
-                        entry.attr.ino,
-                        kind_name(&entry.attr.kind),
-                        entry.attr.mode,
-                        entry.name
-                    );
-                }
-            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Stat { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -550,11 +520,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&fs.attr_path(&path, false)?)?
-            );
+            return Err(not_segmented_pool(&root));
         }
         Command::Rm { root, path } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -564,12 +530,7 @@ pub fn run() -> Result<()> {
                 pool.fs.maintenance_step()?;
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            match fs.unlink_path(&path) {
-                Ok(()) => {}
-                Err(ArgosError::IsDirectory(_)) => fs.rmdir_path(&path)?,
-                Err(err) => return Err(err.into()),
-            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Mkdir { root, path, mode } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -586,7 +547,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            legacy_unreachable(&root)?.mkdir(&path, mode)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Mknod {
             root,
@@ -609,7 +570,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            legacy_unreachable(&root)?.mknod_path(&path, mode, rdev)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Symlink { root, target, link } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -625,7 +586,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            legacy_unreachable(&root)?.symlink_path(&target, &link)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Rename { root, old, new } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -635,7 +596,7 @@ pub fn run() -> Result<()> {
                 pool.fs.rename("live", a, old, b, new)?;
                 return Ok(());
             }
-            legacy_unreachable(&root)?.rename_path(&old, &new)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Chmod { root, path, mode } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -644,7 +605,7 @@ pub fn run() -> Result<()> {
                 pool.fs.set_attributes("live", id, Some(mode), None, None)?;
                 return Ok(());
             }
-            legacy_unreachable(&root)?.chmod_path(&path, mode)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Truncate { root, path, size } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -653,7 +614,7 @@ pub fn run() -> Result<()> {
                 pool.fs.truncate("live", id, size, &pool.layout)?;
                 return Ok(());
             }
-            legacy_unreachable(&root)?.truncate_path(&path, size)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Quota { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -665,16 +626,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            let (limit_bytes, used_bytes) = legacy_unreachable(&root)?.directory_quota(&path)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "path": path,
-                    "limit_bytes": limit_bytes,
-                    "used_bytes": used_bytes,
-                    "available_bytes": limit_bytes.map(|limit| limit.saturating_sub(used_bytes)),
-                }))?
-            );
+            return Err(not_segmented_pool(&root));
         }
         Command::SetQuota { root, path, size } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -688,18 +640,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            fs.set_directory_quota(&path, size)?;
-            let (_, used_bytes) = fs.directory_quota(&path)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "path": path,
-                    "limit_bytes": size,
-                    "used_bytes": used_bytes,
-                    "available_bytes": size.saturating_sub(used_bytes),
-                }))?
-            );
+            return Err(not_segmented_pool(&root));
         }
         Command::ClearQuota { root, path } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -708,7 +649,7 @@ pub fn run() -> Result<()> {
                 pool.fs.set_directory_quota("live", id, None)?;
                 return Ok(());
             }
-            legacy_unreachable(&root)?.clear_directory_quota(&path)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::ImportTree { storage, args } => {
             let storage = storage.resolve(BackendKind::Host)?;
@@ -761,96 +702,23 @@ pub fn run() -> Result<()> {
                 production::export_tree(&pool, &dest)?;
             }
         }
-        Command::AddDisk {
-            root,
-            path,
-            tier,
-            weight,
-            capacity_bytes,
-            rebalance,
-        } => {
-            let id = legacy_unreachable(&root)?.add_disk(
-                path,
-                tier,
-                weight,
-                capacity_bytes,
-                rebalance,
-            )?;
-            println!("{id}");
+        Command::AddDisk { .. } => {
+            bail!("use managed reconfigure with a new block member");
         }
-        Command::ProbeDisks { root, disk_id } => {
-            let probes = legacy_unreachable(&root)?.refresh_disk_probe(disk_id.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&probes)?);
+        Command::ProbeDisks { .. } => {
+            bail!("use scan and inspect-device");
         }
-        Command::RefreshSmart { root, disk_id } => {
-            let updates = legacy_unreachable(&root)?.refresh_smart_health(disk_id.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&updates)?);
+        Command::RefreshSmart { .. } => {
+            bail!("SMART refresh is not implemented for the certified engine");
         }
-        Command::RemoveDisk { root, disk_id } => {
-            let rewritten = legacy_unreachable(&root)?.remove_disk(&disk_id)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"disk_id": disk_id, "rewritten_files": rewritten})
-                )?
-            );
+        Command::RemoveDisk { .. } => {
+            bail!("use managed evacuation and reconfigure");
         }
-        Command::MarkDisk {
-            root,
-            disk_id,
-            status,
-        } => {
-            legacy_unreachable(&root)?.mark_disk(&disk_id, status)?;
+        Command::MarkDisk { .. } => {
+            bail!("use managed topology and evacuation operations");
         }
-        Command::SetHealth {
-            root,
-            disk_id,
-            reallocated_sectors,
-            pending_sectors,
-            crc_errors,
-            io_errors,
-            latency_ms,
-            wear_percent,
-            temperature_c,
-            smart_status_failed,
-        } => {
-            let fs = legacy_unreachable(&root)?;
-            let meta = fs.metadata_snapshot();
-            let mut health = meta
-                .disks
-                .get(&disk_id)
-                .map(|disk| disk.health.clone())
-                .with_context(|| format!("unknown disk {disk_id}"))?;
-            let observations = crate::health::SmartCounterObservations {
-                reallocated_sectors: reallocated_sectors.is_some(),
-                crc_errors: crc_errors.is_some(),
-                io_errors: io_errors.is_some(),
-            };
-            if let Some(value) = reallocated_sectors {
-                health.reallocated_sectors = value;
-            }
-            if let Some(value) = pending_sectors {
-                health.pending_sectors = value;
-            }
-            if let Some(value) = crc_errors {
-                health.crc_errors = value;
-            }
-            if let Some(value) = io_errors {
-                health.io_errors = value;
-            }
-            if let Some(value) = latency_ms {
-                health.latency_ms = value;
-            }
-            if let Some(value) = wear_percent {
-                health.wear_percent = value;
-            }
-            if let Some(value) = temperature_c {
-                health.temperature_c = value;
-            }
-            if let Some(value) = smart_status_failed {
-                health.smart_status_failed = value;
-            }
-            fs.set_disk_health_overrides(&disk_id, health, observations)?;
+        Command::SetHealth { .. } => {
+            bail!("health overrides are not implemented for the certified engine");
         }
         Command::Health { root } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -862,8 +730,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            let report = legacy_unreachable(&root)?.health_report();
-            print_health_report(&report, json, false)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Fsck {
             mut root,
@@ -1009,11 +876,7 @@ pub fn run() -> Result<()> {
             interval,
         } => loop {
             if let Some(mut pool) = production::open_location(&root, true)? {
-                let autopilot_policy = policy
-                    .as_deref()
-                    .map(AutopilotPolicy::load_json)
-                    .transpose()?
-                    .unwrap_or_default();
+                let autopilot_policy = load_autopilot_policy(&root, policy.as_deref())?;
                 let report =
                     production::autopilot(&mut pool, &autopilot_policy, dry_run || explain)?;
                 print_autopilot_report(&report, json)?;
@@ -1024,21 +887,7 @@ pub fn run() -> Result<()> {
                 thread::sleep(Duration::from_secs(interval));
                 continue;
             }
-            let fs = legacy_unreachable(&root)?;
-            let autopilot_policy = load_autopilot_policy(&root, policy.as_deref())?;
-            let report = if dry_run || explain {
-                fs.autopilot_dry_run_with_policy(autopilot_policy)?
-            } else {
-                fs.autopilot_once_with_policy(autopilot_policy)?
-            };
-            print_autopilot_report(&report, json)?;
-            if once {
-                break;
-            }
-            if dry_run || explain {
-                break;
-            }
-            thread::sleep(Duration::from_secs(interval));
+            return Err(not_segmented_pool(&root));
         },
         Command::Snapshot { root, name } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -1047,15 +896,14 @@ pub fn run() -> Result<()> {
                 println!("{name}");
                 return Ok(());
             }
-            let path = legacy_unreachable(&root)?.snapshot(&name)?;
-            println!("{}", path.display());
+            return Err(not_segmented_pool(&root));
         }
         Command::EnableEncryption {
             root,
             passphrase,
             key_file,
             passphrase_stdin,
-            reencrypt,
+            reencrypt: _,
         } => {
             let passphrase =
                 zeroize::Zeroizing::new(load_passphrase(passphrase, key_file, passphrase_stdin)?);
@@ -1085,16 +933,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            fs.enable_encryption(&passphrase)?;
-            std::env::set_var("ARGOSFS_KEY", passphrase.as_str());
-            let rewritten = if reencrypt { fs.rebalance()? } else { 0 };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"encryption_enabled": true, "rewritten_files": rewritten})
-                )?
-            );
+            return Err(not_segmented_pool(&root));
         }
         Command::EncryptionStatus { root } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -1107,20 +946,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            let meta = legacy_unreachable(&root)?.metadata_snapshot();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "enabled": meta.encryption.enabled,
-                    "kdf": meta.encryption.kdf,
-                    "encrypted_blocks": meta
-                        .inodes
-                        .values()
-                        .flat_map(|inode| inode.blocks.iter())
-                        .filter(|block| block.encrypted)
-                        .count()
-                }))?
-            );
+            return Err(not_segmented_pool(&root));
         }
         Command::SetIoMode {
             root,
@@ -1164,8 +990,7 @@ pub fn run() -> Result<()> {
                 metrics::serve_managed(pool.fs, &listen)?;
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            metrics::serve(fs, &listen)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::SetPosixAcl {
             root,
@@ -1189,8 +1014,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            fs.set_posix_acl_path(&path, default_acl, acl::parse_posix_acl(&acl)?)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::GetPosixAcl {
             root,
@@ -1212,11 +1036,7 @@ pub fn run() -> Result<()> {
                 println!("{}", acl::format_posix_acl(&acl));
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            let acl = fs
-                .get_posix_acl_path(&path, default_acl)?
-                .unwrap_or_default();
-            println!("{}", acl::format_posix_acl(&acl));
+            return Err(not_segmented_pool(&root));
         }
         Command::SetNfs4Acl {
             root,
@@ -1236,9 +1056,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            let acl_json = load_inline_or_file(&acl_json)?;
-            fs.set_nfs4_acl_path(&path, acl::parse_nfs4_acl_json(&acl_json)?)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::GetNfs4Acl { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -1251,9 +1069,7 @@ pub fn run() -> Result<()> {
                 println!("{}", acl::nfs4_to_json(&acl)?);
                 return Ok(());
             }
-            let fs = legacy_unreachable(&root)?;
-            let acl = fs.get_nfs4_acl_path(&path)?.unwrap_or_default();
-            println!("{}", acl::nfs4_to_json(&acl)?);
+            return Err(not_segmented_pool(&root));
         }
         Command::VerifyJournal { mut root, storage } => {
             let storage = storage.resolve_location(&mut root)?;
@@ -1501,8 +1317,8 @@ fn cache_storage(storage: &BackendArgs) -> Result<(BackendKind, Vec<PathBuf>)> {
 /// still reached this fallback had already tried the certified handle, so the
 /// only honest outcome is a clear error instead of a misleading format error
 /// from a reader that can never succeed.
-fn legacy_unreachable(root: &Path) -> Result<ArgosFs> {
-    bail!(
+fn not_segmented_pool(root: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
         "{} is not a segmented pool; run `argosfs mkfs` or pass a pool selector JSON",
         root.display()
     )
@@ -1608,6 +1424,7 @@ fn load_inline_or_file(value: &str) -> Result<String> {
     }
 }
 
+#[cfg(test)]
 fn kind_name(kind: &NodeKind) -> &'static str {
     match kind {
         NodeKind::File => "file",
@@ -1730,6 +1547,7 @@ fn structured_json_requested(explicit_json: bool) -> bool {
     explicit_json || !io::stdout().is_terminal()
 }
 
+#[cfg(test)]
 fn print_health_report(
     report: &HealthReport,
     explicit_json: bool,
