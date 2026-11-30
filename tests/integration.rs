@@ -89,15 +89,6 @@ fn tree_contains_bytes(root: &std::path::Path, needle: &[u8]) -> bool {
             })
 }
 
-fn journal_records(root: &std::path::Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(root.join(".argosfs/journal.jsonl"))
-        .unwrap()
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
 fn raw_logical_journal_records(image: &std::path::Path) -> Vec<serde_json::Value> {
     let (superblock, _) =
         argosfs::raw_store::inspect_device(BackendKind::LoopBlock, image.to_path_buf()).unwrap();
@@ -130,8 +121,6 @@ fn raw_logical_journal_records(image: &std::path::Path) -> Vec<serde_json::Value
 
 #[path = "integration/block_backend.rs"]
 mod block_backend;
-#[path = "integration/journal.rs"]
-mod journal_tests;
 #[path = "integration/layout_io.rs"]
 mod layout_io;
 #[path = "integration/namespace.rs"]

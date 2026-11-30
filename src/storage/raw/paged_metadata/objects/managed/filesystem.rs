@@ -828,6 +828,10 @@ impl ManagedFilesystem {
         };
         Ok(nodes + placements)
     }
+    /// Logical authenticated identity, independent of physical replica pages.
+    pub fn root_hash(&self) -> [u8; 32] {
+        self.inner.graph.tree.root_hash()
+    }
     pub fn txid(&self) -> u64 {
         self.inner.txid()
     }
