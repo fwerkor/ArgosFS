@@ -131,10 +131,8 @@ impl State {
             || self.handles.values().any(|h| h.ino == ino)
     }
     fn reap(&mut self, ino: u64) -> Result<()> {
-        if !self.held(ino) {
-            if self.fs.reap_orphan(&self.view, ino)? {
-                self.refresh_statfs()?;
-            }
+        if !self.held(ino) && self.fs.reap_orphan(&self.view, ino)? {
+            self.refresh_statfs()?;
         }
         Ok(())
     }
