@@ -1103,20 +1103,27 @@ pub(super) fn autopilot(
     // Health-triggered evacuation of a predicted-failing member. A missing
     // member cannot be evacuated (its data is already gone), so this only
     // applies to present members the health model flags.
-    let failing = pool
-        .available
+    let health = pool.member_health()?;
+    let degraded = health
         .iter()
-        .find(|disk| {
-            pool.member_at_risk(disk, policy.failure_handling.risk_threshold)
-                .unwrap_or(false)
-        })
-        .cloned();
-    if pause.is_none()
-        && policy.failure_handling.require_degraded
-        && pool.available.len() == pool.layout.devices.len()
+        .any(|disk| disk.status != crate::types::DiskStatus::Online);
+    // Do not attempt to evacuate another member from an incomplete pool;
+    // its replacement must restore the certified voting set first.
+    let failing = if pool.available.len() == pool.layout.devices.len()
+        && (!policy.failure_handling.require_degraded || degraded)
     {
-        // The policy asked to leave healthy pools alone.
-    }
+        health
+            .iter()
+            .find(|disk| {
+                pool.available.contains(&disk.id)
+                    && (disk.status != crate::types::DiskStatus::Online
+                        || disk.predicted_failure
+                        || disk.risk_score >= policy.failure_handling.risk_threshold)
+            })
+            .map(|disk| disk.id.clone())
+    } else {
+        None
+    };
     let budget = match policy.mode {
         AutopilotMode::Observe => 0,
         AutopilotMode::Safe => 1,
@@ -1218,6 +1225,6 @@ pub(super) fn autopilot(
         "failing_member": failing,
     });
     Ok(
-        json!({"health":{"volume_uuid":pool.pool_uuid,"txid":pool.fs.txid(),"capacity":pool.fs.capacity_usage()?,"available_members":pool.available,"locked_key_epochs":locked},"telemetry":telemetry,"planner":{"adaptive_mode":policy.mode,"pause_reason":pause,"budget":budget},"decisions":[{"target":"object-graph","chosen_action":planned,"executed":!dry_run && pause.is_none()}],"result":result}),
+        json!({"health":{"volume_uuid":pool.pool_uuid,"txid":pool.fs.txid(),"capacity":pool.fs.capacity_usage()?,"available_members":pool.available,"locked_key_epochs":locked,"disk_health":health},"telemetry":telemetry,"planner":{"adaptive_mode":policy.mode,"pause_reason":pause,"budget":budget},"decisions":[{"target":"object-graph","chosen_action":planned,"executed":!dry_run && pause.is_none()}],"result":result}),
     )
 }

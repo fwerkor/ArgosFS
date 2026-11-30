@@ -93,6 +93,21 @@ pub(crate) fn health(fs: &ManagedFilesystem, view: &str) -> Result<Value> {
     }))
 }
 
+pub(super) fn monitor_mounted(
+    fs: &MountedFilesystem,
+    view: &str,
+    request: ControlRequest,
+) -> Result<Value> {
+    let health_requested = matches!(request, ControlRequest::Info | ControlRequest::Health);
+    let mut value = monitor(fs, view, request)?;
+    if health_requested {
+        if let MountedFilesystem::Pool(pool) = fs {
+            value["disk_health"] = json!(pool.member_health()?);
+        }
+    }
+    Ok(value)
+}
+
 pub(crate) fn monitor(
     fs: &ManagedFilesystem,
     view: &str,
@@ -112,7 +127,7 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
         return Err(ArgosError::Conflict("mount is shutting down".into()));
     }
     if matches!(request, ControlRequest::Health | ControlRequest::Audit) {
-        return monitor(&state.fs, &state.view, request);
+        return monitor_mounted(&state.fs, &state.view, request);
     }
     let MountedFilesystem::Pool(pool) = &mut state.fs else {
         return Err(ArgosError::Unsupported(
@@ -122,7 +137,7 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
     if matches!(request, ControlRequest::Info) {
         let counters = *state.counters.lock();
         return Ok(
-            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":pool.fs.minimum_backed_free_pages()?,"fenced":pool.fs.configuration_fenced(),"metadata_replicas":pool.fs.metadata_replica_health(),"write_transactions":counters.write_transactions,"grouped_writes":counters.grouped_writes,"create_transactions":counters.create_transactions,"grouped_creates":counters.grouped_creates,"write_transaction_errors":counters.write_errors,"create_transaction_errors":counters.create_errors,"sync_errors":counters.sync_errors,"sync_requests":counters.sync_requests}),
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":pool.fs.minimum_backed_free_pages()?,"fenced":pool.fs.configuration_fenced(),"metadata_replicas":pool.fs.metadata_replica_health(),"disk_health":pool.member_health()?,"write_transactions":counters.write_transactions,"grouped_writes":counters.grouped_writes,"create_transactions":counters.create_transactions,"grouped_creates":counters.grouped_creates,"write_transaction_errors":counters.write_errors,"create_transaction_errors":counters.create_errors,"sync_errors":counters.sync_errors,"sync_requests":counters.sync_requests}),
         );
     }
     if pool.fs.configuration_fenced() {

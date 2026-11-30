@@ -230,6 +230,16 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 }
                 None
             }
+            LIFECYCLE if state.managed && key == managed::observations_key() => {
+                let records: BTreeMap<String, managed::MemberObservation> = decode_record(&value)?;
+                if records.len() > 32 || records.keys().any(|id| id.is_empty()) {
+                    return Err(corrupt("invalid member observations"));
+                }
+                for record in records.values() {
+                    record.validate()?;
+                }
+                None
+            }
             LIFECYCLE if state.managed && key == managed::registry_key() => None,
             LIFECYCLE if state.managed && key == managed::evacuation_key() => {
                 decode_record::<managed::EvacuationProgress>(&value)?.validate()?;

@@ -4,7 +4,7 @@ use super::{
     format::*,
     member_header,
     paged_metadata::{
-        objects::{DataRegion, ManagedFilesystem, ObjectLayout},
+        objects::{DataRegion, ManagedFilesystem, MemberObservation, ObjectLayout},
         Arena, TypedMetadata,
     },
 };
@@ -362,24 +362,189 @@ impl ManagedPool {
     pub fn backend_kind(&self) -> BackendKind {
         self.backend.backend_kind()
     }
-    /// Whether a present member's own device status justifies pre-emptive
-    /// evacuation. Only observable device failure evidence counts: a member
-    /// that reports itself failed or offline is at risk, and an unavailable
-    /// member cannot be evacuated at all. This never invents SMART data the
-    /// engine cannot read.
-    pub fn member_at_risk(&self, disk: &str, _threshold: f64) -> Result<bool> {
+    fn observation(&self, disk: &str) -> Result<MemberObservation> {
+        let sb = self
+            .epoch
+            .members
+            .iter()
+            .find(|sb| sb.disk_id == disk)
+            .ok_or_else(|| bad("unknown managed member"))?;
+        Ok(self
+            .fs
+            .member_observations()?
+            .remove(disk)
+            .filter(|r| r.device_uuid == sb.device_uuid)
+            .unwrap_or_else(|| MemberObservation {
+                device_uuid: sb.device_uuid,
+                status: Default::default(),
+                probe: Default::default(),
+                health: Default::default(),
+            }))
+    }
+
+    fn observed_disk(
+        &self,
+        disk: &str,
+        observation: &MemberObservation,
+    ) -> Result<crate::types::Disk> {
+        use crate::types::{CapacitySource, Disk, DiskStatus};
+        let device = self
+            .member_devices()?
+            .into_iter()
+            .find(|d| d.device_id == disk);
+        let usage = self
+            .fs
+            .capacity_usage()?
+            .into_iter()
+            .find(|u| u.disk_id == disk)
+            .ok_or_else(|| bad("missing member capacity"))?;
+        let probe = &observation.probe;
+        let status = device.as_ref().map_or(DiskStatus::Offline, |d| {
+            if d.status == DiskStatus::Online {
+                observation.status
+            } else {
+                d.status
+            }
+        });
+        Ok(Disk {
+            id: disk.to_owned(),
+            path: device.map_or_else(PathBuf::new, |d| d.path),
+            tier: self.layout.tier,
+            weight: 1.0,
+            status,
+            manually_offline: false,
+            offline_since: None,
+            capacity_bytes: usage.capacity,
+            capacity_source: CapacitySource::AutoProbe,
+            used_bytes: usage.capacity.saturating_sub(usage.free),
+            health: observation.health.clone(),
+            class: probe.class,
+            backing_device: probe.backing_device.clone(),
+            backing_fs_id: probe.backing_fs_id.clone(),
+            failure_domain: String::new(),
+            sysfs_block: probe.sysfs_block.clone(),
+            rotational: probe.rotational,
+            numa_node: probe.numa_node,
+            read_latency_ewma_ms: probe.measured_read_latency_ms,
+            write_latency_ewma_ms: probe.measured_write_latency_ms,
+            observed_read_mib_s: probe.measured_read_mib_s,
+            observed_write_mib_s: probe.measured_write_mib_s,
+            io_samples: 0,
+            last_probe: probe.clone(),
+            created_at: 0.0,
+        })
+    }
+
+    pub fn member_health(&self) -> Result<Vec<crate::types::HealthDiskReport>> {
+        self.layout
+            .devices
+            .iter()
+            .map(|id| {
+                let disk = self.observed_disk(id, &self.observation(id)?)?;
+                Ok(crate::health::risk_report(&disk, &disk.path))
+            })
+            .collect()
+    }
+
+    pub fn refresh_member_probe(&mut self, disk: &str) -> Result<crate::types::DiskProbe> {
+        let device = self
+            .member_devices()?
+            .into_iter()
+            .find(|d| d.device_id == disk)
+            .ok_or_else(|| bad("member is not present"))?;
+        let mut observation = self.observation(disk)?;
+        observation.probe = crate::health::probe_disk_path(&device.path, 0);
+        self.ensure_metadata_headroom(512)?;
+        let probe = observation.probe.clone();
+        self.fs.set_member_observation(disk, observation)?;
+        Ok(probe)
+    }
+
+    pub fn refresh_member_smart(&mut self, disk: &str) -> Result<crate::types::HealthCounters> {
+        let device = self
+            .member_devices()?
+            .into_iter()
+            .find(|d| d.device_id == disk)
+            .ok_or_else(|| bad("member is not present"))?;
+        let mut observation = self.observation(disk)?;
+        observation.probe = crate::health::probe_disk_path(&device.path, 0);
+        let observed = self.observed_disk(disk, &observation)?;
+        observation.health = crate::health::refresh_smart(&observed)?;
+        self.ensure_metadata_headroom(512)?;
+        let health = observation.health.clone();
+        self.fs.set_member_observation(disk, observation)?;
+        Ok(health)
+    }
+
+    pub fn set_member_health(
+        &mut self,
+        disk: &str,
+        update: impl FnOnce(&mut crate::types::HealthCounters),
+    ) -> Result<()> {
+        let mut observation = self.observation(disk)?;
+        let before = observation.health.clone();
+        let health = &mut observation.health;
+        update(health);
+        let now = crate::util::now_f64();
+        for (old, new, delta, at) in [
+            (
+                before.reallocated_sectors,
+                health.reallocated_sectors,
+                &mut health.recent_reallocated_delta,
+                &mut health.recent_reallocated_delta_at,
+            ),
+            (
+                before.crc_errors,
+                health.crc_errors,
+                &mut health.recent_crc_delta,
+                &mut health.recent_crc_delta_at,
+            ),
+            (
+                before.io_errors,
+                health.io_errors,
+                &mut health.recent_io_error_delta,
+                &mut health.recent_io_error_delta_at,
+            ),
+        ] {
+            if old != new {
+                *delta = new.saturating_sub(old);
+                *at = if *delta > 0 { now } else { 0.0 };
+            }
+        }
+        self.ensure_metadata_headroom(512)?;
+        self.fs.set_member_observation(disk, observation)
+    }
+
+    /// Administrative risk annotations never silently alter the voting set.
+    /// Offline/failed/removed require explicit topology or replacement.
+    pub fn mark_member_risk(&mut self, disk: &str, status: crate::types::DiskStatus) -> Result<()> {
+        use crate::types::DiskStatus;
+        if !matches!(
+            status,
+            DiskStatus::Online | DiskStatus::Degraded | DiskStatus::Draining
+        ) {
+            return Err(bad(
+                "use certified evacuation, removal or replacement for unavailable members",
+            ));
+        }
+        let mut observation = self.observation(disk)?;
+        observation.status = status;
+        self.ensure_metadata_headroom(512)?;
+        self.fs.set_member_observation(disk, observation)
+    }
+
+    /// Use actual member availability and authenticated physical-incarnation
+    /// observations. Never infer health from capacity or path names alone.
+    pub fn member_at_risk(&self, disk: &str, threshold: f64) -> Result<bool> {
         if !self.available.iter().any(|id| id == disk) {
             return Ok(false);
         }
-        let id = disk.to_string();
-        match self.backend.device_status(&id)? {
-            crate::types::DiskStatus::Online => Ok(false),
-            crate::types::DiskStatus::Degraded
-            | crate::types::DiskStatus::Draining
-            | crate::types::DiskStatus::Failed
-            | crate::types::DiskStatus::Offline
-            | crate::types::DiskStatus::Removed => Ok(true),
-        }
+        let observation = self.observation(disk)?;
+        let observed = self.observed_disk(disk, &observation)?;
+        let report = crate::health::risk_report(&observed, &observed.path);
+        Ok(report.status != crate::types::DiskStatus::Online
+            || report.predicted_failure
+            || report.risk_score >= threshold)
     }
     pub fn label(&self) -> &str {
         &self.headers[0].label

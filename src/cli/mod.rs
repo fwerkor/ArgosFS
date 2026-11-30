@@ -720,11 +720,12 @@ pub fn run() -> Result<()> {
             );
         }
         Command::ProbeDisks { root, disk_id } => {
-            let pool = production::open_location(&root, true)?.context("not a segmented pool")?;
+            let mut pool =
+                production::open_location(&root, false)?.context("not a segmented pool")?;
             let mut probes = BTreeMap::new();
             for device in pool.member_devices()? {
                 if disk_id.as_ref().is_none_or(|id| id == &device.device_id) {
-                    let probe = crate::health::probe_disk_path(&device.path, 0);
+                    let probe = pool.refresh_member_probe(&device.device_id)?;
                     probes.insert(
                         device.device_id,
                         json!({"path":device.path,"member_capacity":device.capacity,"probe":probe}),
@@ -736,8 +737,22 @@ pub fn run() -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&probes)?);
         }
-        Command::RefreshSmart { .. } => {
-            bail!("SMART refresh is not implemented for the certified engine");
+        Command::RefreshSmart { root, disk_id } => {
+            let mut pool =
+                production::open_location(&root, false)?.context("not a segmented pool")?;
+            let mut updates = BTreeMap::new();
+            for device in pool.member_devices()? {
+                if disk_id.as_ref().is_none_or(|id| id == &device.device_id) {
+                    updates.insert(
+                        device.device_id.clone(),
+                        pool.refresh_member_smart(&device.device_id)?,
+                    );
+                }
+            }
+            if updates.is_empty() {
+                bail!("no matching present members");
+            }
+            println!("{}", serde_json::to_string_pretty(&updates)?);
         }
         Command::RemoveDisk { root, disk_id } => {
             let rewritten = production::remove_host_member(&root, &disk_id)?;
@@ -746,18 +761,62 @@ pub fn run() -> Result<()> {
                 json!({"disk_id": disk_id, "rewritten_objects": rewritten})
             );
         }
-        Command::MarkDisk { .. } => {
-            bail!("use managed topology and evacuation operations");
+        Command::MarkDisk {
+            root,
+            disk_id,
+            status,
+        } => {
+            let mut pool =
+                production::open_location(&root, false)?.context("not a segmented pool")?;
+            pool.mark_member_risk(&disk_id, status)?;
         }
-        Command::SetHealth { .. } => {
-            bail!("health overrides are not implemented for the certified engine");
+        Command::SetHealth {
+            root,
+            disk_id,
+            reallocated_sectors,
+            pending_sectors,
+            crc_errors,
+            io_errors,
+            latency_ms,
+            wear_percent,
+            temperature_c,
+            smart_status_failed,
+        } => {
+            let mut pool =
+                production::open_location(&root, false)?.context("not a segmented pool")?;
+            pool.set_member_health(&disk_id, |health| {
+                if let Some(value) = reallocated_sectors {
+                    health.reallocated_sectors = value;
+                }
+                if let Some(value) = pending_sectors {
+                    health.pending_sectors = value;
+                }
+                if let Some(value) = crc_errors {
+                    health.crc_errors = value;
+                }
+                if let Some(value) = io_errors {
+                    health.io_errors = value;
+                }
+                if let Some(value) = latency_ms {
+                    health.latency_ms = value;
+                }
+                if let Some(value) = wear_percent {
+                    health.wear_percent = value;
+                }
+                if let Some(value) = temperature_c {
+                    health.temperature_c = value;
+                }
+                if let Some(value) = smart_status_failed {
+                    health.smart_status_failed = value;
+                }
+            })?;
         }
         Command::Health { root } => {
             if let Some(pool) = production::open_location(&root, true)? {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({"pool_uuid":pool.pool_uuid,"epoch":pool.metadata_epoch(),"members":pool.layout.devices,"available":pool.available,"degraded":pool.available.len()!=pool.layout.devices.len(),"capacity":pool.fs.capacity_usage()?,"metadata_address_bytes":pool.metadata_address_bytes(),"metadata_backed_bytes":pool.metadata_backed_bytes()})
+                        &json!({"pool_uuid":pool.pool_uuid,"epoch":pool.metadata_epoch(),"members":pool.layout.devices,"available":pool.available,"degraded":pool.available.len()!=pool.layout.devices.len(),"capacity":pool.fs.capacity_usage()?,"metadata_address_bytes":pool.metadata_address_bytes(),"metadata_backed_bytes":pool.metadata_backed_bytes(),"disk_health":pool.member_health()?})
                     )?
                 );
                 return Ok(());

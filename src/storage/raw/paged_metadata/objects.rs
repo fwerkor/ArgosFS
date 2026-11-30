@@ -21,6 +21,7 @@ mod edit;
 mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
+pub(crate) use managed::MemberObservation;
 pub use managed::{
     ConversionReport, DataRegion, DataUsage, EvacuationProgress, FileCreate, InodeUpdate,
     ManagedFilesystem, ManagedObjectGraph, ObjectLayout, ReplacementReport, ScrubFailure,

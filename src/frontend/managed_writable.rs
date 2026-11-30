@@ -1554,7 +1554,7 @@ pub(crate) fn mount_pool_with_config(
                     if state.shutting_down {
                         return Err(ArgosError::Conflict("mount is shutting down".into()));
                     }
-                    control::monitor(&state.fs, &state.view, request)
+                    control::monitor_mounted(&state.fs, &state.view, request)
                 })
             } else {
                 control::Server::start(path, filesystem.state.clone(), Some(mountpoint.as_ref()))

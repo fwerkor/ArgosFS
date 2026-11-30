@@ -1307,3 +1307,62 @@ fn host_cli_topology_and_pending_discovery_preserve_data() {
     );
     run(&["fsck", root_arg]);
 }
+
+#[test]
+fn certified_member_health_persists_and_is_reset_by_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 3);
+    let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "health").unwrap();
+    let disk = "disk-0002";
+    pool.refresh_member_probe(disk).unwrap();
+    pool.set_member_health(disk, |h| {
+        h.pending_sectors = 19;
+        h.io_errors = 12;
+        h.smart_status_failed = true;
+    })
+    .unwrap();
+    pool.mark_member_risk(disk, argosfs::types::DiskStatus::Degraded)
+        .unwrap();
+    assert!(pool
+        .mark_member_risk(disk, argosfs::types::DiskStatus::Offline)
+        .is_err());
+    pool.fs.audit().unwrap();
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert!(pool.member_at_risk(disk, 0.65).unwrap());
+    let report = pool
+        .member_health()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == disk)
+        .unwrap();
+    assert_eq!(report.health.pending_sectors, 19);
+    assert_eq!(report.health.io_errors, 12);
+    assert!(report.predicted_failure);
+    assert_eq!(report.status, argosfs::types::DiskStatus::Degraded);
+    drop(pool);
+    let replacement = dir.path().join("replacement.img");
+    std::fs::File::create(&replacement)
+        .unwrap()
+        .set_len(std::fs::metadata(&paths[2]).unwrap().len())
+        .unwrap();
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[..2], true).unwrap();
+    let (pool, _) = pool.replace_missing(disk, replacement.clone()).unwrap();
+    pool.fs.audit().unwrap();
+    drop(pool);
+    let pool = ManagedPool::open(
+        BackendKind::LoopBlock,
+        &[paths[0].clone(), paths[1].clone(), replacement],
+        false,
+    )
+    .unwrap();
+    let report = pool
+        .member_health()
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == disk)
+        .unwrap();
+    assert_eq!(report.health.pending_sectors, 0);
+    assert_eq!(report.status, argosfs::types::DiskStatus::Online);
+    assert!(!pool.member_at_risk(disk, 0.65).unwrap());
+}

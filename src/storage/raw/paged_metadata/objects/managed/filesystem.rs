@@ -75,6 +75,51 @@ impl MetadataReclaim {
     }
 }
 
+/// Persisted device observations belong to a physical member incarnation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct MemberObservation {
+    pub device_uuid: uuid::Uuid,
+    pub status: crate::types::DiskStatus,
+    pub probe: crate::types::DiskProbe,
+    pub health: crate::types::HealthCounters,
+}
+
+impl MemberObservation {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let h = &self.health;
+        if self.device_uuid.is_nil()
+            || !matches!(
+                self.status,
+                crate::types::DiskStatus::Online
+                    | crate::types::DiskStatus::Degraded
+                    | crate::types::DiskStatus::Draining
+            )
+            || [
+                h.latency_ms,
+                h.wear_percent,
+                h.temperature_c,
+                h.last_smart_refresh_at,
+                h.smart_evidence_score,
+                h.smart_evidence_updated_at,
+                h.recent_reallocated_delta_at,
+                h.recent_crc_delta_at,
+                h.recent_io_error_delta_at,
+            ]
+            .iter()
+            .any(|n| !n.is_finite())
+            || h.latency_ms < 0.0
+            || !(0.0..=100.0).contains(&h.wear_percent)
+        {
+            return Err(invalid("invalid member health observation"));
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::storage::raw::paged_metadata::objects) fn observations_key() -> TypedKey {
+    key(LIFECYCLE, b"member-observations")
+}
+
 pub struct ManagedFilesystem {
     inner: ManagedObjectGraph,
     leased: bool,
@@ -578,6 +623,12 @@ impl ManagedFilesystem {
                 }
             }
             if topology {
+                if let Some(mut records) =
+                    tx.get::<BTreeMap<String, MemberObservation>>(observations_key())?
+                {
+                    records.retain(|id, _| next_ids.contains(id.as_str()));
+                    tx.put(observations_key(), &records)?;
+                }
                 tx.remove(Self::segment_reservation_key());
                 tx.remove(Self::segment_reclaim_key());
             }
@@ -697,6 +748,34 @@ impl ManagedFilesystem {
                 ))
             })
             .collect()
+    }
+    pub(crate) fn member_observations(&self) -> Result<BTreeMap<String, MemberObservation>> {
+        let records: BTreeMap<String, MemberObservation> =
+            read(&self.inner.graph.tree, observations_key())?.unwrap_or_default();
+        for (id, record) in &records {
+            if !self.inner.regions.contains_key(id) {
+                return Err(corrupt("observation for unknown member"));
+            }
+            record.validate()?;
+        }
+        Ok(records)
+    }
+    pub(crate) fn set_member_observation(
+        &mut self,
+        id: &str,
+        record: MemberObservation,
+    ) -> Result<()> {
+        if !self.inner.regions.contains_key(id) {
+            return Err(invalid("unknown observed member"));
+        }
+        record.validate()?;
+        let mut records = self.member_observations()?;
+        records.insert(id.to_owned(), record);
+        let mut tx = self.edit()?;
+        tx.put(observations_key(), &records)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        self.sync()
     }
     pub fn compression_policy(&self) -> Result<(crate::types::Compression, i32)> {
         Ok(read(
