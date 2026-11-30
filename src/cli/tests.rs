@@ -286,39 +286,10 @@ fn backend_path_and_tree_argument_helpers_cover_all_syntaxes() {
 
 #[test]
 fn backend_open_pool_validation_and_root_options_cover_errors_and_defaults() {
-    let temp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(
-        temp.path(),
-        VolumeConfig {
-            k: 1,
-            m: 0,
-            ..VolumeConfig::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    validate_requested_pool(&fs, None).unwrap();
-    let meta = fs.metadata_snapshot();
-    validate_requested_pool(&fs, Some(&meta.uuid)).unwrap();
-    validate_requested_pool(&fs, Some(&meta.raw_pool.pool_name)).unwrap();
-    assert!(validate_requested_pool(&fs, Some("wrong")).is_err());
-    drop(fs);
-    assert!(open_backend(None, BackendKind::Host, vec![], vec![], false).is_err());
-    assert!(open_backend(None, BackendKind::LoopBlock, vec![], vec![], false).is_err());
-    assert!(open_backend(None, BackendKind::RawBlock, vec![], vec![], false).is_err());
-    // A host directory can no longer be opened as the retired format: the
-    // segmented engine reaches it through `production::open_location`, and
-    // this fallback must fail rather than reinterpret the directory.
-    let refused = open_backend(
-        Some(temp.path().to_path_buf()),
-        BackendKind::Host,
-        vec![],
-        vec![],
-        false,
-    );
-    assert!(refused.is_err());
-
+    // The legacy helpers that validated a pool identity or opened a directory
+    // as the retired format are gone; every entry point now resolves through
+    // `production::open_location`. What remains worth asserting here is the
+    // root mount option policy.
     let expected = |mut values: Vec<&str>| {
         if unsafe { libc::geteuid() } == 0 {
             values.push("suid");

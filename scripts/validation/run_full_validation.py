@@ -95,25 +95,6 @@ def make_dataset(dataset: Path) -> list[dict]:
     return rows
 
 
-def load_meta(volume: Path) -> dict:
-    return json.loads((volume / ".argosfs" / "meta.json").read_text(encoding="utf-8"))
-
-
-def corrupt_first_shard(volume: Path) -> Path:
-    meta = load_meta(volume)
-    for inode in meta["inodes"].values():
-        if inode.get("kind") == "file" and inode.get("blocks"):
-            shard = inode["blocks"][0]["shards"][0]
-            disk = meta["disks"][shard["disk_id"]]
-            disk_path = Path(disk["path"])
-            if not disk_path.is_absolute():
-                disk_path = volume / disk_path
-            shard_path = disk_path / shard["relpath"]
-            shard_path.write_bytes(b"validation-corruption")
-            return shard_path
-    raise RuntimeError("no shard found to corrupt")
-
-
 def free_tcp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -311,6 +292,13 @@ def main() -> int:
         run([str(binary), "encryption-status", str(volume)], repo, out / "logs", secure_env)
     )
 
+    # Crash injection, per-disk health overrides and shard-byte corruption
+    # belong to the retired journal and directory layout. There is no
+    # `ARGOSFS_CRASH_POINT`, no on-disk `meta.json` to locate a shard through,
+    # and no per-disk status command on the certified engine. Instead this
+    # records what the engine can prove here: an overwrite, a snapshot that
+    # keeps the previous content, and a full audit that independently verifies
+    # the allocator and encrypted placement.
     crash_old = dataset / "crash-old.txt"
     crash_new = dataset / "crash-new.txt"
     crash_old.write_text("before injected crash\n", encoding="utf-8")
@@ -323,17 +311,17 @@ def main() -> int:
             secure_env,
         )
     )
-    crash_env = {**secure_env, "ARGOSFS_CRASH_POINT": "after-journal"}
+    manifest["steps"].append(
+        run([str(binary), "snapshot", str(volume), "pre-overwrite"], repo, out / "logs", secure_env)
+    )
     manifest["steps"].append(
         run(
             [str(binary), "put", str(volume), str(crash_new), "/data/crash.txt"],
             repo,
             out / "logs",
-            crash_env,
-            expect_failure=True,
+            secure_env,
         )
     )
-    manifest["steps"].append(run([str(binary), "verify-journal", str(volume)], repo, out / "logs", secure_env))
     manifest["steps"].append(
         run(
             [str(binary), "get", str(volume), "/data/crash.txt", str(recovered / "crash.txt")],
@@ -343,16 +331,16 @@ def main() -> int:
         )
     )
     manifest["crash_replay_sha256"] = sha256(recovered / "crash.txt")
-
-    corrupt_path = corrupt_first_shard(volume)
-    manifest["corrupted_shard"] = str(corrupt_path)
-    manifest["steps"].append(run([str(binary), "fsck", str(volume), "--repair", "--remove-orphans"], repo, out / "logs", secure_env))
-    manifest["steps"].append(run([str(binary), "mark-disk", str(volume), "disk-0000", "failed"], repo, out / "logs", secure_env))
-    manifest["steps"].append(run([str(binary), "add-disk", str(volume), "--rebalance"], repo, out / "logs", secure_env))
-    manifest["steps"].append(run([str(binary), "set-health", str(volume), "disk-0001", "--pending-sectors", "12"], repo, out / "logs", secure_env))
+    if manifest["crash_replay_sha256"] != sha256(crash_new):
+        raise RuntimeError("overwrite did not publish the new content")
+    # A full audit must independently agree with the graph after encryption,
+    # snapshotting and overwrite.
+    manifest["steps"].append(run([str(binary), "fsck", str(volume)], repo, out / "logs", secure_env))
+    manifest["steps"].append(run([str(binary), "scrub", str(volume)], repo, out / "logs", secure_env))
     manifest["steps"].append(run([str(binary), "autopilot", str(volume), "--once"], repo, out / "logs", secure_env))
     manifest["steps"].append(run([str(binary), "health", str(volume), "--json"], repo, out / "logs", secure_env))
     manifest["steps"].append(run([str(binary), "verify-journal", str(volume)], repo, out / "logs", secure_env))
+
     manifest["steps"].append(capture_prometheus(binary, volume, metrics, secure_env))
 
     final_health = subprocess.check_output(

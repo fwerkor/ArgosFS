@@ -1259,40 +1259,20 @@ pub fn run() -> Result<()> {
             let acl = fs.get_nfs4_acl_path(&path)?.unwrap_or_default();
             println!("{}", acl::nfs4_to_json(&acl)?);
         }
-        Command::VerifyJournal { root, storage } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
+        Command::VerifyJournal { mut root, storage } => {
+            let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
-            if storage.backend != BackendKind::Host {
-                let pool = production::open(storage, true)?;
-                pool.fs.audit()?;
-                println!(
-                    "{}",
-                    json!({"metadata_source":"certified-root","last_valid_txid":pool.fs.txid(),"invalid_entries":0,"verified":true})
-                );
-                return Ok(());
-            }
-            let fs = open_backend(
-                root,
-                storage.backend,
-                storage.images,
-                storage.devices,
-                false,
-            )?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let report = fs.transaction_report()?;
-            print_transaction_report(&report, json)?;
-            if report.invalid_entries > 0 || report.double_write_mismatches > 0 {
-                bail!(
-                    "journal verification failed: invalid_entries={} double_write_mismatches={}",
-                    report.invalid_entries,
-                    report.double_write_mismatches
-                );
-            }
+            let pool = match root.as_deref() {
+                Some(location) => {
+                    production::open_location(location, true)?.context("not a segmented pool")?
+                }
+                None => production::open(storage, true)?,
+            };
+            pool.fs.audit()?;
+            println!(
+                "{}",
+                json!({"metadata_source":"certified-root","last_valid_txid":pool.fs.txid(),"invalid_entries":0,"verified":true})
+            );
         }
         Command::CompactJournal { root } => {
             if let Some(pool) = production::open_location(&root, false)? {
@@ -1537,34 +1517,6 @@ fn legacy_unreachable(root: &Path) -> Result<ArgosFs> {
         root.display()
     )
 }
-
-fn open_backend(
-    _root: Option<PathBuf>,
-    backend: BackendKind,
-    images: Vec<PathBuf>,
-    devices: Vec<PathBuf>,
-    write: bool,
-) -> Result<ArgosFs> {
-    Ok(match backend {
-        BackendKind::Host => {
-            // host volumes are segmented pools now; a directory that this
-            // function can open is one the retired format wrote
-            bail!(
-                "this command has no segmented implementation for host volumes; \
-                 use the managed pool commands or supply --backend loop/raw"
-            )
-        }
-        BackendKind::LoopBlock => ArgosFs::open_loop(
-            &require_paths(images, "loop backend requires --images")?,
-            write,
-        )?,
-        BackendKind::RawBlock => ArgosFs::open_raw(
-            &require_paths(devices, "raw backend requires --devices")?,
-            write,
-        )?,
-    })
-}
-
 fn import_args(
     backend: BackendKind,
     args: Vec<PathBuf>,
@@ -1613,23 +1565,6 @@ fn export_args(backend: BackendKind, args: Vec<PathBuf>) -> Result<(Option<PathB
 fn path_to_cli_string(path: &Path) -> String {
     path.as_os_str().to_string_lossy().to_string()
 }
-
-fn validate_requested_pool(fs: &ArgosFs, pool: Option<&str>) -> Result<()> {
-    let Some(pool) = pool else {
-        return Ok(());
-    };
-    let meta = fs.metadata_snapshot();
-    if meta.uuid == pool || meta.raw_pool.pool_name == pool {
-        Ok(())
-    } else {
-        bail!(
-            "opened ArgosFS pool is {} ({}) but --pool requested {pool}",
-            meta.uuid,
-            meta.raw_pool.pool_name
-        )
-    }
-}
-
 fn root_mount_options(mut options: Vec<String>) -> Vec<String> {
     let has_acl = options
         .iter()
