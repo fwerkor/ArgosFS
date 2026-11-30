@@ -690,18 +690,41 @@ impl AllocationMap {
         backend: &dyn StorageBackend,
         plan: &PreparedAllocation,
     ) -> Result<()> {
+        self.stage_prepared(backend, plan)?;
+        backend.flush_device(&self.arena.disk_id)?;
+        self.verify_prepared(backend, plan)
+    }
+
+    /// Stage allocator COW pages without a barrier. The enclosing metadata
+    /// body transaction may flush these and the logical pages together.
+    pub(super) fn stage_prepared(
+        &self,
+        backend: &dyn StorageBackend,
+        plan: &PreparedAllocation,
+    ) -> Result<()> {
         if self.arena != plan.arena || self.pages != plan.pages {
             return Err(ArgosError::Invalid(
                 "allocator plan geometry changed".into(),
             ));
         }
-        for (&offset, bytes) in &plan.writes {
-            if offset < self.arena.offset || offset >= self.arena.offset + self.required {
-                return Err(corrupt("allocator staged page outside reserved area"));
-            }
-            backend.write_at(&self.arena.disk_id, offset, bytes)?;
+        if plan.writes.keys().any(|&offset| {
+            offset < self.arena.offset || offset >= self.arena.offset + self.required
+        }) {
+            return Err(corrupt("allocator staged page outside reserved area"));
         }
-        backend.flush_device(&self.arena.disk_id)?;
+        let writes = plan
+            .writes
+            .iter()
+            .map(|(&offset, bytes)| (offset, bytes.as_slice()))
+            .collect::<Vec<_>>();
+        backend.write_batch(&self.arena.disk_id, &writes)
+    }
+
+    pub(super) fn verify_prepared(
+        &self,
+        backend: &dyn StorageBackend,
+        plan: &PreparedAllocation,
+    ) -> Result<()> {
         for (&offset, expected) in &plan.writes {
             let mut actual = [0; PAGE];
             backend.read_at(&self.arena.disk_id, offset, &mut actual)?;

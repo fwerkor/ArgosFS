@@ -286,6 +286,24 @@ fn select_members_inner<K: TreeKey>(
     Ok((namespace, quorum, members, current))
 }
 
+/// Keep the four publication phases separate; avoid spawning and joining
+/// a thread for the common single-member case. Multi-member I/O stays parallel.
+fn member_phase<T: Send, R: Send>(jobs: Vec<T>, run: impl Fn(T) -> R + Sync) -> Vec<R> {
+    if jobs.len() <= 1 {
+        return jobs.into_iter().map(run).collect();
+    }
+    std::thread::scope(|scope| {
+        let run = &run;
+        let jobs = jobs
+            .into_iter()
+            .map(|job| scope.spawn(move || run(job)))
+            .collect::<Vec<_>>();
+        jobs.into_iter()
+            .map(|job| job.join().expect("metadata member phase panicked"))
+            .collect()
+    })
+}
+
 impl<K: TreeKey> MetadataTree<K> {
     /// Initialize previously unused, zero-rooted regions. All members must
     /// be accessible. This is intentionally not an in-place legacy migration.
@@ -467,50 +485,36 @@ impl<K: TreeKey> MetadataTree<K> {
         let mut failures = BTreeMap::new();
         let mut capacity_failures = 0usize;
         let mut capacity_error = None;
-        let plans: Vec<(usize, Prepared)> = std::thread::scope(|scope| {
-            let jobs = self
-                .members
-                .iter()
-                .enumerate()
-                .filter_map(|(index, member)| {
-                    if allowed.is_some_and(|ids| !ids.contains(&member.arena.disk_id)) {
-                        return None;
-                    }
-                    let slot = member.root_slot(self.current)?;
-                    let backend = &self.backend;
-                    Some(scope.spawn(move || {
-                        (
-                            index,
-                            member.prepare(
-                                &**backend,
-                                slot,
-                                txid,
-                                changes,
-                                snapshot,
-                                allow_reserve,
-                            ),
-                        )
-                    }))
-                })
-                .collect::<Vec<_>>();
-            jobs.into_iter()
-                .filter_map(|job| {
-                    let (index, plan) = job.join().expect("metadata plan panicked");
-                    match plan {
-                        Ok(plan) => Some((index, plan)),
-                        Err(err) => {
-                            failures
-                                .insert(self.members[index].arena.disk_id.clone(), err.to_string());
-                            if matches!(err, ArgosError::DiskFull { .. }) {
-                                capacity_failures += 1;
-                                capacity_error.get_or_insert(err);
-                            }
-                            None
-                        }
-                    }
-                })
-                .collect()
-        });
+        let jobs = self
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(index, member)| {
+                if allowed.is_some_and(|ids| !ids.contains(&member.arena.disk_id)) {
+                    return None;
+                }
+                Some((index, member, member.root_slot(self.current)?))
+            })
+            .collect();
+        let plans = member_phase(jobs, |(index, member, slot)| {
+            (
+                index,
+                member.prepare(&*self.backend, slot, txid, changes, snapshot, allow_reserve),
+            )
+        })
+        .into_iter()
+        .filter_map(|(index, plan)| match plan {
+            Ok(plan) => Some((index, plan)),
+            Err(err) => {
+                failures.insert(self.members[index].arena.disk_id.clone(), err.to_string());
+                if matches!(err, ArgosError::DiskFull { .. }) {
+                    capacity_failures += 1;
+                    capacity_error.get_or_insert(err);
+                }
+                None
+            }
+        })
+        .collect();
         let report = self.publish_plans(
             plans,
             failures,
@@ -614,32 +618,19 @@ impl<K: TreeKey> MetadataTree<K> {
         }
         // Complete the body write/flush phase on a quorum before publishing
         // any root. A failed body write cannot change an acknowledged root.
-        let durable: Vec<(usize, Prepared)> = std::thread::scope(|scope| {
-            let jobs = plans
-                .into_iter()
-                .map(|(index, plan)| {
-                    let backend = &self.backend;
-                    let member = &self.members[index];
-                    scope.spawn(move || {
-                        let result = member.write_body(&**backend, &plan);
-                        (index, plan, result)
-                    })
-                })
-                .collect::<Vec<_>>();
-            jobs.into_iter()
-                .filter_map(|job| {
-                    let (index, plan, result) = job.join().expect("metadata body write panicked");
-                    match result {
-                        Ok(()) => Some((index, plan)),
-                        Err(err) => {
-                            failures
-                                .insert(self.members[index].arena.disk_id.clone(), err.to_string());
-                            None
-                        }
-                    }
-                })
-                .collect()
-        });
+        let durable: Vec<(usize, Prepared)> = member_phase(plans, |(index, plan)| {
+            let result = self.members[index].write_body(&*self.backend, &plan);
+            (index, plan, result)
+        })
+        .into_iter()
+        .filter_map(|(index, plan, result)| match result {
+            Ok(()) => Some((index, plan)),
+            Err(err) => {
+                failures.insert(self.members[index].arena.disk_id.clone(), err.to_string());
+                None
+            }
+        })
+        .collect();
         if durable.len() < self.quorum {
             self.record_member_failure("body", &failures);
             return Err(unavailable(self.quorum, durable.len()));
@@ -650,23 +641,16 @@ impl<K: TreeKey> MetadataTree<K> {
         // in-memory allocation state.
         let mut by_index = durable.into_iter().collect::<BTreeMap<_, _>>();
         let namespace = self.namespace;
-        let results = std::thread::scope(|scope| {
-            let jobs = self
-                .members
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(index, member)| {
-                    let plan = by_index.remove(&index)?;
-                    let backend = &self.backend;
-                    Some(scope.spawn(move || {
-                        let result = member.publish(&**backend, namespace, plan);
-                        (index, member.arena.disk_id.clone(), result)
-                    }))
-                })
-                .collect::<Vec<_>>();
-            jobs.into_iter()
-                .map(|job| job.join().expect("metadata root publication panicked"))
-                .collect::<Vec<_>>()
+        let jobs = self
+            .members
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, member)| Some((index, member, by_index.remove(&index)?)))
+            .collect();
+        let backend = &*self.backend;
+        let results = member_phase(jobs, |(index, member, plan)| {
+            let result = member.publish(backend, namespace, plan);
+            (index, member.arena.disk_id.clone(), result)
         });
         let mut committed = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
@@ -699,22 +683,15 @@ impl<K: TreeKey> MetadataTree<K> {
         // Publish independent certificates only after a root quorum is
         // durable. This second barrier prevents silent rollback if an
         // acknowledged root subsequently loses one of its original voters.
-        let certificates = std::thread::scope(|scope| {
-            let jobs = self
-                .members
-                .iter_mut()
-                .filter(|member| committed.contains_key(&member.arena.disk_id))
-                .map(|member| {
-                    let backend = &self.backend;
-                    scope.spawn(move || {
-                        let result = member.certify(&**backend, namespace, identity);
-                        (member.arena.disk_id.clone(), result)
-                    })
-                })
-                .collect::<Vec<_>>();
-            jobs.into_iter()
-                .map(|job| job.join().expect("metadata certification panicked"))
-                .collect::<Vec<_>>()
+        let jobs = self
+            .members
+            .iter_mut()
+            .filter(|member| committed.contains_key(&member.arena.disk_id))
+            .collect();
+        let backend = &*self.backend;
+        let certificates = member_phase(jobs, |member| {
+            let result = member.certify(backend, namespace, identity);
+            (member.arena.disk_id.clone(), result)
         });
         let mut certified = 0;
         for (disk, result) in certificates {

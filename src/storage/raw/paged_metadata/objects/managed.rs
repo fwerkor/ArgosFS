@@ -979,10 +979,7 @@ impl ManagedObjectGraph {
                 .all(|m| m.root_slot(tree.current).is_some())
     }
 
-    pub fn collect_placements(&mut self, budget: usize) -> Result<usize> {
-        if !(1..=32).contains(&budget) {
-            return Err(invalid("placement GC budget must be 1..32"));
-        }
+    fn oldest_retained_for_gc(&mut self) -> Result<u64> {
         if self.graph.tree.fenced {
             return Err(ArgosError::IndeterminateCommit(
                 "managed graph must reopen".into(),
@@ -994,16 +991,25 @@ impl ManagedObjectGraph {
         // A repaired member may retain a much older alternate root even
         // after it certifies the newest generation. A numeric txid gap
         // alone does not prove that every old physical reader root rotated.
-        let oldest_retained = self
-            .graph
+        self.graph
             .tree
             .members
             .iter()
             .flat_map(|member| member.roots.iter().flatten().map(|root| root.txid))
             .min()
-            .ok_or_else(|| corrupt("missing retained metadata root"))?;
+            .ok_or_else(|| corrupt("missing retained metadata root"))
+    }
+
+    fn stage_collect_placements(
+        &self,
+        tx: &mut edit::Edit<'_>,
+        oldest_retained: u64,
+        budget: usize,
+    ) -> Result<usize> {
+        if !(1..=32).contains(&budget) {
+            return Err(invalid("placement GC budget must be 1..32"));
+        }
         let (retired, _) = self.graph.retired_placements(None, budget)?;
-        let mut tx = edit::Edit::new(&self.graph.tree)?;
         let mut done = 0;
         for (id, record) in retired {
             if record.retired_at >= self.graph.txid() || oldest_retained < record.retired_at {
@@ -1029,15 +1035,46 @@ impl ManagedObjectGraph {
                     .regions
                     .get(&extent.disk_id)
                     .ok_or_else(|| corrupt("missing retired data region"))?;
-                free::release(&mut tx, region, extent)?;
+                free::release(tx, region, extent)?;
                 tx.remove(index);
             }
             tx.remove(retirement_key(b'P', id));
             done += 1;
         }
+        Ok(done)
+    }
+
+    pub fn collect_placements(&mut self, budget: usize) -> Result<usize> {
+        if !(1..=32).contains(&budget) {
+            return Err(invalid("placement GC budget must be 1..32"));
+        }
+        let oldest = self.oldest_retained_for_gc()?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let done = self.stage_collect_placements(&mut tx, oldest, budget)?;
         if done != 0 {
-            let changes = tx.finish()?;
-            self.graph.tree.commit(&changes)?;
+            self.graph.tree.commit(&tx.finish()?)?;
+        }
+        Ok(done)
+    }
+
+    /// Reclaim eligible namespace, block-tree and physical placement records
+    /// in one certified edit. The shared base is still pinned until publish.
+    fn collect_retired_batch(&mut self) -> Result<usize> {
+        let oldest = if self.can_collect_placements() {
+            Some(self.oldest_retained_for_gc()?)
+        } else {
+            None
+        };
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let nodes = ObjectGraph::stage_collect_nodes(&mut tx, 32)?;
+        let placements = if let Some(oldest) = oldest {
+            self.stage_collect_placements(&mut tx, oldest, 16)?
+        } else {
+            0
+        };
+        let done = nodes + placements;
+        if done != 0 {
+            self.graph.tree.commit(&tx.finish()?)?;
         }
         Ok(done)
     }

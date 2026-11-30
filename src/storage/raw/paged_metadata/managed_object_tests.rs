@@ -855,6 +855,60 @@ fn managed_exclusive_loop_lease_blocks_legacy_opens_and_aliases() {
 }
 
 #[test]
+fn managed_maintenance_batches_reclamation_without_redundant_rotation() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", ino, 0, b"old", &layout).unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.write_at("live", ino, 0, b"new", &layout).unwrap();
+    fs.create("live", 1, b"other", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let before = fs.txid();
+    assert!(fs.maintenance_step().unwrap() > 0);
+    assert_eq!(fs.txid(), before + 1);
+    assert_eq!(fs.read_at("saved", ino, 0, 3).unwrap(), b"old");
+    assert_eq!(fs.read_at("live", ino, 0, 3).unwrap(), b"new");
+    fs.delete_view("saved").unwrap();
+    fs.unlink("live", 1, b"file").unwrap();
+    fs.unlink("live", 1, b"other").unwrap();
+    for _ in 0..32 {
+        fs.maintenance_step().unwrap();
+        let audit = fs.audit().unwrap();
+        if audit.retired_edges == 0 && audit.retired_placements == 0 {
+            break;
+        }
+    }
+    let audit = fs.audit().unwrap();
+    assert_eq!(audit.retired_edges, 0);
+    assert_eq!(audit.retired_placements, 0);
+    assert_eq!(audit.owned_extents, 0);
+    let before = fs.txid();
+    assert_eq!(fs.maintenance_step().unwrap(), 0);
+    assert_eq!(fs.txid(), before);
+    drop(fs);
+    ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap())
+        .unwrap()
+        .audit()
+        .unwrap();
+}
+
+#[test]
 fn managed_namespace_multiblock_write_is_atomic_and_preserves_snapshot() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(1, 64);

@@ -1394,66 +1394,62 @@ impl<K: TreeKey> Member<K> {
     }
 
     pub(super) fn write_body(&self, backend: &dyn StorageBackend, plan: &Prepared) -> Result<()> {
-        // Write neighboring new pages together, never covering a live page.
-        const MAX_BATCH: usize = 256 * PAGE_SIZE;
+        // Logical pages and physical allocator pages are disjoint COW regions.
+        // Neither can be referenced by a new root until both have passed the
+        // same durability barrier and independent readback verification.
+        const MAX_BATCH: usize = 256;
+        let writes = plan
+            .pages
+            .iter()
+            .map(|(&id, page)| Ok((self.arena.offset_of(id)?, page.bytes.as_slice())))
+            .collect::<Result<Vec<_>>>()?;
+        backend.write_batch(&self.arena.disk_id, &writes)?;
+        let allocation = plan
+            .allocation
+            .as_ref()
+            .map(|allocation| {
+                let map = self
+                    .allocation
+                    .as_ref()
+                    .ok_or_else(|| corrupt("missing certified allocation map"))?;
+                map.stage_prepared(backend, allocation)?;
+                Ok::<_, ArgosError>((map, allocation))
+            })
+            .transpose()?;
+        if !writes.is_empty()
+            || allocation
+                .as_ref()
+                .is_some_and(|(_, p)| p.pages_written() != 0)
+        {
+            backend.flush_device(&self.arena.disk_id)?;
+        }
+        let mut actual = Vec::new();
         let mut start = 0;
-        let mut batch = Vec::new();
-        for (&id, page) in &plan.pages {
-            if !batch.is_empty()
-                && (id != start + (batch.len() / PAGE_SIZE) as u64 || batch.len() == MAX_BATCH)
+        while start < writes.len() {
+            let offset = writes[start].0;
+            let mut end = start + 1;
+            while end < writes.len()
+                && end - start < MAX_BATCH
+                && writes[end].0 == offset + ((end - start) * PAGE_SIZE) as u64
             {
-                backend.write_at(&self.arena.disk_id, self.arena.offset_of(start)?, &batch)?;
-                batch.clear();
+                end += 1;
             }
-            if batch.is_empty() {
-                start = id;
-            }
-            batch.extend_from_slice(&page.bytes);
-        }
-        if !batch.is_empty() {
-            backend.write_at(&self.arena.disk_id, self.arena.offset_of(start)?, &batch)?;
-        }
-        backend.flush_device(&self.arena.disk_id)?;
-        // Verify only the newly written pages, coalesced in the same
-        // contiguous batches. This catches silent discarded/corrupted
-        // writes before they can become part of a certified root.
-        let mut batch = Vec::with_capacity(MAX_BATCH);
-        let mut start = 0;
-        let verify = |start: u64, expected: &[u8]| -> Result<()> {
-            let mut actual = vec![0; expected.len()];
-            backend.read_at(
-                &self.arena.disk_id,
-                self.arena.offset_of(start)?,
-                &mut actual,
-            )?;
-            if actual != expected {
+            actual.resize((end - start) * PAGE_SIZE, 0);
+            backend.read_at(&self.arena.disk_id, offset, &mut actual)?;
+            if actual
+                .chunks_exact(PAGE_SIZE)
+                .zip(&writes[start..end])
+                .any(|(got, (_, expected))| got != *expected)
+            {
                 return Err(ArgosError::Checksum(format!(
                     "metadata body readback mismatch on {}",
                     self.arena.disk_id
                 )));
             }
-            Ok(())
-        };
-        for (&id, page) in &plan.pages {
-            if !batch.is_empty()
-                && (id != start + (batch.len() / PAGE_SIZE) as u64 || batch.len() == MAX_BATCH)
-            {
-                verify(start, &batch)?;
-                batch.clear();
-            }
-            if batch.is_empty() {
-                start = id;
-            }
-            batch.extend_from_slice(&page.bytes);
+            start = end;
         }
-        if !batch.is_empty() {
-            verify(start, &batch)?;
-        }
-        if let Some(allocation) = &plan.allocation {
-            self.allocation
-                .as_ref()
-                .ok_or_else(|| corrupt("missing certified allocation map"))?
-                .write_prepared(backend, allocation)?;
+        if let Some((map, allocation)) = allocation {
+            map.verify_prepared(backend, allocation)?;
         }
         Ok(())
     }

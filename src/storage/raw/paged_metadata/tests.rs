@@ -149,6 +149,7 @@ struct FaultBackend {
     offline: Mutex<BTreeSet<String>>,
     reads: Mutex<BTreeMap<(String, u64), usize>>,
     read_calls: std::sync::atomic::AtomicUsize,
+    flush_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl FaultBackend {
@@ -159,6 +160,7 @@ impl FaultBackend {
             offline: Mutex::new(BTreeSet::new()),
             reads: Mutex::new(BTreeMap::new()),
             read_calls: std::sync::atomic::AtomicUsize::new(0),
+            flush_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
     fn check(&self, disk: &str) -> Result<()> {
@@ -207,6 +209,8 @@ impl StorageBackend for FaultBackend {
     }
     fn flush_device(&self, id: &DeviceId) -> Result<()> {
         self.check(id)?;
+        self.flush_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.flush_device(id)
     }
     fn flush_all(&self) -> Result<()> {
@@ -253,6 +257,27 @@ fn torn_body_and_minority_root_preserve_previous_quorum() {
     let committed = tree.commit(&change).unwrap();
     assert_eq!(committed.txid, 2);
     assert_eq!(tree.get(1).unwrap(), Some(b"new".to_vec()));
+}
+
+#[test]
+fn certified_body_and_allocator_share_one_durability_barrier() {
+    use std::sync::atomic::Ordering;
+    let (_dir, backend, arenas) = fixture(1, 1024);
+    let fault = Arc::new(FaultBackend::new(backend));
+    let mut tree = TypedMetadata::format(fault.clone(), POOL, arenas.clone()).unwrap();
+    let key = TypedKey::new(1, b"body").unwrap();
+    fault.flush_calls.store(0, Ordering::Relaxed);
+    tree.commit(&BTreeMap::from([(key.clone(), Some(vec![17; 9000]))]))
+        .unwrap();
+    assert_eq!(
+        fault.flush_calls.load(Ordering::Relaxed),
+        3,
+        "body + root + certificate"
+    );
+    drop(tree);
+    let tree = TypedMetadata::open(fault, POOL, arenas).unwrap();
+    assert_eq!(tree.get(key).unwrap(), Some(vec![17; 9000]));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
 }
 
 #[test]

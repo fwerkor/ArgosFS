@@ -912,14 +912,14 @@ impl ManagedFilesystem {
         if pending.records.is_empty() {
             return Ok(0);
         }
+        let collected = self.inner.collect_retired_batch()?;
+        if collected != 0 {
+            // Ordinary foreground commits already advanced the recovery
+            // root. A further header-only rotation would be redundant.
+            return Ok(collected);
+        }
         self.rotate()?;
-        let nodes = self.collect_nodes(32)?;
-        let placements = if self.inner.can_collect_placements() {
-            self.collect_placements(16)?
-        } else {
-            0
-        };
-        Ok(nodes + placements)
+        self.inner.collect_retired_batch()
     }
     /// Logical authenticated identity, independent of physical replica pages.
     pub fn root_hash(&self) -> [u8; 32] {

@@ -1236,3 +1236,19 @@ new partial blocks avoid unnecessary old-data reads, and healthy foreground
 reads authenticate only data shards; parity is read for recovery and all
 shards remain checked by scrub/repair. The decoded logical digest and
 AEAD checks are preserved.
+
+The logical COW pages and physical allocator COW pages now share a single
+body flush and remain independently readback-verified before root publication.
+The root and certificate barriers remain separate: an ordinary single-member
+metadata transaction has three flushes, not four. Empty body phases avoid an
+empty flush. The member phases run inline for one participant and in parallel
+for multiple participants. Maintenance stages eligible namespace/block node
+and physical placement reclamation in one edit. It only rotates an otherwise
+uncollectable retained root, and never releases placements while a configured
+member still retains an older physical root. Fault-injection and reopen/audit
+regressions exercise the three barriers and combined GC.
+
+PR performance reports also measure the pull request base on the same runner
+and filesystem using the same benchmark harness and Release build mode. The
+artifact contains base/candidate raw samples and median ratios; they remain
+diagnostic until an explicit performance qualification threshold is adopted.

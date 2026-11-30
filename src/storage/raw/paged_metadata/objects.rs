@@ -855,12 +855,19 @@ impl ObjectGraph {
         self.tree.commit(&TypedChanges::new()).map(|_| ())
     }
     pub fn collect_nodes(&mut self, max_edges: usize) -> Result<usize> {
+        let mut tx = edit::Edit::new(&self.tree)?;
+        let done = Self::stage_collect_nodes(&mut tx, max_edges)?;
+        if done > 0 {
+            self.tree.commit(&tx.finish()?)?;
+        }
+        Ok(done)
+    }
+    fn stage_collect_nodes(tx: &mut edit::Edit<'_>, max_edges: usize) -> Result<usize> {
         if !(1..=128).contains(&max_edges) {
             return Err(invalid("logical GC budget must be 1..128"));
         }
-        let mut tx = edit::Edit::new(&self.tree)?;
         let mut done = 0;
-        let tags: [u8; 2] = if self.tree.txid().is_multiple_of(2) {
+        let tags: [u8; 2] = if tx.tree.txid().is_multiple_of(2) {
             *b"NS"
         } else {
             *b"SN"
@@ -869,19 +876,19 @@ impl ObjectGraph {
             if done == max_edges {
                 break;
             }
-            let page = self
+            let page = tx
                 .tree
                 .scan(&prefix_window(key(RETIRE, &[tag]), max_edges - done))?;
             for (key, value) in page.records {
                 if tag == b'N' {
                     let record: RetiredNode = decode_record(&value)?;
-                    if record.eligible_after > self.tree.txid() {
+                    if record.eligible_after > tx.tree.txid() {
                         break;
                     }
                     tx.release_node(record.root)?;
                 } else {
                     let record: namespace::NsRetired = decode_record(&value)?;
-                    if record.eligible_after > self.tree.txid() {
+                    if record.eligible_after > tx.tree.txid() {
                         break;
                     }
                     tx.ns_release(&record.root)?;
@@ -889,10 +896,6 @@ impl ObjectGraph {
                 tx.remove(key);
                 done += 1;
             }
-        }
-        if done > 0 {
-            let changes = tx.finish()?;
-            self.tree.commit(&changes)?;
         }
         Ok(done)
     }
