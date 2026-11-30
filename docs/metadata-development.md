@@ -1300,3 +1300,25 @@ userspace overlay. Strict durability selected at mkfs or via sync/dirsync
 mount options overrides asynchronous metadata submission. Offline managed
 operations remain synchronous. See `metadata-performance-plan.md` for
 qualification and performance progress.
+
+### Compact logical record encoding
+
+The final development schema uses version-2 record envelopes. Hot namespace,
+block graph, object, reference and free-space records use canonical positional
+Postcard binary encoding; stripe descriptors explicitly encode option and enum
+tags rather than relying on the public JSON schema. Cold management records
+retain bounded JSON encoding with optional compression. Logical node digest
+domains authenticate the canonical binary representation. This changes the
+unreleased development wire format, not the authenticated COW architecture;
+existing development images must be freshly formatted.
+
+### Deferred data barrier
+
+Asynchronous foreground edits write their payloads before accepting the pending
+metadata overlay, but defer the device flush and byte-exact readback into the
+same bounded publication group. The expected bytes remain resident until
+verification, with a 16 MiB pressure threshold plus at most one bounded edit.
+Every affected device is flushed and every expected shard checked before the
+new certified metadata root can be published. A failed data barrier fences
+the writer and leaves the preceding certified generation authoritative. Strict
+and maintenance operations retain immediate data verification.

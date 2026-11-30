@@ -29,9 +29,9 @@ Default writable mounts use bounded asynchronous metadata submission when filesy
 - [x] P0: cross-transaction authenticated planning caches (1024 metadata pages and 512 allocator pages per member, 16 MiB decoded logical nodes); retain raw audit/recovery verification; invalidate overwritten pages and changed logical keys (3d84b1b1). Global memory budget and larger topology stress remain follow-up work.
 - [x] P0: eliminate unpublished intermediate nodes across pending foreground edits; preserve snapshot edges (4e1afd86). Further profiling of remaining COW amplification is needed.
 - [ ] P0: positive POSIX dentry/attribute TTL and READDIRPLUS implemented (3d84b1b1); ordered ACL stays daemon-authoritative. Negative dentry caching, finer invalidation and remaining redundant stat/block-tree work are unfinished.
-- [ ] P1: compact native binary encoding for hot records, avoid unconditional JSON/LZ4 and redundant digest computation; final schema only.
+- [x] P1: compact canonical Postcard binary hot records, binary node digest input, explicit positional stripe schema; cold management records retain bounded JSON and optional compression. Small records avoid LZ4; old development record format rejected (5b8c8f64).
 - [ ] P1: deferred mounts move maintenance and capacity refresh to the background (2 s); refine reclamation budgets, capacity pressure reservation and synchronous-path costs.
-- [ ] P1: sequential extent/data layout, payload batching, chunk size and fsync throughput tuning.
+- [ ] P1: sequential extent/data layout, payload batching, chunk size and fsync throughput tuning. Contiguous verified readback and bounded first-record seeks implemented; changing chunk size alone did not help. Deferred data flush/readback batching implemented; further measurement and optimization required.
 - [ ] Qualification: bounded dirty memory, visible uncommitted reads, deletion/range ordering, quota/ENOSPC, sync boundaries, snapshots, kill/reopen before and after publication, degraded replica/allocator failure injection, real FUSE and CapOS QEMU, randomized workload, Clippy. Verify synchronous and default paths separately.
 - [ ] Performance: same-runner comparison against exact main, three or more repetitions, cold/warm and fsync-separated workloads; restore at least old default throughput on the four baseline metrics, check scaling beyond 256 files and report latency/memory. Do not weaken correctness to pass benchmarks.
 
@@ -55,3 +55,36 @@ All columns are three-run medians of the same quick FUSE workload. The automatic
 | Small stat (/s) | 10481.03 | 1175.09 | 320.86 | 4394.18 | 5004.31 |
 
 Performance gate remains open. Explicit async improves create throughput about 3.65x and stat about 3.74x over ea0d7a9a, but both and sequential writes still lag main. Sequential reads vary substantially in the short workload; do not infer a stable regression or recovery from this alone. Next prioritize native binary hot-record encoding, reducing repeated tree/ledger work, dirty-capacity reservation, and data payload/extent batching. Run a longer workload and interleaved comparisons; complete degraded/topology and CapOS qualification.
+
+### Phase 6: canonical encoding and ordered allocation hot paths (5b8c8f64)
+
+The canonical record envelope now has schema version 2; the logical lifecycle key and node digest domains change with the binary schema. No older development image migration is provided. Authenticated physical COW pages, two retained roots, allocator/refcount invariants, quorum certificates and snapshot semantics are unchanged. Hot records use Postcard 1.1.3 positional encoding (including explicit stripe/extent option tags), with cold records in the separate JSON codec. Runtime range scans reuse authenticated decoded physical pages; offline audit/recovery continue to read actual devices. Single-record seeks bound the durable range by dirty candidates and merge local edits, pending edits and durable records without fetching a second result solely for pagination. Placement insertion checks the two nearest staged neighbors instead of scanning all staged extents, while independently checking durable/pending neighbors. Contiguous shard readback uses bounded 4 MiB buffers and retains byte-exact comparison and durability barriers.
+
+Full local library suite: 322 passed, 11 ignored. Two additional tests for binary envelope rejection and three-layer ordered seeks passed. Clippy all targets/features with -D warnings and real FUSE kernel writeback/ordered ACL regression passed. The first full run exposed a cold member-observation serde omission; that record stays in the cold JSON codec, and the full rerun passed.
+
+Same-host, Release, 3-run medians, explicit async on the test kernel:
+
+| Chunk size | Write MiB/s | Read MiB/s | Create/s | Stat/s |
+|---|---:|---:|---:|---:|
+| 64 KiB (current default) | 24.49 | 2630.47 | 98.13 | 11972.39 |
+| 256 KiB (old default) | 22.86 | 2602.00 | 94.68 | 10415.39 |
+| 1 MiB | 23.48 | 2635.45 | 107.83 | 9325.64 |
+
+Chunk size alone is not the sequential bottleneck; retain the 64 KiB default rather than increasing random-write amplification. The earlier preliminary auto/strict-fallback binary build (before first-record seek changes) achieved 23.63 MiB/s write, 2745.02 read, 26.71 create/s, 9976.51 stat/s. These are diagnostic, not final phase 6 numbers.
+
+Microbenchmark with 256 KiB blocks, 16 MiB written in 1 MiB calls and one fsync: writeback accepted the writes in 0.027 s but fsync took 0.700 s; 15 daemon write transactions and only 2 certified generations. Direct I/O took 0.935 s to write and 0.006 s to fsync, 32 write transactions and 2 certified generations. Process physical readback was about 16 MiB on writeback. The remaining write bottleneck is not the number of certified metadata publications alone.
+
+### Phase 7: deferred payload durability (d38edfec)
+
+Deferred foreground edits now retain bounded expected shard bytes and flush/verify all staged data before certified metadata publication. Pressure threshold: 16 MiB of pending payload, in addition to the existing metadata thresholds; one already bounded compound transaction can cross the threshold before immediate drain. All writes complete before their reply, while the device durability barrier and exact byte readback are deferred. No independent data generation is published. Strict mounts and maintenance/relocation preserve immediate verification. Failure fences the writer before publishing a new root. A regression deliberately corrupts an acknowledged pending shard, checks fsync failure/fencing and reopens the old certified data.
+
+All 325 non-ignored library tests passed (11 ignored); all-target/all-feature strict Clippy and real FUSE writeback/crash/ordered ACL regressions passed.
+
+| Metric | Old main default | Phase 5 explicit async | Phase 7 explicit async | Phase 7 auto (strict fallback) |
+|---|---:|---:|---:|---:|
+| Sequential write (MiB/s) | 97.45 | 20.18 | 24.95 | 22.50 |
+| Sequential read (MiB/s) | 2274.88 | 1366.47 | 2121.27 | 3464.99 |
+| Small create (/s) | 419.25 | 37.56 | 129.08 | 26.72 |
+| Small stat (/s) | 10481.03 | 4394.18 | 11745.50 | 9333.10 |
+
+Three-run medians, same quick workload, current default 64 KiB. Stat has recovered in explicit async mode, while writes and creates remain below the old baseline. Phase 7 writeback profiling (256 KiB block size, 16 MiB) measured 0.019 s write submission plus 0.617 s fsync, daemon CPU 0.65 s, 12 foreground write transactions and 2 certified generations. This indicates CPU work still dominates despite data barrier batching. The test Xeon Gold 6138 has AVX2/AVX-512 but no SHA-NI. Native encoding currently repeats payload and plaintext SHA-256 in generation, placement validation, reconstruction and object validation; profile the individual stages and remove provably redundant computation while retaining independent content/placement verification. Also batch free-space allocations and reduce logical edit overhead; do not change default block size just to optimize sequential tests. Remaining capacity pressure, large topology, CapOS/QEMU and performance qualification stay open. Do not merge on these results alone.
