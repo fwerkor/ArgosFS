@@ -114,8 +114,8 @@ impl Filesystem for ManagedReadonly {
                 b"." => return Ok((directory, entry_ttl)),
                 b".." => directory.parent,
                 name => self
-                    .fs
-                    .lookup(&self.view, parent.0, name)?
+                    .namespace_cache
+                    .lookup(&self.fs, &self.view, parent.0, name)?
                     .ok_or_else(|| ArgosError::NotFound("directory entry".into()))?,
             };
             Ok((self.stat(id)?, entry_ttl))

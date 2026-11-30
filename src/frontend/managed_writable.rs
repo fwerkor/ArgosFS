@@ -156,8 +156,8 @@ impl State {
         self.namespace_cache.stat(&self.fs, &self.view, id)
     }
     fn child(&self, parent: u64, name: &OsStr) -> Result<u64> {
-        self.fs
-            .lookup(&self.view, parent, name.as_bytes())?
+        self.namespace_cache
+            .lookup(&self.fs, &self.view, parent, name.as_bytes())?
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))
     }
     fn metadata_headroom(&mut self) -> Result<()> {

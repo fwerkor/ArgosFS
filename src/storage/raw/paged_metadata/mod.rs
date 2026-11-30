@@ -828,7 +828,7 @@ impl<K: TreeKey> MetadataTree<K> {
             // flush it again before every payload transaction.
             if member
                 .root_slot(self.current)
-                .is_some_and(|slot| member.is_certified(slot) && member.paired(slot))
+                .is_some_and(|slot| member.has_verified_certificate(slot))
             {
                 continue;
             }
