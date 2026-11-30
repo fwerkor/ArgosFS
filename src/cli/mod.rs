@@ -9,7 +9,9 @@ use crate::types::{
 };
 #[cfg(test)]
 use crate::types::{HealthReport, NodeKind, TransactionReport};
-use crate::{ArgosError, ArgosFs, AutopilotPolicy};
+#[cfg(test)]
+use crate::ArgosFs;
+use crate::{ArgosError, AutopilotPolicy};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
@@ -1280,7 +1282,7 @@ fn run_cache_command(command: CacheCommand, json: bool) -> Result<()> {
             }
         }
         CacheCommand::Clear { pool, cache_dir } => {
-            let base = cache_dir.unwrap_or_else(ArgosFs::default_cache_base);
+            let base = cache_dir.unwrap_or_else(crate::cache::default_raw_cache_base);
             let removed = crate::cache::clear_cache_dir(&base, &pool)?;
             if structured_json_requested(json) {
                 println!(
@@ -1370,8 +1372,8 @@ fn cache_context(
     let base = match cache_dir {
         Some(dir) => dir,
         None => match backend {
-            BackendKind::LoopBlock => ArgosFs::loop_cache_base(&paths),
-            BackendKind::RawBlock | BackendKind::Host => ArgosFs::default_cache_base(),
+            BackendKind::LoopBlock => crate::cache::loop_cache_base(&paths),
+            BackendKind::RawBlock | BackendKind::Host => crate::cache::default_raw_cache_base(),
         },
     };
     let attached = if paths.is_empty() {

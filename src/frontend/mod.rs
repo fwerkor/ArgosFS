@@ -1,3 +1,4 @@
+mod credentials;
 mod fuse_directory_cache;
 mod fuse_queue;
 pub mod fusefs;

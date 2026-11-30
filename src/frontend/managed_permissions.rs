@@ -24,7 +24,7 @@ pub(super) struct Identity {
 
 impl Identity {
     pub fn request(req: &Request) -> Self {
-        use super::fusefs::credentials::{parse_status_groups_for_identity, read_proc_status};
+        use super::credentials::{parse_status_groups_for_identity, read_proc_status};
         let mut groups = read_proc_status(req.pid())
             .and_then(|s| parse_status_groups_for_identity(&s, req.uid(), req.gid()));
         if let Some(groups) = groups.as_mut() {

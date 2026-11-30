@@ -13,6 +13,41 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+/// Base directory for raw-device L2 caches. Root uses `/var/cache/argosfs/blocks`;
+/// unprivileged pools use the user's cache directory.
+pub(crate) fn default_raw_cache_base() -> PathBuf {
+    raw_block_cache_base(
+        unsafe { libc::geteuid() },
+        std::env::var_os("XDG_CACHE_HOME").as_deref().map(Path::new),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+    )
+}
+
+/// Base directory for loop-image L2 caches, colocated with the images.
+pub(crate) fn loop_cache_base(paths: &[PathBuf]) -> PathBuf {
+    let mut root = paths
+        .first()
+        .and_then(|path| path.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    root.push(".argosfs-block-cache");
+    root
+}
+
+pub(crate) fn raw_block_cache_base(uid: u32, xdg: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    if uid != 0 {
+        if let Some(xdg) = xdg.filter(|path| path.is_absolute()) {
+            return xdg.join("argosfs/blocks");
+        }
+        if let Some(home) = home.filter(|path| path.is_absolute()) {
+            return home.join(".cache/argosfs/blocks");
+        }
+    }
+    // No fallback to a device directory or a shared temporary directory.
+    // An unwritable cache is optional; callers may override or disable L2.
+    PathBuf::from("/var/cache/argosfs/blocks")
+}
+
 /// Once admitted, cached block bytes are immutable. Compute their trusted
 /// digest *once* on admission rather than re-hashing every FUSE subrange read.
 struct MemoryItem {
