@@ -240,6 +240,21 @@ pub(crate) fn render_managed(fs: &ManagedFilesystem, include_tiers: bool) -> Res
             &[],
         );
     }
+    let replicas = fs.metadata_replica_health();
+    for (name, count) in [
+        ("configured", replicas.configured),
+        ("present", replicas.present),
+        ("current", replicas.current),
+        ("certified", replicas.certified),
+        ("quorum", replicas.quorum),
+    ] {
+        emitter.metric(
+            "argosfs_metadata_replicas",
+            "Metadata replica counts by certification state",
+            count as f64,
+            &[("state", name)],
+        );
+    }
     for disk in fs.capacity_usage()? {
         let labels = [("disk", disk.disk_id.as_str())];
         emitter.metric(

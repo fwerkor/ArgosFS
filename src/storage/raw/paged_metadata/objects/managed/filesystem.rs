@@ -172,6 +172,9 @@ impl ManagedFilesystem {
     pub(crate) fn configuration_fenced(&self) -> bool {
         self.inner.graph.tree.fenced
     }
+    pub(crate) fn metadata_replica_health(&self) -> super::super::super::ReplicaHealth {
+        self.inner.graph.tree.replica_health()
+    }
     pub fn metadata_cache_info(&self) -> super::super::super::CacheInfo {
         self.inner.graph.tree.point_cache_info()
     }

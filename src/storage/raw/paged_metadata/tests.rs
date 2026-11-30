@@ -603,6 +603,11 @@ fn arena_exhaustion_is_capacity_not_a_lost_quorum() {
     };
     assert!(matches!(err, ArgosError::DiskFull { .. }), "{err:?}");
     assert_eq!(err.errno(), libc::ENOSPC);
+    let health = tree.replica_health();
+    assert!(!health.fenced);
+    assert_eq!(health.last_failure_stage, Some("prepare"));
+    assert_eq!(health.last_member_errors.len(), 3);
+    assert_eq!(health.current, health.configured);
     assert!(
         tree.test_live_pages()[0].2 > 0,
         "no pages left for reclamation"
@@ -613,4 +618,7 @@ fn arena_exhaustion_is_capacity_not_a_lost_quorum() {
         tree.commit(&BTreeMap::from([(reclaimed, None)])).unwrap();
     }
     tree.commit(&BTreeMap::from([(key, Some(value))])).unwrap();
+    let health = tree.replica_health();
+    assert_eq!(health.certified, health.configured);
+    assert!(health.last_member_errors.is_empty());
 }

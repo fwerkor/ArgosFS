@@ -111,6 +111,19 @@ pub struct CommitReport {
 
 /// A single-writer handle. The caller must hold exclusive access to every
 /// supplied region for its entire lifetime, including recovery.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct ReplicaHealth {
+    pub configured: usize,
+    pub present: usize,
+    pub current: usize,
+    pub certified: usize,
+    pub quorum: usize,
+    pub fenced: bool,
+    pub stale_members: Vec<String>,
+    pub last_failure_stage: Option<&'static str>,
+    pub last_member_errors: BTreeMap<String, String>,
+}
+
 pub struct MetadataTree<K: TreeKey> {
     backend: Arc<dyn StorageBackend>,
     namespace: Hash,
@@ -123,6 +136,8 @@ pub struct MetadataTree<K: TreeKey> {
     point_budget: usize,
     point_cache: parking_lot::Mutex<typed_cache::State<K>>,
     capacity_alerted: bool,
+    last_failure_stage: Option<&'static str>,
+    last_member_errors: BTreeMap<String, String>,
 }
 
 fn validate_members(arenas: &[Arena]) -> Result<usize> {
@@ -392,6 +407,8 @@ impl<K: TreeKey> MetadataTree<K> {
             point_budget: 0,
             point_cache: parking_lot::Mutex::new(typed_cache::State::default()),
             capacity_alerted: false,
+            last_failure_stage: None,
+            last_member_errors: BTreeMap::new(),
         })
     }
 
@@ -542,6 +559,43 @@ impl<K: TreeKey> MetadataTree<K> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replica_health(&self) -> ReplicaHealth {
+        let mut current = 0;
+        let mut certified = 0;
+        let mut stale_members = Vec::new();
+        for member in &self.members {
+            if let Some(slot) = member.root_slot(self.current) {
+                current += 1;
+                if member.is_certified(slot) {
+                    certified += 1;
+                }
+            } else {
+                stale_members.push(member.arena.disk_id.clone());
+            }
+        }
+        ReplicaHealth {
+            configured: self.configured_members,
+            present: self.members.len(),
+            current,
+            certified,
+            quorum: self.quorum,
+            fenced: self.fenced,
+            stale_members,
+            last_failure_stage: self.last_failure_stage,
+            last_member_errors: self.last_member_errors.clone(),
+        }
+    }
+
+    fn record_member_failure(&mut self, stage: &'static str, failures: &BTreeMap<String, String>) {
+        self.last_failure_stage = Some(stage);
+        for (disk, error) in failures {
+            self.last_member_errors
+                .entry(disk.clone())
+                .or_insert_with(|| error.clone());
+        }
+        eprintln!("argosfs: metadata transaction failure ({stage}): {failures:?}");
+    }
+
     fn publish_plans(
         &mut self,
         plans: Vec<(usize, Prepared)>,
@@ -551,6 +605,7 @@ impl<K: TreeKey> MetadataTree<K> {
         capacity_error: Option<ArgosError>,
     ) -> Result<CommitReport> {
         if plans.len() < self.quorum {
+            self.record_member_failure("prepare", &failures);
             // Every voting member ran out of arena pages. That is local
             // capacity exhaustion, not a lost metadata quorum: report ENOSPC
             // so the mount stays writable and callers can free space.
@@ -610,6 +665,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 .collect()
         });
         if durable.len() < self.quorum {
+            self.record_member_failure("body", &failures);
             return Err(unavailable(self.quorum, durable.len()));
         }
         // A root write or flush error may nonetheless have reached storage.
@@ -656,6 +712,7 @@ impl<K: TreeKey> MetadataTree<K> {
             keep
         });
         if committed.len() < self.quorum {
+            self.record_member_failure("root", &failures);
             self.fenced = true;
             return Err(ArgosError::IndeterminateCommit(format!(
                 "paged metadata root: confirmed {} of {} required members",
@@ -698,6 +755,7 @@ impl<K: TreeKey> MetadataTree<K> {
             }
         }
         if certified < self.quorum {
+            self.record_member_failure("certificate", &failures);
             self.fenced = true;
             return Err(ArgosError::IndeterminateCommit(format!(
                 "paged metadata certificate: confirmed {certified} of {} required members",
@@ -705,10 +763,18 @@ impl<K: TreeKey> MetadataTree<K> {
             )));
         }
         if !failures.is_empty() {
-            eprintln!(
-                "metadata transaction {} partial member failures: {:?}",
-                identity.0, failures
-            );
+            self.record_member_failure("partial", &failures);
+        }
+        // Retain the first causal diagnostic for a stale replica until it
+        // actually participates in a successful certified transaction again.
+        for disk in committed
+            .keys()
+            .filter(|disk| !failures.contains_key(*disk))
+        {
+            self.last_member_errors.remove(disk);
+        }
+        if self.last_member_errors.is_empty() {
+            self.last_failure_stage = None;
         }
         self.current = identity;
         self.capacity_alerted = false;
