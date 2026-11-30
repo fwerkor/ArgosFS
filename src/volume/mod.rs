@@ -420,10 +420,12 @@ impl ArgosFs {
 
     /// Lock-free with respect to metadata commits. Safe to expose alongside
     /// /commit-metrics while profiling warm/cold FUSE reads.
+    #[cfg(test)]
     pub(crate) fn read_cache_stats(&self) -> BTreeMap<String, serde_json::Value> {
         self.cache.stats()
     }
 
+    #[cfg(test)]
     pub(crate) fn commit_metrics(&self) -> &CommitMetrics {
         &self.runtime.commit_metrics
     }
@@ -444,12 +446,6 @@ impl ArgosFs {
             self.runtime.read_advisory.project(&mut snapshot);
             snapshot
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_with_metadata_write_lock(&self, action: impl FnOnce()) {
-        let _guard = self.meta.write();
-        action();
     }
 
     /// Explicit, offline-only, one-way upgrade of every active raw/loop

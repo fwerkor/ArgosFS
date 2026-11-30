@@ -1553,7 +1553,11 @@ pub(crate) fn mount_pool_with_config(
                     if state.shutting_down {
                         return Err(ArgosError::Conflict("mount is shutting down".into()));
                     }
-                    result.push_str(&super::metrics::render_managed(&state.fs, true)?);
+                    let full = match &state.fs {
+                        MountedFilesystem::Pool(pool) => super::metrics::render_pool(pool, true)?,
+                        _ => super::metrics::render_managed(&state.fs, true)?,
+                    };
+                    result.push_str(&full);
                 }
                 Ok(result)
             })

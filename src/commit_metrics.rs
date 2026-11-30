@@ -45,6 +45,7 @@ impl CommitPhase {
         Self::SyncLockHold,
     ];
 
+    #[cfg(test)]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::GroupCommit => "group_commit",
@@ -87,56 +88,13 @@ impl DataPlaneByteKind {
         Self::ShardPayloadWritten,
     ];
 
+    #[cfg(test)]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::RangeAccepted => "range_accepted",
             Self::RangeAlignedAppend => "range_aligned_append",
             Self::RangeRewriteInput => "range_rewrite_input",
             Self::ShardPayloadWritten => "shard_payload_written",
-        }
-    }
-}
-
-/// What forced a dirty FUSE extent to be written. Only an actual attempted
-/// write is counted; observational reads/stat that use the overlay do not
-/// increment these counters.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum WritebackFlushReason {
-    ReadFallback,
-    StatFallback,
-    WritePressure,
-    Sync,
-    Release,
-    Metadata,
-    Bulk,
-    AppendStage,
-    Other,
-}
-
-impl WritebackFlushReason {
-    const ALL: [Self; 9] = [
-        Self::ReadFallback,
-        Self::StatFallback,
-        Self::WritePressure,
-        Self::Sync,
-        Self::Release,
-        Self::Metadata,
-        Self::Bulk,
-        Self::AppendStage,
-        Self::Other,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::ReadFallback => "read_fallback",
-            Self::StatFallback => "stat_fallback",
-            Self::WritePressure => "write_pressure",
-            Self::Sync => "sync",
-            Self::Release => "release",
-            Self::Metadata => "metadata",
-            Self::Bulk => "bulk",
-            Self::AppendStage => "append_stage",
-            Self::Other => "other",
         }
     }
 }
@@ -153,6 +111,7 @@ pub(crate) enum RawWriteKind {
 impl RawWriteKind {
     const ALL: [Self; 3] = [Self::Checkpoint, Self::Journal, Self::CleanState];
 
+    #[cfg(test)]
     fn name(self) -> &'static str {
         match self {
             Self::Checkpoint => "checkpoint",
@@ -181,6 +140,7 @@ impl CheckpointReason {
         Self::JournalRollover,
     ];
 
+    #[cfg(test)]
     fn name(self) -> &'static str {
         match self {
             Self::RecoveryOrFormat => "recovery_or_format",
@@ -207,6 +167,7 @@ impl PhaseCounters {
         self.count.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> PhaseSnapshot {
         PhaseSnapshot {
             count: self.count.load(Ordering::Relaxed),
@@ -216,58 +177,12 @@ impl PhaseCounters {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PhaseSnapshot {
     pub(crate) count: u64,
     pub(crate) total_ns: u64,
     pub(crate) max_ns: u64,
-}
-
-// Upper bounds in nanoseconds. A cumulative Prometheus histogram makes
-// p95/p99 flush stalls observable without storing per-request samples.
-pub(crate) const FLUSH_LATENCY_BUCKETS: [(&str, u64); 14] = [
-    ("0.001", 1_000_000),
-    ("0.002", 2_000_000),
-    ("0.004", 4_000_000),
-    ("0.008", 8_000_000),
-    ("0.016", 16_000_000),
-    ("0.032", 32_000_000),
-    ("0.064", 64_000_000),
-    ("0.128", 128_000_000),
-    ("0.256", 256_000_000),
-    ("0.512", 512_000_000),
-    ("1", 1_000_000_000),
-    ("2", 2_000_000_000),
-    ("4", 4_000_000_000),
-    ("8", 8_000_000_000),
-];
-
-#[derive(Default)]
-struct FlushDurationCounters {
-    // Last bucket is +Inf, equal to the number of attempted flushes.
-    buckets: [AtomicU64; FLUSH_LATENCY_BUCKETS.len() + 1],
-    total_ns: AtomicU64,
-}
-
-impl FlushDurationCounters {
-    #[cfg(test)]
-    fn observe(&self, elapsed: Duration) {
-        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        self.total_ns.fetch_add(ns, Ordering::Relaxed);
-        for (index, (_, limit)) in FLUSH_LATENCY_BUCKETS.iter().enumerate() {
-            if ns <= *limit {
-                self.buckets[index].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        self.buckets[FLUSH_LATENCY_BUCKETS.len()].fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn snapshot(&self) -> ([u64; FLUSH_LATENCY_BUCKETS.len() + 1], u64) {
-        (
-            std::array::from_fn(|index| self.buckets[index].load(Ordering::Relaxed)),
-            self.total_ns.load(Ordering::Relaxed),
-        )
-    }
 }
 
 /// Foreground read-path timings, separate from metadata commit phases.
@@ -280,14 +195,6 @@ pub(crate) enum ReadPhase {
 
 impl ReadPhase {
     const ALL: [Self; 3] = [Self::FuseQueue, Self::FuseService, Self::StripeDecode];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::FuseQueue => "fuse_queue",
-            Self::FuseService => "fuse_service",
-            Self::StripeDecode => "stripe_decode",
-        }
-    }
 }
 
 pub(crate) struct ReadPhaseTimer<'a> {
@@ -306,9 +213,6 @@ pub(crate) struct CommitMetrics {
     phases: [PhaseCounters; CommitPhase::ALL.len()],
     read_phases: [PhaseCounters; ReadPhase::ALL.len()],
     data_plane_bytes: [AtomicU64; DataPlaneByteKind::ALL.len()],
-    writeback_flushes: [AtomicU64; WritebackFlushReason::ALL.len()],
-    writeback_flush_errors: [AtomicU64; WritebackFlushReason::ALL.len()],
-    writeback_flush_duration: [FlushDurationCounters; WritebackFlushReason::ALL.len()],
     raw_write_bytes: [AtomicU64; RawWriteKind::ALL.len()],
     // Bytes physically compared and retained in an unprotected checkpoint
     // target slot during journal rollover; excludes mandatory old-slot quorum
@@ -341,6 +245,7 @@ impl CommitMetrics {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn data_plane_byte_snapshots(
         &self,
     ) -> impl Iterator<Item = (&'static str, u64)> + '_ {
@@ -349,42 +254,6 @@ impl CommitMetrics {
                 kind.name(),
                 self.data_plane_bytes[kind as usize].load(Ordering::Relaxed),
             )
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_writeback_flush(
-        &self,
-        reason: WritebackFlushReason,
-        success: bool,
-        elapsed: Duration,
-    ) {
-        self.writeback_flush_duration[reason as usize].observe(elapsed);
-        self.writeback_flushes[reason as usize].fetch_add(1, Ordering::Relaxed);
-        if !success {
-            self.writeback_flush_errors[reason as usize].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub(crate) fn writeback_flush_snapshots(
-        &self,
-    ) -> impl Iterator<Item = (&'static str, u64, u64)> + '_ {
-        WritebackFlushReason::ALL.into_iter().map(|reason| {
-            (
-                reason.name(),
-                self.writeback_flushes[reason as usize].load(Ordering::Relaxed),
-                self.writeback_flush_errors[reason as usize].load(Ordering::Relaxed),
-            )
-        })
-    }
-
-    pub(crate) fn writeback_flush_duration_snapshots(
-        &self,
-    ) -> impl Iterator<Item = (&'static str, [u64; FLUSH_LATENCY_BUCKETS.len() + 1], u64)> + '_
-    {
-        WritebackFlushReason::ALL.into_iter().map(|reason| {
-            let (buckets, total_ns) = self.writeback_flush_duration[reason as usize].snapshot();
-            (reason.name(), buckets, total_ns)
         })
     }
 
@@ -405,6 +274,7 @@ impl CommitMetrics {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn raw_write_byte_snapshots(
         &self,
     ) -> impl Iterator<Item = (&'static str, u64)> + '_ {
@@ -423,24 +293,11 @@ impl CommitMetrics {
         }
     }
 
-    pub(crate) fn checkpoint_cow_byte_snapshots(
-        &self,
-    ) -> impl Iterator<Item = (&'static str, u64)> + '_ {
-        ["target_bytes_read", "reused_bytes"]
-            .into_iter()
-            .enumerate()
-            .map(|(index, name)| {
-                (
-                    name,
-                    self.checkpoint_cow_bytes[index].load(Ordering::Relaxed),
-                )
-            })
-    }
-
     pub(crate) fn record_checkpoint_reason(&self, reason: CheckpointReason) {
         self.checkpoint_reasons[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     pub(crate) fn checkpoint_reason_snapshots(
         &self,
     ) -> impl Iterator<Item = (&'static str, u64)> + '_ {
@@ -457,6 +314,7 @@ impl CommitMetrics {
         self.rollover_member_strategies[1].fetch_add(fallback as u64, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     pub(crate) fn rollover_member_strategy_snapshots(
         &self,
     ) -> impl Iterator<Item = (&'static str, u64)> + '_ {
@@ -476,14 +334,6 @@ impl CommitMetrics {
             counter: &self.read_phases[phase as usize],
             started: Instant::now(),
         }
-    }
-
-    pub(crate) fn read_snapshots(
-        &self,
-    ) -> impl Iterator<Item = (&'static str, PhaseSnapshot)> + '_ {
-        ReadPhase::ALL
-            .into_iter()
-            .map(|phase| (phase.name(), self.read_phases[phase as usize].snapshot()))
     }
 
     pub(crate) fn timer(&self, phase: CommitPhase) -> PhaseTimer<'_> {
@@ -539,6 +389,7 @@ impl CommitMetrics {
             .observe(duration);
     }
 
+    #[cfg(test)]
     pub(crate) fn member_snapshots(&self) -> Vec<(String, &'static str, PhaseSnapshot)> {
         let per_member = self.per_member.read();
         per_member
@@ -558,6 +409,7 @@ impl CommitMetrics {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshots(&self) -> impl Iterator<Item = (&'static str, PhaseSnapshot)> + '_ {
         CommitPhase::ALL
             .into_iter()

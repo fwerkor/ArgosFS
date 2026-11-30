@@ -474,11 +474,6 @@ fn advanced_io_policy_and_prometheus_metrics_are_live() {
 
     let report = fs.health_report();
     assert_eq!(report.io_mode, IoMode::IoUring);
-    let metrics = argosfs::metrics::render(&fs);
-    assert!(metrics.contains("argosfs_txid"));
-    assert!(metrics.contains("argosfs_disk_read_latency_ms"));
-    assert!(metrics.contains("argosfs_io_uring_available"));
-    assert_eq!(metrics.matches("# HELP argosfs_disk_used_bytes").count(), 1);
 }
 
 #[test]

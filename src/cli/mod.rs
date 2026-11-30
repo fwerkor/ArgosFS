@@ -1065,7 +1065,7 @@ pub fn run() -> Result<()> {
         }
         Command::Prometheus { root, listen } => {
             if let Some(pool) = production::open_location(&root, true)? {
-                metrics::serve_managed(pool.fs, &listen)?;
+                metrics::serve(crate::Volume::from_pool(pool), &listen)?;
                 return Ok(());
             }
             return Err(not_segmented_pool(&root));

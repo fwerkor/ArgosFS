@@ -1,8 +1,6 @@
-use crate::advanced_io;
 use crate::error::Result;
 use crate::storage::raw::paged_metadata::objects::ManagedFilesystem;
-use crate::types::DiskStatus;
-use crate::volume::ArgosFs;
+use crate::{storage::raw::managed_pool::ManagedPool, Volume};
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -12,9 +10,9 @@ type Renderer = Arc<dyn Fn(bool) -> Result<String> + Send + Sync>;
 use std::thread;
 use std::time::Duration;
 
-pub fn serve(volume: ArgosFs, listen: &str) -> Result<()> {
+pub fn serve(volume: Volume, listen: &str) -> Result<()> {
     let listener = TcpListener::bind(listen)?;
-    let render = legacy_renderer(volume);
+    let render = volume_renderer(volume);
     serve_listener(listener, render)
 }
 
@@ -28,8 +26,8 @@ pub struct MountedMetricsServer {
 }
 
 impl MountedMetricsServer {
-    pub fn start(volume: &ArgosFs, listen: &str) -> Result<Self> {
-        Self::start_renderer(listen, legacy_renderer(volume.clone()))
+    pub fn start(volume: &Volume, listen: &str) -> Result<Self> {
+        Self::start_renderer(listen, volume_renderer(volume.clone()))
     }
 
     pub(crate) fn start_managed(
@@ -76,8 +74,7 @@ impl MountedMetricsServer {
                         }
                     }
                 }
-                // An accepted client's ArgosFs clone must be dropped before
-                // the mount can finish its final clean-unmount checkpoint.
+                // Drop accepted client handles before releasing the mounted pool lease.
                 // Read/write timeouts bound requests stalled on network I/O.
                 for client in clients {
                     let _ = client.join();
@@ -113,14 +110,8 @@ fn spawn_client(render: Renderer, stream: TcpStream) -> thread::JoinHandle<()> {
     })
 }
 
-fn legacy_renderer(volume: ArgosFs) -> Renderer {
-    Arc::new(move |commit_only| {
-        Ok(if commit_only {
-            render_commit_metrics(&volume)
-        } else {
-            render(&volume)
-        })
-    })
+fn volume_renderer(volume: Volume) -> Renderer {
+    Arc::new(move |commit_only| volume.inspect(|pool| render_pool(pool, !commit_only)))
 }
 
 fn serve_listener(listener: TcpListener, render: Renderer) -> Result<()> {
@@ -133,13 +124,6 @@ fn serve_listener(listener: TcpListener, render: Renderer) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn serve_managed(fs: ManagedFilesystem, listen: &str) -> Result<()> {
-    serve_listener(
-        TcpListener::bind(listen)?,
-        Arc::new(move |commit_only| render_managed(&fs, !commit_only)),
-    )
 }
 
 /// Full tier telemetry may walk the namespace; commit-only scrapes do not.
@@ -303,301 +287,49 @@ pub(crate) fn render_managed(fs: &ManagedFilesystem, include_tiers: bool) -> Res
     Ok(out)
 }
 
-pub fn render(volume: &ArgosFs) -> String {
-    let meta = volume.metadata_snapshot();
-    let health = volume.health_report();
-    let mut out = String::new();
+pub fn render(volume: &Volume) -> Result<String> {
+    volume.inspect(|pool| render_pool(pool, true))
+}
+
+pub(crate) fn render_pool(pool: &ManagedPool, include_tiers: bool) -> Result<String> {
+    let mut out = render_managed(&pool.fs, include_tiers)?;
+    if !include_tiers {
+        return Ok(out);
+    }
     let mut emitter = MetricEmitter::new(&mut out);
-    emitter.metric(
-        "argosfs_txid",
-        "Volume metadata transaction id",
-        meta.txid as f64,
-        &[],
-    );
-    emitter.metric(
-        "argosfs_files",
-        "Number of regular files",
-        health.files as f64,
-        &[],
-    );
-    emitter.metric(
-        "argosfs_encryption_enabled",
-        "Whether built-in encryption is enabled",
-        u8::from(meta.encryption.enabled) as f64,
-        &[],
-    );
-    emitter.metric(
-        "argosfs_io_uring_available",
-        "Whether io_uring can be initialized",
-        u8::from(advanced_io::io_uring_available()) as f64,
-        &[],
-    );
-    for disk in health.disks {
+    for disk in pool.member_health()? {
         let labels = [("disk", disk.id.as_str())];
-        emitter.metric(
-            "argosfs_disk_used_bytes",
-            "Used shard bytes",
-            disk.used_bytes as f64,
-            &labels,
-        );
-        emitter.metric(
-            "argosfs_disk_capacity_bytes",
-            "Recorded disk capacity bytes",
-            disk.capacity_bytes as f64,
-            &labels,
-        );
-        emitter.metric(
-            "argosfs_disk_risk_score",
-            "Self-driving disk risk score",
-            disk.risk_score,
-            &labels,
-        );
-        emitter.metric(
-            "argosfs_disk_online",
-            "Disk online status",
-            u8::from(disk.status == DiskStatus::Online) as f64,
-            &labels,
-        );
-        emitter.metric(
-            "argosfs_disk_read_latency_ms",
-            "Disk read latency EWMA",
-            disk.read_latency_ewma_ms,
-            &labels,
-        );
-        emitter.metric(
-            "argosfs_disk_write_latency_ms",
-            "Disk write latency EWMA",
-            disk.write_latency_ewma_ms,
-            &labels,
-        );
-    }
-    emit_read_cache_metrics(volume, &mut emitter);
-    emit_commit_metrics(volume, &mut emitter);
-    out
-}
-
-/// A metadata-lock-independent scrape for diagnosing long-held metadata writers.
-/// Unlike full /metrics, this does not call metadata_snapshot or health_report.
-pub fn render_commit_metrics(volume: &ArgosFs) -> String {
-    let mut out = String::new();
-    let mut emitter = MetricEmitter::new(&mut out);
-    emit_read_cache_metrics(volume, &mut emitter);
-    emit_commit_metrics(volume, &mut emitter);
-    out
-}
-
-fn emit_read_cache_metrics(volume: &ArgosFs, emitter: &mut MetricEmitter<'_>) {
-    let cache = volume.read_cache_stats();
-    for (kind, key) in [
-        ("memory_hit", "hits"),
-        ("l2_hit", "l2_hits"),
-        ("miss", "misses"),
-    ] {
-        if let Some(value) = cache.get(key).and_then(serde_json::Value::as_u64) {
-            emitter.typed_metric(
-                "argosfs_read_cache_requests_total",
-                "Verified decoded-stripe cache lookups by outcome",
-                value as f64,
-                &[("result", kind)],
-                "counter",
-            );
+        for (name, help, value) in [
+            (
+                "argosfs_disk_risk_score",
+                "Authenticated member risk score",
+                disk.risk_score,
+            ),
+            (
+                "argosfs_disk_predicted_failure",
+                "Predicted member failure",
+                u8::from(disk.predicted_failure) as f64,
+            ),
+            (
+                "argosfs_disk_smart_stale",
+                "Stale SMART evidence",
+                u8::from(disk.smart_stale) as f64,
+            ),
+            (
+                "argosfs_disk_pending_sectors",
+                "Observed pending sectors",
+                disk.health.pending_sectors as f64,
+            ),
+            (
+                "argosfs_disk_io_errors",
+                "Observed member I/O errors",
+                disk.health.io_errors as f64,
+            ),
+        ] {
+            emitter.metric(name, help, value, &labels);
         }
     }
-    for (name, key) in [
-        (
-            "argosfs_read_cache_direct_copy_bytes_total",
-            "direct_copy_bytes",
-        ),
-        ("argosfs_read_cache_l2_read_bytes_total", "l2_read_bytes"),
-    ] {
-        if let Some(value) = cache.get(key).and_then(serde_json::Value::as_u64) {
-            emitter.typed_metric(
-                name,
-                "Read-cache data bytes since volume open",
-                value as f64,
-                &[],
-                "counter",
-            );
-        }
-    }
-    for (name, key) in [
-        (
-            "argosfs_read_cache_l2_admission_frozen_total",
-            "l2_admission_frozen",
-        ),
-        (
-            "argosfs_read_cache_l2_admission_oversize_total",
-            "l2_admission_oversize",
-        ),
-        (
-            "argosfs_read_cache_l2_queue_dropped_total",
-            "l2_queue_dropped",
-        ),
-        ("argosfs_read_cache_l2_evictions_total", "l2_evictions"),
-        ("argosfs_read_cache_l2_writes_total", "l2_writes"),
-        ("argosfs_read_cache_l2_errors_total", "l2_errors"),
-    ] {
-        if let Some(value) = cache.get(key).and_then(serde_json::Value::as_u64) {
-            emitter.typed_metric(
-                name,
-                "L2 cache admission and eviction events since volume open",
-                value as f64,
-                &[],
-                "counter",
-            );
-        }
-    }
-    for (name, key) in [
-        ("argosfs_read_cache_l2_loaded_items", "l2_loaded_items"),
-        ("argosfs_read_cache_l2_loaded_bytes", "l2_loaded_bytes"),
-        ("argosfs_read_cache_memory_bytes", "memory_bytes"),
-        ("argosfs_read_cache_memory_items", "memory_items"),
-        ("argosfs_read_cache_l2_bytes", "l2_bytes"),
-        ("argosfs_read_cache_l2_pending_bytes", "l2_pending_bytes"),
-        ("argosfs_read_cache_l2_items", "l2_items"),
-        ("argosfs_read_cache_l2_hot_bytes", "l2_hot_bytes"),
-        ("argosfs_read_cache_l2_hot_items", "l2_hot_items"),
-        ("argosfs_read_cache_l2_stream_frozen", "l2_stream_frozen"),
-    ] {
-        if let Some(value) = cache.get(key).and_then(serde_json::Value::as_u64) {
-            emitter.metric(
-                name,
-                "Current decoded-stripe cache residency",
-                value as f64,
-                &[],
-            );
-        }
-    }
-}
-
-fn emit_commit_metrics(volume: &ArgosFs, emitter: &mut MetricEmitter<'_>) {
-    // The counter families share the non-blocking commit-only metrics endpoint.
-    // `shard_payload_written` covers all data-plane writers (including
-    // repair/rebalance), while `range_accepted` covers successful range writes.
-    // Their ratio is only meaningful over an isolated foreground benchmark.
-    for (kind, bytes) in volume.commit_metrics().data_plane_byte_snapshots() {
-        emitter.typed_metric(
-            "argosfs_data_plane_bytes_total",
-            "Successful data-plane payload bytes by accounting stage (metadata I/O excluded)",
-            bytes as f64,
-            &[("kind", kind)],
-            "counter",
-        );
-    }
-    for (reason, count, errors) in volume.commit_metrics().writeback_flush_snapshots() {
-        emitter.typed_metric(
-            "argosfs_writeback_flushes_total",
-            "Dirty FUSE extent flush attempts by reason (full or prefix)",
-            count as f64,
-            &[("reason", reason)],
-            "counter",
-        );
-        emitter.typed_metric(
-            "argosfs_writeback_flush_errors_total",
-            "Failed dirty FUSE extent flush attempts by reason",
-            errors as f64,
-            &[("reason", reason)],
-            "counter",
-        );
-    }
-    for (kind, bytes) in volume.commit_metrics().raw_write_byte_snapshots() {
-        emitter.typed_metric(
-            "argosfs_raw_metadata_write_bytes_total",
-            "Successful mounted-volume raw metadata write payload bytes; excludes mount-time recovery",
-            bytes as f64,
-            &[("kind", kind)],
-            "counter",
-        );
-    }
-    for (kind, bytes) in volume.commit_metrics().checkpoint_cow_byte_snapshots() {
-        emitter.typed_metric(
-            "argosfs_checkpoint_cow_bytes_total",
-            "Raw rollover checkpoint target bytes physically read or safely reused",
-            bytes as f64,
-            &[("kind", kind)],
-            "counter",
-        );
-    }
-    for (strategy, attempts) in volume.commit_metrics().rollover_member_strategy_snapshots() {
-        emitter.typed_metric(
-            "argosfs_checkpoint_rollover_member_strategy_total",
-            "Attempted raw journal rollover member writes by checkpoint strategy",
-            attempts as f64,
-            &[("strategy", strategy)],
-            "counter",
-        );
-    }
-    for (reason, attempts) in volume.commit_metrics().checkpoint_reason_snapshots() {
-        emitter.typed_metric(
-            "argosfs_checkpoint_reason_total",
-            "Mounted-volume full checkpoint attempts by cause; excludes mount-time recovery",
-            attempts as f64,
-            &[("reason", reason)],
-            "counter",
-        );
-    }
-    for (reason, buckets, total_ns) in volume.commit_metrics().writeback_flush_duration_snapshots()
-    {
-        emitter.writeback_flush_histogram(reason, &buckets, total_ns);
-    }
-    for (phase, snapshot) in volume.commit_metrics().read_snapshots() {
-        let labels = [("phase", phase)];
-        emitter.typed_metric(
-            "argosfs_read_phase_duration_seconds_count",
-            "Completed read path phase timings",
-            snapshot.count as f64,
-            &labels,
-            "counter",
-        );
-        emitter.typed_metric(
-            "argosfs_read_phase_duration_seconds_sum",
-            "Total read path phase wall time",
-            snapshot.total_ns as f64 / 1e9,
-            &labels,
-            "counter",
-        );
-        emitter.metric(
-            "argosfs_read_phase_duration_seconds_max",
-            "Maximum observed read path phase wall time",
-            snapshot.max_ns as f64 / 1e9,
-            &labels,
-        );
-    }
-    for (phase, snapshot) in volume.commit_metrics().snapshots() {
-        let labels = [("phase", phase)];
-        emit_commit_phase(emitter, snapshot, &labels);
-    }
-    for (disk_id, phase, snapshot) in volume.commit_metrics().member_snapshots() {
-        let labels = [("phase", phase), ("disk", disk_id.as_str())];
-        emit_commit_phase(emitter, snapshot, &labels);
-    }
-}
-
-fn emit_commit_phase(
-    emitter: &mut MetricEmitter<'_>,
-    snapshot: crate::commit_metrics::PhaseSnapshot,
-    labels: &[(&str, &str)],
-) {
-    emitter.typed_metric(
-        "argosfs_commit_phase_duration_seconds_count",
-        "Number of completed metadata commit phase timings (including failures)",
-        snapshot.count as f64,
-        labels,
-        "counter",
-    );
-    emitter.typed_metric(
-        "argosfs_commit_phase_duration_seconds_sum",
-        "Total observed metadata commit phase wall time in seconds",
-        snapshot.total_ns as f64 / 1e9,
-        labels,
-        "counter",
-    );
-    emitter.metric(
-        "argosfs_commit_phase_duration_seconds_max",
-        "Maximum observed metadata commit phase wall time in seconds since volume opened",
-        snapshot.max_ns as f64 / 1e9,
-        labels,
-    );
+    Ok(out)
 }
 
 fn handle_client(render: &Renderer, stream: &mut TcpStream) -> Result<()> {
@@ -638,34 +370,6 @@ impl<'a> MetricEmitter<'a> {
 
     fn metric(&mut self, name: &str, help: &str, value: f64, labels: &[(&str, &str)]) {
         self.typed_metric(name, help, value, labels, "gauge");
-    }
-
-    fn writeback_flush_histogram(
-        &mut self,
-        reason: &str,
-        buckets: &[u64; crate::commit_metrics::FLUSH_LATENCY_BUCKETS.len() + 1],
-        total_ns: u64,
-    ) {
-        let base = "argosfs_writeback_flush_duration_seconds";
-        if self.emitted.insert(base.to_string()) {
-            self.out.push_str(
-                "# HELP argosfs_writeback_flush_duration_seconds Writeback flush duration including per-inode queue wait\n# TYPE argosfs_writeback_flush_duration_seconds histogram\n",
-            );
-        }
-        for (index, (le, _)) in crate::commit_metrics::FLUSH_LATENCY_BUCKETS
-            .iter()
-            .enumerate()
-        {
-            self.out.push_str(&format!(
-                "{base}_bucket{{reason=\"{reason}\",le=\"{le}\"}} {}\n",
-                buckets[index]
-            ));
-        }
-        let count = buckets[crate::commit_metrics::FLUSH_LATENCY_BUCKETS.len()];
-        self.out.push_str(&format!(
-            "{base}_bucket{{reason=\"{reason}\",le=\"+Inf\"}} {count}\n{base}_count{{reason=\"{reason}\"}} {count}\n{base}_sum{{reason=\"{reason}\"}} {}\n",
-            total_ns as f64 / 1e9
-        ));
     }
 
     fn typed_metric(
