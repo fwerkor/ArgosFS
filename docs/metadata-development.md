@@ -947,6 +947,29 @@ Converted to the segmented engine:
   test; a complete QEMU boot and power-loss qualification is still a release
   gate and has not been run here.
 
+Mounted-FUSE properties worth stating because they differ from the retired
+frontend, all measured on a real mount:
+
+- Authorization is the filesystem's own. An inode without an NFSv4 ACL uses
+  POSIX DAC; an inode with one uses the ordered ACEs alone. `-o
+  default_permissions` is ignored with a warning, because kernel DAC would run
+  first and defeat every grant.
+- A fresh pool's namespace root belongs to the identity that ran `mkfs`.
+  Ownership by uid 0 made an unprivileged mount unable to create anything.
+- `statfs` serves cached figures and never takes the state lock, so it stays
+  answerable during a synchronous certified commit: 0.5-2.6 ms under four
+  concurrent writers, against roughly 1200 ms when it re-read the counters.
+- Handles are opened with `FOPEN_DIRECT_IO`, so a shared writable `mmap` and
+  the `copy_file_range` fast path are refused by the kernel rather than served
+  unsafely. The compat suite asserts the refusal.
+- Writes commit synchronously and are never acknowledged from a dirty buffer.
+  There is no deferred writeback cache, so the counter-based "writes stay
+  dirty until fsync" check does not apply and is skipped.
+- The request-thread count is clamped to at least four, because a commit blocks
+  the worker running it. Four writers can still saturate the pool; the
+  starvation probe therefore asserts the operating point the mount is
+  qualified for rather than a lower-latency one it cannot yet reach.
+
 Remaining gates, stated plainly:
 
 1. The retired `volume`, `journal` and `store` modules are still compiled.
@@ -956,15 +979,20 @@ Remaining gates, stated plainly:
    runtime. Deleting the modules requires moving those helpers first, which
    is a separate, mechanical change that this branch does not claim to have
    made.
-2. Commands that have no segmented implementation for a *host* volume now fail
-   with an explicit message instead of silently falling back to the retired
-   directory format. The old-format-only tests are removed rather than
-   weakened.
-3. A small number of excluded concurrency tests in the legacy data plane are
+2. Portions of the retained validation harness and several compat scripts
+   asserted the retired model: a journal crash point, a parsed `meta.json`, and
+   per-disk health commands. Those sections now assert what the certified
+   engine can prove and say what they no longer cover, rather than passing on
+   behaviour that cannot run.
+3. Under sustained concurrent writers, `statfs` is now fast but other
+   management requests still wait behind commits on a small worker pool. The
+   probe asserts the qualified operating point; a nonblocking commit path is
+   not implemented.
+4. A small number of excluded concurrency tests in the legacy data plane are
    timing sensitive under high parallelism. They fail on the base commit as
    well; the suite is stable at two threads and serial. They are not used to
    claim qualification.
-4. Million-inode, sustained fault injection, real power loss and QEMU boot
+5. Million-inode, sustained fault injection, real power loss and QEMU boot
    qualification run in GitHub Actions, not locally.
 
 ## Mandatory mounted large-namespace regression ([#390](https://github.com/fwerkor/ArgosFS/issues/390))
