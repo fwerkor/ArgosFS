@@ -2,6 +2,8 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from scripts.release import release
 
@@ -17,6 +19,18 @@ class ReleaseTests(unittest.TestCase):
                 release.verify_version(version)
         with self.assertRaises(ValueError):
             release.verify_version("999.999.999")
+
+    @patch.dict("os.environ", {"GH_TOKEN": "test-token", "GITHUB_REPOSITORY": "owner/repo"})
+    @patch.object(release, "urlopen")
+    def test_duplicate_release_guard(self, request):
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            release.require_unpublished("v1.2.0")
+        request.side_effect = HTTPError("url", 404, "not found", {}, None)
+        release.require_unpublished("v1.2.0")
+        for status in (401, 403, 429, 500):
+            request.side_effect = HTTPError("url", status, "error", {}, None)
+            with self.subTest(status=status), self.assertRaises(HTTPError):
+                release.require_unpublished("v1.2.0")
 
     def test_dist_hashes_are_verified(self):
         version = release.manifest_version()
