@@ -106,11 +106,7 @@ pub fn run() -> Result<()> {
                 let label = pool_name
                     .or_else(|| storage.pool.clone())
                     .unwrap_or_else(|| "argosfs-root".into());
-                if chunk_size != 65536 {
-                    eprintln!(
-                        "note: the segmented engine uses fixed 64 KiB data blocks; --chunk-size is ignored"
-                    );
-                }
+
                 if force {
                     eprintln!("--force does not erase existing pools; use empty devices");
                 }
@@ -122,6 +118,7 @@ pub fn run() -> Result<()> {
                     &label,
                     compression,
                     compression_level,
+                    chunk_size as u64,
                 )?;
                 return Ok(());
             }
@@ -152,11 +149,7 @@ pub fn run() -> Result<()> {
                 bail!("--disks must be at least --k + --m for a host volume");
             }
             let count = k + m;
-            if chunk_size != 65536 {
-                eprintln!(
-                    "note: the segmented engine uses fixed 64 KiB data blocks; --chunk-size is ignored"
-                );
-            }
+
             production::mkfs_host(
                 &root,
                 count,
@@ -166,6 +159,7 @@ pub fn run() -> Result<()> {
                 compression,
                 compression_level,
                 force,
+                chunk_size as u64,
             )?;
         }
         Command::Scan { storage } => {

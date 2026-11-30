@@ -1061,6 +1061,22 @@ All six fuzz binaries compile; four new certified-format targets passed
 short local input regressions (not a long coverage-guided campaign).
 The 4+4 physical replacement benchmark passed a three-file smoke.
 
+Format scalability update: the new mandatory bootstrap feature expands the
+catalog to 256 members and encodes epoch descriptors with the compressed
+record codec. The fixed 128-segment count is gone; actual encoded size and
+physical capacity still constrain the descriptor. A synthetic 256-member
+epoch with 131 segments per member passes catalog/epoch round-trip and
+corruption checks. The full unsigned member index is usable and exhaustion
+is represented by a wider next-index sentinel. The namespace block size
+is now persisted in the authenticated lifecycle and superblocks, selected
+at format time, validated during reopen and used in namespace audit.
+Real 4 KiB, 128 KiB and 1 MiB pool tests cover cross-block writes, holes,
+truncate, topology addition, snapshots and reopen.
+
+Remaining format work: a truly elastic bootstrap descriptor store and
+physical-member capacity growth are not implemented. Do not interpret
+the larger compressed envelope as an unbounded topology format.
+
 Remaining gates, stated plainly:
 
 1. The retired public `ArgosFs`, `volume`, `journal`, `store`, image

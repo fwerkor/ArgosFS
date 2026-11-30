@@ -92,6 +92,8 @@ pub(super) enum ManagedCommand {
         parity_shards: u32,
         #[arg(long, default_value = "argosfs")]
         label: String,
+        #[arg(long, default_value = "64KiB", value_parser = parse_byte_size_u64)]
+        chunk_size: u64,
         #[arg(long)]
         encrypt_key_file: Option<PathBuf>,
     },
@@ -319,6 +321,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             data_shards,
             parity_shards,
             label,
+            chunk_size,
             encrypt_key_file,
         } => {
             if storage.degraded || !storage.key_files.is_empty() {
@@ -335,7 +338,14 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 bail!("empty encryption passphrase");
             }
             let (kind, paths) = storage.paths();
-            let mut pool = ManagedPool::format(kind, paths, data_shards, parity_shards, &label)?;
+            let mut pool = ManagedPool::format_with_block_size(
+                kind,
+                paths,
+                data_shards,
+                parity_shards,
+                &label,
+                chunk_size,
+            )?;
             if let Some(pass) = passphrase {
                 pool.fs.add_key_epoch(pass.trim_end_matches(['\r', '\n']))?;
             }

@@ -76,6 +76,8 @@ pub const REQUIRED_FEATURE_MANAGED_SEGMENTS: u64 = 1 << 13;
 pub const REQUIRED_FEATURE_MANAGED_ORDERED_ACL: u64 = 1 << 14;
 /// Member-wide logical metadata addressing, independent of initial segment size.
 pub const REQUIRED_FEATURE_MANAGED_FULL_ADDRESS: u64 = 1 << 15;
+/// Enlarged bootstrap catalog and compressed configuration descriptors.
+pub const REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH: u64 = 1 << 16;
 /// Bits 8..15 of optional feature flags identify the erasure-code wire format.
 /// Zero is the implicit legacy ID used by superblocks formatted before #259.
 /// Both IDs currently use byte-identical GF(2^8) systematic Vandermonde parity.
@@ -100,7 +102,8 @@ const SUPPORTED_REQUIRED_FEATURE_FLAGS: u64 = REQUIRED_FEATURE_DELTA_INTEGRITY
     | REQUIRED_FEATURE_MANAGED_BLOCK_AGGREGATES
     | REQUIRED_FEATURE_MANAGED_SEGMENTS
     | REQUIRED_FEATURE_MANAGED_ORDERED_ACL
-    | REQUIRED_FEATURE_MANAGED_FULL_ADDRESS;
+    | REQUIRED_FEATURE_MANAGED_FULL_ADDRESS
+    | REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RawRegion {

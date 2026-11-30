@@ -3,8 +3,10 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-const SLOT_BYTES: usize = 128 * 1024;
-const EPOCH_MAGIC: &[u8; 8] = b"ARGMGE01";
+// Fixed bootstrap envelope: leave the remaining reserved allocator space
+// untouched. The payload uses the shared, bounded compressed record codec.
+const SLOT_BYTES: usize = 1024 * 1024;
+const EPOCH_MAGIC: &[u8; 8] = b"ARGMGE02";
 const CERT_MAGIC: &[u8; 8] = b"ARGMGC01";
 const CERT_BYTES: usize = 4096;
 pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_METADATA
@@ -14,7 +16,8 @@ pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_METADATA
     | REQUIRED_FEATURE_MANAGED_MULTI_REPLACEMENT
     | REQUIRED_FEATURE_MANAGED_BLOCK_AGGREGATES
     | REQUIRED_FEATURE_MANAGED_ORDERED_ACL
-    | REQUIRED_FEATURE_MANAGED_FULL_ADDRESS;
+    | REQUIRED_FEATURE_MANAGED_FULL_ADDRESS
+    | REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Epoch {
@@ -23,7 +26,7 @@ pub(super) struct Epoch {
     pub previous: Vec<RawSuperblock>,
     pub replacements: BTreeSet<String>,
     pub source: Option<(u64, [u8; 32])>,
-    pub next_disk_index: u32,
+    pub next_disk_index: u64,
     pub k: u32,
     pub m: u32,
     pub active: Vec<Arena>,
@@ -44,7 +47,7 @@ impl Epoch {
             previous: Vec::new(),
             replacements: BTreeSet::new(),
             source: None,
-            next_disk_index: headers.len() as u32,
+            next_disk_index: headers.len() as u64,
             k: headers[0].k,
             m: headers[0].m,
             active,
@@ -68,7 +71,7 @@ impl Epoch {
             || self.previous.len() > LIMIT
             || self.k == 0
             || self.k.checked_add(self.m).map(|n| n as usize) != Some(self.members.len())
-            || self.next_disk_index > 10000
+            || self.next_disk_index > u64::from(u32::MAX) + 1
         {
             return Err(bad("invalid managed membership/layout"));
         }
@@ -79,8 +82,9 @@ impl Epoch {
                 if sb.pool_uuid != headers[0].pool_uuid
                     || sb.required_feature_flags != headers[0].required_feature_flags
                     || sb.generation != 1
+                    || sb.chunk_size != headers[0].chunk_size
                     || sb.disk_id != format!("disk-{:04}", sb.disk_index)
-                    || sb.disk_index >= self.next_disk_index
+                    || u64::from(sb.disk_index) >= self.next_disk_index
                     || !ids.insert(&sb.disk_id)
                     || !uuids.insert(sb.device_uuid)
                     || RawSuperblock::decode(&sb.encode())? != *sb
@@ -147,7 +151,7 @@ pub(super) fn encode(epoch: &Epoch, headers: &[RawSuperblock]) -> Result<Vec<u8>
     if epoch.number == 0 {
         return Err(bad("initial epoch has no serialized vote"));
     }
-    let bytes = serde_json::to_vec(epoch)?;
+    let bytes = super::super::paged_metadata::typed::encode_record(epoch)?;
     if bytes.len() > SLOT_BYTES - 80 {
         return Err(bad("epoch descriptor exceeds slot"));
     }
@@ -180,7 +184,7 @@ fn decode(bytes: &[u8], headers: &[RawSuperblock], slot: usize) -> Result<Option
             "invalid epoch vote length".into(),
         ));
     }
-    let epoch: Epoch = serde_json::from_slice(&bytes[48..48 + len])?;
+    let epoch: Epoch = super::super::paged_metadata::typed::decode_record(&bytes[48..48 + len])?;
     epoch.validate(headers)?;
     if epoch.number == 0 || epoch.number % 2 != slot as u64 {
         return Err(ArgosError::CorruptedMetadata(
@@ -686,6 +690,60 @@ mod tests {
         assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
         pool.fs.audit().unwrap();
     }
+    #[test]
+    fn configuration_descriptor_handles_full_coding_width_and_many_segments() {
+        let uuid = Uuid::new_v4();
+        let headers = (0..LIMIT)
+            .map(|index| {
+                let mut sb = RawSuperblock::new(
+                    uuid,
+                    Uuid::new_v4(),
+                    format!("disk-{index:04}"),
+                    index as u32,
+                    128,
+                    128,
+                    65536,
+                    96 * MIB,
+                    "full-width".into(),
+                )
+                .unwrap();
+                sb.required_feature_flags = FLAGS | super::super::segmented::FLAG;
+                super::super::segmented::provision_header(&mut sb).unwrap();
+                sb
+            })
+            .collect::<Vec<_>>();
+        let catalog = encode_catalog(&headers).unwrap();
+        assert_eq!(decode_catalog(&catalog).unwrap(), headers);
+        let mut epoch = Epoch::initial(&headers).unwrap();
+        epoch.number = 1;
+        epoch.previous = headers.clone();
+        epoch.source = Some((1, [42; 32]));
+        epoch.next_disk_index = 10_001;
+        // These are disjoint physical pages, deliberately not merged:
+        // logical order is reverse physical order, as in tail extensions.
+        for (layout, region) in epoch.segments.iter_mut().zip(&mut epoch.regions) {
+            for _ in 0..130 {
+                let offset = region.end - 4096;
+                region.carve_extent(offset, 4096).unwrap();
+                layout.segments.push(RawRegion {
+                    offset,
+                    length: 4096,
+                });
+            }
+        }
+        assert!(epoch.segments.iter().all(|l| l.segments.len() == 131));
+        let bytes = encode(&epoch, &headers).unwrap();
+        assert_eq!(decode(&bytes, &headers, 1).unwrap(), Some(epoch.clone()));
+        epoch.next_disk_index = u64::from(u32::MAX) + 1;
+        let bytes = encode(&epoch, &headers).unwrap();
+        assert_eq!(decode(&bytes, &headers, 1).unwrap(), Some(epoch.clone()));
+        epoch.next_disk_index += 1;
+        assert!(encode(&epoch, &headers).is_err());
+        let mut corrupt = bytes;
+        corrupt[100] ^= 0xff;
+        assert!(decode(&corrupt, &headers, 1).is_err());
+    }
+
     #[test]
     fn segmented_interrupted_extension_votes_recover_by_majority() {
         for (written, expected) in [(0, 0), (1, 0), (2, 1), (3, 1)] {

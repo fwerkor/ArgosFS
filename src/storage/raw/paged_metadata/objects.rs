@@ -278,6 +278,7 @@ struct Lifecycle {
     managed: bool,
     #[serde(default)]
     block_aggregate_version: u8,
+    namespace_block_size: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -335,15 +336,19 @@ impl ObjectGraph {
     /// Initialize a fresh, exclusively owned graph. Do not mix with a
     /// materialized image: that adapter cannot represent final object domains.
     pub fn initialize(tree: TypedMetadata) -> Result<Self> {
-        Self::initialize_with(tree, false, TypedChanges::new(), false)
+        Self::initialize_with(tree, false, TypedChanges::new(), None)
     }
 
     fn initialize_with(
         mut tree: TypedMetadata,
         managed: bool,
         mut changes: TypedChanges,
-        with_namespace: bool,
+        namespace_block_size: Option<u64>,
     ) -> Result<Self> {
+        let with_namespace = namespace_block_size.is_some();
+        if namespace_block_size.is_some_and(|size| !managed::valid_namespace_block_size(size)) {
+            return Err(invalid("unsupported namespace block size"));
+        }
         if tree.txid() != 0
             || !tree
                 .scan(&ScanWindow {
@@ -372,6 +377,7 @@ impl ObjectGraph {
                 next_id: if with_namespace { 3 } else { 2 },
                 managed,
                 block_aggregate_version: 1,
+                namespace_block_size,
             })?),
         );
         changes.insert(
@@ -399,6 +405,10 @@ impl ObjectGraph {
             || !live.writable
             || state.managed != managed
             || state.block_aggregate_version != 1
+            || live.namespace.is_some() != state.namespace_block_size.is_some()
+            || state
+                .namespace_block_size
+                .is_some_and(|size| !managed::valid_namespace_block_size(size))
         {
             return Err(corrupt("invalid object graph lifecycle or allocator mode"));
         }

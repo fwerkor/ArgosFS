@@ -29,7 +29,8 @@ mod segmented;
 mod topology;
 
 const MAGIC: &[u8; 8] = b"ARGMGT01";
-const LIMIT: usize = 32;
+// A single full-width GF(256) layout can address at most 256 shards.
+const LIMIT: usize = 256;
 const CATALOG_BYTES: usize = 4096 * (LIMIT + 1);
 
 fn valid_flags(flags: u64) -> bool {
@@ -87,7 +88,7 @@ fn validate_catalog(headers: &[RawSuperblock]) -> Result<()> {
     if count > LIMIT
         || first.k == 0
         || first.k as usize + first.m as usize != count
-        || first.chunk_size != 65536
+        || !ManagedFilesystem::supports_block_size(first.chunk_size)
     {
         return Err(bad("invalid managed layout"));
     }
@@ -113,7 +114,7 @@ fn validate_catalog(headers: &[RawSuperblock]) -> Result<()> {
 
 fn lease(kind: BackendKind, paths: &[PathBuf]) -> Result<FileBlockBackend> {
     if paths.is_empty() || paths.len() > LIMIT * 2 {
-        return Err(bad("managed metadata requires 1..64 discovery paths"));
+        return Err(bad("managed metadata requires 1..512 discovery paths"));
     }
     let ids = paths
         .iter()
@@ -178,7 +179,26 @@ impl ManagedPool {
         m: u32,
         label: &str,
     ) -> Result<Self> {
-        if k == 0 || k.checked_add(m).map(|n| n as usize) != Some(paths.len()) {
+        Self::format_with_block_size(kind, paths, k, m, label, 65536)
+    }
+
+    pub fn format_with_block_size(
+        kind: BackendKind,
+        paths: &[PathBuf],
+        k: u32,
+        m: u32,
+        label: &str,
+        block_size: u64,
+    ) -> Result<Self> {
+        if !ManagedFilesystem::supports_block_size(block_size) {
+            return Err(bad(
+                "block size must be a power of two between 4 KiB and 1 MiB",
+            ));
+        }
+        if paths.len() > LIMIT
+            || k == 0
+            || k.checked_add(m).map(|n| n as usize) != Some(paths.len())
+        {
             return Err(bad("layout must use every member"));
         }
         let backend = lease(kind, paths)?;
@@ -192,7 +212,7 @@ impl ManagedPool {
                 index as u32,
                 k,
                 m,
-                65536,
+                block_size,
                 d.capacity,
                 label.into(),
             )?;
@@ -216,7 +236,7 @@ impl ManagedPool {
             *pool.as_bytes(),
             epoch.active.clone(),
         )?;
-        let fs = ManagedFilesystem::initialize_leased(tree, epoch.regions.clone())?;
+        let fs = ManagedFilesystem::initialize_leased(tree, epoch.regions.clone(), block_size)?;
         Self::finish(
             fs,
             &headers,
@@ -642,6 +662,14 @@ impl ManagedPool {
     ) -> Result<Self> {
         backend.harden_host_members()?;
         let first = &headers[0];
+        if fs.block_size() != first.chunk_size
+            || epoch
+                .members
+                .iter()
+                .any(|sb| sb.chunk_size != fs.block_size())
+        {
+            return Err(bad("namespace block size disagrees with member geometry"));
+        }
         let (compression, compression_level) = fs.compression_policy()?;
         Ok(Self {
             fs,

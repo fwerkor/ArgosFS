@@ -119,7 +119,7 @@ impl ManagedPool {
         next.m = m;
         let mut ids = Vec::new();
         for path in add {
-            if next.next_disk_index >= 10000 {
+            if next.next_disk_index > u64::from(u32::MAX) {
                 return Err(bad("managed member ID space exhausted"));
             }
             ids.push((format!("disk-{:04}", next.next_disk_index), path.clone()));
@@ -150,7 +150,7 @@ impl ManagedPool {
                     index,
                     k,
                     m,
-                    65536,
+                    self.fs.block_size(),
                     d.capacity,
                     self.headers[0].label.clone(),
                 )?;

@@ -8,7 +8,6 @@ use crate::storage::raw::paged_metadata::physical::AllocationMap;
 use crate::types::DiskStatus;
 
 const PAGE: u64 = 4096;
-const MAX_SEGMENTS: usize = 128;
 pub(super) const FLAG: u64 = REQUIRED_FEATURE_MANAGED_SEGMENTS;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -116,7 +115,6 @@ impl SegmentLayout {
             || self.max_pages != base.max_pages
             || self.map.length != base.map.length
             || self.segments.is_empty()
-            || self.segments.len() > MAX_SEGMENTS
             || bank == 0 && (self.map != base.map || self.segments[0] != base.segments[0])
             || self.arena.offset.checked_add(self.arena.length).is_none()
         {
@@ -163,9 +161,6 @@ impl SegmentLayout {
             return Err(bad("segment address capacity exhausted"));
         }
         if let Some(extra) = bytes.checked_sub(self.backed_bytes()).filter(|n| *n > 0) {
-            if self.segments.len() >= MAX_SEGMENTS {
-                return Err(bad("segment count exhausted"));
-            }
             self.segments.push(Self::reserve(region, extra)?);
         }
         Ok(())
@@ -567,13 +562,7 @@ impl ManagedPool {
             .epoch
             .segments
             .iter()
-            .map(|l| {
-                if l.segments.len() >= MAX_SEGMENTS {
-                    0
-                } else {
-                    l.max_pages * PAGE - l.backed_bytes()
-                }
-            })
+            .map(|l| l.max_pages * PAGE - l.backed_bytes())
             .min()
             .unwrap_or(0)
             .min(self.fs.minimum_free_data_tail()?);
@@ -751,7 +740,6 @@ impl ManagedPool {
                         .backed_bytes()
                         .checked_add(*length)
                         .is_none_or(|n| n > layout.max_pages * PAGE)
-                    || layout.segments.len() >= MAX_SEGMENTS
                 {
                     return Err(bad("segment address capacity exhausted"));
                 }
@@ -789,7 +777,6 @@ impl ManagedPool {
                     .backed_bytes()
                     .checked_add(length)
                     .is_none_or(|n| n > layout.max_pages * PAGE)
-                || layout.segments.len() >= MAX_SEGMENTS
             {
                 return Err(bad("segment address capacity exhausted"));
             }

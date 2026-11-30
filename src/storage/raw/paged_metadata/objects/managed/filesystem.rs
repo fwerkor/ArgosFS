@@ -8,6 +8,12 @@ use crate::storage::raw::paged_metadata::objects::namespace::{
 use std::{path::PathBuf, sync::Arc};
 
 pub const BLOCK_SIZE: u64 = 64 * 1024;
+pub(in crate::storage::raw::paged_metadata::objects) fn valid_namespace_block_size(
+    size: u64,
+) -> bool {
+    size.is_power_of_two() && (4096..=1024 * 1024).contains(&size)
+}
+
 const MAX_DEPTH: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -184,13 +190,33 @@ pub(in crate::storage::raw::paged_metadata::objects) fn observations_key() -> Ty
 pub struct ManagedFilesystem {
     inner: ManagedObjectGraph,
     leased: bool,
+    block_size: u64,
 }
 
 impl ManagedFilesystem {
     pub fn initialize(tree: TypedMetadata, regions: Vec<DataRegion>) -> Result<Self> {
+        Self::initialize_with_block_size(tree, regions, BLOCK_SIZE)
+    }
+    pub fn supports_block_size(size: u64) -> bool {
+        valid_namespace_block_size(size)
+    }
+    pub fn block_size(&self) -> u64 {
+        self.block_size
+    }
+    pub fn initialize_with_block_size(
+        tree: TypedMetadata,
+        regions: Vec<DataRegion>,
+        block_size: u64,
+    ) -> Result<Self> {
+        if !valid_namespace_block_size(block_size) {
+            return Err(invalid(
+                "block size must be a power of two between 4 KiB and 1 MiB",
+            ));
+        }
         Ok(Self {
-            inner: ManagedObjectGraph::initialize_inner(tree, regions, true)?,
+            inner: ManagedObjectGraph::initialize_inner(tree, regions, Some(block_size))?,
             leased: false,
+            block_size,
         })
     }
     pub fn open(tree: TypedMetadata) -> Result<Self> {
@@ -210,9 +236,15 @@ impl ManagedFilesystem {
         if root.kind != NamespaceKind::Directory || root.parent != 1 {
             return Err(corrupt("invalid root directory"));
         }
+        let lifecycle: Lifecycle = required(&inner.graph.tree, lifecycle_key())?;
+        let block_size = lifecycle
+            .namespace_block_size
+            .filter(|size| valid_namespace_block_size(*size))
+            .ok_or_else(|| corrupt("missing or invalid namespace block size"))?;
         Ok(Self {
             inner,
             leased: false,
+            block_size,
         })
     }
     /// Acquire all local image locks before reading or formatting any root.
@@ -257,8 +289,9 @@ impl ManagedFilesystem {
     pub(in crate::storage::raw) fn initialize_leased(
         tree: TypedMetadata,
         regions: Vec<DataRegion>,
+        block_size: u64,
     ) -> Result<Self> {
-        let mut fs = Self::initialize(tree, regions)?;
+        let mut fs = Self::initialize_with_block_size(tree, regions, block_size)?;
         fs.leased = true;
         fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
         Ok(fs)
@@ -1845,10 +1878,10 @@ impl ManagedFilesystem {
         tx.remove_inode_blocks(view, ino, 0)?;
         let mut staged = Vec::new();
         let mut total_payload = 0usize;
-        for (index, block) in data.chunks(BLOCK_SIZE as usize).enumerate() {
+        for (index, block) in data.chunks(self.block_size as usize).enumerate() {
             let key = BlockKey {
                 inode: ino,
-                offset: index as u64 * BLOCK_SIZE,
+                offset: index as u64 * self.block_size,
             };
             let (object, payloads) = self
                 .inner
@@ -1880,7 +1913,7 @@ impl ManagedFilesystem {
     /// Resolve the actual persisted placement for a logical block. Holes
     /// return None; callers do not need a materialized metadata image.
     pub fn file_object(&self, view: &str, ino: u64, offset: u64) -> Result<Option<Object>> {
-        if !offset.is_multiple_of(BLOCK_SIZE) {
+        if !offset.is_multiple_of(self.block_size) {
             return Err(invalid("file block offset must be aligned"));
         }
         self.stat(view, ino)?;
@@ -1968,14 +2001,14 @@ impl ManagedFilesystem {
             let mut done = 0;
             while done < data.len() {
                 let current = offset + done as u64;
-                let start = current / BLOCK_SIZE * BLOCK_SIZE;
+                let start = current / self.block_size * self.block_size;
                 let within = (current - start) as usize;
-                let amount = (BLOCK_SIZE as usize - within).min(data.len() - done);
+                let amount = (self.block_size as usize - within).min(data.len() - done);
                 let key = BlockKey {
                     inode: ino,
                     offset: start,
                 };
-                let mut bytes = if within == 0 && amount == BLOCK_SIZE as usize {
+                let mut bytes = if within == 0 && amount == self.block_size as usize {
                     Vec::new()
                 } else {
                     self.inner.read_plain(view, key)?.unwrap_or_default()
@@ -2041,8 +2074,8 @@ impl ManagedFilesystem {
             return Ok(());
         }
         let end = requested_end.min(node.size);
-        let first = offset / BLOCK_SIZE * BLOCK_SIZE;
-        let last = (end - 1) / BLOCK_SIZE * BLOCK_SIZE;
+        let first = offset / self.block_size * self.block_size;
+        let last = (end - 1) / self.block_size * self.block_size;
         let mut rewrite = Vec::<(BlockKey, Vec<u8>)>::new();
         let mut detach = Vec::<u64>::new();
         for block in [first, last].into_iter().collect::<BTreeSet<_>>() {
@@ -2053,7 +2086,7 @@ impl ManagedFilesystem {
             let start = offset.saturating_sub(block);
             let stop = end.saturating_sub(block);
             // Complete windows are removed by the bulk range edit.
-            if start == 0 && stop >= BLOCK_SIZE {
+            if start == 0 && stop >= self.block_size {
                 continue;
             }
             let Some(mapping) = self.inner.graph.lookup(view, key)? else {
@@ -2080,11 +2113,11 @@ impl ManagedFilesystem {
         self.inner.ensure_data_barrier()?;
         let mut tx = self.edit()?;
         let aligned_start = offset
-            .checked_add(BLOCK_SIZE - 1)
-            .map(|x| x / BLOCK_SIZE * BLOCK_SIZE);
-        let aligned_end = end / BLOCK_SIZE * BLOCK_SIZE;
+            .checked_add(self.block_size - 1)
+            .map(|x| x / self.block_size * self.block_size);
+        let aligned_end = end / self.block_size * self.block_size;
         if let Some(start) = aligned_start.filter(|n| *n < aligned_end) {
-            tx.remove_inode_block_range(view, ino, start, aligned_end - BLOCK_SIZE)?;
+            tx.remove_inode_block_range(view, ino, start, aligned_end - self.block_size)?;
         }
         for block in detach {
             tx.replace_mapping(
@@ -2174,12 +2207,12 @@ impl ManagedFilesystem {
             inode.mode &= !0o6000;
             inode.xattrs.remove(ns::SECURITY_CAPABILITY);
         }
-        let start = size / BLOCK_SIZE * BLOCK_SIZE;
+        let start = size / self.block_size * self.block_size;
         let within = (size - start) as usize;
         let remove_from = if within == 0 {
             Some(start)
         } else {
-            start.checked_add(BLOCK_SIZE)
+            start.checked_add(self.block_size)
         };
         if shrink && within != 0 {
             let key = BlockKey {
@@ -2233,9 +2266,9 @@ impl ManagedFilesystem {
         let mut done = 0;
         while done < count {
             let current = offset + done as u64;
-            let start = current / BLOCK_SIZE * BLOCK_SIZE;
+            let start = current / self.block_size * self.block_size;
             let within = (current - start) as usize;
-            let amount = (BLOCK_SIZE as usize - within).min(count - done);
+            let amount = (self.block_size as usize - within).min(count - done);
             if let Some(block) = self.inner.read_plain(
                 view,
                 BlockKey {

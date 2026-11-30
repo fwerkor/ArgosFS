@@ -1595,3 +1595,104 @@ fn member_placement_persists_and_preserves_redundancy_on_writes_and_migration() 
     );
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn persistent_block_geometry_supports_range_operations_topology_and_snapshots() {
+    for block_size in [4096u64, 131072, 1048576] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = images(&dir, 4);
+        let mut pool = ManagedPool::format_with_block_size(
+            BackendKind::LoopBlock,
+            &paths[..3],
+            2,
+            1,
+            "block-geometry",
+            block_size,
+        )
+        .unwrap();
+        assert_eq!(pool.fs.block_size(), block_size);
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        let size = (block_size * 2 + 33) as usize;
+        let original: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        for (index, chunk) in original.chunks(1024 * 1024).enumerate() {
+            pool.fs
+                .write_at(
+                    "live",
+                    id,
+                    (index * 1024 * 1024) as u64,
+                    chunk,
+                    &pool.layout,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            pool.fs
+                .file_block("live", id, block_size)
+                .unwrap()
+                .unwrap()
+                .raw_size as u64,
+            block_size
+        );
+        pool.fs.fork_view("live", "saved", false).unwrap();
+        let mut expected = original.clone();
+        let patch = vec![42; 37];
+        let start = block_size as usize - 7;
+        pool.fs
+            .write_at("live", id, start as u64, &patch, &pool.layout)
+            .unwrap();
+        expected[start..start + patch.len()].copy_from_slice(&patch);
+        pool.fs
+            .punch_hole("live", id, block_size - 3, block_size + 11, &pool.layout)
+            .unwrap();
+        expected[(block_size - 3) as usize..(2 * block_size + 8) as usize].fill(0);
+        pool.fs
+            .truncate("live", id, block_size + 21, &pool.layout)
+            .unwrap();
+        expected.truncate((block_size + 21) as usize);
+        pool.fs
+            .truncate("live", id, block_size * 3, &pool.layout)
+            .unwrap();
+        expected.resize((block_size * 3) as usize, 0);
+        assert_eq!(
+            pool.fs.read_at("live", id, 0, expected.len()).unwrap(),
+            expected
+        );
+        pool.fs.audit().unwrap();
+        let pool = pool.reconfigure(&paths[3..], &[], 2, 2, None).unwrap();
+        assert_eq!(pool.fs.block_size(), block_size);
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.block_size(), block_size);
+        assert_eq!(
+            pool.fs.read_at("live", id, 0, expected.len()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            pool.fs.read_at("saved", id, 0, original.len()).unwrap(),
+            original
+        );
+        pool.fs.audit().unwrap();
+    }
+}
+
+#[test]
+fn invalid_namespace_block_size_is_rejected_before_formatting() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 1);
+    for size in [0, 512, 6144, 2 * 1024 * 1024] {
+        assert!(ManagedPool::format_with_block_size(
+            BackendKind::LoopBlock,
+            &paths,
+            1,
+            0,
+            "invalid",
+            size
+        )
+        .is_err());
+    }
+    assert!(ManagedPool::format(BackendKind::LoopBlock, &paths, 1, 0, "valid").is_ok());
+}

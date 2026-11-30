@@ -39,6 +39,19 @@ impl Volume {
         )?))
     }
 
+    pub fn format_with_block_size(
+        kind: BackendKind,
+        paths: &[PathBuf],
+        k: u32,
+        m: u32,
+        label: &str,
+        block_size: u64,
+    ) -> Result<Self> {
+        Ok(Self::from_pool(ManagedPool::format_with_block_size(
+            kind, paths, k, m, label, block_size,
+        )?))
+    }
+
     pub fn open(kind: BackendKind, paths: &[PathBuf], degraded: bool) -> Result<Self> {
         Ok(Self::from_pool(ManagedPool::open(kind, paths, degraded)?))
     }

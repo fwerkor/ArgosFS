@@ -232,7 +232,7 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
             }
             LIFECYCLE if state.managed && key == managed::observations_key() => {
                 let records: BTreeMap<String, managed::MemberObservation> = decode_record(&value)?;
-                if records.len() > 32 || records.keys().any(|id| id.is_empty()) {
+                if records.keys().any(|id| id.is_empty()) {
                     return Err(corrupt("invalid member observations"));
                 }
                 for record in records.values() {
@@ -339,6 +339,14 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     // Cross-check each published namespace against its own Block root,
     // rather than current placement or another view's inode records.
     let namespace_mode = views["live"].namespace.is_some();
+    if namespace_mode != state.namespace_block_size.is_some()
+        || state
+            .namespace_block_size
+            .is_some_and(|size| !managed::valid_namespace_block_size(size))
+    {
+        return Err(corrupt("invalid namespace block size"));
+    }
+    let namespace_block_size = state.namespace_block_size.unwrap_or(1);
     let mut tiers = BTreeMap::<crate::types::StorageTier, TierUsage>::new();
     let mut live_tiers = true;
     for view in views.values() {
@@ -375,8 +383,8 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                                 .get(&key.inode)
                                 .ok_or_else(|| corrupt("Block mapping has no namespace inode"))?;
                             if inode.kind != NamespaceKind::File
-                                || key.offset % managed::NAMESPACE_BLOCK_SIZE != 0
-                                || mapping.length > managed::NAMESPACE_BLOCK_SIZE
+                                || key.offset % namespace_block_size != 0
+                                || mapping.length > namespace_block_size
                                 || key
                                     .offset
                                     .checked_add(mapping.length)

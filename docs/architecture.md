@@ -36,6 +36,27 @@ publication state. Snapshots share immutable mappings and payload objects;
 logical object ownership and physical placement are separate, so relocating
 a live object cannot rewrite the identity of a historical snapshot.
 
+## Format capacity and logical blocks
+
+The bootstrap catalog supports up to 256 members, matching the current
+full-width GF(256) erasure-code limit. The epoch descriptor uses a versioned
+compressed record inside a 1 MiB slot. Segment lists are no longer subject
+to an independent 128-segment limit; reservation must fit the actual encoded
+epoch before publication. Catalog and epoch envelopes remain bounded.
+Disk numbering uses the full unsigned 32-bit member index range with a
+64-bit next-index sentinel, rather than the previous 10,000-index ceiling.
+The bootstrap feature flag distinguishes the revised wire layout.
+
+The namespace block size is selected at format time (default 64 KiB,
+powers of two from 4 KiB to 1 MiB). The authenticated lifecycle record and
+member headers agree on this value. Range operations, sparse mappings,
+audits and topology changes use the persisted value. Existing pools cannot
+change block size by mounting with a different argument.
+
+An elastic bootstrap descriptor store and online growth of the physical
+member itself remain open format design items. Metadata segment growth
+within a member's existing address space is a different operation.
+
 ## Payload and topology
 
 File blocks map to checksummed objects. The recorded layout identifies the

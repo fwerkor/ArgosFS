@@ -192,6 +192,7 @@ pub(super) fn mount_root(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // format policy
 pub(super) fn mkfs(
     storage: commands::ResolvedBackendArgs,
     k: usize,
@@ -200,6 +201,7 @@ pub(super) fn mkfs(
     label: &str,
     compression: Compression,
     compression_level: i32,
+    block_size: u64,
 ) -> Result<()> {
     let kind = storage.backend;
     if !storage.key_files.is_empty() {
@@ -213,8 +215,8 @@ pub(super) fn mkfs(
     if !(-7..=22).contains(&compression_level) {
         bail!("compression level out of range");
     }
-    if k == 0 || k.checked_add(m) != Some(paths.len()) || paths.len() > 32 {
-        bail!("layout must use every supplied member (1..32)");
+    if k == 0 || k.checked_add(m) != Some(paths.len()) || paths.len() > 256 {
+        bail!("layout must use every supplied member (1..256)");
     }
     if kind == BackendKind::LoopBlock {
         let size = block_image_size(kind, image_size)?;
@@ -230,7 +232,14 @@ pub(super) fn mkfs(
     } else if image_size.is_some() {
         bail!("--image-size is only valid for loop images");
     }
-    let mut pool = ManagedPool::format(kind, &paths, u32::try_from(k)?, u32::try_from(m)?, label)?;
+    let mut pool = ManagedPool::format_with_block_size(
+        kind,
+        &paths,
+        u32::try_from(k)?,
+        u32::try_from(m)?,
+        label,
+        block_size,
+    )?;
     pool.fs
         .set_compression_policy(compression, compression_level)?;
     pool.fs.sync()?;
@@ -254,11 +263,12 @@ pub(super) fn mkfs_host(
     compression: Compression,
     compression_level: i32,
     force: bool,
+    block_size: u64,
 ) -> Result<()> {
     if !(-7..=22).contains(&compression_level) {
         bail!("compression level out of range");
     }
-    if k == 0 || k.checked_add(m) != Some(count as u32) {
+    if count > 256 || k == 0 || k.checked_add(m) != Some(count as u32) {
         bail!("layout must use every member");
     }
     if force {
@@ -274,7 +284,8 @@ pub(super) fn mkfs_host(
     }
     let bytes = member_bytes.unwrap_or(8 * 1024 * 1024 * 1024);
     let paths = crate::storage::raw::managed_pool::host_member_paths(root, count, bytes)?;
-    let mut pool = ManagedPool::format(BackendKind::Host, &paths, k, m, "host")?;
+    let mut pool =
+        ManagedPool::format_with_block_size(BackendKind::Host, &paths, k, m, "host", block_size)?;
     pool.fs
         .set_compression_policy(compression, compression_level)?;
     pool.fs.sync()?;

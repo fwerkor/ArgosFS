@@ -9,8 +9,8 @@ use crate::types::DiskStatus;
 
 mod codec;
 mod filesystem;
+pub(super) use filesystem::valid_namespace_block_size;
 pub(crate) use filesystem::MemberObservation;
-pub(super) use filesystem::BLOCK_SIZE as NAMESPACE_BLOCK_SIZE;
 pub(super) use filesystem::{observations_key, MetadataReclaim};
 pub use filesystem::{FileCreate, InodeUpdate, ManagedFilesystem};
 mod free;
@@ -274,13 +274,13 @@ pub struct ManagedObjectGraph {
 
 impl ManagedObjectGraph {
     pub fn initialize(tree: TypedMetadata, regions: Vec<DataRegion>) -> Result<Self> {
-        Self::initialize_inner(tree, regions, false)
+        Self::initialize_inner(tree, regions, None)
     }
 
     fn initialize_inner(
         tree: TypedMetadata,
         regions: Vec<DataRegion>,
-        with_namespace: bool,
+        namespace_block_size: Option<u64>,
     ) -> Result<Self> {
         validate_regions(&tree, &regions, false)?;
         let mut records = TypedChanges::new();
@@ -305,7 +305,7 @@ impl ManagedObjectGraph {
                 }
             }
         }
-        let graph = ObjectGraph::initialize_with(tree, true, records, with_namespace)?;
+        let graph = ObjectGraph::initialize_with(tree, true, records, namespace_block_size)?;
         Ok(Self {
             graph,
             degraded: false,
