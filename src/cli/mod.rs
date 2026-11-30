@@ -1,14 +1,13 @@
 use crate::acl;
 use crate::crypto;
-use crate::fusefs;
-use crate::journal;
 use crate::metrics;
 use crate::rootfs::{self, RootMountMode};
 use crate::scan;
+#[cfg(test)]
+use crate::types::TransactionReport;
 use crate::types::{
     BackendKind, Compression, DiskStatus, HealthReport, IoMode, NodeKind, StorageTier,
-    TransactionReport, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
-    DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
+    DEFAULT_DEFERRED_COMMIT_INTERVAL_MS, DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
 };
 use crate::{ArgosError, ArgosFs, AutopilotPolicy};
 use anyhow::{bail, Context, Result};
@@ -362,7 +361,7 @@ pub fn run() -> Result<()> {
         Command::Mount {
             root,
             mountpoint,
-            foreground,
+            foreground: _,
             option,
             metrics_listen,
         } => {
@@ -400,13 +399,10 @@ pub fn run() -> Result<()> {
                     metrics_listen.as_deref(),
                 );
             }
-            fusefs::mount_with_metrics(
-                root,
-                mountpoint,
-                foreground,
-                option,
-                metrics_listen.as_deref(),
-            )?;
+            bail!(
+                "{} is not a segmented pool; use a freshly formatted pool",
+                root.display()
+            );
         }
         Command::MountRoot {
             storage,
@@ -1283,16 +1279,10 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            journal::compact_journal(&root)?;
-            let report = ArgosFs::audit_transactions(root)?;
-            print_transaction_report(&report, json)?;
-            if report.invalid_entries > 0 || report.double_write_mismatches > 0 {
-                bail!(
-                    "journal verification failed after compaction: invalid_entries={} double_write_mismatches={}",
-                    report.invalid_entries,
-                    report.double_write_mismatches
-                );
-            }
+            bail!(
+                "{} is not a segmented pool; legacy journals are not supported",
+                root.display()
+            );
         }
     }
     Ok(())
@@ -1782,7 +1772,11 @@ fn print_health_report(
     Ok(())
 }
 
-fn print_transaction_report(report: &TransactionReport, explicit_json: bool) -> Result<()> {
+#[cfg(test)]
+fn print_transaction_report(
+    report: &crate::types::TransactionReport,
+    explicit_json: bool,
+) -> Result<()> {
     if structured_json_requested(explicit_json) {
         println!("{}", serde_json::to_string_pretty(report)?);
         return Ok(());
