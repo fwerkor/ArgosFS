@@ -148,10 +148,18 @@ pub(super) fn mount_root(
 
     use crate::frontend::managed_writable::CacheMode;
     let mut cache_mode = CacheMode::Auto;
+    let kernel_posix_acl = !options
+        .iter()
+        .flat_map(|s| s.split(','))
+        .any(|v| v == "nfs4_acl");
     for option in options.iter().flat_map(|s| s.split(',')) {
         match option {
             "" => {}
+            "nfs4_acl" => {}
             "default_permissions" => {
+                if !kernel_posix_acl {
+                    bail!("nfs4_acl conflicts with default_permissions");
+                }
                 // Kernel DAC would run ahead of this filesystem's own
                 // authorization and defeat every ACL grant, so the option
                 // cannot take effect. Refusing the mount would break existing
@@ -175,7 +183,10 @@ pub(super) fn mount_root(
                 }
             }
             "kernel_writeback" => {
-                if readonly || !matches!(cache_mode, CacheMode::Auto | CacheMode::Writeback) {
+                if readonly
+                    || !kernel_posix_acl
+                    || !matches!(cache_mode, CacheMode::Auto | CacheMode::Writeback)
+                {
                     bail!("kernel_writeback requires writable buffered I/O");
                 }
                 cache_mode = CacheMode::Writeback;
@@ -219,6 +230,7 @@ pub(super) fn mount_root(
             config,
             control_socket,
             metrics,
+            kernel_posix_acl,
         )?;
     } else {
         let layout = pool.layout.clone();
@@ -233,6 +245,7 @@ pub(super) fn mount_root(
                 monitor_only: true,
                 metrics,
                 cache_mode,
+                kernel_posix_acl,
             },
         )?;
     }

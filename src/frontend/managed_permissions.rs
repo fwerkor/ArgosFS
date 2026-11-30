@@ -149,12 +149,13 @@ impl Identity {
     /// needs DELETE, either granted by its ACL or by write access to its parent.
     pub fn delete(&self, parent: &NamespaceInode, target: &NamespaceInode) -> Result<()> {
         self.check(parent, EXECUTE)?;
-        if self.uid == 0 {
-            return Ok(());
-        }
         // Sticky directory: only the entry owner, the directory owner or root
         // may remove an entry.
-        if parent.mode & 0o1000 != 0 && self.uid != target.uid && self.uid != parent.uid {
+        if self.uid != 0
+            && parent.mode & 0o1000 != 0
+            && self.uid != target.uid
+            && self.uid != parent.uid
+        {
             return Err(ArgosError::PermissionDenied(
                 "sticky directory restricts entry removal".into(),
             ));
@@ -163,7 +164,7 @@ impl Identity {
         let target_acl = target.nfs4_acl.is_some();
         if !parent_acl && !target_acl {
             // Plain DAC: write (and execute) on the parent is the removal right.
-            return if self.posix(parent, WRITE_DATA)? {
+            return if self.uid == 0 || self.posix(parent, WRITE_DATA)? {
                 Ok(())
             } else {
                 Err(ArgosError::PermissionDenied(
@@ -185,7 +186,8 @@ impl Identity {
         {
             return Err(ArgosError::PermissionDenied("NFSv4 delete denied".into()));
         }
-        if decision(parent, DELETE_CHILD) == Decision::Allow
+        if self.uid == 0
+            || decision(parent, DELETE_CHILD) == Decision::Allow
             || decision(target, DELETE) == Decision::Allow
             || (!parent_acl && self.posix(parent, WRITE_DATA)?)
         {

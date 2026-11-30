@@ -8,6 +8,8 @@ on:
       - 'src/cli/**'
       - 'src/security/**'
       - 'tests/managed_pool.rs'
+      - 'tests/fuse_ordered_acl.py'
+      - 'tests/fuse_kernel_writeback.py'
       - 'scripts/qualification/**'
       - '.github/workflows/metadata-qualification.yml'
   workflow_dispatch:
@@ -80,7 +82,11 @@ jobs:
           sudo "$binary" managed_namespace_readonly_fuse_snapshot_mount --ignored --nocapture
           sudo "$binary" managed_namespace_writable_fuse_open_unlink_and_reopen --ignored --nocapture
           sudo "$binary" mounted_configuration_preserves_open_handles_and_history --ignored --nocapture
-
+      - name: Exercise ordered ACL and kernel writeback on real mounts
+        run: |
+          cargo build --release --locked --bin argosfs
+          sudo python3 tests/fuse_ordered_acl.py --binary target/release/argosfs
+          sudo python3 tests/fuse_kernel_writeback.py --binary target/release/argosfs
 
   mounted-namespace-390:
     name: Issue 390 real mounted 333k-entry rsync

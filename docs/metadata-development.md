@@ -170,10 +170,21 @@ rename and hardlink destination permissions. Queued creates capture
 supplementary groups before the request returns and check under the state
 lock. A failed group lookup denies ACL-protected requests.
 
-The implementation currently applies ordered ACLs **in addition to** kernel
-POSIX DAC. It cannot grant a right that kernel mode/POSIX ACL checks deny;
-kernel-only access checks and execute-only grants are not a complete
-NFSv4 authorization contract. Do not advertise full NFSv4 ACL parity yet.
+Linux has two authorization strategies over the same disk format. The default
+mount negotiates native POSIX ACL support, which implicitly enables kernel
+DAC. For authoritative ordered ACEs use `-o nfs4_acl` on `mount` or
+`mount-root`, or `--nfs4-acl` on `managed mount` (including read-only
+views). It negotiates no kernel POSIX ACL capability and rejects
+`default_permissions` and `kernel_writeback`. The daemon still enforces
+POSIX DAC and stored named POSIX ACLs for inodes without an NFSv4 ACL.
+Linux does not expose native system.posix_acl_* xattrs in this mode;
+administer those ACLs using the offline CLI. The default kernel POSIX ACL
+mode remains available for standard setfacl/getfacl interoperability.
+These are mount policies, not alternative metadata engines or disk formats.
+Real cross-user tests exercise grants overriding mode 000, ordered denials
+over mode 777, delegated WRITE_ACL, ordinary DAC, root DELETE denial and
+read-only remount. This is not a claim that every NFSv4 protocol operation
+or execute-only Linux VFS access pattern has been qualified.
 File capabilities are validated before storing, only root may set them through
 FUSE, and write/truncate/hole punching/ownership changes clear them in the
 same transaction as the change.
@@ -759,10 +770,9 @@ and raw-device leases are not distributed fencing. Nonblocking online topology
 reconfiguration and production activation remain open, and the format is not
 frozen.
 
-NFSv4 ACL authorization is no longer a gate: authorization lives in the
-filesystem, an inode without an ACL uses POSIX DAC, an inode with one uses the
-ordered ACEs alone, and the mount refuses kernel `default_permissions` because
-it would defeat every grant.
+Ordered ACL evaluation is implemented in the daemon. On Linux the
+`nfs4_acl` mount policy is required when an ordered grant must override
+POSIX mode bits; the default native POSIX ACL negotiation enables kernel DAC.
 
 
 ## Experimental snapshot implementation
@@ -951,11 +961,12 @@ Mounted-FUSE properties worth stating because they differ from the retired
 frontend, all measured on a real mount:
 
 - The daemon evaluates POSIX DAC and named POSIX ACLs or ordered NFSv4 ACEs.
-  Explicit `-o default_permissions` is ignored with a warning, but Linux's
-  negotiated POSIX ACL capability also enables kernel permission checks.
-  Consequently, NFSv4 grants overriding mode-bit denials on real mounts are
-  not yet qualified. Do not treat the daemon-only ACL tests as proof of this
-  behavior.
+  Linux's native POSIX ACL capability also enables kernel permission checks.
+  The explicit `nfs4_acl` mount policy uses only daemon authorization, disables
+  native POSIX ACL xattr operations, and rejects kernel writeback. The
+  cross-user real-FUSE regression passed on Linux, including an ordered
+  read grant overriding mode 000 and an ordered read deny overriding 777.
+  The default mode preserves native POSIX ACL tools.
 - A fresh pool's namespace root belongs to the identity that ran `mkfs`.
   Ownership by uid 0 made an unprivileged mount unable to create anything.
 - `statfs` serves cached figures and never takes the state lock, so it stays
@@ -1009,15 +1020,18 @@ The mount still reported `rw`, offline inspection listed no errors, and the
 verifier reported 157,328 unverified shards on stopping. The root cause is
 unconfirmed; verifier shutdown alone is not evidence of write fencing.
 
-The dedicated real-FUSE regression is now implemented in
+The dedicated real-FUSE regression is implemented in
 `scripts/qualification/large_mounted_namespace.py` and registered in metadata
-qualification CI. Small loop-image smoke runs passed the ninth-member addition,
-rsync copies, checksum/namespace comparisons and post-copy operations, but the
-first metadata compaction failed with `not every configured member has the
-staged metadata root` after the topology epoch changed. The four-entry workload
-also reproduces it. Changing the reclamation reserve calculation alone did not
-resolve this failure; that experimental change was discarded. Full-size,
-raw-loop, fault-injection and physical-device qualification remain open.
+qualification CI. The nine-member small-loop-image regression originally
+exposed two independent defects: the reclamation reserve was derived from
+virtual arena size rather than backed pages, and no-op reclaim misclassified
+already allocated data ranges as unclaimed metadata. Both are fixed. The
+four-entry regression completed rsync/checksum comparison, two compaction
+and reclaim cycles, incremental rsync, mounted and offline audits, payload
+scrub and reopen verification. All 15 segmented-pool unit regressions pass;
+the new test also covers automatic extension headroom excluding reclamation
+reserve. Full-size raw-loop, interruption and physical-device qualification
+remain open.
 
 Acceptance checklist (all outstanding until demonstrated on the final engine):
 

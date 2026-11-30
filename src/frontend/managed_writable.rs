@@ -204,6 +204,7 @@ pub struct ManagedWritable {
     /// after dispatch except when applying bounded-queue backpressure.
     workers: WorkerPool,
     cache_mode: CacheMode,
+    kernel_posix_acl: bool,
 }
 
 /// The kernel bounds background writeback; this queue also bounds synchronous
@@ -332,6 +333,7 @@ impl ManagedWritable {
             creates,
             workers,
             cache_mode: CacheMode::Buffered,
+            kernel_posix_acl: true,
         })
     }
 }
@@ -353,13 +355,24 @@ fn timestamp(t: TimeOrNow) -> u64 {
 }
 impl Filesystem for ManagedWritable {
     fn init(&mut self, _: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
-        cfg.add_capabilities(InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_DONT_MASK)
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "managed metadata requires POSIX ACL and umask support",
-                )
-            })?;
+        // Kernel POSIX ACL negotiation implicitly enables default_permissions.
+        // In ordered-ACL mode the daemon is the only authorization authority.
+        let mut capabilities = InitFlags::FUSE_DONT_MASK;
+        if self.kernel_posix_acl {
+            capabilities |= InitFlags::FUSE_POSIX_ACL;
+        }
+        cfg.add_capabilities(capabilities).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "managed metadata requires negotiated ACL/umask capabilities",
+            )
+        })?;
+        if !self.kernel_posix_acl && self.cache_mode == CacheMode::Writeback {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "kernel writeback requires kernel permission checks",
+            ));
+        }
         let enabled = self.cache_mode == CacheMode::Writeback
             && cfg
                 .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
@@ -1333,13 +1346,13 @@ impl Filesystem for ManagedWritable {
             let result = (|| {
                 s.metadata_headroom()?;
                 let n = s.stat(ino.0)?;
-                if who.uid != 0 && who.uid != n.uid {
-                    return Err(ArgosError::PermissionDenied("xattr owner required".into()));
-                }
-                if name == "security.capability" && who.uid != 0 {
+                if who.uid != 0 && (name.starts_with("trusted.") || name.starts_with("security.")) {
                     return Err(ArgosError::PermissionDenied(
-                        "file capability changes require root".into(),
+                        "privileged xattr requires root".into(),
                     ));
+                }
+                if n.nfs4_acl.is_none() && who.uid != 0 && who.uid != n.uid {
+                    return Err(ArgosError::PermissionDenied("xattr owner required".into()));
                 }
                 who.check(&n, xattr_mask(&name, true))?;
                 if position != 0 || !matches!(flags, 0 | libc::XATTR_CREATE | libc::XATTR_REPLACE) {
@@ -1376,7 +1389,12 @@ impl Filesystem for ManagedWritable {
             let result = (|| {
                 s.metadata_headroom()?;
                 let n = s.stat(ino.0)?;
-                if who.uid != 0 && who.uid != n.uid {
+                if who.uid != 0 && (name.starts_with("trusted.") || name.starts_with("security.")) {
+                    return Err(ArgosError::PermissionDenied(
+                        "privileged xattr requires root".into(),
+                    ));
+                }
+                if n.nfs4_acl.is_none() && who.uid != 0 && who.uid != n.uid {
                     return Err(ArgosError::PermissionDenied("xattr owner required".into()));
                 }
                 who.check(&n, xattr_mask(&name, true))?;
@@ -1425,6 +1443,7 @@ pub fn mount_pool(
     layout: ObjectLayout,
     mountpoint: impl AsRef<Path>,
     socket: Option<&Path>,
+    kernel_posix_acl: bool,
 ) -> Result<()> {
     let mut config = Config::default();
     // Request readers dispatch stateful work to bounded execution queues.
@@ -1451,6 +1470,7 @@ pub fn mount_pool(
             monitor_only: false,
             metrics: None,
             cache_mode: CacheMode::Buffered,
+            kernel_posix_acl,
         },
     )
 }
@@ -1459,6 +1479,7 @@ pub(crate) struct MountServices<'a> {
     pub monitor_only: bool,
     pub metrics: Option<&'a str>,
     pub cache_mode: CacheMode,
+    pub kernel_posix_acl: bool,
 }
 
 pub(crate) fn mount_pool_with_config(
@@ -1472,6 +1493,7 @@ pub(crate) fn mount_pool_with_config(
 ) -> Result<()> {
     let mut filesystem = ManagedWritable::new_pool(pool, view, layout)?;
     filesystem.cache_mode = services.cache_mode;
+    filesystem.kernel_posix_acl = services.kernel_posix_acl;
     let MountServices {
         monitor_only,
         metrics,

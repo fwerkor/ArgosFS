@@ -106,6 +106,9 @@ pub(super) enum ManagedCommand {
         view: String,
         #[arg(long)]
         write: bool,
+        /// Authorize ordered NFSv4 ACLs in userspace (no kernel POSIX ACL).
+        #[arg(long)]
+        nfs4_acl: bool,
         /// Local admin socket inside an owner-only directory.
         #[arg(long, requires = "write")]
         control_socket: Option<PathBuf>,
@@ -348,6 +351,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             mountpoint,
             view,
             write,
+            nfs4_acl,
             control_socket,
         } => {
             let pool = storage.open()?;
@@ -359,9 +363,10 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                     layout,
                     mountpoint,
                     control_socket.as_deref(),
+                    !nfs4_acl,
                 )?;
             } else {
-                crate::frontend::managed_readonly::mount(pool.fs, view, mountpoint)?;
+                crate::frontend::managed_readonly::mount(pool.fs, view, mountpoint, !nfs4_acl)?;
             }
         }
         ManagedCommand::Control { socket, command } => {

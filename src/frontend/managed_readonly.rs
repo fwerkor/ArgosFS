@@ -22,6 +22,7 @@ const TTL: Duration = Duration::ZERO;
 pub struct ManagedReadonly {
     fs: std::sync::Arc<ManagedFilesystem>,
     view: String,
+    kernel_posix_acl: bool,
 }
 
 impl ManagedReadonly {
@@ -35,6 +36,7 @@ impl ManagedReadonly {
         Ok(Self {
             fs: std::sync::Arc::new(fs),
             view,
+            kernel_posix_acl: true,
         })
     }
 }
@@ -77,6 +79,9 @@ pub(super) fn errno(err: &ArgosError) -> Errno {
 
 impl Filesystem for ManagedReadonly {
     fn init(&mut self, _: &Request, cfg: &mut fuser::KernelConfig) -> std::io::Result<()> {
+        if !self.kernel_posix_acl {
+            return Ok(());
+        }
         cfg.add_capabilities(fuser::InitFlags::FUSE_POSIX_ACL)
             .map_err(|_| {
                 std::io::Error::new(
@@ -332,7 +337,12 @@ impl Filesystem for ManagedReadonly {
 /// The caller supplies an exclusively owned, already-open experimental
 /// graph. Enforce read-only/default kernel permissions; no allow_other or
 /// arbitrary user mount options.
-pub fn mount(fs: ManagedFilesystem, view: String, mountpoint: impl AsRef<Path>) -> Result<()> {
+pub fn mount(
+    fs: ManagedFilesystem,
+    view: String,
+    mountpoint: impl AsRef<Path>,
+    kernel_posix_acl: bool,
+) -> Result<()> {
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::RO,
@@ -340,15 +350,7 @@ pub fn mount(fs: ManagedFilesystem, view: String, mountpoint: impl AsRef<Path>) 
         MountOption::NoDev,
         MountOption::FSName("argosfs".into()),
     ];
-    mount_with_config(fs, view, mountpoint, config)
-}
-pub(crate) fn mount_with_config(
-    fs: ManagedFilesystem,
-    view: String,
-    mountpoint: impl AsRef<Path>,
-    config: Config,
-) -> Result<()> {
-    mount_with_monitor(fs, view, mountpoint, config, None, None)
+    mount_with_monitor(fs, view, mountpoint, config, None, None, kernel_posix_acl)
 }
 pub(crate) fn mount_with_monitor(
     fs: ManagedFilesystem,
@@ -357,8 +359,10 @@ pub(crate) fn mount_with_monitor(
     config: Config,
     socket: Option<&Path>,
     metrics: Option<&str>,
+    kernel_posix_acl: bool,
 ) -> Result<()> {
-    let filesystem = ManagedReadonly::new(fs, view)?;
+    let mut filesystem = ManagedReadonly::new(fs, view)?;
+    filesystem.kernel_posix_acl = kernel_posix_acl;
     let _metrics = metrics
         .map(|listen| {
             let fs = filesystem.fs.clone();
