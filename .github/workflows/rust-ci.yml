@@ -547,7 +547,7 @@ jobs:
           ARGOSFS_FUZZ_MAX_LEN: "4096"
           ARGOSFS_FUZZ_RSS_MB: "4096"
         run: |
-          for target in raw_format journal_record metadata_delta paged_metadata journal_recovery erasure_codec; do
+          for target in raw_format metadata_record metadata_tree namespace_transactions metadata_recovery erasure_codec; do
             echo "::group::fuzz $target"
             scripts/ci/run-fuzz.sh "$target" 10 1
             echo "::endgroup::"

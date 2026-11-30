@@ -445,10 +445,10 @@ jobs:
       matrix:
         target:
           - raw_format
-          - journal_record
-          - metadata_delta
-          - paged_metadata
-          - journal_recovery
+          - metadata_record
+          - metadata_tree
+          - namespace_transactions
+          - metadata_recovery
           - erasure_codec
         shard: [1, 2, 3]
     steps:

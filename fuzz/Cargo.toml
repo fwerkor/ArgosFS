@@ -22,29 +22,29 @@ doc = false
 bench = false
 
 [[bin]]
-name = "journal_record"
-path = "fuzz_targets/journal_record.rs"
+name = "metadata_record"
+path = "fuzz_targets/metadata_record.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "metadata_delta"
-path = "fuzz_targets/metadata_delta.rs"
+name = "metadata_tree"
+path = "fuzz_targets/metadata_tree.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "paged_metadata"
-path = "fuzz_targets/paged_metadata.rs"
+name = "namespace_transactions"
+path = "fuzz_targets/namespace_transactions.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "journal_recovery"
-path = "fuzz_targets/journal_recovery.rs"
+name = "metadata_recovery"
+path = "fuzz_targets/metadata_recovery.rs"
 test = false
 doc = false
 bench = false
