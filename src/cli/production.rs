@@ -766,13 +766,130 @@ pub(super) fn host_pool_members(root: &Path) -> Result<Option<Vec<PathBuf>>> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("disk-") && name.ends_with(".img") {
+        if name.ends_with(".img")
+            && (name.starts_with("disk-")
+                || (name.starts_with(".pending-")
+                    && ManagedPool::initialized_host_candidate(&entry.path())))
+        {
             paths.push(entry.path());
         }
     }
     paths.sort();
     Ok((!paths.is_empty()).then_some(paths))
 }
+/// Add an image through the certified joint-quorum topology transaction.
+/// The discoverable pending name is made durable before any disk publication.
+/// After a crash, initialized pending members are included in epoch recovery.
+pub(super) fn add_host_member(
+    root: &Path,
+    directory: Option<&Path>,
+    capacity: Option<u64>,
+    rebalance: bool,
+) -> Result<String> {
+    use std::os::unix::fs::{symlink, OpenOptionsExt};
+    if !root.is_dir() {
+        bail!("add-disk requires a host volume directory; use managed reconfigure for block pools");
+    }
+    let mut pool = open_location(root, false)?.context("not a segmented host volume")?;
+    let before = pool.available.iter().cloned().collect::<BTreeSet<_>>();
+    let bytes = capacity.unwrap_or(
+        pool.member_devices()?
+            .iter()
+            .map(|d| d.capacity)
+            .min()
+            .context("empty pool")?,
+    );
+    if bytes < 16 * 1024 * 1024 {
+        bail!("host member must be at least 16 MiB");
+    }
+    let dir = crate::storage::backend::HostMemberBackend::directory(root);
+    let token = uuid::Uuid::new_v4();
+    let pending = dir.join(format!(".pending-{token}.img"));
+    let actual = if let Some(directory) = directory {
+        let directory = fs::canonicalize(directory)?;
+        if !directory.is_dir() {
+            bail!("--path must be an existing directory");
+        }
+        directory.join(format!("argosfs-{}-{token}.img", pool.pool_uuid))
+    } else {
+        pending.clone()
+    };
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&actual)?;
+    file.set_len(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::File::open(actual.parent().context("member has no parent")?)?.sync_all()?;
+    if actual != pending {
+        symlink(&actual, &pending)?;
+    }
+    fs::File::open(&dir)?.sync_all()?;
+    let k = u32::try_from(pool.layout.data_shards + 1)?;
+    let m = u32::try_from(pool.layout.parity_shards)?;
+    // Never delete a candidate after an ambiguous publication. Recovery
+    // decides whether it belongs to the certified epoch.
+    pool = pool.reconfigure(std::slice::from_ref(&pending), &[], k, m, None)?;
+    let new = pool
+        .available
+        .iter()
+        .find(|id| !before.contains(*id))
+        .context("certified topology did not add a member")?
+        .clone();
+    if rebalance {
+        reencode(&mut pool, None)?;
+    }
+    let final_path = dir.join(format!("{new}.img"));
+    if final_path.exists() {
+        bail!(
+            "member is committed under {}; refusing to overwrite {}",
+            pending.display(),
+            final_path.display()
+        );
+    }
+    fs::rename(&pending, &final_path)?;
+    fs::File::open(&dir)?.sync_all()?;
+    drop(pool);
+    Ok(new)
+}
+
+pub(super) fn remove_host_member(root: &Path, disk: &str) -> Result<u64> {
+    if !root.is_dir() {
+        bail!(
+            "remove-disk requires a host volume directory; use managed reconfigure for block pools"
+        );
+    }
+    let mut pool = open_location(root, false)?.context("not a segmented host volume")?;
+    let device = pool
+        .member_devices()?
+        .into_iter()
+        .find(|d| d.device_id == disk)
+        .context("unknown host member")?;
+    let layout = evacuation_layout(&pool, disk)?;
+    let rewritten = evacuate(&mut pool, disk)?;
+    pool = pool.reconfigure(
+        &[],
+        &[disk.to_owned()],
+        u32::try_from(layout.data_shards)?,
+        u32::try_from(layout.parity_shards)?,
+        None,
+    )?;
+    // Retain the detached physical image. Do not destroy user data, even if
+    // the administrator supplied an external directory. The epoch no longer
+    // needs it and the discovery name is removed only after certification.
+    let dir = crate::storage::backend::HostMemberBackend::directory(root);
+    if device.path.parent() != Some(dir.as_path()) {
+        bail!("member was detached but its discovery path is not in the host directory");
+    }
+    let retired = dir.join(format!(".retired-{disk}-{}.img", uuid::Uuid::new_v4()));
+    fs::rename(&device.path, &retired)?;
+    fs::File::open(&dir)?.sync_all()?;
+    drop(pool);
+    Ok(rewritten)
+}
+
 pub(super) fn put(pool: &mut ManagedPool, local: &Path, path: &str) -> Result<()> {
     let mut file = fs::File::open(local)?;
     let metadata = file.metadata()?;

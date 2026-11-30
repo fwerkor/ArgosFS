@@ -45,9 +45,9 @@ use crate::commit_metrics::{CheckpointReason, CommitMetrics, CommitPhase, RawWri
 use crate::error::{ArgosError, Result};
 use crate::journal;
 use crate::raw_format::{
-    align_up, RawDeviceLabel, RawSuperblock, BACKUP_REGION_SIZE, DEVICE_LABEL_OFFSET,
-    DEVICE_LABEL_SIZE, PRIMARY_SUPERBLOCK_OFFSET, REQUIRED_FEATURE_ARRAY_SPLICE,
-    REQUIRED_FEATURE_DELTA_INTEGRITY, REQUIRED_FEATURE_JOURNAL_COMPRESSION, SUPERBLOCK_SIZE,
+    align_up, RawSuperblock, BACKUP_REGION_SIZE, DEVICE_LABEL_OFFSET, PRIMARY_SUPERBLOCK_OFFSET,
+    REQUIRED_FEATURE_ARRAY_SPLICE, REQUIRED_FEATURE_DELTA_INTEGRITY,
+    REQUIRED_FEATURE_JOURNAL_COMPRESSION, SUPERBLOCK_SIZE,
 };
 use crate::storage::guard::GuardedBackend;
 use crate::types::{
@@ -87,8 +87,6 @@ const HASH_BYTES_LEN: usize = 32;
 // A USB card can answer a scan with a transient I/O error or a short/zero
 // read while it wakes up.  Retry before deciding that the member is gone:
 // a false "missing" marks the member Offline in the pool metadata.
-const RAW_SCAN_ATTEMPTS: usize = 3;
-const RAW_SCAN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Clone)]
 pub struct RawOpen {
@@ -134,21 +132,7 @@ fn member_failure_makes_data_unavailable(err: &ArgosError) -> bool {
     err.is_fatal_device_error()
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct ScannedDevice {
-    pub path: PathBuf,
-    pub valid: bool,
-    pub error: Option<String>,
-    pub pool_uuid: Option<String>,
-    pub device_uuid: Option<String>,
-    pub disk_id: Option<String>,
-    pub disk_index: Option<u32>,
-    pub generation: Option<u64>,
-    pub clean: Option<bool>,
-    pub label: Option<String>,
-    pub capacity: u64,
-    pub superblock_source: Option<String>,
-}
+pub use super::member_scan::ScannedDevice;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct RawJournalRecord {

@@ -1,4 +1,4 @@
-use crate::raw_store::{scan_paths, ScannedDevice};
+use crate::storage::raw::member_scan::{scan_paths, ScannedDevice};
 use crate::types::BackendKind;
 use std::collections::BTreeSet;
 use std::fs;

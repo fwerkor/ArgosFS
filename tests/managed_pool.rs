@@ -1235,3 +1235,75 @@ fn capos_boot_sequence_scan_replay_fsck_preflight_and_root_mount() {
     assert!(pool.fs.resolve_path("live", b"/sbin/init", false).unwrap() > 1);
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn host_cli_topology_and_pending_discovery_preserve_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    let external = dir.path().join("external");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+    let input = dir.path().join("input");
+    let output = dir.path().join("output");
+    std::fs::write(&input, b"host member topology payload").unwrap();
+    let root_arg = root.to_str().unwrap();
+    let input_arg = input.to_str().unwrap();
+    let output_arg = output.to_str().unwrap();
+    let external_arg = external.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    };
+    run(&["mkfs", root_arg, "--disks", "3", "--k", "2", "--m", "1"]);
+    run(&["put", root_arg, input_arg, "/file"]);
+    let members = root.join(".argosfs/host");
+    // Simulate process loss before an image has an initialized catalog.
+    std::fs::File::create(members.join(".pending-empty.img"))
+        .unwrap()
+        .set_len(96 * 1024 * 1024)
+        .unwrap();
+    let added = run(&[
+        "add-disk",
+        root_arg,
+        "--path",
+        external_arg,
+        "--capacity-bytes",
+        "8GiB",
+        "--rebalance",
+    ]);
+    let id = std::str::from_utf8(&added).unwrap().trim();
+    assert_eq!(id, "disk-0003");
+    // Simulate a committed epoch whose discovery-name publication was interrupted.
+    let pending = members.join(".pending-committed.img");
+    std::fs::rename(members.join(format!("{id}.img")), &pending).unwrap();
+    run(&["get", root_arg, "/file", output_arg]);
+    assert_eq!(
+        std::fs::read(&output).unwrap(),
+        std::fs::read(&input).unwrap()
+    );
+    let probes: serde_json::Value =
+        serde_json::from_slice(&run(&["probe-disks", root_arg, id])).unwrap();
+    assert!(probes[id]["member_capacity"].as_u64().unwrap() >= 8 * 1024 * 1024 * 1024);
+    run(&["remove-disk", root_arg, id]);
+    assert!(!pending.exists());
+    assert_eq!(
+        std::fs::read_dir(&external).unwrap().count(),
+        1,
+        "detached image was destroyed"
+    );
+    std::fs::remove_file(&output).unwrap();
+    run(&["get", root_arg, "/file", output_arg]);
+    assert_eq!(
+        std::fs::read(&output).unwrap(),
+        std::fs::read(&input).unwrap()
+    );
+    run(&["fsck", root_arg]);
+}

@@ -329,6 +329,36 @@ impl ManagedPool {
         }
         Self::finish(fs, &headers, present.into_iter().collect(), epoch, backend)
     }
+    /// Device identity and path under the held pool lease.
+    pub fn member_devices(&self) -> Result<Vec<crate::backend::BackendDeviceInfo>> {
+        self.backend.list_devices()
+    }
+
+    /// A staged host image may have been created but not initialized when a
+    /// process died. Discover it only once its immutable catalog is readable.
+    /// Active images are never filtered by this heuristic; the epoch remains
+    /// the authority for required membership.
+    pub fn initialized_host_candidate(path: &std::path::Path) -> bool {
+        use std::os::unix::fs::FileExt;
+        let result = (|| -> Result<()> {
+            let (sb, _) =
+                super::member_scan::inspect_device(BackendKind::LoopBlock, path.to_owned())?;
+            if !valid_flags(sb.required_feature_flags) || sb.allocator.length < CATALOG_BYTES as u64
+            {
+                return Err(bad("not a managed host candidate"));
+            }
+            let file = std::fs::File::open(path)?;
+            let mut bytes = vec![0; CATALOG_BYTES];
+            file.read_exact_at(&mut bytes, sb.allocator.offset)?;
+            let catalog = decode_catalog(&bytes)?;
+            if catalog[0].pool_uuid != sb.pool_uuid {
+                return Err(bad("staged host catalog identity mismatch"));
+            }
+            Ok(())
+        })();
+        result.is_ok()
+    }
+
     pub fn backend_kind(&self) -> BackendKind {
         self.backend.backend_kind()
     }

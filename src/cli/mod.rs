@@ -217,7 +217,8 @@ pub fn run() -> Result<()> {
             }
         }
         Command::InspectDevice { path, backend } => {
-            let (superblock, label) = crate::raw_store::inspect_device(backend, path)?;
+            let (superblock, label) =
+                crate::storage::raw::member_scan::inspect_device(backend, path)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -702,17 +703,48 @@ pub fn run() -> Result<()> {
                 production::export_tree(&pool, &dest)?;
             }
         }
-        Command::AddDisk { .. } => {
-            bail!("use managed reconfigure with a new block member");
+        Command::AddDisk {
+            root,
+            path,
+            tier,
+            weight,
+            capacity_bytes,
+            rebalance,
+        } => {
+            if tier.is_some() || weight.is_some() {
+                bail!("the certified all-member layout does not support per-member tier or weight");
+            }
+            println!(
+                "{}",
+                production::add_host_member(&root, path.as_deref(), capacity_bytes, rebalance)?
+            );
         }
-        Command::ProbeDisks { .. } => {
-            bail!("use scan and inspect-device");
+        Command::ProbeDisks { root, disk_id } => {
+            let pool = production::open_location(&root, true)?.context("not a segmented pool")?;
+            let mut probes = BTreeMap::new();
+            for device in pool.member_devices()? {
+                if disk_id.as_ref().is_none_or(|id| id == &device.device_id) {
+                    let probe = crate::health::probe_disk_path(&device.path, 0);
+                    probes.insert(
+                        device.device_id,
+                        json!({"path":device.path,"member_capacity":device.capacity,"probe":probe}),
+                    );
+                }
+            }
+            if probes.is_empty() {
+                bail!("no matching present members");
+            }
+            println!("{}", serde_json::to_string_pretty(&probes)?);
         }
         Command::RefreshSmart { .. } => {
             bail!("SMART refresh is not implemented for the certified engine");
         }
-        Command::RemoveDisk { .. } => {
-            bail!("use managed evacuation and reconfigure");
+        Command::RemoveDisk { root, disk_id } => {
+            let rewritten = production::remove_host_member(&root, &disk_id)?;
+            println!(
+                "{}",
+                json!({"disk_id": disk_id, "rewritten_objects": rewritten})
+            );
         }
         Command::MarkDisk { .. } => {
             bail!("use managed topology and evacuation operations");
