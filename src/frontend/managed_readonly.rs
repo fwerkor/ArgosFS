@@ -1,4 +1,5 @@
 //! Read-only mount of a certified disk-resident namespace view.
+use super::managed_cache::NamespaceCache;
 use super::managed_permissions::{access_mask, open_mask, xattr_mask, Identity};
 use crate::acl::nfs4::*;
 use crate::error::{ArgosError, Result};
@@ -18,11 +19,13 @@ use std::{
 };
 
 const TTL: Duration = Duration::ZERO;
+const POSIX_TTL: Duration = Duration::from_secs(5);
 
 pub struct ManagedReadonly {
     fs: std::sync::Arc<ManagedFilesystem>,
     view: String,
     kernel_posix_acl: bool,
+    namespace_cache: NamespaceCache,
 }
 
 impl ManagedReadonly {
@@ -37,7 +40,18 @@ impl ManagedReadonly {
             fs: std::sync::Arc::new(fs),
             view,
             kernel_posix_acl: true,
+            namespace_cache: NamespaceCache::default(),
         })
+    }
+    fn stat(&self, ino: u64) -> Result<NamespaceInode> {
+        self.namespace_cache.stat(&self.fs, &self.view, ino)
+    }
+    fn ttl(&self, node: &NamespaceInode) -> Duration {
+        if self.kernel_posix_acl && node.nfs4_acl.is_none() {
+            POSIX_TTL
+        } else {
+            TTL
+        }
     }
 }
 
@@ -93,28 +107,35 @@ impl Filesystem for ManagedReadonly {
     }
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let result = (|| {
-            Identity::check_request(req, &self.fs.stat(&self.view, parent.0)?, EXECUTE)?;
+            let directory = self.stat(parent.0)?;
+            Identity::check_request(req, &directory, EXECUTE)?;
+            let entry_ttl = self.ttl(&directory);
             let id = match name.as_bytes() {
-                b"." => parent.0,
-                b".." => self.fs.stat(&self.view, parent.0)?.parent,
+                b"." => return Ok((directory, entry_ttl)),
+                b".." => directory.parent,
                 name => self
                     .fs
                     .lookup(&self.view, parent.0, name)?
                     .ok_or_else(|| ArgosError::NotFound("directory entry".into()))?,
             };
-            self.fs.stat(&self.view, id)
+            Ok((self.stat(id)?, entry_ttl))
         })();
         match result {
-            Ok(node) => reply.entry(&TTL, &attr(&node), Generation(0)),
+            Ok((node, entry_ttl)) => reply.entry_with_ttls(
+                &self.ttl(&node),
+                &entry_ttl.min(self.ttl(&node)),
+                &attr(&node),
+                Generation(0),
+            ),
             Err(err) => reply.error(errno(&err)),
         }
     }
     fn getattr(&self, req: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.fs.stat(&self.view, ino.0).and_then(|n| {
+        match self.stat(ino.0).and_then(|n| {
             Identity::check_request(req, &n, READ_ATTRIBUTES)?;
             Ok(n)
         }) {
-            Ok(node) => reply.attr(&TTL, &attr(&node)),
+            Ok(node) => reply.attr(&self.ttl(&node), &attr(&node)),
             Err(err) => reply.error(errno(&err)),
         }
     }
@@ -169,8 +190,7 @@ impl Filesystem for ManagedReadonly {
                     name,
                     crate::acl::POSIX_ACL_ACCESS_XATTR | crate::acl::POSIX_ACL_DEFAULT_XATTR
                 ) {
-                    Identity::request(req)
-                        .check(&self.fs.stat(&self.view, ino.0)?, xattr_mask(name, false))?;
+                    Identity::request(req).check(&self.stat(ino.0)?, xattr_mask(name, false))?;
                 }
                 self.fs.getxattr(&self.view, ino.0, name)
             });
@@ -210,7 +230,7 @@ impl Filesystem for ManagedReadonly {
             reply.error(Errno::EROFS);
             return;
         }
-        match self.fs.stat(&self.view, ino.0).and_then(|n| {
+        match self.stat(ino.0).and_then(|n| {
             Identity::check_request(req, &n, open_mask(flags.0))?;
             Ok(n)
         }) {
@@ -270,7 +290,7 @@ impl Filesystem for ManagedReadonly {
         }
     }
     fn opendir(&self, req: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
-        match self.fs.stat(&self.view, ino.0).and_then(|n| {
+        match self.stat(ino.0).and_then(|n| {
             Identity::check_request(req, &n, READ_DATA)?;
             Ok(n)
         }) {
@@ -294,7 +314,7 @@ impl Filesystem for ManagedReadonly {
             return;
         }
         let result = (|| -> Result<()> {
-            let node = self.fs.stat(&self.view, ino.0)?;
+            let node = self.stat(ino.0)?;
             if node.kind != NamespaceKind::Directory {
                 return Err(ArgosError::NotDirectory(ino.0.to_string()));
             }
@@ -306,23 +326,27 @@ impl Filesystem for ManagedReadonly {
             }
             let mut index = offset.saturating_sub(2);
             loop {
-                let (entries, more) = self.fs.readdir_at(&self.view, ino.0, index, 64)?;
-                if entries.is_empty() {
+                let (start, page) = self
+                    .namespace_cache
+                    .directory_page(&self.fs, &self.view, ino.0, index)?;
+                let (entries, more) = page.as_ref();
+                let skip = (index - start) as usize;
+                if skip >= entries.len() {
                     return Ok(());
                 }
-                for (name, id) in entries {
-                    let child = self.fs.stat(&self.view, id)?;
+                for (name, id) in &entries[skip..] {
+                    let child = self.stat(*id)?;
                     index = index
                         .checked_add(1)
                         .ok_or_else(|| ArgosError::Invalid("directory cookie overflow".into()))?;
                     let cookie = index
                         .checked_add(2)
                         .ok_or_else(|| ArgosError::Invalid("directory cookie overflow".into()))?;
-                    if reply.add(INodeNo(id), cookie, kind(&child), OsStr::from_bytes(&name)) {
+                    if reply.add(INodeNo(*id), cookie, kind(&child), OsStr::from_bytes(name)) {
                         return Ok(());
                     }
                 }
-                if !more {
+                if !*more {
                     return Ok(());
                 }
             }

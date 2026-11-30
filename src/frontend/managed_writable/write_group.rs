@@ -1,4 +1,4 @@
-//! Bounded cross-inode group commit for concurrent FUSE writes. Callers
+//! Bounded group commit for independent inodes and adjacent writes. Callers
 //! receive their replies only after the certified outcome is known.
 use super::*;
 use std::{
@@ -6,7 +6,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     thread::{self, JoinHandle},
 };
-const MAX_GROUP: usize = 8;
+const MAX_GROUP: usize = 16;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 type Outcome = std::result::Result<usize, Errno>;
 struct Job {
@@ -94,16 +94,30 @@ fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
                     Err(_) => break,
                 },
             };
-            if bytes + job.data.len() > MAX_BYTES || !inodes.insert(job.ino.0) {
+            if bytes + job.data.len() > MAX_BYTES || !compatible(&group, &inodes, &job) {
                 backlog.push_front(job);
                 break;
             }
+            inodes.insert(job.ino.0);
             bytes += job.data.len();
             group.push(job);
         }
         execute(&mut state.write(), group);
     }
 }
+fn compatible(group: &[Job], inodes: &BTreeSet<u64>, next: &Job) -> bool {
+    // A group is either independent inodes or one contiguous run on one
+    // handle. Never cross an intervening request or reorder overlapping writes.
+    if inodes.len() == 1 && next.ino == group[0].ino {
+        let last = group.last().unwrap();
+        return next.fh == last.fh
+            && !next.data.is_empty()
+            && !last.data.is_empty()
+            && last.offset.checked_add(last.data.len() as u64) == Some(next.offset);
+    }
+    inodes.len() == group.len() && !inodes.contains(&next.ino.0)
+}
+
 // The kernel has already chosen the offset of every buffered write in
 // writeback mode, including page fills through an O_APPEND descriptor.
 fn append_at_eof(kernel_writeback: bool, flags: i32) -> bool {
@@ -134,11 +148,90 @@ fn individual(state: &mut State, job: Job, offset: u64) {
     }
     (job.reply)(result.map_err(|e| errno(&e)));
 }
+fn retryable(error: &ArgosError) -> bool {
+    matches!(
+        error,
+        ArgosError::QuotaExceeded { .. }
+            | ArgosError::DiskFull { .. }
+            | ArgosError::Invalid(_)
+            | ArgosError::FileTooLarge(_)
+            | ArgosError::PermissionDenied(_)
+            | ArgosError::NotFound(_)
+            | ArgosError::IsDirectory(_)
+    )
+}
+
+fn execute_contiguous(state: &mut State, group: Vec<Job>) {
+    // O_APPEND in write-through mode resolves EOF separately for every job.
+    // The kernel's writeback offsets are authoritative and can be combined.
+    if state
+        .get(group[0].ino, group[0].fh, false)
+        .is_some_and(|h| append_at_eof(state.kernel_writeback, h.flags))
+    {
+        for job in group {
+            match offset(state, &job) {
+                Ok(at) => individual(state, job, at),
+                Err(err) => (job.reply)(Err(err)),
+            }
+        }
+        return;
+    }
+    let start = match offset(state, &group[0]) {
+        Ok(at) => at,
+        Err(err) => {
+            for job in group {
+                (job.reply)(Err(err));
+            }
+            return;
+        }
+    };
+    let mut data = Vec::with_capacity(group.iter().map(|job| job.data.len()).sum());
+    for job in &group {
+        data.extend_from_slice(&job.data);
+    }
+    let before = state.fs.txid();
+    let result = state
+        .fs
+        .write_at(&state.view, group[0].ino.0, start, &data, &state.layout);
+    state.record_write(result.is_ok(), group.len());
+    match result {
+        Ok(_) => {
+            state.maintenance();
+            for job in group {
+                (job.reply)(Ok(job.data.len()));
+            }
+        }
+        Err(error)
+            if !state.fs.configuration_fenced()
+                && state.fs.txid() == before
+                && retryable(&error) =>
+        {
+            // Preserve partial success at a quota or capacity boundary. The
+            // failed combined edit did not publish any of its data.
+            for job in group {
+                match offset(state, &job) {
+                    Ok(at) => individual(state, job, at),
+                    Err(err) => (job.reply)(Err(err)),
+                }
+            }
+        }
+        Err(error) => {
+            for job in group {
+                (job.reply)(Err(errno(&error)));
+            }
+        }
+    }
+}
+
 fn execute(state: &mut State, group: Vec<Job>) {
     if let Err(err) = state.metadata_headroom() {
         for job in group {
             (job.reply)(Err(errno(&err)));
         }
+        return;
+    }
+    if group.len() > 1 && group[0].ino == group[1].ino {
+        execute_contiguous(state, group);
         return;
     }
     let mut valid = Vec::new();
@@ -175,16 +268,7 @@ fn execute(state: &mut State, group: Vec<Job>) {
         Err(error)
             if !state.fs.configuration_fenced()
                 && state.fs.txid() == before
-                && matches!(
-                    error,
-                    ArgosError::QuotaExceeded { .. }
-                        | ArgosError::DiskFull { .. }
-                        | ArgosError::Invalid(_)
-                        | ArgosError::FileTooLarge(_)
-                        | ArgosError::PermissionDenied(_)
-                        | ArgosError::NotFound(_)
-                        | ArgosError::IsDirectory(_)
-                ) =>
+                && retryable(&error) =>
         {
             // Pre-publication semantic errors must not reject unrelated
             // writes. Never replay a failed/ambiguous durability barrier.

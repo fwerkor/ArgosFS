@@ -178,7 +178,7 @@ def main():
             # Exhaust the I/O execution pool while preserving FUSE readers.
             env.update(ARGOSFS_FUSE_REQUEST_THREADS="2", ARGOSFS_FUSE_COMMIT_WORKERS="2")
             server = subprocess.Popen(
-                [str(binary), "mount", str(volume), str(mount), "--foreground"],
+                [str(binary), "mount", str(volume), str(mount), "--foreground", "-o", "no_kernel_writeback"],
                 env=env, stdout=log, stderr=subprocess.STDOUT,
             )
             try:

@@ -5,7 +5,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     thread::{self, JoinHandle},
 };
-const MAX_GROUP: usize = 8;
+const MAX_GROUP: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Spec {
@@ -29,7 +29,7 @@ pub(super) struct Queue {
 }
 impl Queue {
     pub(super) fn start(state: Arc<RwLock<State>>) -> Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(32);
+        let (sender, receiver) = mpsc::sync_channel(128);
         let worker = thread::Builder::new()
             .name("argosfs-create-group".into())
             .spawn(move || run(state, receiver))?;

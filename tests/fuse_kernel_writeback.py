@@ -28,8 +28,8 @@ def main():
         def start(writeback, *, kernel_permissions=True, direct=False):
             command = [binary, "mount", str(volume), str(mount), "--foreground",
                        "-o", "allow_other"]
-            if kernel_permissions:
-                command += ["-o", "default_permissions"]
+            if not kernel_permissions:
+                command += ["-o", "nfs4_acl"]
             if direct:
                 command += ["-o", "direct_io"]
             if not writeback and kernel_permissions and not direct:
