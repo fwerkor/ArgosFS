@@ -997,6 +997,7 @@ fn v3_repair_current_root_with_abandoned_alternate_preserves_identity() {
             identity.0 + 1,
             &TypedChanges::from([(key.clone(), Some(b"abandoned".to_vec()))]),
             None,
+            false,
         )
         .unwrap();
     tree.members[0].write_body(&*backend, &plan).unwrap();

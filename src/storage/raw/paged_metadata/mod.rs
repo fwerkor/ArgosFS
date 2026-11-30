@@ -122,6 +122,7 @@ pub struct MetadataTree<K: TreeKey> {
     fenced: bool,
     point_budget: usize,
     point_cache: parking_lot::Mutex<typed_cache::State<K>>,
+    capacity_alerted: bool,
 }
 
 fn validate_members(arenas: &[Arena]) -> Result<usize> {
@@ -390,7 +391,16 @@ impl<K: TreeKey> MetadataTree<K> {
             fenced: false,
             point_budget: 0,
             point_cache: parking_lot::Mutex::new(typed_cache::State::default()),
+            capacity_alerted: false,
         })
+    }
+
+    #[cfg(test)]
+    pub fn test_live_pages(&self) -> Vec<(String, usize, u64)> {
+        self.members
+            .iter()
+            .map(|m| (m.arena.disk_id.clone(), m.diag().0, m.diag().1))
+            .collect()
     }
 
     pub fn txid(&self) -> u64 {
@@ -420,6 +430,18 @@ impl<K: TreeKey> MetadataTree<K> {
         allowed: Option<&BTreeSet<String>>,
         snapshot: Option<&SnapshotEdit<K>>,
     ) -> Result<CommitReport> {
+        self.commit_with_snapshot_mode(changes, allowed, snapshot, false)
+    }
+
+    /// `allow_reserve` lets a commit consume the reclamation reserve. Only the
+    /// path that is explicitly reclaiming metadata may do that.
+    pub(super) fn commit_with_snapshot_mode(
+        &mut self,
+        changes: &TreeChanges<K>,
+        allowed: Option<&BTreeSet<String>>,
+        snapshot: Option<&SnapshotEdit<K>>,
+        allow_reserve: bool,
+    ) -> Result<CommitReport> {
         if changes
             .keys()
             .any(|key| key.domain_id() == Some(SNAPSHOT_DOMAIN))
@@ -439,7 +461,19 @@ impl<K: TreeKey> MetadataTree<K> {
             .0
             .checked_add(1)
             .ok_or_else(|| ArgosError::Invalid("metadata transaction ID exhausted".into()))?;
+        let eligible = self
+            .members
+            .iter()
+            .filter(|member| allowed.is_none_or(|ids| ids.contains(&member.arena.disk_id)))
+            .count();
+        // A first publication and any transaction that deletes records may
+        // consume the reclamation reserve: those are exactly the commits that
+        // can repay it. An explicit caller decision can widen that.
+        let allow_reserve =
+            allow_reserve || self.current.1 == [0; 32] || changes.values().any(Option::is_none);
         let mut failures = BTreeMap::new();
+        let mut capacity_failures = 0usize;
+        let mut capacity_error = None;
         let plans: Vec<(usize, Prepared)> = std::thread::scope(|scope| {
             let jobs = self
                 .members
@@ -454,7 +488,14 @@ impl<K: TreeKey> MetadataTree<K> {
                     Some(scope.spawn(move || {
                         (
                             index,
-                            member.prepare(&**backend, slot, txid, changes, snapshot),
+                            member.prepare(
+                                &**backend,
+                                slot,
+                                txid,
+                                changes,
+                                snapshot,
+                                allow_reserve,
+                            ),
                         )
                     }))
                 })
@@ -467,13 +508,23 @@ impl<K: TreeKey> MetadataTree<K> {
                         Err(err) => {
                             failures
                                 .insert(self.members[index].arena.disk_id.clone(), err.to_string());
+                            if matches!(err, ArgosError::DiskFull { .. }) {
+                                capacity_failures += 1;
+                                capacity_error.get_or_insert(err);
+                            }
                             None
                         }
                     }
                 })
                 .collect()
         });
-        let report = self.publish_plans(plans, failures, None)?;
+        let report = self.publish_plans(
+            plans,
+            failures,
+            None,
+            Some((eligible, Some(capacity_failures))),
+            capacity_error,
+        )?;
         // Only the writer can change the root. Point cache entries whose
         // keys were not changed remain valid across certified commits.
         // Snapshot-domain edits are not represented in changes.
@@ -490,13 +541,34 @@ impl<K: TreeKey> MetadataTree<K> {
         Ok(report)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_plans(
         &mut self,
         plans: Vec<(usize, Prepared)>,
         mut failures: BTreeMap<String, String>,
         expected: Option<(u64, Hash)>,
+        capacity: Option<(usize, Option<usize>)>,
+        capacity_error: Option<ArgosError>,
     ) -> Result<CommitReport> {
         if plans.len() < self.quorum {
+            // Every voting member ran out of arena pages. That is local
+            // capacity exhaustion, not a lost metadata quorum: report ENOSPC
+            // so the mount stays writable and callers can free space.
+            if let Some((ec, ce)) = capacity {
+                if ec >= self.quorum && ce.is_some_and(|n| n == ec) {
+                    if let Some(err) = capacity_error {
+                        if !self.capacity_alerted {
+                            eprintln!(
+                                "argosfs: paged metadata arena is full on every voting member; \
+                                 writes fail with ENOSPC until space is reclaimed or the \
+                                 metadata reserve is enlarged"
+                            );
+                            self.capacity_alerted = true;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
             return Err(unavailable(self.quorum, plans.len()));
         }
         let identity = plans[0].1.root.identity();
@@ -633,6 +705,7 @@ impl<K: TreeKey> MetadataTree<K> {
             )));
         }
         self.current = identity;
+        self.capacity_alerted = false;
         Ok(CommitReport {
             txid: identity.0,
             root_hash: identity.1,
@@ -745,6 +818,7 @@ impl<K: TreeKey> MetadataTree<K> {
                     self.current.0,
                     &TreeChanges::new(),
                     None,
+                    true,
                 )
             } else {
                 let source_slot = self.members[source_index]
@@ -960,7 +1034,7 @@ impl MetadataTree<TypedKey> {
                 );
             }
         }
-        let report = self.publish_plans(plans, failures, Some(source.current))?;
+        let report = self.publish_plans(plans, failures, Some(source.current), None, None)?;
         self.point_cache.get_mut().clear();
         Ok(report)
     }

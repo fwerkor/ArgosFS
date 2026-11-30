@@ -16,6 +16,18 @@ struct GraphPage {
 
 type Graph = BTreeMap<u64, GraphPage>;
 
+/// Keep a small slice of a nearly full arena available for reclamation.
+/// A transaction that deletes records must still be able to publish its COW
+/// path; without this reserve a totally full arena can never be made smaller.
+fn reclaim_reserve_pages(pages: u64) -> u64 {
+    (pages / 64).clamp(16, 8192)
+}
+
+/// Leave enough pages for at least a header-only follow-up commit. A
+/// reclamation commit may consume the rest of the reserve, but never the
+/// pages needed to publish the root that actually releases its records.
+const RECLAIM_FLOOR_PAGES: u64 = 4;
+
 impl Arena {
     pub(super) fn pages(&self) -> u64 {
         self.length / PAGE_SIZE as u64
@@ -924,6 +936,16 @@ impl<K: TreeKey> Member<K> {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn diag(&self) -> (usize, u64) {
+        (self.graph.len(), self.free_pages())
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_pages(&self) -> u64 {
+        self.free.0.values().copied().sum::<u64>() - self.free.0.keys().sum::<u64>()
+    }
+
     pub(super) fn is_certified(&self, slot: usize) -> bool {
         self.roots[slot].is_some() && self.roots[slot] == self.certificates[slot]
     }
@@ -969,6 +991,8 @@ impl<K: TreeKey> Member<K> {
             keep,
             root.txid,
             root.physical.map(|p| p.features),
+            // A repair publishes in place and must be able to use the reserve.
+            true,
             |plan| {
                 root.tree
                     .map(|ptr| plan.copy_tree(source, graph, ptr))
@@ -988,6 +1012,7 @@ impl<K: TreeKey> Member<K> {
         txid: u64,
         changes: &TreeChanges<K>,
         snapshot: Option<&super::SnapshotEdit<K>>,
+        allow_reserve: bool,
     ) -> Result<Prepared> {
         let root = self.roots[slot].ok_or_else(|| corrupt("missing base root"))?;
         self.prepare_with(
@@ -995,6 +1020,7 @@ impl<K: TreeKey> Member<K> {
             slot,
             txid,
             root.physical.map(|p| p.features),
+            allow_reserve,
             |plan| {
                 if K::PERSISTENT_ALLOCATOR {
                     plan.update_catalog(root.tree, changes, snapshot, root.txid)
@@ -1021,6 +1047,7 @@ impl<K: TreeKey> Member<K> {
         keep: usize,
         txid: u64,
         features: Option<V3Features>,
+        allow_reserve: bool,
         build: impl FnOnce(&mut Plan<'_, K>) -> Result<Option<Ptr>>,
     ) -> Result<Prepared> {
         if !self.headers_complete {
@@ -1087,7 +1114,36 @@ impl<K: TreeKey> Member<K> {
         } else {
             self.validate_plan(&prepared)?;
         }
+        // Keep a reclamation reserve that ordinary growth cannot consume. A
+        // transaction that replaces the retained root may still proceed when
+        // it releases at least as many pages as it stages: that is exactly the
+        // commit that repays a preceding deletion.
+        let (reserve, remaining) = self.reclaim_budget(backend, keep)?;
+        if remaining < RECLAIM_FLOOR_PAGES
+            || (!allow_reserve
+                && remaining < reserve
+                && self.releasing_by_replacing(1 - keep, keep) <= prepared.pages.len() as u64)
+        {
+            return Err(ArgosError::DiskFull {
+                disk_id: self.arena.disk_id.clone(),
+                required: PAGE_SIZE as u64,
+                available: remaining.saturating_mul(PAGE_SIZE as u64),
+            });
+        }
         Ok(prepared)
+    }
+
+    /// Free pages left after staging this commit, plus the reserve that must be
+    /// kept for reclamation. A fast (allocator-backed) member answers from the
+    /// authenticated free aggregate; the resident cursor counts its own free
+    /// list.
+    fn reclaim_budget(&self, backend: &dyn StorageBackend, keep: usize) -> Result<(u64, u64)> {
+        let reserve = reclaim_reserve_pages(self.arena.pages());
+        let remaining = match &self.allocation {
+            Some(map) => map.backed_free(backend, self.allocator_root(keep))?,
+            None => self.free.iter().count() as u64,
+        };
+        Ok((reserve, remaining))
     }
 
     fn prepare_allocator(
@@ -1242,6 +1298,34 @@ impl<K: TreeKey> Member<K> {
         });
         plan.allocation = Some(allocation);
         Ok(())
+    }
+
+    /// Pages reachable from the root this commit replaces but not from the
+    /// retained current root. Publishing a new root releases exactly this
+    /// set once it is durable.
+    fn releasing_by_replacing(&self, old_slot: usize, current_slot: usize) -> u64 {
+        fn reachable<K: TreeKey>(member: &Member<K>, slot: usize) -> BTreeSet<u64> {
+            let mut seen = BTreeSet::new();
+            let mut pending = member.roots[slot]
+                .and_then(|root| root.tree)
+                .into_iter()
+                .collect::<Vec<_>>();
+            while let Some(ptr) = pending.pop() {
+                if !seen.insert(ptr.page) {
+                    continue;
+                }
+                if let Some(page) = member.graph.get(&ptr.page) {
+                    pending.extend(page.children.iter().copied());
+                }
+            }
+            seen
+        }
+        let replaced = reachable(self, old_slot);
+        if replaced.is_empty() {
+            return 0;
+        }
+        let retained = reachable(self, current_slot);
+        replaced.difference(&retained).count() as u64
     }
 
     fn validate_plan(&self, plan: &Prepared) -> Result<()> {
@@ -1611,7 +1695,6 @@ impl<K: TreeKey> Member<K> {
         Ok(out)
     }
 }
-
 struct Staged {
     ptr: Ptr,
     bytes: Bytes,

@@ -741,3 +741,39 @@ fn v3_snapshot_dag_survives_member_add_arena_growth_and_unpinned_removal() {
     fs.delete_filesystem_snapshot("after").unwrap();
     fs.mark_clean_unmount().unwrap();
 }
+
+/// Filling the paged metadata arena must report ENOSPC, not turn the mount
+/// into an unexplained read-only filesystem. The pages released by a delete
+/// must remain usable without an unmount or an offline repair.
+#[test]
+fn paged_arena_exhaustion_reports_enospc_and_recovers_after_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir);
+    let fs = ArgosFs::create_loop_paged(
+        &paths,
+        config(false),
+        64 * 1024 * 1024,
+        "paged-exhaust",
+        false,
+    )
+    .unwrap();
+    // The test config uses a 4 KiB chunk, so a 1 MiB file consumes enough
+    // block records to exhaust the small loop-image arena quickly.
+    let payload = vec![7u8; 1024 * 1024];
+    let mut written = 0;
+    let err = loop {
+        match fs.write_file(&format!("/f{written}"), &payload, 0o600) {
+            Ok(()) => written += 1,
+            Err(err) => break err,
+        }
+        assert!(written < 10_000, "arena unexpectedly large");
+    };
+    assert!(matches!(err, ArgosError::DiskFull { .. }), "{err:?}");
+    assert_eq!(err.errno(), libc::ENOSPC);
+    assert!(fs.write_fence.lock().is_none());
+    // The mount stays writable: reclaim a file and write again.
+    fs.unlink_path("/f0").unwrap();
+    fs.write_file("/after-reclaim", b"x", 0o600).unwrap();
+    // The originally failing operation remains retryable.
+    assert!(fs.write_file("/f0-retry", b"x", 0o600).is_ok());
+}
