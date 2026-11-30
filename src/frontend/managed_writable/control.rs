@@ -115,7 +115,7 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
     };
     if matches!(request, ControlRequest::Info) {
         return Ok(
-            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"fenced":pool.fs.configuration_fenced(),"write_transactions":state.write_transactions,"grouped_writes":state.grouped_writes,"create_transactions":state.create_transactions,"grouped_creates":state.grouped_creates}),
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":pool.fs.minimum_backed_free_pages()?,"fenced":pool.fs.configuration_fenced(),"write_transactions":state.write_transactions,"grouped_writes":state.grouped_writes,"create_transactions":state.create_transactions,"grouped_creates":state.grouped_creates}),
         );
     }
     if pool.fs.configuration_fenced() {

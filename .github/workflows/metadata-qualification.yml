@@ -8,6 +8,7 @@ on:
       - 'src/cli/**'
       - 'src/security/**'
       - 'tests/managed_pool.rs'
+      - 'scripts/qualification/**'
       - '.github/workflows/metadata-qualification.yml'
   workflow_dispatch:
 permissions:
@@ -79,3 +80,35 @@ jobs:
           sudo "$binary" managed_namespace_readonly_fuse_snapshot_mount --ignored --nocapture
           sudo "$binary" managed_namespace_writable_fuse_open_unlink_and_reopen --ignored --nocapture
           sudo "$binary" mounted_configuration_preserves_open_handles_and_history --ignored --nocapture
+
+
+  mounted-namespace-390:
+    name: Issue 390 real mounted 333k-entry rsync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/ci/install-deps.sh
+      - run: scripts/ci/install-rust.sh stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: metadata-qualification-release
+      - name: Prepare real loop-backed devices and FUSE
+        run: |
+          sudo modprobe fuse
+          sudo modprobe loop
+          test -c /dev/fuse
+          sudo apt-get install -y rsync
+      - run: cargo build --release --locked --bin argosfs
+      - name: Run mounted namespace regression
+        run: |
+          sudo python3 scripts/qualification/large_mounted_namespace.py \
+            --binary target/release/argosfs \
+            --artifacts "${{ runner.temp }}/argosfs-390"
+      - name: Retain diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: argosfs-390-${{ github.sha }}
+          path: ${{ runner.temp }}/argosfs-390
+          if-no-files-found: error

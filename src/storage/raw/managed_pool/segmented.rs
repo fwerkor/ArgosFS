@@ -518,6 +518,14 @@ pub(super) fn wrap(
 }
 
 impl ManagedPool {
+    pub fn metadata_segment_counts(&self) -> Vec<usize> {
+        self.epoch
+            .segments
+            .iter()
+            .map(|layout| layout.segments.len())
+            .collect()
+    }
+
     pub fn metadata_backed_bytes(&self) -> Vec<u64> {
         self.epoch
             .segments
