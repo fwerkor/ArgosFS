@@ -34,23 +34,19 @@ impl<'a> Edit<'a> {
         end: Bound<TypedKey>,
         order: ScanOrder,
     ) -> Result<Option<(TypedKey, Vec<u8>)>> {
-        let in_range = |key: &TypedKey| {
-            let lower = match &start {
-                Bound::Included(k) => key >= k,
-                Bound::Excluded(k) => key > k,
-                Bound::Unbounded => true,
-            };
-            let upper = match &end {
-                Bound::Included(k) => key <= k,
-                Bound::Excluded(k) => key < k,
-                Bound::Unbounded => true,
-            };
-            lower && upper
-        };
+        match (&start, &end) {
+            (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b))
+                if a > b =>
+            {
+                return Ok(None)
+            }
+            (Bound::Excluded(a), Bound::Excluded(b)) if a == b => return Ok(None),
+            _ => {}
+        }
         let mut overlay = self
             .changes
-            .iter()
-            .filter(|(key, value)| in_range(key) && value.is_some());
+            .range((start.clone(), end.clone()))
+            .filter(|(_, value)| value.is_some());
         let candidate = match order {
             ScanOrder::Ascending => overlay.next(),
             ScanOrder::Descending => overlay.next_back(),
@@ -369,6 +365,90 @@ impl<'a> Edit<'a> {
         self.put(view_key(name)?, &view)
     }
 
+    /// Insert disjoint replacements into each affected logical block node
+    /// once. Descriptors validate both within-leaf and cross-child overlap.
+    fn update_mappings_batch(
+        &mut self,
+        root: NodeRef,
+        updates: &[(BlockKey, Mapping)],
+    ) -> Result<Vec<NodeRef>> {
+        if updates.is_empty() {
+            return Ok(vec![root]);
+        }
+        let node = self.node(root)?;
+        if node.refs == 0 {
+            return Err(corrupt("unowned logical block root"));
+        }
+        match node.body {
+            NodeBody::Leaf(entries) => {
+                let mut merged = entries.into_iter().collect::<BTreeMap<_, _>>();
+                merged.extend(updates.iter().copied());
+                let merged = merged.into_iter().collect::<Vec<_>>();
+                merged
+                    .chunks(FANOUT)
+                    .map(|part| self.create_node(NodeBody::Leaf(part.to_vec())))
+                    .collect()
+            }
+            NodeBody::Branch(children) => {
+                let mut output = Vec::new();
+                let mut remaining = updates;
+                let count = children.len();
+                for (i, child) in children.into_iter().enumerate() {
+                    let n = if i + 1 == count {
+                        remaining.len()
+                    } else {
+                        remaining.partition_point(|(key, _)| *key <= child.max)
+                    };
+                    output.extend(self.update_mappings_batch(child, &remaining[..n])?);
+                    remaining = &remaining[n..];
+                }
+                output
+                    .chunks(FANOUT)
+                    .map(|part| self.create_node(NodeBody::Branch(part.to_vec())))
+                    .collect()
+            }
+        }
+    }
+
+    pub(super) fn replace_mappings_batch(
+        &mut self,
+        name: &str,
+        updates: BTreeMap<BlockKey, Mapping>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut view = self.view(name)?;
+        if !view.writable {
+            return Err(ArgosError::PermissionDenied(
+                "immutable logical view".into(),
+            ));
+        }
+        let updates = updates.into_iter().collect::<Vec<_>>();
+        let mut roots = match view.root {
+            Some(root) => self.update_mappings_batch(root, &updates)?,
+            None => updates
+                .chunks(FANOUT)
+                .map(|part| self.create_node(NodeBody::Leaf(part.to_vec())))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        while roots.len() > 1 {
+            roots = roots
+                .chunks(FANOUT)
+                .map(|part| self.create_node(NodeBody::Branch(part.to_vec())))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        let root = roots
+            .pop()
+            .ok_or_else(|| corrupt("missing batch block root"))?;
+        self.add_node_ref(root)?;
+        if let Some(old) = view.root {
+            self.retire_node(old)?;
+        }
+        view.root = Some(root);
+        self.put(view_key(name)?, &view)
+    }
+
     pub(super) fn replace_mapping(
         &mut self,
         name: &str,
@@ -431,6 +511,11 @@ impl<'a> Edit<'a> {
         self.put(view_key(name)?, &view)
     }
     pub(super) fn retire_node(&mut self, root: NodeRef) -> Result<()> {
+        // An unpublished intermediate root cannot be reachable from a
+        // recovery generation. Release its temporary edges immediately.
+        if self.is_new_id(root.id) {
+            return self.release_node(root);
+        }
         // Transfer an existing incoming reference into the queue without
         // decrementing it. Retain the predecessor through one more commit.
         let id = self.id()?;
@@ -472,11 +557,20 @@ impl<'a> Edit<'a> {
         if node.refs != 0 {
             return self.put(id_key(NODE, ptr.id), &node);
         }
-        self.remove(id_key(NODE, ptr.id));
+        let transient = self.is_new_id(ptr.id);
+        if transient {
+            self.discard_new(id_key(NODE, ptr.id))?;
+        } else {
+            self.remove(id_key(NODE, ptr.id));
+        }
         match node.body {
             NodeBody::Branch(children) => {
                 for child in children {
-                    self.retire_node(child)?;
+                    if transient {
+                        self.release_node(child)?;
+                    } else {
+                        self.retire_node(child)?;
+                    }
                 }
             }
             NodeBody::Leaf(entries) => {

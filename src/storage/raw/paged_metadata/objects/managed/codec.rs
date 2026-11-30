@@ -279,14 +279,29 @@ impl ManagedObjectGraph {
         data: &[u8],
         layout: &ObjectLayout,
     ) -> Result<(Object, Vec<Vec<u8>>)> {
+        let (object, payloads) = self.stage_native_record(tx, data, layout)?;
+        tx.replace_mapping(
+            view,
+            key,
+            Some(Mapping {
+                object: object.id,
+                length: object.length,
+            }),
+        )?;
+        Ok((object, payloads))
+    }
+    pub(super) fn stage_native_record(
+        &self,
+        tx: &mut edit::Edit<'_>,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<(Object, Vec<Vec<u8>>)> {
         let id = tx.id()?;
         let (encoding, payloads) = self.encode_object(id, data, layout)?;
         self.ensure_layout_available(&encoding)?;
-        let object = Self::stage_object_with_id(
+        let object = Self::stage_object_record(
             &self.regions,
             tx,
-            view,
-            key,
             id,
             encoding,
             &payloads,

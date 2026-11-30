@@ -909,6 +909,53 @@ fn managed_maintenance_batches_reclamation_without_redundant_rotation() {
 }
 
 #[test]
+fn managed_large_compound_write_does_not_publish_intermediate_block_roots() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 4096);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"data", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let data = (0..1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let before = fs.audit().unwrap();
+    let generation = fs.txid();
+    fs.write_at("live", ino, 0, &data, &layout).unwrap();
+    assert_eq!(fs.txid(), generation + 1);
+    let report = fs.audit().unwrap();
+    assert!(
+        report.retired_edges <= before.retired_edges + 1,
+        "{report:?}"
+    );
+    assert_eq!(fs.read_at("live", ino, 0, data.len()).unwrap(), data);
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.write_at("live", ino, 32768, &vec![23; 65536], &layout)
+        .unwrap();
+    assert_eq!(fs.read_at("saved", ino, 0, data.len()).unwrap(), data);
+    fs.audit().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(
+        fs.read_at("live", ino, 32768, 65536).unwrap(),
+        vec![23; 65536]
+    );
+    assert_eq!(fs.read_at("saved", ino, 0, data.len()).unwrap(), data);
+}
+
+#[test]
 fn managed_namespace_multiblock_write_is_atomic_and_preserves_snapshot() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(1, 64);

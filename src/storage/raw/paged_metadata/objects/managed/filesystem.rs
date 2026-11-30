@@ -1097,6 +1097,21 @@ impl ManagedFilesystem {
         if kind == NamespaceKind::Symlink || kind.is_special() {
             return Err(invalid("use typed creation API"));
         }
+        if kind == NamespaceKind::File {
+            return self
+                .create_files(
+                    view,
+                    &[FileCreate {
+                        parent,
+                        name,
+                        mode,
+                        umask,
+                        uid,
+                        gid,
+                    }],
+                )
+                .map(|ids| ids[0]);
+        }
         self.create_node(view, parent, name, kind, mode, umask, (uid, gid), None, 0)
     }
     #[allow(clippy::too_many_arguments)]
@@ -1985,6 +2000,8 @@ impl ManagedFilesystem {
         let observations = self.member_observations()?;
         let mut tx = self.edit()?;
         let mut staged = Vec::new();
+        let mut mappings = BTreeMap::new();
+        let mut inodes = BTreeMap::new();
         let mut total_payload = 0usize;
         for &(ino, offset, data) in writes {
             let mut node = ns::inode(&tx, view, ino)?;
@@ -2023,9 +2040,15 @@ impl ManagedFilesystem {
                     partial[within..within + amount].copy_from_slice(input);
                     &partial
                 };
-                let (object, payloads) = self
-                    .inner
-                    .stage_native(&mut tx, view, key, bytes, &placement)?;
+                let (object, payloads) =
+                    self.inner.stage_native_record(&mut tx, bytes, &placement)?;
+                mappings.insert(
+                    key,
+                    Mapping {
+                        object: object.id,
+                        length: object.length,
+                    },
+                );
                 for payload in &payloads {
                     total_payload = total_payload
                         .checked_add(payload.len())
@@ -2040,8 +2063,10 @@ impl ManagedFilesystem {
             node.ctime_ns = node.mtime_ns;
             node.mode &= !0o6000;
             node.xattrs.remove(ns::SECURITY_CAPABILITY);
-            ns::set_inode(&mut tx, view, node)?;
+            inodes.insert(ns::NsKey::Inode(ino), ns::NsValue::Inode(Box::new(node)));
         }
+        tx.replace_mappings_batch(view, mappings)?;
+        tx.ns_insert_batch(view, inodes)?;
         let changes = tx.finish()?;
         self.inner.persist_payload_batches(
             staged

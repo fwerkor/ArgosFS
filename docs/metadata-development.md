@@ -1252,3 +1252,22 @@ PR performance reports also measure the pull request base on the same runner
 and filesystem using the same benchmark harness and Release build mode. The
 artifact contains base/candidate raw samples and median ratios; they remain
 diagnostic until an explicit performance qualification threshold is adopted.
+
+### Batch COW path planning
+
+The record catalog applies sorted per-domain updates in a single traversal
+of the affected tree paths, rather than hashing and encoding each ancestor
+once for every key. Staged physical nodes are reused in decoded form while
+checking the exact pointer identity. Changes retain deterministic ordering,
+verify each persisted page, and preserve untouched subtrees and recovery
+roots. Regular creates share the existing namespace batch-edit path. A
+compound write stages its object placements first, then replaces all block
+mappings and inode records in bounded batches; intermediate block roots
+never enter the retirement ledger, and transient references are released
+immediately. Free-space overlay seeks use ordered range lookups. The on-disk
+record and page encodings are unchanged.
+
+Local phase profiling on a tmpfs-backed loop image showed that COW planning
+and logical staging, not the actual durability barrier, dominated small-file
+latency. The performance qualification therefore checks both planning
+amplification and end-to-end throughput, without changing fsync semantics.

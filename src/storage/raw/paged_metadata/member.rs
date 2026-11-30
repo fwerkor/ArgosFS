@@ -1097,6 +1097,7 @@ impl<K: TreeKey> Member<K> {
             free,
             recycled: Vec::new(),
             pages: BTreeMap::new(),
+            decoded: BTreeMap::new(),
             reads: 0,
         };
         let tree = build(&mut plan)?;
@@ -1750,6 +1751,7 @@ struct Plan<'a, K: TreeKey> {
     free: FreeCursor<'a>,
     recycled: Vec<u64>,
     pages: BTreeMap<u64, Staged>,
+    decoded: BTreeMap<u64, Node<K>>,
     reads: usize,
 }
 
@@ -1762,7 +1764,14 @@ enum EditValue<'a> {
 impl<K: TreeKey> Plan<'_, K> {
     fn read(&mut self, ptr: Ptr) -> Result<Node<K>> {
         if let Some(page) = self.pages.get(&ptr.page) {
-            return Node::decode(&page.bytes, ptr.hash);
+            if page.ptr != ptr {
+                return Err(corrupt("stale staged metadata reference"));
+            }
+            return self
+                .decoded
+                .get(&ptr.page)
+                .cloned()
+                .ok_or_else(|| corrupt("missing decoded staged page"));
         }
         self.reads += 1;
         self.member.data.read_node(self.backend, ptr)
@@ -1812,11 +1821,13 @@ impl<K: TreeKey> Plan<'_, K> {
                 children: node.children(),
             },
         );
+        self.decoded.insert(id, node);
         Ok(ptr)
     }
 
     fn release_staged(&mut self, ptr: Ptr) {
         if self.pages.remove(&ptr.page).is_some() {
+            self.decoded.remove(&ptr.page);
             self.recycled.push(ptr.page);
         }
     }
@@ -1863,6 +1874,150 @@ impl<K: TreeKey> Plan<'_, K> {
             (left.max_key().unwrap(), self.store(left, old)?),
             (right.max_key().unwrap(), self.store(right, None)?),
         ])
+    }
+
+    fn store_tree_batch(&mut self, node: Node<K>, old: Option<Ptr>) -> Result<Vec<(K, Ptr)>> {
+        if node.fits() {
+            return self.store_tree(node, old);
+        }
+        let (left, right) = node.split()?;
+        let mut result = self.store_tree_batch(left, old)?;
+        result.extend(self.store_tree_batch(right, None)?);
+        Ok(result)
+    }
+
+    /// Apply sorted, unique records to each affected leaf and ancestor once.
+    /// Unmodified subtrees keep their exact authenticated pointers.
+    fn update_batch(
+        &mut self,
+        ptr: Ptr,
+        changes: &[(&K, &Option<Vec<u8>>)],
+    ) -> Result<Vec<(K, Ptr)>> {
+        let node = self.read(ptr)?;
+        if changes.is_empty() {
+            return Ok(vec![(
+                node.max_key()
+                    .ok_or_else(|| corrupt("missing metadata key"))?,
+                ptr,
+            )]);
+        }
+        match node {
+            Node::Leaf(entries) => {
+                let mut merged = entries.into_iter().collect::<BTreeMap<_, _>>();
+                let mut modified = false;
+                for &(key, value) in changes {
+                    match value {
+                        Some(bytes) => {
+                            if matches!(merged.get(key), Some(Value::Inline(old)) if old == bytes) {
+                                continue;
+                            }
+                            merged.insert(key.clone(), self.value(EditValue::Bytes(bytes))?);
+                            modified = true;
+                        }
+                        None => {
+                            modified |= merged.remove(key).is_some();
+                        }
+                    }
+                }
+                if !modified {
+                    return Ok(vec![(
+                        merged
+                            .last_key_value()
+                            .ok_or_else(|| corrupt("empty metadata leaf"))?
+                            .0
+                            .clone(),
+                        ptr,
+                    )]);
+                }
+                self.store_tree_batch(Node::Leaf(merged.into_iter().collect()), Some(ptr))
+            }
+            Node::Branch { level, children } => {
+                let mut output = Vec::with_capacity(children.len());
+                let mut remaining = changes;
+                let mut modified = false;
+                let mut rebalances = Vec::new();
+                let count = children.len();
+                for (i, (max, child)) in children.into_iter().enumerate() {
+                    let n = if i + 1 == count {
+                        remaining.len()
+                    } else {
+                        remaining.partition_point(|(key, _)| *key <= &max)
+                    };
+                    if n == 0 {
+                        output.push((max, child));
+                        continue;
+                    }
+                    let updates = &remaining[..n];
+                    let replacement = self.update_batch(child, updates)?;
+                    if replacement.as_slice() != [(max.clone(), child)] {
+                        modified = true;
+                        if updates.iter().any(|(_, v)| v.is_none()) && !replacement.is_empty() {
+                            rebalances.push(output.len());
+                        }
+                    }
+                    output.extend(replacement);
+                    remaining = &remaining[n..];
+                }
+                if !modified {
+                    return Ok(vec![(
+                        output
+                            .last()
+                            .ok_or_else(|| corrupt("empty metadata branch"))?
+                            .0
+                            .clone(),
+                        ptr,
+                    )]);
+                }
+                // Descending positions keep earlier changed siblings stable.
+                for index in rebalances.into_iter().rev() {
+                    self.rebalance(&mut output, index)?;
+                }
+                self.store_tree_batch(
+                    Node::Branch {
+                        level,
+                        children: output,
+                    },
+                    Some(ptr),
+                )
+            }
+            _ => Err(corrupt("metadata batch encountered invalid page")),
+        }
+    }
+
+    fn update_root_batch(
+        &mut self,
+        root: Ptr,
+        changes: &[(&K, &Option<Vec<u8>>)],
+    ) -> Result<Option<Ptr>> {
+        let level = self
+            .read(root)?
+            .level()
+            .ok_or_else(|| corrupt("invalid metadata tree root"))?;
+        let mut updated = self.update_batch(root, changes)?;
+        let mut level = level;
+        while updated.len() > 1 {
+            level = level
+                .checked_add(1)
+                .ok_or_else(|| corrupt("metadata tree height overflow"))?;
+            updated = self.store_tree_batch(
+                Node::Branch {
+                    level,
+                    children: updated,
+                },
+                None,
+            )?;
+        }
+        let Some((_, mut ptr)) = updated.pop() else {
+            return Ok(None);
+        };
+        while let Node::Branch { children, .. } = self.read(ptr)? {
+            if children.len() != 1 {
+                break;
+            }
+            self.release_staged(ptr);
+            ptr = children[0].1;
+        }
+        Ok(Some(ptr))
     }
 
     // Merge or redistribute underfull siblings on deletion. Only the local
@@ -2032,16 +2187,19 @@ impl<K: TreeKey> Plan<'_, K> {
         }
         for (domain, changes) in grouped {
             let mut subtree = roots.get(&domain).copied();
-            if subtree.is_none() {
-                subtree = self.build_empty(changes)?;
-            } else {
-                for (key, value) in changes {
+            if let Some(root) = subtree {
+                if changes.len() == 1 {
+                    let (key, value) = changes[0];
                     subtree = self.update_root(
-                        subtree,
+                        Some(root),
                         key.clone(),
                         value.as_deref().map(EditValue::Bytes),
                     )?;
+                } else {
+                    subtree = self.update_root_batch(root, &changes)?;
                 }
+            } else {
+                subtree = self.build_empty(changes)?;
             }
             if let Some(ptr) = subtree {
                 roots.insert(domain, ptr);

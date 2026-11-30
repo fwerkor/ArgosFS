@@ -167,6 +167,41 @@ fn certified_variable_length_keys_survive_splits_merges_and_reopen() {
 }
 
 #[test]
+fn certified_batch_updates_many_records_with_shared_paths() {
+    let (_dir, backend, arenas) = fixture(3, 8192);
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    let make = |i: u64| TypedKey::new(31, &i.to_be_bytes()).unwrap();
+    let mut expected = (0..512)
+        .map(|i| (make(i), vec![i as u8; 128]))
+        .collect::<BTreeMap<_, _>>();
+    tree.commit(
+        &expected
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect(),
+    )
+    .unwrap();
+    let mut changes = TypedChanges::new();
+    for i in 10..170 {
+        changes.insert(make(i), None);
+        expected.remove(&make(i));
+    }
+    for i in 250..750 {
+        let value = vec![i as u8; if i % 37 == 0 { 8192 } else { 128 }];
+        changes.insert(make(i), Some(value.clone()));
+        expected.insert(make(i), value);
+    }
+    let report = tree.commit(&changes).unwrap();
+    assert_eq!(tree.records().unwrap(), expected);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    drop(tree);
+    let tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    assert_eq!(tree.root_hash(), report.root_hash);
+    assert_eq!(tree.records().unwrap(), expected);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
 fn certified_record_envelope_and_atomic_parent_index() {
     use super::typed::{decode_record, encode_record, Domain};
     let (_dir, backend, arenas) = fixture(1, 128);

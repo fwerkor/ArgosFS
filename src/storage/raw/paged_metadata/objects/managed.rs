@@ -794,6 +794,26 @@ impl ManagedObjectGraph {
         payloads: &[Vec<u8>],
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
     ) -> Result<Object> {
+        let object = Self::stage_object_record(regions, tx, id, encoding, payloads, decode)?;
+        tx.replace_mapping(
+            view,
+            key,
+            Some(Mapping {
+                object: id,
+                length: object.length,
+            }),
+        )?;
+        Ok(object)
+    }
+
+    fn stage_object_record(
+        regions: &BTreeMap<String, DataRegion>,
+        tx: &mut edit::Edit<'_>,
+        id: u64,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<Object> {
         let encoding = Self::prepare_encoding(regions, tx, encoding, payloads)?;
         verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
         let object = Object {
@@ -809,14 +829,6 @@ impl ManagedObjectGraph {
         tx.index_placement(id, &object.placement)?;
         tx.put(id_key(OBJECT, id), &object)?;
         tx.put(id_key(OBJECT_REF, id), &0u64)?;
-        tx.replace_mapping(
-            view,
-            key,
-            Some(Mapping {
-                object: id,
-                length: object.length,
-            }),
-        )?;
         Ok(object)
     }
 
