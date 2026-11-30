@@ -1666,6 +1666,98 @@ impl ManagedFilesystem {
     /// A bounded arbitrary-offset write is one certified transaction,
     /// including all new Block mappings and the inode size. All allocation
     /// and namespace preflight completes before writing any payload.
+    /// Publish a complete regular-file replacement (including a previously
+    /// absent directory entry) in a single certified transaction.
+    /// The bounded API is for callers requiring whole-file atomicity; large
+    /// streaming copies use write_at with explicit durability boundaries.
+    #[allow(clippy::too_many_arguments)] // POSIX creation and write parameters
+    pub fn replace_file(
+        &mut self,
+        view: &str,
+        parent: u64,
+        name: &[u8],
+        mode: u32,
+        owner: (u32, u32),
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<u64> {
+        if data.len() > 4 * 1024 * 1024 {
+            return Err(invalid("atomic replacement exceeds 4 MiB"));
+        }
+        self.inner.ensure_data_barrier()?;
+        let mut tx = self.edit()?;
+        let ino = match ns::child(&tx, view, parent, name)? {
+            Some(ino) => ino,
+            None => Self::stage_create_node(
+                &mut tx,
+                view,
+                parent,
+                name,
+                NamespaceKind::File,
+                mode,
+                0,
+                owner,
+                None,
+                0,
+            )?,
+        };
+        let mut node = ns::inode(&tx, view, ino)?;
+        if node.kind != NamespaceKind::File {
+            return Err(ArgosError::IsDirectory(ino.to_string()));
+        }
+        ns::quota::resize(&mut tx, view, ino, node.size, data.len() as u64)?;
+        tx.remove_inode_blocks(view, ino, 0)?;
+        let mut staged = Vec::new();
+        let mut total_payload = 0usize;
+        for (index, block) in data.chunks(BLOCK_SIZE as usize).enumerate() {
+            let key = BlockKey {
+                inode: ino,
+                offset: index as u64 * BLOCK_SIZE,
+            };
+            let (object, payloads) = self.inner.stage_native(&mut tx, view, key, block, layout)?;
+            for payload in &payloads {
+                total_payload = total_payload
+                    .checked_add(payload.len())
+                    .filter(|n| *n <= MAX_PAYLOAD)
+                    .ok_or_else(|| invalid("encoded replacement budget exceeded"))?;
+            }
+            staged.push((object.placement.encoding, payloads));
+        }
+        node.size = data.len() as u64;
+        node.mtime_ns = ns::now_ns();
+        node.ctime_ns = node.mtime_ns;
+        node.mode &= !0o6000;
+        node.xattrs.remove(ns::SECURITY_CAPABILITY);
+        ns::set_inode(&mut tx, view, node)?;
+        let changes = tx.finish()?;
+        self.inner.persist_payload_batches(
+            staged
+                .iter()
+                .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
+        )?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(ino)
+    }
+
+    /// Resolve the actual persisted placement for a logical block. Holes
+    /// return None; callers do not need a materialized metadata image.
+    pub fn file_block(
+        &self,
+        view: &str,
+        ino: u64,
+        offset: u64,
+    ) -> Result<Option<crate::types::FileBlock>> {
+        if !offset.is_multiple_of(BLOCK_SIZE) {
+            return Err(invalid("file block offset must be aligned"));
+        }
+        self.stat(view, ino)?;
+        Ok(self
+            .inner
+            .graph
+            .resolve(view, BlockKey { inode: ino, offset })?
+            .map(|object| object.placement.encoding))
+    }
+
     pub fn write_at(
         &mut self,
         view: &str,

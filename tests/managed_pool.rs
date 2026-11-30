@@ -1366,3 +1366,68 @@ fn certified_member_health_persists_and_is_reset_by_replacement() {
     assert_eq!(report.status, argosfs::types::DiskStatus::Online);
     assert!(!pool.member_at_risk(disk, 0.65).unwrap());
 }
+
+#[test]
+fn atomic_whole_file_replacement_retains_quota_links_and_snapshots() {
+    use argosfs::storage::raw::paged_metadata::objects::NamespaceKind;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 3);
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "replace-file").unwrap();
+    let fs = &mut pool.fs;
+    let d = fs
+        .create("live", 1, b"quota", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    fs.set_directory_quota("live", d, Some(100_000)).unwrap();
+    let old = vec![7; 70_000];
+    let new = vec![8; 5_000];
+    let id = fs
+        .replace_file("live", d, b"file", 0o644, (0, 0), &old, &pool.layout)
+        .unwrap();
+    fs.link("live", id, d, b"alias").unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    assert!(matches!(
+        fs.replace_file(
+            "live",
+            d,
+            b"file",
+            0o644,
+            (0, 0),
+            &vec![9; 110_000],
+            &pool.layout
+        ),
+        Err(argosfs::ArgosError::QuotaExceeded { .. })
+    ));
+    assert!(fs
+        .replace_file(
+            "live",
+            d,
+            b"rejected",
+            0o644,
+            (0, 0),
+            &vec![9; 40_000],
+            &pool.layout
+        )
+        .is_err());
+    assert_eq!(fs.lookup("live", d, b"rejected").unwrap(), None);
+    assert_eq!(fs.read_at("live", id, 0, old.len()).unwrap(), old);
+    assert_eq!(
+        fs.replace_file("live", d, b"file", 0o644, (0, 0), &new, &pool.layout)
+            .unwrap(),
+        id
+    );
+    assert_eq!(fs.lookup("live", d, b"alias").unwrap(), Some(id));
+    assert_eq!(fs.read_at("live", id, 0, old.len()).unwrap(), new);
+    assert_eq!(fs.read_at("saved", id, 0, old.len()).unwrap(), old);
+    assert!(fs.file_block("live", id, 65536).unwrap().is_none());
+    assert_eq!(
+        fs.directory_quota("live", d).unwrap(),
+        (Some(100_000), 5000)
+    );
+    fs.audit().unwrap();
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(pool.fs.read_at("live", id, 0, old.len()).unwrap(), new);
+    assert_eq!(pool.fs.read_at("saved", id, 0, old.len()).unwrap(), old);
+    pool.fs.audit().unwrap();
+}
