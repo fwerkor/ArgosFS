@@ -1037,13 +1037,29 @@ certified namespace and FUSE, with quota, snapshot, inode identity and cycle
 checks. Real mounted exchange/noreplace/overwrite tests passed; nine old
 namespace tests have been transferred to `tests/volume.rs`.
 
+The old FUSE implementation, private writeback/queue/cache modules, and
+capacity snapshot cache have been removed. The mounted kernel writeback
+regression verifies overlapping writes, sparse growth, truncation, fsync,
+and reopening. Root preflight now uses the same certified pool policy as
+production mounting. Standalone metrics use the certified Volume, including
+authenticated member health, and mounted writeback/sync counters remain
+independent of the namespace lock. The old journal-specific replay fixtures
+are replaced by certified durability tests; readonly tests use the shared
+Volume API and check that reconstructing a damaged shard does not mutate it.
+All six fuzz binaries compile; four new certified-format targets passed
+short local input regressions (not a long coverage-guided campaign).
+The 4+4 physical replacement benchmark passed a three-file smoke.
+
 Remaining gates, stated plainly:
 
 1. The retired public `ArgosFs`, `volume`, `journal`, `store` and old image
-   conversion implementations are still compiled and have legacy unit,
-   integration, fuzz and benchmark consumers. The remaining behavioral
-   regression coverage must migrate before deleting these source files.
-   The standalone ztest no longer depends on them.
+   conversion implementations still compile. Remaining legacy unit and
+   integration consumers need migration before removing those source
+   files; production CLI/FUSE, standalone ztest, fuzz and the replacement
+   benchmark no longer depend on them. Do not delete behavior regressions
+   merely to make the old modules unreferenced. Old journal/writeback
+   instrumentation is not a substitute for certified-engine I/O,
+   cache and commit-phase performance telemetry.
 2. A full NFSv4 VFS/protocol qualification remains open. Linux native POSIX
    ACL and authoritative ordered ACL negotiation are distinct mount policies.
 3. Certified stateful operations remain serialized; nonblocking statfs and
@@ -1051,6 +1067,8 @@ Remaining gates, stated plainly:
    Per-member tier/weight placement requires a defined subset-layout policy.
 4. Million-inode, 333k-entry raw-loop, sustained fault injection, physical
    power loss and complete QEMU boot qualification remain release gates.
+   Neither the three-file repair smoke nor bounded local fuzz executions
+   satisfy the full benchmark or coverage-guided campaign gates.
 
 ## Mandatory mounted large-namespace regression ([#390](https://github.com/fwerkor/ArgosFS/issues/390))
 
