@@ -2,11 +2,6 @@ name: Release
 
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Stable version to release (blank = Cargo.toml version)'
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -14,6 +9,7 @@ permissions:
 concurrency:
   group: argosfs-release
   cancel-in-progress: false
+  queue: max
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,7 +28,7 @@ jobs:
       - name: Require a main-branch release and exact source revision
         id: version
         env:
-          REQUESTED_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "${GITHUB_REF}" = "refs/heads/main" || {
@@ -44,7 +40,7 @@ jobs:
             echo 'main moved since this run was dispatched; start a new run' >&2
             exit 1
           }
-          version="$(python3 scripts/release/release.py check --version "${REQUESTED_VERSION}" --git-sha "${GITHUB_SHA}")"
+          version="$(python3 scripts/release/release.py check --git-sha "${GITHUB_SHA}" --check-unpublished)"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "tag=v${version}" >> "${GITHUB_OUTPUT}"
           echo "Releasing ArgosFS v${version} from ${GITHUB_SHA}"

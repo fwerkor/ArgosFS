@@ -3,15 +3,15 @@
 ## One-click release
 
 The workflow is Actions → **Release** → **Run workflow**, on **main**.
-Leave the optional version blank to use Cargo.toml's version. This workflow
+The workflow automatically reads Cargo.toml's version and derives its vX.Y.Z tag. It
 intentionally does **not** change project versions: update Cargo.toml and
 Cargo.lock in a reviewed PR before shipping a new version.
 
 Each run enforces the following order:
 
-1. Validate that the version is stable SemVer, is equal to Cargo.toml, and
-   that the requested commit is the current main tip. A preexisting tag must
-   point to the exact same commit.
+1. Validate stable SemVer and that the requested commit is the current main
+   tip. Reject an existing GitHub Release before building. A preexisting tag
+   without a release must point to the exact same commit.
 2. Test the library, package the crate, and
    repeat the erasure compatibility oracle from the packaged native source.
 3. Build x86_64 and aarch64 Linux binaries on native GitHub-hosted runners.
@@ -30,8 +30,11 @@ The binary archives also contain the license, README and optional deployment
 integrations. These shared objects are **dynamically** linked to the system
 (FUSE3/glibc): they are not static or standalone kernel modules.
 
-A rerun uses the existing immutable tag and verifies the full published
-release instead of overwriting release assets. The crates.io publication is
+A new dispatch is rejected if the release already exists. Use **Re-run failed
+jobs** on the original workflow run for partial publications, not **Run
+workflow** or **Re-run all jobs**. A rerun of the GitHub publication job uses
+the existing immutable tag and verifies the full published release instead
+of overwriting release assets. The crates.io publication is
 skipped only when that version already exists. AUR pushes are no-ops when the
 package metadata has not changed. Failed downstream publishing jobs can be
 rerun after fixing credentials without creating a different release version.
