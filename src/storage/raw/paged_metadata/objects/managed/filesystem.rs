@@ -896,8 +896,13 @@ impl ManagedFilesystem {
     /// caches. Do not report success if a required member or root has failed
     /// since the last data transaction.
     pub fn sync(&mut self) -> Result<()> {
-        self.inner.ensure_data_barrier()?;
+        self.finish_committed()?;
         self.inner.graph.tree.backend.flush_all()
+    }
+    /// FUSE FLUSH follows completed writes. Payloads and roots were already
+    /// flushed before acknowledgment; only replica certification may remain.
+    pub(crate) fn finish_committed(&mut self) -> Result<()> {
+        self.inner.ensure_data_barrier()
     }
     /// Bounded maintenance after foreground transactions. Rotate only
     /// when retirement records exist, so idle mounts do not write roots.
@@ -1953,7 +1958,9 @@ impl ManagedFilesystem {
             return Ok(());
         }
         if writes.len() > 16
-            || writes.iter().any(|(_, _, data)| data.len() > 1024 * 1024)
+            || writes
+                .iter()
+                .any(|(_, _, data)| data.len() > 4 * 1024 * 1024)
             || writes.iter().map(|(_, _, data)| data.len()).sum::<usize>() > 4 * 1024 * 1024
             || writes
                 .iter()
@@ -2002,16 +2009,23 @@ impl ManagedFilesystem {
                     inode: ino,
                     offset: start,
                 };
-                let mut bytes = if within == 0 && amount == self.block_size as usize {
-                    Vec::new()
+                let input = &data[done..done + amount];
+                let mut partial;
+                let bytes = if within == 0 && amount == self.block_size as usize {
+                    input
                 } else {
-                    self.inner.read_plain(view, key)?.unwrap_or_default()
+                    partial = if start >= node.size {
+                        Vec::new()
+                    } else {
+                        self.inner.read_plain(view, key)?.unwrap_or_default()
+                    };
+                    partial.resize(partial.len().max(within + amount), 0);
+                    partial[within..within + amount].copy_from_slice(input);
+                    &partial
                 };
-                bytes.resize(bytes.len().max(within + amount), 0);
-                bytes[within..within + amount].copy_from_slice(&data[done..done + amount]);
                 let (object, payloads) = self
                     .inner
-                    .stage_native(&mut tx, view, key, &bytes, &placement)?;
+                    .stage_native(&mut tx, view, key, bytes, &placement)?;
                 for payload in &payloads {
                     total_payload = total_payload
                         .checked_add(payload.len())

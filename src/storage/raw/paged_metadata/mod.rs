@@ -822,6 +822,16 @@ impl<K: TreeKey> MetadataTree<K> {
             ));
         }
         for member in &mut self.members {
+            // A paired, already verified certificate belongs to the exact
+            // current root. The exclusive writer cannot lose it without a
+            // failed publication or a topology change. Do not rewrite and
+            // flush it again before every payload transaction.
+            if member
+                .root_slot(self.current)
+                .is_some_and(|slot| member.has_verified_certificate(slot))
+            {
+                continue;
+            }
             member.certify(&*self.backend, self.namespace, self.current)?;
         }
         Ok(())

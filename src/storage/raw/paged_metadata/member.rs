@@ -946,6 +946,12 @@ impl<K: TreeKey> Member<K> {
         self.free.0.values().copied().sum::<u64>() - self.free.0.keys().sum::<u64>()
     }
 
+    pub(super) fn has_verified_certificate(&self, slot: usize) -> bool {
+        self.is_certified(slot)
+            && self.paired(slot)
+            && self.allocator_heads_valid.iter().all(|valid| *valid)
+    }
+
     pub(super) fn is_certified(&self, slot: usize) -> bool {
         self.roots[slot].is_some() && self.roots[slot] == self.certificates[slot]
     }

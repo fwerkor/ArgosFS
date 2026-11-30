@@ -100,13 +100,8 @@ pub(super) fn mount_root(
                 if !kernel_posix_acl {
                     bail!("nfs4_acl conflicts with default_permissions");
                 }
-                // Kernel DAC would run ahead of this filesystem's own
-                // authorization and defeat every ACL grant, so the option
-                // cannot take effect. Refusing the mount would break existing
-                // automation for a request that is a no-op here.
-                eprintln!(
-                    "note: default_permissions is ignored; this filesystem enforces POSIX DAC and NFSv4 ACLs itself"
-                )
+                // FUSE_POSIX_ACL already negotiates kernel DAC. Keep the
+                // explicit spelling for compatibility with mount helpers.
             }
             "direct_io" => {
                 if cache_mode == CacheMode::Writeback {
@@ -150,17 +145,15 @@ pub(super) fn mount_root(
             _ => bail!("unsupported or conflicting root mount option: {option}"),
         }
     }
-    if cache_mode == CacheMode::Auto {
-        cache_mode = if !readonly
-            && options
+    if cache_mode == CacheMode::Auto
+        && (readonly
+            || !kernel_posix_acl
+            || options
                 .iter()
                 .flat_map(|s| s.split(','))
-                .any(|v| v == "default_permissions")
-        {
-            CacheMode::Writeback
-        } else {
-            CacheMode::Buffered
-        };
+                .any(|v| v == "sync" || v == "dirsync"))
+    {
+        cache_mode = CacheMode::Buffered;
     }
     if readonly {
         crate::frontend::managed_readonly::mount_with_monitor(

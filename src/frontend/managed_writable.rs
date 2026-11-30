@@ -1,4 +1,5 @@
 //! Writable FUSE frontend for certified disk-resident metadata.
+use super::managed_cache::NamespaceCache;
 use super::managed_permissions::{access_mask, open_mask, xattr_mask, Identity};
 use super::managed_readonly::{attr, errno, kind};
 use crate::acl::nfs4::*;
@@ -25,6 +26,17 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 const TTL: Duration = Duration::ZERO;
+const ATTR_TTL: Duration = Duration::from_secs(5);
+
+fn attribute_ttl(kernel_posix_acl: bool, node: &NamespaceInode) -> Duration {
+    // The kernel invalidates attributes after setattr/setxattr and writes.
+    // Ordered ACL decisions remain daemon-authoritative and uncached.
+    if kernel_posix_acl && node.nfs4_acl.is_none() {
+        ATTR_TTL
+    } else {
+        TTL
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Handle {
@@ -66,7 +78,8 @@ struct State {
     /// Shared with the frontend so `statfs` can read it without the state
     /// lock; commits clear it.
     statfs: Arc<parking_lot::Mutex<StatfsCache>>,
-    lookups: BTreeMap<u64, u64>,
+    lookups: parking_lot::Mutex<BTreeMap<u64, u64>>,
+    namespace_cache: NamespaceCache,
     handles: BTreeMap<u64, Handle>,
     next: u64,
     ops: u64,
@@ -106,19 +119,19 @@ impl State {
         }
         result
     }
-    fn lookup_ref(&mut self, ino: u64) {
+    fn lookup_ref(&self, ino: u64) {
         if ino != 1 {
-            let n = self.lookups.entry(ino).or_default();
+            let mut lookups = self.lookups.lock();
+            let n = lookups.entry(ino).or_default();
             *n = n.saturating_add(1);
         }
     }
     fn held(&self, ino: u64) -> bool {
-        self.lookups.get(&ino).copied().unwrap_or(0) != 0
+        self.lookups.lock().get(&ino).copied().unwrap_or(0) != 0
             || self.handles.values().any(|h| h.ino == ino)
     }
     fn reap(&mut self, ino: u64) -> Result<()> {
-        if !self.held(ino) {
-            self.fs.reap_orphan(&self.view, ino)?;
+        if !self.held(ino) && self.fs.reap_orphan(&self.view, ino)? {
             self.refresh_statfs()?;
         }
         Ok(())
@@ -138,11 +151,11 @@ impl State {
             .filter(|h| h.ino == ino.0 && h.dir == dir)
     }
     fn stat(&self, id: u64) -> Result<NamespaceInode> {
-        self.fs.stat(&self.view, id)
+        self.namespace_cache.stat(&self.fs, &self.view, id)
     }
     fn child(&self, parent: u64, name: &OsStr) -> Result<u64> {
-        self.fs
-            .lookup(&self.view, parent, name.as_bytes())?
+        self.namespace_cache
+            .lookup(&self.fs, &self.view, parent, name.as_bytes())?
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))
     }
     fn metadata_headroom(&mut self) -> Result<()> {
@@ -300,9 +313,14 @@ pub(crate) enum CacheMode {
 }
 
 impl CacheMode {
-    fn open_flags(self) -> FopenFlags {
+    fn open_flags(self, flags: i32) -> FopenFlags {
         if self == Self::Direct {
             FopenFlags::FOPEN_DIRECT_IO
+        } else if flags & libc::O_ACCMODE == libc::O_RDONLY {
+            // Exclusive mount ownership prevents out-of-band content changes.
+            // Preserve the page cache on a read-only reopen, just as the old
+            // frontend did; writable opens still negotiate normal coherence.
+            FopenFlags::FOPEN_KEEP_CACHE
         } else {
             FopenFlags::empty()
         }
@@ -329,7 +347,8 @@ impl ManagedWritable {
             view,
             layout,
             statfs: Arc::new(parking_lot::Mutex::new(StatfsCache { values: None })),
-            lookups: BTreeMap::new(),
+            lookups: parking_lot::Mutex::new(BTreeMap::new()),
+            namespace_cache: NamespaceCache::default(),
             handles: BTreeMap::new(),
             next: 1,
             ops: 0,
@@ -357,7 +376,7 @@ impl ManagedWritable {
             writes,
             creates,
             workers,
-            cache_mode: CacheMode::Buffered,
+            cache_mode: CacheMode::Auto,
             kernel_posix_acl: true,
         })
     }
@@ -398,7 +417,8 @@ impl Filesystem for ManagedWritable {
                 "kernel writeback requires kernel permission checks",
             ));
         }
-        let enabled = self.cache_mode == CacheMode::Writeback
+        let enabled = self.kernel_posix_acl
+            && matches!(self.cache_mode, CacheMode::Auto | CacheMode::Writeback)
             && cfg
                 .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
                 .is_ok();
@@ -436,7 +456,7 @@ impl Filesystem for ManagedWritable {
         self.workers.shutdown();
         let mut s = self.state.write();
         s.shutting_down = true;
-        s.lookups.clear();
+        s.lookups.get_mut().clear();
         s.handles.clear();
         let State { fs, view, .. } = &mut *s;
         while matches!(fs.recover_orphans(view,128),Ok(n) if n>0) {}
@@ -446,13 +466,17 @@ impl Filesystem for ManagedWritable {
         let who = Identity::request(req);
         let name = name.to_owned();
         let state = self.state.clone();
+        let kernel_posix_acl = self.kernel_posix_acl;
         self.workers.submit(move || {
-            let mut s = state.write();
+            // Hold a shared namespace guard until the lookup reference is
+            // recorded. Unlink/rename still exclude this operation.
+            let s = state.read();
             let result = (|| {
-                who.check(&s.stat(parent.0)?, EXECUTE)?;
+                let directory = s.stat(parent.0)?;
+                who.check(&directory, EXECUTE)?;
                 let id = match name.as_bytes() {
-                    b"." => parent.0,
-                    b".." => s.stat(parent.0)?.parent,
+                    b"." => return Ok(directory),
+                    b".." => directory.parent,
                     _ => s.child(parent.0, &name)?,
                 };
                 s.stat(id)
@@ -460,7 +484,14 @@ impl Filesystem for ManagedWritable {
             match result {
                 Ok(n) => {
                     s.lookup_ref(n.id);
-                    reply.entry(&TTL, &attr(&n), Generation(0));
+                    // Keep mutable name entries uncached: an ordered ACL can
+                    // change on the parent while this mount is active.
+                    reply.entry_with_ttls(
+                        &attribute_ttl(kernel_posix_acl, &n),
+                        &TTL,
+                        &attr(&n),
+                        Generation(0),
+                    );
                 }
                 Err(e) => reply.error(errno(&e)),
             }
@@ -470,10 +501,13 @@ impl Filesystem for ManagedWritable {
         let state = self.state.clone();
         self.workers.submit(move || {
             let mut s = state.write();
-            if let Some(n) = s.lookups.get_mut(&ino.0) {
-                *n = n.saturating_sub(nlookup);
-                if *n == 0 {
-                    s.lookups.remove(&ino.0);
+            {
+                let lookups = s.lookups.get_mut();
+                if let Some(n) = lookups.get_mut(&ino.0) {
+                    *n = n.saturating_sub(nlookup);
+                    if *n == 0 {
+                        lookups.remove(&ino.0);
+                    }
                 }
             }
             if let Err(e) = s.reap(ino.0) {
@@ -484,12 +518,13 @@ impl Filesystem for ManagedWritable {
     fn getattr(&self, req: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         let who = Identity::request(req);
         let state = self.state.clone();
+        let kernel_posix_acl = self.kernel_posix_acl;
         self.workers.submit(move || {
             match state.read().stat(ino.0).and_then(|n| {
                 who.check(&n, READ_ATTRIBUTES)?;
                 Ok(n)
             }) {
-                Ok(n) => reply.attr(&TTL, &attr(&n)),
+                Ok(n) => reply.attr(&attribute_ttl(kernel_posix_acl, &n), &attr(&n)),
                 Err(e) => reply.error(errno(&e)),
             }
         });
@@ -627,13 +662,14 @@ impl Filesystem for ManagedWritable {
     }
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let who = Identity::request(req);
-        let open_flags = self.cache_mode.open_flags();
+        let open_flags = self.cache_mode.open_flags(flags.0);
         let state = self.state.clone();
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                who.check(&s.stat(ino.0)?, open_mask(flags.0))?;
-                if s.stat(ino.0)?.kind != NamespaceKind::File {
+                let node = s.stat(ino.0)?;
+                who.check(&node, open_mask(flags.0))?;
+                if node.kind != NamespaceKind::File {
                     return Err(ArgosError::IsDirectory(ino.0.to_string()));
                 }
                 if flags.0 & libc::O_TRUNC != 0 && flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
@@ -882,7 +918,12 @@ impl Filesystem for ManagedWritable {
                 reply.error(Errno::EBADF);
                 return;
             }
-            empty(reply, s.sync_request());
+            // Kernel writeback has delivered dirty pages before FLUSH. All
+            // successful write replies already certify their payload and root.
+            // Retain replica repair/error reporting, without a second global
+            // device flush for each close (including duplicate descriptors).
+            let result = s.fs.finish_committed();
+            empty(reply, result);
         });
     }
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
@@ -927,7 +968,7 @@ impl Filesystem for ManagedWritable {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        let open_flags = self.cache_mode.open_flags();
+        let open_flags = self.cache_mode.open_flags(flags);
         self.creates.submit(
             create_group::Spec {
                 parent: parent.0,
@@ -1216,8 +1257,9 @@ impl Filesystem for ManagedWritable {
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                who.check(&s.stat(ino.0)?, READ_DATA)?;
-                if s.stat(ino.0)?.kind != NamespaceKind::Directory {
+                let node = s.stat(ino.0)?;
+                who.check(&node, READ_DATA)?;
+                if node.kind != NamespaceKind::Directory {
                     return Err(ArgosError::NotDirectory(ino.0.to_string()));
                 }
                 s.handle(ino.0, flags.0, true)
@@ -1272,20 +1314,24 @@ impl Filesystem for ManagedWritable {
                 }
                 let mut index = offset.saturating_sub(2);
                 loop {
-                    let (entries, more) = s.fs.readdir_at(&s.view, ino.0, index, 64)?;
-                    if entries.is_empty() {
+                    let (start, page) = s
+                        .namespace_cache
+                        .directory_page(&s.fs, &s.view, ino.0, index)?;
+                    let (entries, more) = page.as_ref();
+                    let skip = (index - start) as usize;
+                    if skip >= entries.len() {
                         return Ok(());
                     }
-                    for (name, id) in entries {
-                        let n = s.stat(id)?;
+                    for (name, id) in &entries[skip..] {
+                        let n = s.stat(*id)?;
                         index = index.checked_add(1).ok_or_else(|| {
                             ArgosError::Invalid("directory cookie overflow".into())
                         })?;
-                        if reply.add(INodeNo(id), index + 2, kind(&n), OsStr::from_bytes(&name)) {
+                        if reply.add(INodeNo(*id), index + 2, kind(&n), OsStr::from_bytes(name)) {
                             return Ok(());
                         }
                     }
-                    if !more {
+                    if !*more {
                         return Ok(());
                     }
                 }
@@ -1511,7 +1557,11 @@ pub fn mount_pool(
         MountServices {
             monitor_only: false,
             metrics: None,
-            cache_mode: CacheMode::Buffered,
+            cache_mode: if kernel_posix_acl {
+                CacheMode::Auto
+            } else {
+                CacheMode::Buffered
+            },
             kernel_posix_acl,
         },
     )

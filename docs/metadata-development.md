@@ -1205,3 +1205,34 @@ membership changes. These are not FUSE mount or physical power-cut benchmarks.
   a member without historical allocations, and reopen. The old historical
   content and live file remain readable. Removal of a pinned member fails
   closed. No actual power-cut or production FUSE performance claim.
+
+## Certified production hot paths
+
+The mounted namespace has bounded, generation-keyed decoded inode, positive
+and negative name, and aligned directory-page caches. A certified logical
+root change invalidates all three; fenced writers cannot serve cached records.
+Directory pages prime name lookup for subsequent stat/open. Lookups hold a
+shared namespace guard while recording lookup references. Native POSIX
+attributes receive a five-second kernel TTL, while ordered ACL authorization
+remains uncached. Writable name entries retain zero kernel TTL because parent
+ordered ACLs may change at runtime; read-only POSIX views can cache entries.
+
+The default POSIX mount automatically negotiates kernel writeback where
+available. Direct I/O, explicit no_kernel_writeback, synchronous root mounts
+and ordered-ACL mounts retain their non-writeback paths; explicit
+kernel_writeback still requires kernel support. Ordinary kernel writeback
+may stage dirty pages until writeback/fsync. A completed daemon write still
+requires certified publication. Read-only reopen retains coherent kernel
+page-cache data. FLUSH confirms committed replicas without repeating the
+whole-device barrier; explicit fsync still performs it. A verified certificate
+for an intact paired current root is reused rather than rewritten.
+
+Groups accept up to sixteen independent writes or a contiguous run on the
+same handle (four MiB aggregate); write-through append resolves each EOF
+separately. A combined pre-publication semantic failure retries individual
+requests; a failed/ambiguous durability operation never does. Independent
+creates group up to 32 requests. Whole-block writes borrow the input directly,
+new partial blocks avoid unnecessary old-data reads, and healthy foreground
+reads authenticate only data shards; parity is read for recovery and all
+shards remain checked by scrub/repair. The decoded logical digest and
+AEAD checks are preserved.

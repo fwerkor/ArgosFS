@@ -878,12 +878,22 @@ impl ManagedObjectGraph {
     }
 
     fn read_shards(&self, encoding: &FileBlock) -> Result<Vec<Option<Vec<u8>>>> {
+        self.read_shards_mode(encoding, None)
+    }
+
+    // Foreground reads need only authenticated data shards when all are
+    // present. Scrub/repair and verification always use read_shards instead.
+    fn read_shards_mode(
+        &self,
+        encoding: &FileBlock,
+        data_count: Option<usize>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
         if encoding.shards.is_empty() || encoding.shards.len() > MAX_SHARDS {
             return Err(corrupt("invalid managed shard count"));
         }
         let mut payloads = Vec::new();
         let mut total = 0usize;
-        for shard in &encoding.shards {
+        for (index, shard) in encoding.shards.iter().enumerate() {
             let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
                 return Err(corrupt("missing managed extent"));
             };
@@ -907,6 +917,10 @@ impl ManagedObjectGraph {
                 .ok_or_else(|| corrupt("managed read exceeds budget"))?;
             if shard.size == 0 || shard.size as u64 > extent.length {
                 return Err(corrupt("invalid managed shard size"));
+            }
+            if data_count.is_some_and(|k| index >= k && payloads[..k].iter().all(Option::is_some)) {
+                payloads.push(None);
+                continue;
             }
             if self.degraded
                 && !self
