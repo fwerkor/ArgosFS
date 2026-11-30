@@ -1,5 +1,5 @@
 //! Bounded cross-inode group commit for concurrent FUSE writes. Callers
-//! wait for the certified outcome, never acknowledge queued dirty data.
+//! receive their replies only after the certified outcome is known.
 use super::*;
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -14,7 +14,7 @@ struct Job {
     fh: FileHandle,
     offset: u64,
     data: Vec<u8>,
-    reply: mpsc::Sender<Outcome>,
+    reply: Box<dyn FnOnce(Outcome) + Send>,
 }
 pub(super) struct Queue {
     sender: Option<SyncSender<Job>>,
@@ -22,7 +22,7 @@ pub(super) struct Queue {
 }
 impl Queue {
     pub(super) fn start(state: Arc<RwLock<State>>) -> Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel::<Job>(32);
+        let (sender, receiver) = mpsc::sync_channel::<Job>(256);
         let worker = thread::Builder::new()
             .name("argosfs-write-group".into())
             .spawn(move || run(state, receiver))?;
@@ -31,31 +31,43 @@ impl Queue {
             worker: Some(worker),
         })
     }
-    pub(super) fn submit(&self, ino: INodeNo, fh: FileHandle, offset: u64, data: &[u8]) -> Outcome {
+    pub(super) fn submit(
+        &self,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        reply: impl FnOnce(Outcome) + Send + 'static,
+    ) {
         if data.len() > 1024 * 1024 {
-            return Err(Errno::EFBIG);
+            reply(Err(Errno::EFBIG));
+            return;
         }
-        let (reply, receive) = mpsc::channel();
-        self.sender
-            .as_ref()
-            .ok_or(Errno::EIO)?
-            .send(Job {
-                ino,
-                fh,
-                offset,
-                data: data.to_vec(),
-                reply,
-            })
-            .map_err(|_| Errno::EIO)?;
-        receive.recv().unwrap_or(Err(Errno::EIO))
+        let Some(sender) = &self.sender else {
+            reply(Err(Errno::EIO));
+            return;
+        };
+        if let Err(error) = sender.send(Job {
+            ino,
+            fh,
+            offset,
+            data: data.to_vec(),
+            reply: Box::new(reply),
+        }) {
+            (error.0.reply)(Err(Errno::EIO));
+        }
     }
-}
-impl Drop for Queue {
-    fn drop(&mut self) {
+
+    pub(super) fn shutdown(&mut self) {
         self.sender.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+impl Drop for Queue {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
@@ -92,6 +104,12 @@ fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
         execute(&mut state.write(), group);
     }
 }
+// The kernel has already chosen the offset of every buffered write in
+// writeback mode, including page fills through an O_APPEND descriptor.
+fn append_at_eof(kernel_writeback: bool, flags: i32) -> bool {
+    !kernel_writeback && flags & libc::O_APPEND != 0
+}
+
 fn offset(state: &State, job: &Job) -> std::result::Result<u64, Errno> {
     if state.shutting_down {
         return Err(Errno::EIO);
@@ -100,7 +118,7 @@ fn offset(state: &State, job: &Job) -> std::result::Result<u64, Errno> {
         .get(job.ino, job.fh, false)
         .filter(|h| h.flags & libc::O_ACCMODE != libc::O_RDONLY)
         .ok_or(Errno::EBADF)?;
-    if handle.flags & libc::O_APPEND != 0 {
+    if append_at_eof(state.kernel_writeback, handle.flags) {
         Ok(state.stat(job.ino.0).map_err(|e| errno(&e))?.size)
     } else {
         Ok(job.offset)
@@ -114,12 +132,12 @@ fn individual(state: &mut State, job: Job, offset: u64) {
         state.write_transactions = state.write_transactions.saturating_add(1);
         state.maintenance();
     }
-    let _ = job.reply.send(result.map_err(|e| errno(&e)));
+    (job.reply)(result.map_err(|e| errno(&e)));
 }
 fn execute(state: &mut State, group: Vec<Job>) {
     if let Err(err) = state.metadata_headroom() {
         for job in group {
-            let _ = job.reply.send(Err(errno(&err)));
+            (job.reply)(Err(errno(&err)));
         }
         return;
     }
@@ -128,7 +146,7 @@ fn execute(state: &mut State, group: Vec<Job>) {
         match offset(state, &job) {
             Ok(offset) => valid.push((job, offset)),
             Err(err) => {
-                let _ = job.reply.send(Err(err));
+                (job.reply)(Err(err));
             }
         }
     }
@@ -152,7 +170,7 @@ fn execute(state: &mut State, group: Vec<Job>) {
             state.grouped_writes = state.grouped_writes.saturating_add(valid.len() as u64);
             state.maintenance();
             for (job, _) in valid {
-                let _ = job.reply.send(Ok(job.data.len()));
+                (job.reply)(Ok(job.data.len()));
             }
         }
         Err(error)
@@ -177,8 +195,21 @@ fn execute(state: &mut State, group: Vec<Job>) {
         }
         Err(error) => {
             for (job, _) in valid {
-                let _ = job.reply.send(Err(errno(&error)));
+                (job.reply)(Err(errno(&error)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_uses_kernel_offset_only_in_writeback_mode() {
+        assert!(append_at_eof(false, libc::O_WRONLY | libc::O_APPEND));
+        assert!(!append_at_eof(true, libc::O_WRONLY | libc::O_APPEND));
+        assert!(!append_at_eof(false, libc::O_RDWR));
+        assert!(!append_at_eof(true, libc::O_RDWR));
     }
 }

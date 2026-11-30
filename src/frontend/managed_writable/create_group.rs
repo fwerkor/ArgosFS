@@ -21,7 +21,7 @@ struct Job {
     name: Vec<u8>,
     flags: i32,
     who: Identity,
-    reply: mpsc::Sender<Outcome>,
+    reply: Option<Box<dyn FnOnce(Outcome) + Send>>,
 }
 pub(super) struct Queue {
     sender: Option<SyncSender<Job>>,
@@ -38,27 +38,45 @@ impl Queue {
             worker: Some(worker),
         })
     }
-    pub(super) fn submit(&self, spec: Spec, name: &[u8], flags: i32, who: Identity) -> Outcome {
-        let (reply, receive) = mpsc::channel();
-        self.sender
-            .as_ref()
-            .ok_or(Errno::EIO)?
-            .send(Job {
-                spec,
-                name: name.to_vec(),
-                flags,
-                who,
-                reply,
-            })
-            .map_err(|_| Errno::EIO)?;
-        receive.recv().unwrap_or(Err(Errno::EIO))
+    pub(super) fn submit(
+        &self,
+        spec: Spec,
+        name: &[u8],
+        flags: i32,
+        who: Identity,
+        reply: impl FnOnce(Outcome) + Send + 'static,
+    ) {
+        let Some(sender) = &self.sender else {
+            reply(Err(Errno::EIO));
+            return;
+        };
+        if let Err(error) = sender.send(Job {
+            spec,
+            name: name.to_vec(),
+            flags,
+            who,
+            reply: Some(Box::new(reply)),
+        }) {
+            error.0.complete(Err(Errno::EIO));
+        }
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 impl Drop for Queue {
     fn drop(&mut self) {
-        self.sender.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        self.shutdown();
+    }
+}
+impl Job {
+    fn complete(mut self, result: Outcome) {
+        if let Some(reply) = self.reply.take() {
+            reply(result);
         }
     }
 }
@@ -101,7 +119,7 @@ fn finish(state: &mut State, job: Job, id: u64) {
         state.lookup_ref(id);
         Ok((n, h))
     })();
-    let _ = job.reply.send(result.map_err(|e| errno(&e)));
+    job.complete(result.map_err(|e| errno(&e)));
 }
 fn individual(state: &mut State, job: Job) {
     let spec = job.spec;
@@ -121,20 +139,20 @@ fn individual(state: &mut State, job: Job) {
             state.maintenance();
         }
         Err(e) => {
-            let _ = job.reply.send(Err(errno(&e)));
+            job.complete(Err(errno(&e)));
         }
     }
 }
 fn execute(state: &mut State, mut group: Vec<Job>) {
     if state.shutting_down || state.fs.configuration_fenced() {
         for job in group {
-            let _ = job.reply.send(Err(Errno::EIO));
+            job.complete(Err(Errno::EIO));
         }
         return;
     }
     if let Err(err) = state.metadata_headroom() {
         for job in group {
-            let _ = job.reply.send(Err(errno(&err)));
+            job.complete(Err(errno(&err)));
         }
         return;
     }
@@ -143,7 +161,9 @@ fn execute(state: &mut State, mut group: Vec<Job>) {
             .stat(job.spec.parent)
             .and_then(|n| job.who.create(&n, NamespaceKind::File));
         if let Err(e) = result {
-            let _ = job.reply.send(Err(errno(&e)));
+            if let Some(reply) = job.reply.take() {
+                reply(Err(errno(&e)));
+            }
             false
         } else {
             true
@@ -201,7 +221,7 @@ fn execute(state: &mut State, mut group: Vec<Job>) {
         }
         Err(e) => {
             for job in group {
-                let _ = job.reply.send(Err(errno(&e)));
+                job.complete(Err(errno(&e)));
             }
         }
     }
@@ -265,7 +285,9 @@ mod tests {
                     gid: spec.gid,
                     groups: Some(vec![spec.gid]),
                 },
-                reply,
+                reply: Some(Box::new(move |result| {
+                    let _ = reply.send(result);
+                })),
             });
             results.push(receive);
         }

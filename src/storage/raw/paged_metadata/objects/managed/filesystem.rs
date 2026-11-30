@@ -719,19 +719,11 @@ impl ManagedFilesystem {
     pub fn view_writable(&self, view: &str) -> Result<bool> {
         Ok(self.edit()?.view(view)?.writable)
     }
-    /// No deferred data writes are held by the managed engine.
-    ///
-    /// Every write already completed its data flush, readback verification and
-    /// certified metadata publication before returning, so fsync only has to
-    /// push device caches. Re-running the all-member barrier here would add a
-    /// full authenticated root read per member to every fsync for no
-    /// additional durability.
+    /// Sync must confirm the certified recovery base as well as flush device
+    /// caches. Do not report success if a required member or root has failed
+    /// since the last data transaction.
     pub fn sync(&mut self) -> Result<()> {
-        if self.inner.graph.tree.fenced {
-            return Err(ArgosError::IndeterminateCommit(
-                "managed graph must reopen".into(),
-            ));
-        }
+        self.inner.ensure_data_barrier()?;
         self.inner.graph.tree.backend.flush_all()
     }
     /// Bounded maintenance after foreground transactions. Rotate only

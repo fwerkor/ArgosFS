@@ -959,14 +959,17 @@ frontend, all measured on a real mount:
 - `statfs` serves cached figures and never takes the state lock, so it stays
   answerable during a synchronous certified commit: 0.5-2.6 ms under four
   concurrent writers, against roughly 1200 ms when it re-read the counters.
-- The current direct-I/O frontend does not yet preserve shared writable
-  mmap, copy_file_range and kernel writeback behavior. These are regressions,
-  not accepted limitations: the original mounted compatibility assertions
-  remain required.
-- The statfs regression retains its original two-request-worker configuration,
-  500 ms latency limit and 240 s watchdog. The current request-worker clamp
-  and synchronous commit path need further work; cached statfs alone is not
-  proof of full request responsiveness.
+- Buffered and direct-I/O handles, explicit writeback selection, grouped
+  asynchronous write/create replies, bounded execution queues and
+  committed-capacity snapshots are implemented. The kernel chooses append
+  offsets in writeback mode; only non-writeback writes resolve EOF in the
+  daemon. Cache fills through write-only handles are allowed only in
+  negotiated writeback mode. The queues drain before orphan recovery and
+  lease release. The original compatibility assertions remain required.
+- The original two-request-worker configuration is no longer clamped to
+  four workers. The 500 ms latency and 240 s watchdog remain mandatory;
+  qualification is pending. Backpressure can block request dispatch when
+  a bounded queue fills. This is not a claim of lock-free commit publication.
 
 Remaining gates, stated plainly:
 
@@ -985,7 +988,7 @@ Remaining gates, stated plainly:
    required.
 3. Under sustained concurrent writers, `statfs` is now fast but other
    management requests still wait behind commits on a small worker pool. The
-   original probe is required; a nonblocking commit path is not implemented.
+   original probe is required; certification still serializes stateful work.
 4. A small number of excluded concurrency tests in the legacy data plane are
    timing sensitive under high parallelism. They fail on the base commit as
    well; the suite is stable at two threads and serial. They are not used to

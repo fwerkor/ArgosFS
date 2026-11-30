@@ -129,15 +129,12 @@ pub(super) fn mount_root(
         bail!("privileged root mount options require root");
     }
     let mut config = Config::default();
-    // A certified commit runs synchronously on the requesting worker, so a
-    // worker blocked in a commit cannot serve a concurrent statfs. Keep a
-    // floor of four workers: enough to answer management requests while
-    // writers commit, without pretending the mount can run on one or two.
+    // FUSE request readers dispatch stateful work to execution queues.
     config.n_threads = Some(
         std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .map(|n| n.clamp(4, 64))
+            .map(|n| n.clamp(1, 64))
             .unwrap_or(8),
     );
     // The filesystem performs all authorization itself: POSIX DAC for inodes
@@ -149,6 +146,8 @@ pub(super) fn mount_root(
         config.mount_options.push(MountOption::RO);
     }
 
+    use crate::frontend::managed_writable::CacheMode;
+    let mut cache_mode = CacheMode::Auto;
     for option in options.iter().flat_map(|s| s.split(',')) {
         match option {
             "" => {}
@@ -160,6 +159,26 @@ pub(super) fn mount_root(
                 eprintln!(
                     "note: default_permissions is ignored; this filesystem enforces POSIX DAC and NFSv4 ACLs itself"
                 )
+            }
+            "direct_io" => {
+                if cache_mode == CacheMode::Writeback {
+                    bail!("direct_io conflicts with kernel_writeback");
+                }
+                cache_mode = CacheMode::Direct;
+            }
+            "no_kernel_writeback" => {
+                if cache_mode == CacheMode::Writeback {
+                    bail!("conflicting writeback options");
+                }
+                if cache_mode != CacheMode::Direct {
+                    cache_mode = CacheMode::Buffered;
+                }
+            }
+            "kernel_writeback" => {
+                if readonly || !matches!(cache_mode, CacheMode::Auto | CacheMode::Writeback) {
+                    bail!("kernel_writeback requires writable buffered I/O");
+                }
+                cache_mode = CacheMode::Writeback;
             }
             "allow_other" => config.acl = SessionACL::All,
             "allow_root" if config.acl != SessionACL::All => config.acl = SessionACL::RootAndOwner,
@@ -180,6 +199,18 @@ pub(super) fn mount_root(
             _ => bail!("unsupported or conflicting root mount option: {option}"),
         }
     }
+    if cache_mode == CacheMode::Auto {
+        cache_mode = if !readonly
+            && options
+                .iter()
+                .flat_map(|s| s.split(','))
+                .any(|v| v == "default_permissions")
+        {
+            CacheMode::Writeback
+        } else {
+            CacheMode::Buffered
+        };
+    }
     if readonly {
         crate::frontend::managed_readonly::mount_with_monitor(
             pool.fs,
@@ -198,7 +229,11 @@ pub(super) fn mount_root(
             target,
             control_socket,
             config,
-            (true, metrics),
+            crate::frontend::managed_writable::MountServices {
+                monitor_only: true,
+                metrics,
+                cache_mode,
+            },
         )?;
     }
     Ok(())

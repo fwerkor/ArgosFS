@@ -201,6 +201,7 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
             json!({"id":pool.fs.fork_view(&state.view,&name,false)?})
         }
     };
+    state.refresh_statfs()?;
     Ok(value)
 }
 fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> std::io::Result<()> {
