@@ -136,8 +136,20 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
     };
     if matches!(request, ControlRequest::Info) {
         let counters = *state.counters.lock();
+        // A fenced tree cannot authenticate logical records. Return physical
+        // diagnostics and explicitly unavailable logical fields instead of
+        // hiding the fence itself behind a failed metadata read.
+        let fenced = pool.fs.configuration_fenced();
+        let (free, health) = if fenced {
+            (None, None)
+        } else {
+            (
+                pool.fs.minimum_backed_free_pages()?,
+                Some(pool.member_health()?),
+            )
+        };
         return Ok(
-            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":pool.fs.minimum_backed_free_pages()?,"fenced":pool.fs.configuration_fenced(),"metadata_replicas":pool.fs.metadata_replica_health(),"disk_health":pool.member_health()?,"write_transactions":counters.write_transactions,"grouped_writes":counters.grouped_writes,"create_transactions":counters.create_transactions,"grouped_creates":counters.grouped_creates,"write_transaction_errors":counters.write_errors,"create_transaction_errors":counters.create_errors,"sync_errors":counters.sync_errors,"sync_requests":counters.sync_requests}),
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":free,"fenced":fenced,"metadata_replicas":pool.fs.metadata_replica_health(),"disk_health":health,"write_transactions":counters.write_transactions,"grouped_writes":counters.grouped_writes,"create_transactions":counters.create_transactions,"grouped_creates":counters.grouped_creates,"write_transaction_errors":counters.write_errors,"create_transaction_errors":counters.create_errors,"sync_errors":counters.sync_errors,"sync_requests":counters.sync_requests}),
         );
     }
     if pool.fs.configuration_fenced() {
@@ -773,10 +785,10 @@ mod tests {
         let server = Server::start(&socket, fs.state.clone(), None).unwrap();
         assert!(Server::start(&socket, fs.state.clone(), None).is_err());
         assert!(control_request(&socket, &ControlRequest::ExtendMetadata { bytes: 1 }).is_err());
-        assert_eq!(
-            control_request(&socket, &ControlRequest::Info).unwrap()["fenced"],
-            true
-        );
+        let info = control_request(&socket, &ControlRequest::Info).unwrap();
+        assert_eq!(info["fenced"], true);
+        assert!(info["disk_health"].is_null());
+        assert!(info["minimum_backed_free_pages"].is_null());
         assert!(fs.state.read().fs.stat("live", 1).is_err());
         assert!(control_request(&socket, &ControlRequest::Health).is_err());
         assert!(control_request(

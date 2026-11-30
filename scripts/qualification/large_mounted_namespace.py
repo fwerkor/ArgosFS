@@ -105,9 +105,16 @@ class Pool:
             image = self.work / f"member-{index}.img"
             with image.open("wb") as file:
                 file.truncate(self.args.member_bytes)
-            device = str(image) if self.args.images else run(
-                "losetup", "--find", "--show", image
-            ).strip()
+            if self.args.images:
+                device = str(image)
+            else:
+                # Keep diagnostic stderr out of the machine-readable path.
+                device = subprocess.run(
+                    ["losetup", "--find", "--show", str(image)], check=True,
+                    text=True, stdout=subprocess.PIPE,
+                ).stdout.strip()
+                if not device.startswith("/dev/loop") or not device[9:].isdigit():
+                    raise RuntimeError(f"invalid loop device path: {device!r}")
             self.devices.append(device)
         self.command(
             "mkfs", "--backend", "loop" if self.args.images else "raw",
@@ -296,11 +303,12 @@ def main():
     parser.add_argument("--entries", type=int, default=333_000)
     parser.add_argument("--control-entries", type=int, default=18_206)
     parser.add_argument("--min-bytes", type=int, default=9_200_000_000)
-    parser.add_argument("--member-bytes", type=int, default=31_300_000_000)
+    parser.add_argument("--member-bytes", type=int, default=31_300_000_256)
     parser.add_argument("--images", action="store_true",
                         help="Use regular loop images for local smoke testing")
     args = parser.parse_args()
-    if not 0 < args.control_entries < args.entries or args.min_bytes < 0:
+    if (not 0 < args.control_entries < args.entries or args.min_bytes < 0
+            or args.member_bytes <= 0 or args.member_bytes % 512):
         parser.error("invalid fixture size")
     args.artifacts = args.artifacts.resolve()
     args.artifacts.mkdir(parents=True, exist_ok=True)

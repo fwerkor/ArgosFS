@@ -415,7 +415,12 @@ mod tests {
             gid: 0,
             groups: Some(vec![0]),
         };
-        assert!(root.check(&n, READ_DATA | WRITE_DATA | EXECUTE).is_ok());
+        assert!(root.check(&n, READ_DATA | WRITE_DATA).is_ok());
+        assert!(root.check(&n, EXECUTE).is_err());
+        let executable = node(0o641, None);
+        assert!(root
+            .check(&executable, READ_DATA | WRITE_DATA | EXECUTE)
+            .is_ok());
         // An unauthenticated group list must not silently grant group access.
         let opaque = Identity {
             uid: 2000,
