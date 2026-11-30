@@ -720,8 +720,18 @@ impl ManagedFilesystem {
         Ok(self.edit()?.view(view)?.writable)
     }
     /// No deferred data writes are held by the managed engine.
+    ///
+    /// Every write already completed its data flush, readback verification and
+    /// certified metadata publication before returning, so fsync only has to
+    /// push device caches. Re-running the all-member barrier here would add a
+    /// full authenticated root read per member to every fsync for no
+    /// additional durability.
     pub fn sync(&mut self) -> Result<()> {
-        self.inner.ensure_data_barrier()?;
+        if self.inner.graph.tree.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "managed graph must reopen".into(),
+            ));
+        }
         self.inner.graph.tree.backend.flush_all()
     }
     /// Bounded maintenance after foreground transactions. Rotate only

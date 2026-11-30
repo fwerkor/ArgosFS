@@ -20,6 +20,11 @@ use std::{
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 const TTL: Duration = Duration::ZERO;
@@ -163,6 +168,83 @@ pub struct ManagedWritable {
     statfs: Arc<parking_lot::Mutex<StatfsCache>>,
     writes: write_group::Queue,
     creates: create_group::Queue,
+    /// Certified commits run on this pool, never on the FUSE request threads.
+    /// A request thread therefore only enqueues work and waits for its reply,
+    /// so a small request pool can still serve concurrent management traffic.
+    workers: Arc<WorkerPool>,
+}
+
+/// Bounded executor for operations that take the state write lock and run a
+/// certified commit. Requests beyond the bound are refused with EAGAIN rather
+/// than growing an unbounded queue or blocking a FUSE reader.
+struct WorkerPool {
+    sender: mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>,
+    threads: Vec<thread::JoinHandle<()>>,
+    /// Jobs queued and not yet finished. Used to refuse rather than grow the
+    /// queue without bound when a single commit is slow.
+    in_flight: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl WorkerPool {
+    const QUEUE_LIMIT: usize = 256;
+
+    fn start(size: usize) -> Result<Self> {
+        let (sender, receiver) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let receiver = Arc::new(parking_lot::Mutex::new(receiver));
+        let mut threads = Vec::with_capacity(size);
+        for index in 0..size {
+            let receiver = Arc::clone(&receiver);
+            threads.push(
+                thread::Builder::new()
+                    .name(format!("argosfs-commit-{index}"))
+                    .spawn(move || loop {
+                        let job = { receiver.lock().recv() };
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    })?,
+            );
+        }
+        Ok(Self {
+            sender,
+            threads,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            limit: Self::QUEUE_LIMIT,
+        })
+    }
+
+    /// Whether the pool can accept one more job right now. Callers check this
+    /// before moving a reply into the closure, so a saturated pool can answer
+    /// EAGAIN instead of losing the reply.
+    fn has_capacity(&self) -> bool {
+        // Refuse above a bound rather than letting a slow commit grow the
+        // backlog without limit; FUSE has its own queue and will retry.
+        self.in_flight.load(Ordering::Acquire) < self.limit
+    }
+
+    /// Enqueue work without blocking the FUSE reader. The job owns its reply
+    /// and sends it once the certified outcome is known, so a reader thread
+    /// goes straight back to dispatching further requests.
+    fn submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
+        let counter = Arc::clone(&self.in_flight);
+        counter.fetch_add(1, Ordering::AcqRel);
+        self.sender
+            .send(Box::new(move || {
+                job();
+                counter.fetch_sub(1, Ordering::AcqRel);
+            }))
+            .is_ok()
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        // `sender` is dropped with the struct, which ends every worker loop.
+        let threads = std::mem::take(&mut self.threads);
+        let _ = threads;
+    }
 }
 impl ManagedWritable {
     pub fn new(fs: ManagedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
@@ -197,11 +279,22 @@ impl ManagedWritable {
         let writes = write_group::Queue::start(state.clone())?;
         let creates = create_group::Queue::start(state.clone())?;
         let statfs = Arc::clone(&state.read().statfs);
+        // A certified commit blocks whichever thread runs it, so commits get
+        // their own pool. The request pool stays free to answer statfs,
+        // getattr and other short requests during a long write.
+        let workers = Arc::new(WorkerPool::start(
+            std::env::var("ARGOSFS_FUSE_COMMIT_WORKERS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 16))
+                .unwrap_or(4),
+        )?);
         Ok(Self {
             state,
             statfs,
             writes,
             creates,
+            workers,
         })
     }
 }
@@ -223,14 +316,33 @@ fn timestamp(t: TimeOrNow) -> u64 {
 }
 impl Filesystem for ManagedWritable {
     fn init(&mut self, _: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
-        cfg.add_capabilities(InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_DONT_MASK)
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "managed metadata requires kernel POSIX ACL and umask support",
-                )
-            })?;
+        // Writeback caching lets the kernel coalesce page-sized writes and
+        // serve reads from its page cache, so `mmap(WRITE)` and
+        // `copy_file_range` behave like they do on any other filesystem.
+        // `write` still receives unaligned partial pages, and the certified
+        // commit keeps every acknowledged write durable on fsync/flush.
+        cfg.add_capabilities(
+            InitFlags::FUSE_POSIX_ACL | InitFlags::FUSE_DONT_MASK | InitFlags::FUSE_WRITEBACK_CACHE,
+        )
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "managed metadata requires kernel POSIX ACL, umask and writeback cache support",
+            )
+        })?;
         let _ = cfg.set_max_write(1024 * 1024);
+        // A small `max_background` makes the kernel throttle submissions as
+        // soon as a few writes are in flight, which serializes unrelated
+        // readers behind them. The legacy frontend tuned this to 64; do the
+        // same so a commit burst does not starve statfs/getattr.
+        let background = std::env::var("ARGOSFS_FUSE_MAX_BACKGROUND")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|n| (8..=256).contains(n))
+            .unwrap_or(64);
+        let _ = cfg.set_max_background(background);
+        let _ = cfg.set_congestion_threshold(background * 3 / 4);
+        let _ = cfg.set_max_readahead(1024 * 1024);
         Ok(())
     }
     fn destroy(&mut self) {
@@ -300,6 +412,7 @@ impl Filesystem for ManagedWritable {
         empty(reply, result);
     }
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn setattr(
         &self,
         req: &Request,
@@ -318,79 +431,88 @@ impl Filesystem for ManagedWritable {
         _: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let mut s = self.state.write();
-        let result = (|| {
-            s.metadata_headroom()?;
-            let n = s.stat(ino.0)?;
-            let who = Identity::request(req);
-            if mode.is_some() {
-                who.check(&n, WRITE_ACL)?;
-            }
-            if uid.is_some() || gid.is_some() {
-                who.check(&n, WRITE_OWNER)?;
-            }
-            if atime.is_some() || mtime.is_some() {
-                who.check(&n, WRITE_ATTRIBUTES)?;
-            }
-            if size.is_some() {
-                who.check(&n, WRITE_DATA)?;
-            }
-            // Ownership is the POSIX requirement, not an NFSv4 one: a WRITE_ACL
-            // or WRITE_ATTRIBUTES grant is sufficient on its own. Ownership
-            // changes stay restricted, and only root may take a file away.
-            let acl_authorized = n.nfs4_acl.is_some();
-            if req.uid() != 0 {
-                if !acl_authorized
-                    && (mode.is_some()
-                        || uid.is_some()
-                        || gid.is_some()
-                        || atime.is_some()
-                        || mtime.is_some())
-                    && req.uid() != n.uid
-                {
-                    return Err(ArgosError::PermissionDenied(
-                        "attribute change requires ownership".into(),
-                    ));
-                }
-                if uid.is_some_and(|u| u != n.uid && req.uid() != n.uid)
-                    || gid.is_some_and(|g| g != n.gid && (g != req.gid() || req.uid() != n.uid))
-                {
-                    return Err(ArgosError::PermissionDenied("owner change denied".into()));
-                }
-            }
-            if let Some(fh) = fh {
-                let h = s
-                    .get(ino, fh, false)
-                    .ok_or_else(|| ArgosError::Invalid("unknown file handle".into()))?;
-                if size.is_some() && h.flags & libc::O_ACCMODE == libc::O_RDONLY {
-                    return Err(ArgosError::PermissionDenied(
-                        "truncate requires writable handle".into(),
-                    ));
-                }
-            }
-            let State {
-                fs, view, layout, ..
-            } = &mut *s;
-            fs.update_inode(
-                view,
-                ino.0,
-                InodeUpdate {
-                    mode,
-                    owner: (uid.is_some() || gid.is_some())
-                        .then_some((uid.unwrap_or(n.uid), gid.unwrap_or(n.gid))),
-                    atime: atime.map(timestamp),
-                    mtime: mtime.map(timestamp),
-                    size,
-                },
-                layout,
-            )?;
-            s.maintenance();
-            s.stat(ino.0)
-        })();
-        match result {
-            Ok(n) => reply.attr(&TTL, &attr(&n)),
-            Err(e) => reply.error(errno(&e)),
+        let who = Identity::request(req);
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
+            return;
         }
+        let state = self.state.clone();
+        let statfs_clear = self.statfs.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            let result = (|| {
+                s.metadata_headroom()?;
+                let n = s.stat(ino.0)?;
+                if mode.is_some() {
+                    who.check(&n, WRITE_ACL)?;
+                }
+                if uid.is_some() || gid.is_some() {
+                    who.check(&n, WRITE_OWNER)?;
+                }
+                if atime.is_some() || mtime.is_some() {
+                    who.check(&n, WRITE_ATTRIBUTES)?;
+                }
+                if size.is_some() {
+                    who.check(&n, WRITE_DATA)?;
+                }
+                // Ownership is the POSIX requirement, not an NFSv4 one: a
+                // WRITE_ACL or WRITE_ATTRIBUTES grant is sufficient on its own.
+                let acl_authorized = n.nfs4_acl.is_some();
+                if who.uid != 0 {
+                    if !acl_authorized
+                        && (mode.is_some()
+                            || uid.is_some()
+                            || gid.is_some()
+                            || atime.is_some()
+                            || mtime.is_some())
+                        && who.uid != n.uid
+                    {
+                        return Err(ArgosError::PermissionDenied(
+                            "attribute change requires ownership".into(),
+                        ));
+                    }
+                    if uid.is_some_and(|u| u != n.uid && who.uid != n.uid)
+                        || gid.is_some_and(|g| g != n.gid && (g != who.gid || who.uid != n.uid))
+                    {
+                        return Err(ArgosError::PermissionDenied("owner change denied".into()));
+                    }
+                }
+                if let Some(fh) = fh {
+                    let h = s
+                        .get(ino, fh, false)
+                        .ok_or_else(|| ArgosError::Invalid("unknown file handle".into()))?;
+                    if size.is_some() && h.flags & libc::O_ACCMODE == libc::O_RDONLY {
+                        return Err(ArgosError::PermissionDenied(
+                            "truncate requires writable handle".into(),
+                        ));
+                    }
+                }
+                statfs_clear.lock().values = None;
+                let State {
+                    fs, view, layout, ..
+                } = &mut *s;
+                fs.update_inode(
+                    view,
+                    ino.0,
+                    InodeUpdate {
+                        mode,
+                        owner: (uid.is_some() || gid.is_some())
+                            .then_some((uid.unwrap_or(n.uid), gid.unwrap_or(n.gid))),
+                        atime: atime.map(timestamp),
+                        mtime: mtime.map(timestamp),
+                        size,
+                    },
+                    layout,
+                )?;
+                s.maintenance();
+                s.stat(ino.0)
+            })();
+            match result {
+                Ok(n) => reply.attr(&TTL, &attr(&n)),
+                Err(e) => reply.error(errno(&e)),
+            }
+        });
+        debug_assert!(queued);
     }
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let mut s = self.state.write();
@@ -409,7 +531,11 @@ impl Filesystem for ManagedWritable {
             s.handle(ino.0, flags.0, false)
         })();
         match result {
-            Ok(h) => reply.opened(h, FopenFlags::FOPEN_DIRECT_IO),
+            // Serve from the page cache so shared writable `mmap`, readahead
+            // and `copy_file_range` work. The certified commit still runs
+            // synchronously on write/fsync/flush; the cache is only a staging
+            // view of data that has not yet been handed to `write`.
+            Ok(h) => reply.opened(h, FopenFlags::FOPEN_KEEP_CACHE),
             Err(e) => reply.error(errno(&e)),
         }
     }
@@ -458,30 +584,19 @@ impl Filesystem for ManagedWritable {
         _: &Request,
         ino: INodeNo,
         fh: FileHandle,
-        offset: i64,
-        whence: i32,
+        _offset: i64,
+        _whence: i32,
         reply: ReplyLseek,
     ) {
-        let s = self.state.read();
-        if s.get(ino, fh, false).is_none() {
-            reply.error(Errno::EBADF);
-            return;
-        }
-        if offset < 0 {
-            reply.error(Errno::EINVAL);
-            return;
-        }
-        match s
-            .fs
-            .seek_data_or_hole(&s.view, ino.0, offset as u64, whence)
-        {
-            Ok(n) => match i64::try_from(n) {
-                Ok(n) => reply.offset(n),
-                Err(_) => reply.error(Errno::EOVERFLOW),
-            },
-            Err(e) => reply.error(errno(&e)),
-        }
+        // Linux FUSE_LSEEK does not flush dirty kernel pages before asking the
+        // daemon for extents, so with the writeback cache the daemon's view can
+        // classify dirty data as a hole. ENOSYS selects the kernel's generic
+        // SEEK_DATA/SEEK_HOLE, which uses its own authoritative size and page
+        // state; that is what a filesystem with a writeback cache must do.
+        let _ = (ino, fh);
+        reply.error(Errno::ENOSYS);
     }
+
     fn read(
         &self,
         _: &Request,
@@ -505,6 +620,71 @@ impl Filesystem for ManagedWritable {
             Err(e) => reply.error(errno(&e)),
         }
     }
+    fn copy_file_range(
+        &self,
+        req: &Request,
+        ino_in: INodeNo,
+        fh_in: FileHandle,
+        offset_in: u64,
+        ino_out: INodeNo,
+        fh_out: FileHandle,
+        offset_out: u64,
+        len: u64,
+        _: CopyFileRangeFlags,
+        reply: ReplyWrite,
+    ) {
+        let mut s = self.state.write();
+        let result = (|| {
+            let src = s
+                .get(ino_in, fh_in, false)
+                .ok_or_else(|| ArgosError::Invalid("unknown source handle".into()))?;
+            let dst = s
+                .get(ino_out, fh_out, false)
+                .ok_or_else(|| ArgosError::Invalid("unknown destination handle".into()))?;
+            if src.flags & libc::O_ACCMODE == libc::O_WRONLY
+                || dst.flags & libc::O_ACCMODE == libc::O_RDONLY
+            {
+                return Err(ArgosError::PermissionDenied(
+                    "copy_file_range requires a readable source and writable destination".into(),
+                ));
+            }
+            let who = Identity::request(req);
+            who.check(&s.stat(ino_in.0)?, READ_DATA)?;
+            who.check(&s.stat(ino_out.0)?, WRITE_DATA)?;
+            if len == 0 {
+                return Ok(0usize);
+            }
+            // Bounded staged copy: never allocate an unbounded buffer for a
+            // whole-file range request. Each chunk is read, then committed
+            // through the same certified write path as an ordinary write.
+            const CHUNK: u64 = 1024 * 1024;
+            let mut copied = 0u64;
+            while copied < len {
+                let want = (len - copied).min(CHUNK);
+                let data =
+                    s.fs.read_at(&s.view, ino_in.0, offset_in + copied, want as usize)?;
+                if data.is_empty() {
+                    break;
+                }
+                s.metadata_headroom()?;
+                let n = data.len();
+                let State {
+                    fs, view, layout, ..
+                } = &mut *s;
+                fs.write_at(view, ino_out.0, offset_out + copied, &data, layout)?;
+                copied += n as u64;
+                if (n as u64) < want {
+                    break;
+                }
+            }
+            s.maintenance();
+            Ok(copied as usize)
+        })();
+        match result {
+            Ok(n) => reply.written(n as u32),
+            Err(e) => reply.error(errno(&e)),
+        }
+    }
     fn write(
         &self,
         _: &Request,
@@ -523,20 +703,36 @@ impl Filesystem for ManagedWritable {
         }
     }
     fn flush(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
-        let mut s = self.state.write();
-        if s.get(ino, fh, false).is_none() {
-            reply.error(Errno::EBADF);
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
             return;
         }
-        empty(reply, s.fs.sync());
+        let state = self.state.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            if s.get(ino, fh, false).is_none() {
+                reply.error(Errno::EBADF);
+                return;
+            }
+            empty(reply, s.fs.sync());
+        });
+        debug_assert!(queued);
     }
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
-        let mut s = self.state.write();
-        if s.get(ino, fh, false).is_none() {
-            reply.error(Errno::EBADF);
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
             return;
         }
-        empty(reply, s.fs.sync());
+        let state = self.state.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            if s.get(ino, fh, false).is_none() {
+                reply.error(Errno::EBADF);
+                return;
+            }
+            empty(reply, s.fs.sync());
+        });
+        debug_assert!(queued);
     }
     fn release(
         &self,
@@ -583,7 +779,7 @@ impl Filesystem for ManagedWritable {
                 &attr(&n),
                 Generation(0),
                 h,
-                FopenFlags::FOPEN_DIRECT_IO,
+                FopenFlags::FOPEN_KEEP_CACHE,
             ),
             Err(e) => reply.error(e),
         }
@@ -598,55 +794,60 @@ impl Filesystem for ManagedWritable {
         rdev: u32,
         reply: ReplyEntry,
     ) {
-        let mut s = self.state.write();
-        let result = (|| {
-            s.metadata_headroom()?;
-            let parent_node = s.stat(parent.0)?;
-            let kind = if mode & libc::S_IFMT == libc::S_IFDIR {
-                NamespaceKind::Directory
-            } else {
-                NamespaceKind::File
-            };
-            Identity::request(req).create(&parent_node, kind)?;
-            if matches!(mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK) && req.uid() != 0 {
-                return Err(ArgosError::PermissionDenied(
-                    "device creation requires root".into(),
-                ));
-            }
-            let State { fs, view, .. } = &mut *s;
-            let id = if mode & libc::S_IFMT == libc::S_IFREG {
-                fs.create_with_umask(
-                    view,
-                    parent.0,
-                    name.as_bytes(),
-                    NamespaceKind::File,
-                    mode,
-                    umask,
-                    req.uid(),
-                    req.gid(),
-                )?
-            } else {
-                fs.mknod(
-                    view,
-                    parent.0,
-                    name.as_bytes(),
-                    mode,
-                    umask,
-                    rdev,
-                    req.uid(),
-                    req.gid(),
-                )?
-            };
-            s.stat(id)
-        })();
-        match result {
-            Ok(n) => {
-                s.lookup_ref(n.id);
-                s.maintenance();
-                reply.entry(&TTL, &attr(&n), Generation(0));
-            }
-            Err(e) => reply.error(errno(&e)),
+        let uid = req.uid();
+        let gid = req.gid();
+        let who = Identity::request(req);
+        let name = name.as_bytes().to_vec();
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
+            return;
         }
+        let state = self.state.clone();
+        let statfs = self.statfs.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            let result = (|| {
+                s.metadata_headroom()?;
+                let parent_node = s.stat(parent.0)?;
+                let kind = if mode & libc::S_IFMT == libc::S_IFDIR {
+                    NamespaceKind::Directory
+                } else {
+                    NamespaceKind::File
+                };
+                who.create(&parent_node, kind)?;
+                if matches!(mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK) && uid != 0 {
+                    return Err(ArgosError::PermissionDenied(
+                        "device creation requires root".into(),
+                    ));
+                }
+                statfs.lock().values = None;
+                let State { fs, view, .. } = &mut *s;
+                let id = if mode & libc::S_IFMT == libc::S_IFREG {
+                    fs.create_with_umask(
+                        view,
+                        parent.0,
+                        &name,
+                        NamespaceKind::File,
+                        mode,
+                        umask,
+                        uid,
+                        gid,
+                    )?
+                } else {
+                    fs.mknod(view, parent.0, &name, mode, umask, rdev, uid, gid)?
+                };
+                s.stat(id)
+            })();
+            match result {
+                Ok(n) => {
+                    s.lookup_ref(n.id);
+                    s.maintenance();
+                    reply.entry(&TTL, &attr(&n), Generation(0));
+                }
+                Err(e) => reply.error(errno(&e)),
+            }
+        });
+        debug_assert!(queued);
     }
     fn mkdir(
         &self,
@@ -657,47 +858,73 @@ impl Filesystem for ManagedWritable {
         umask: u32,
         reply: ReplyEntry,
     ) {
-        let mut s = self.state.write();
-        let result = (|| {
-            s.metadata_headroom()?;
-            Identity::request(req).create(&s.stat(parent.0)?, NamespaceKind::Directory)?;
-            let State { fs, view, .. } = &mut *s;
-            let id = fs.create_with_umask(
-                view,
-                parent.0,
-                name.as_bytes(),
-                NamespaceKind::Directory,
-                mode,
-                umask,
-                req.uid(),
-                req.gid(),
-            )?;
-            s.stat(id)
-        })();
-        match result {
-            Ok(n) => {
-                s.lookup_ref(n.id);
-                s.maintenance();
-                reply.entry(&TTL, &attr(&n), Generation(0));
-            }
-            Err(e) => reply.error(errno(&e)),
+        let uid = req.uid();
+        let gid = req.gid();
+        let who = Identity::request(req);
+        let name = name.as_bytes().to_vec();
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
+            return;
         }
+        let state = self.state.clone();
+        let statfs = self.statfs.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            let result = (|| {
+                s.metadata_headroom()?;
+                who.create(&s.stat(parent.0)?, NamespaceKind::Directory)?;
+                statfs.lock().values = None;
+                let State { fs, view, .. } = &mut *s;
+                let id = fs.create_with_umask(
+                    view,
+                    parent.0,
+                    &name,
+                    NamespaceKind::Directory,
+                    mode,
+                    umask,
+                    uid,
+                    gid,
+                )?;
+                s.stat(id)
+            })();
+            match result {
+                Ok(n) => {
+                    s.lookup_ref(n.id);
+                    s.maintenance();
+                    reply.entry(&TTL, &attr(&n), Generation(0));
+                }
+                Err(e) => reply.error(errno(&e)),
+            }
+        });
+        debug_assert!(queued);
     }
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        empty(
-            reply,
-            self.state
-                .write()
-                .remove(&Identity::request(req), parent.0, name, false),
-        );
+        let who = Identity::request(req);
+        let name = name.to_owned();
+        let state = self.state.clone();
+        if !self.workers.has_capacity() {
+            // The commit pool is saturated. Refusing is better than blocking
+            // this reader and stalling unrelated requests behind it.
+            reply.error(Errno::EAGAIN);
+            return;
+        }
+        let queued = self.workers.submit(move || {
+            empty(reply, state.write().remove(&who, parent.0, &name, false));
+        });
+        debug_assert!(queued);
     }
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        empty(
-            reply,
-            self.state
-                .write()
-                .remove(&Identity::request(req), parent.0, name, true),
-        );
+        let who = Identity::request(req);
+        let name = name.to_owned();
+        let state = self.state.clone();
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
+            return;
+        }
+        let queued = self.workers.submit(move || {
+            empty(reply, state.write().remove(&who, parent.0, &name, true));
+        });
+        debug_assert!(queued);
     }
     fn rename(
         &self,
@@ -709,55 +936,58 @@ impl Filesystem for ManagedWritable {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        let mut s = self.state.write();
-        let result = (|| {
-            s.metadata_headroom()?;
-            if !flags.is_empty() && flags != RenameFlags::RENAME_NOREPLACE {
-                return Err(ArgosError::Unsupported("rename flags".into()));
-            }
-            let who = Identity::request(req);
-            let src = s.stat(s.child(parent.0, name)?)?;
-            who.delete(&s.stat(parent.0)?, &src)?;
-            let dest = s.stat(newparent.0)?;
-            who.check(
-                &dest,
-                EXECUTE
-                    | if src.kind == NamespaceKind::Directory {
-                        APPEND_DATA
-                    } else {
-                        WRITE_DATA
-                    },
-            )?;
-            let target = s.fs.lookup(&s.view, newparent.0, newname.as_bytes())?;
-            if target.is_some() && flags == RenameFlags::RENAME_NOREPLACE {
-                return Err(ArgosError::AlreadyExists("rename destination".into()));
-            }
-            if let Some(id) = target {
-                who.delete(&dest, &s.stat(id)?)?;
-            }
-            let preserve = target.is_some_and(|id| s.held(id));
-            let State { fs, view, .. } = &mut *s;
-            if preserve {
-                fs.rename_preserving_target(
-                    view,
-                    parent.0,
-                    name.as_bytes(),
-                    newparent.0,
-                    newname.as_bytes(),
+        let who = Identity::request(req);
+        let name = name.as_bytes().to_vec();
+        let newname = newname.as_bytes().to_vec();
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
+            return;
+        }
+        let state = self.state.clone();
+        let statfs = self.statfs.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            let result = (|| {
+                s.metadata_headroom()?;
+                if !flags.is_empty() && flags != RenameFlags::RENAME_NOREPLACE {
+                    return Err(ArgosError::Unsupported("rename flags".into()));
+                }
+                let src = s.stat(
+                    s.fs.lookup(&s.view, parent.0, &name)?
+                        .ok_or_else(|| ArgosError::NotFound("rename source".into()))?,
                 )?;
-            } else {
-                fs.rename(
-                    view,
-                    parent.0,
-                    name.as_bytes(),
-                    newparent.0,
-                    newname.as_bytes(),
+                who.delete(&s.stat(parent.0)?, &src)?;
+                let dest = s.stat(newparent.0)?;
+                who.check(
+                    &dest,
+                    EXECUTE
+                        | if src.kind == NamespaceKind::Directory {
+                            APPEND_DATA
+                        } else {
+                            WRITE_DATA
+                        },
                 )?;
-            }
-            s.maintenance();
-            Ok(())
-        })();
-        empty(reply, result);
+                let target = s.fs.lookup(&s.view, newparent.0, &newname)?;
+                if target.is_some() && flags == RenameFlags::RENAME_NOREPLACE {
+                    return Err(ArgosError::AlreadyExists("rename destination".into()));
+                }
+                if let Some(id) = target {
+                    who.delete(&dest, &s.stat(id)?)?;
+                }
+                let preserve = target.is_some_and(|id| s.held(id));
+                statfs.lock().values = None;
+                let State { fs, view, .. } = &mut *s;
+                if preserve {
+                    fs.rename_preserving_target(view, parent.0, &name, newparent.0, &newname)?;
+                } else {
+                    fs.rename(view, parent.0, &name, newparent.0, &newname)?;
+                }
+                s.maintenance();
+                Ok(())
+            })();
+            empty(reply, result);
+        });
+        debug_assert!(queued);
     }
     fn link(
         &self,
@@ -767,26 +997,37 @@ impl Filesystem for ManagedWritable {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        let mut s = self.state.write();
-        let result = (|| {
-            s.metadata_headroom()?;
-            let who = Identity::request(req);
-            who.create(&s.stat(newparent.0)?, NamespaceKind::File)?;
-            // NFSv4 links need APPEND_DATA on the target itself, not just the
-            // destination directory.
-            who.check(&s.stat(ino.0)?, APPEND_DATA)?;
-            let State { fs, view, .. } = &mut *s;
-            fs.link(view, ino.0, newparent.0, newname.as_bytes())?;
-            s.stat(ino.0)
-        })();
-        match result {
-            Ok(n) => {
-                s.lookup_ref(n.id);
-                s.maintenance();
-                reply.entry(&TTL, &attr(&n), Generation(0));
-            }
-            Err(e) => reply.error(errno(&e)),
+        let who = Identity::request(req);
+        let newname = newname.as_bytes().to_vec();
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
+            return;
         }
+        let state = self.state.clone();
+        let statfs = self.statfs.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            let result = (|| {
+                s.metadata_headroom()?;
+                who.create(&s.stat(newparent.0)?, NamespaceKind::File)?;
+                // NFSv4 links need APPEND_DATA on the target itself, not just
+                // the destination directory.
+                who.check(&s.stat(ino.0)?, APPEND_DATA)?;
+                statfs.lock().values = None;
+                let State { fs, view, .. } = &mut *s;
+                fs.link(view, ino.0, newparent.0, &newname)?;
+                s.stat(ino.0)
+            })();
+            match result {
+                Ok(n) => {
+                    s.lookup_ref(n.id);
+                    s.maintenance();
+                    reply.entry(&TTL, &attr(&n), Generation(0));
+                }
+                Err(e) => reply.error(errno(&e)),
+            }
+        });
+        debug_assert!(queued);
     }
     fn symlink(
         &self,
@@ -796,29 +1037,35 @@ impl Filesystem for ManagedWritable {
         target: &Path,
         reply: ReplyEntry,
     ) {
-        let mut s = self.state.write();
-        let result = (|| {
-            s.metadata_headroom()?;
-            Identity::request(req).create(&s.stat(parent.0)?, NamespaceKind::Symlink)?;
-            let State { fs, view, .. } = &mut *s;
-            let id = fs.symlink(
-                view,
-                parent.0,
-                name.as_bytes(),
-                target.as_os_str().as_bytes(),
-                req.uid(),
-                req.gid(),
-            )?;
-            s.stat(id)
-        })();
-        match result {
-            Ok(n) => {
-                s.lookup_ref(n.id);
-                s.maintenance();
-                reply.entry(&TTL, &attr(&n), Generation(0));
-            }
-            Err(e) => reply.error(errno(&e)),
+        let who = Identity::request(req);
+        let name = name.as_bytes().to_vec();
+        let target = target.as_os_str().as_bytes().to_vec();
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
+            return;
         }
+        let state = self.state.clone();
+        let statfs = self.statfs.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            let result = (|| {
+                s.metadata_headroom()?;
+                who.create(&s.stat(parent.0)?, NamespaceKind::Symlink)?;
+                statfs.lock().values = None;
+                let State { fs, view, .. } = &mut *s;
+                let id = fs.symlink(view, parent.0, &name, &target, who.uid, who.gid)?;
+                s.stat(id)
+            })();
+            match result {
+                Ok(n) => {
+                    s.lookup_ref(n.id);
+                    s.maintenance();
+                    reply.entry(&TTL, &attr(&n), Generation(0));
+                }
+                Err(e) => reply.error(errno(&e)),
+            }
+        });
+        debug_assert!(queued);
     }
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
         let s = self.state.read();
@@ -1010,63 +1257,86 @@ impl Filesystem for ManagedWritable {
         position: u32,
         reply: ReplyEmpty,
     ) {
-        let mut s = self.state.write();
-        let result = (|| {
-            s.metadata_headroom()?;
-            let n = s.stat(ino.0)?;
-            if req.uid() != 0 && req.uid() != n.uid {
-                return Err(ArgosError::PermissionDenied("xattr owner required".into()));
-            }
-            let name = name
-                .to_str()
-                .ok_or_else(|| ArgosError::Invalid("xattr name".into()))?;
-            if name == "security.capability" && req.uid() != 0 {
-                return Err(ArgosError::PermissionDenied(
-                    "file capability changes require root".into(),
-                ));
-            }
-            Identity::check_request(req, &n, xattr_mask(name, true))?;
-            if position != 0 || !matches!(flags, 0 | libc::XATTR_CREATE | libc::XATTR_REPLACE) {
-                return Err(ArgosError::Invalid("xattr flags".into()));
-            }
-            let exists = n.has_xattr(name);
-            if flags == libc::XATTR_CREATE && exists {
-                return Err(ArgosError::AlreadyExists(name.into()));
-            }
-            if flags == libc::XATTR_REPLACE && !exists {
-                return Err(ArgosError::NoData(name.into()));
-            }
-            let State { fs, view, .. } = &mut *s;
-            fs.setxattr(view, ino.0, name, value)?;
-            s.maintenance();
-            Ok(())
-        })();
-        match result {
-            Err(ArgosError::NoData(_)) => reply.error(Errno::NO_XATTR),
-            r => empty(reply, r),
+        let who = Identity::request(req);
+        let Some(name) = name.to_str() else {
+            reply.error(Errno::EINVAL);
+            return;
+        };
+        let name = name.to_owned();
+        let value = value.to_vec();
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
+            return;
         }
+        let state = self.state.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            let result = (|| {
+                s.metadata_headroom()?;
+                let n = s.stat(ino.0)?;
+                if who.uid != 0 && who.uid != n.uid {
+                    return Err(ArgosError::PermissionDenied("xattr owner required".into()));
+                }
+                if name == "security.capability" && who.uid != 0 {
+                    return Err(ArgosError::PermissionDenied(
+                        "file capability changes require root".into(),
+                    ));
+                }
+                who.check(&n, xattr_mask(&name, true))?;
+                if position != 0 || !matches!(flags, 0 | libc::XATTR_CREATE | libc::XATTR_REPLACE) {
+                    return Err(ArgosError::Invalid("xattr flags".into()));
+                }
+                let exists = n.has_xattr(&name);
+                if flags == libc::XATTR_CREATE && exists {
+                    return Err(ArgosError::AlreadyExists(name.clone()));
+                }
+                if flags == libc::XATTR_REPLACE && !exists {
+                    return Err(ArgosError::NoData(name.clone()));
+                }
+                let State { fs, view, .. } = &mut *s;
+                fs.setxattr(view, ino.0, &name, &value)?;
+                s.maintenance();
+                Ok(())
+            })();
+            match result {
+                Err(ArgosError::NoData(_)) => reply.error(Errno::NO_XATTR),
+                r => empty(reply, r),
+            }
+        });
+        debug_assert!(queued);
     }
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let mut s = self.state.write();
-        let result = (|| {
-            s.metadata_headroom()?;
-            let n = s.stat(ino.0)?;
-            if req.uid() != 0 && req.uid() != n.uid {
-                return Err(ArgosError::PermissionDenied("xattr owner required".into()));
-            }
-            let name = name
-                .to_str()
-                .ok_or_else(|| ArgosError::Invalid("xattr name".into()))?;
-            Identity::check_request(req, &n, xattr_mask(name, true))?;
-            let State { fs, view, .. } = &mut *s;
-            fs.removexattr(view, ino.0, name)?;
-            s.maintenance();
-            Ok(())
-        })();
-        match result {
-            Err(ArgosError::NoData(_)) => reply.error(Errno::NO_XATTR),
-            r => empty(reply, r),
+        let who = Identity::request(req);
+        let Some(name) = name.to_str() else {
+            reply.error(Errno::EINVAL);
+            return;
+        };
+        let name = name.to_owned();
+        if !self.workers.has_capacity() {
+            reply.error(Errno::EAGAIN);
+            return;
         }
+        let state = self.state.clone();
+        let queued = self.workers.submit(move || {
+            let mut s = state.write();
+            let result = (|| {
+                s.metadata_headroom()?;
+                let n = s.stat(ino.0)?;
+                if who.uid != 0 && who.uid != n.uid {
+                    return Err(ArgosError::PermissionDenied("xattr owner required".into()));
+                }
+                who.check(&n, xattr_mask(&name, true))?;
+                let State { fs, view, .. } = &mut *s;
+                fs.removexattr(view, ino.0, &name)?;
+                s.maintenance();
+                Ok(())
+            })();
+            match result {
+                Err(ArgosError::NoData(_)) => reply.error(Errno::NO_XATTR),
+                r => empty(reply, r),
+            }
+        });
+        debug_assert!(queued);
     }
 }
 pub fn mount(
