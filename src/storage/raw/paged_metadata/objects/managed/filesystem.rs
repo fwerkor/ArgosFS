@@ -928,9 +928,7 @@ impl ManagedFilesystem {
             Some(i) => (&path[..i], &path[i + 1..]),
             None => (b".".as_slice(), path),
         };
-        if !ns::name_valid(name) {
-            return Err(invalid("invalid final path name"));
-        }
+        ns::validate_name(name)?;
         let id = self.resolve_path(view, if parent.is_empty() { b"/" } else { parent }, true)?;
         if self.stat(view, id)?.kind != NamespaceKind::Directory {
             return Err(ArgosError::NotDirectory(id.to_string()));
@@ -1155,9 +1153,7 @@ impl ManagedFilesystem {
                 gid
             };
             let entry = ns::NsKey::Entry(parent, name.to_vec());
-            if !ns::name_valid(name) {
-                return Err(invalid("invalid directory entry name"));
-            }
+            ns::validate_name(name)?;
             if updates.contains_key(&entry) {
                 return Err(ArgosError::AlreadyExists("directory entry".into()));
             }
@@ -1606,7 +1602,11 @@ impl ManagedFilesystem {
             if (ns::inode(&tx, view, target)?.kind == NamespaceKind::Directory)
                 != (node.kind == NamespaceKind::Directory)
             {
-                return Err(invalid("rename type mismatch"));
+                return Err(if node.kind == NamespaceKind::Directory {
+                    ArgosError::NotDirectory("rename destination".into())
+                } else {
+                    ArgosError::IsDirectory("rename destination".into())
+                });
             }
             Self::remove_link(&mut tx, view, to, new, target, preserve)?;
         }
@@ -1629,6 +1629,75 @@ impl ManagedFilesystem {
         self.inner.graph.tree.commit(&changes)?;
         Ok(())
     }
+    /// Atomically exchange two existing directory entries, including
+    /// nonempty directories. Neither inode loses a reference.
+    pub fn exchange(
+        &mut self,
+        view: &str,
+        from: u64,
+        old: &[u8],
+        to: u64,
+        new: &[u8],
+    ) -> Result<()> {
+        let mut tx = self.edit()?;
+        let left = ns::child(&tx, view, from, old)?
+            .ok_or_else(|| ArgosError::NotFound("exchange source".into()))?;
+        let right = ns::child(&tx, view, to, new)?
+            .ok_or_else(|| ArgosError::NotFound("exchange destination".into()))?;
+        if left == right {
+            return Ok(());
+        }
+        let mut a = ns::inode(&tx, view, left)?;
+        let mut b = ns::inode(&tx, view, right)?;
+        let ad = a.kind == NamespaceKind::Directory;
+        let bd = b.kind == NamespaceKind::Directory;
+        for (node, parent, directory) in [(left, to, ad), (right, from, bd)] {
+            if !directory {
+                continue;
+            }
+            let mut ancestor = parent;
+            for depth in 0..MAX_DEPTH {
+                if ancestor == node {
+                    return Err(invalid("directory exchange would create a cycle"));
+                }
+                if ancestor == 1 {
+                    break;
+                }
+                if depth + 1 == MAX_DEPTH {
+                    return Err(invalid("directory ancestry exceeds limit"));
+                }
+                ancestor = ns::inode(&tx, view, ancestor)?.parent;
+            }
+        }
+        if from != to {
+            // Remove both quota memberships before adding either replacement;
+            // a full quota must permit an exchange whose final usage fits.
+            ns::quota::edge_change(&mut tx, view, from, left, false)?;
+            ns::quota::edge_change(&mut tx, view, to, right, false)?;
+            ns::quota::edge_change(&mut tx, view, from, right, true)?;
+            ns::quota::edge_change(&mut tx, view, to, left, true)?;
+            Self::touch_dir(&mut tx, view, from, i64::from(bd) - i64::from(ad))?;
+            Self::touch_dir(&mut tx, view, to, i64::from(ad) - i64::from(bd))?;
+        } else {
+            Self::touch_dir(&mut tx, view, from, 0)?;
+        }
+        ns::set_child(&mut tx, view, from, old, Some(right))?;
+        ns::set_child(&mut tx, view, to, new, Some(left))?;
+        if ad {
+            a.parent = to;
+        }
+        if bd {
+            b.parent = from;
+        }
+        a.ctime_ns = ns::now_ns();
+        b.ctime_ns = a.ctime_ns;
+        ns::set_inode(&mut tx, view, a)?;
+        ns::set_inode(&mut tx, view, b)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+
     /// Caller must have released every kernel lookup and file handle for
     /// this inode. Reaping is a certified range detach, not synchronous
     /// per-block freeing. The persistent orphan marker survives crashes.

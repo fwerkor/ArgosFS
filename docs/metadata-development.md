@@ -1021,16 +1021,29 @@ checks the recovered value against acknowledged and attempted generations.
 It also verifies an earlier snapshot and runs audit and payload scrub.
 The three-cycle local smoke passed; CI runs twelve cycles.
 
+The public `Volume` handle now wraps the certified pool and shares its exclusive
+lease and transaction lock. The standalone ztest harness uses only this handle;
+its namespace, topology, mixed workload, crash supervisor, parity drill and
+atomic crash sweeps no longer open the retired engine. CI uses two seed variants
+instead of two formats. Local strict Clippy and all 22 ztest unit tests passed,
+along with a 16-operation fault/topology model, process-kill/parity drill and one
+mixed round. Mixed testing exposed a stale metadata replica after a transient
+outage; certified repair now precedes further payload allocation and a dedicated
+regression verifies both the unacknowledged-write rejection and recovery.
+The CLI has no old-format selector or upgrade commands. The QEMU crash script
+uses a real raw FUSE daemon SIGKILL instead of a retired journal hook; full VM
+execution remains unverified. Atomic RENAME_EXCHANGE is implemented in the
+certified namespace and FUSE, with quota, snapshot, inode identity and cycle
+checks. Real mounted exchange/noreplace/overwrite tests passed; nine old
+namespace tests have been transferred to `tests/volume.rs`.
+
 Remaining gates, stated plainly:
 
-1. All unreachable legacy CLI fallback bodies have been removed; member
-   headers, inspection and scanning are independent of the retired store.
-   Host topology and health adapters now use the certified engine.
-   The retired public `ArgosFs`, `volume`, `journal` and `store` implementations
-   still have library/test consumers, notably the standalone ztest and
-   legacy image-format harnesses. Migrate their behavioral coverage before
-   deleting the old source; a passing legacy workload is not proof of the
-   final engine's durability. Do not simply delete behavioral regressions.
+1. The retired public `ArgosFs`, `volume`, `journal`, `store` and old image
+   conversion implementations are still compiled and have legacy unit,
+   integration, fuzz and benchmark consumers. The remaining behavioral
+   regression coverage must migrate before deleting these source files.
+   The standalone ztest no longer depends on them.
 2. A full NFSv4 VFS/protocol qualification remains open. Linux native POSIX
    ACL and authoritative ordered ACL negotiation are distinct mount policies.
 3. Certified stateful operations remain serialized; nonblocking statfs and

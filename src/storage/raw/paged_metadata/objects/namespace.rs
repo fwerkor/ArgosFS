@@ -294,6 +294,16 @@ pub(super) fn name_valid(name: &[u8]) -> bool {
         && !name.contains(&b'/')
 }
 
+pub(super) fn validate_name(name: &[u8]) -> Result<()> {
+    if name.len() > 255 {
+        return Err(ArgosError::NameTooLong("directory entry".into()));
+    }
+    if !name_valid(name) {
+        return Err(invalid("invalid directory entry name"));
+    }
+    Ok(())
+}
+
 impl NsBody {
     fn descriptor(&self, id: u64) -> Result<NsRef> {
         let (min, max, level, records) = match self {
@@ -1023,9 +1033,7 @@ pub(super) fn inode(tx: &Edit<'_>, view: &str, id: u64) -> Result<NamespaceInode
     }
 }
 pub(super) fn child(tx: &Edit<'_>, view: &str, parent: u64, name: &[u8]) -> Result<Option<u64>> {
-    if !name_valid(name) {
-        return Err(invalid("invalid directory entry name"));
-    }
+    validate_name(name)?;
     if inode(tx, view, parent)?.kind != NamespaceKind::Directory {
         return Err(ArgosError::NotDirectory(format!("inode {parent}")));
     }

@@ -212,6 +212,15 @@ impl Volume {
         })
     }
 
+    pub fn exchange_paths(&self, from: impl AsRef<OsStr>, to: impl AsRef<OsStr>) -> Result<()> {
+        self.transact(|p| {
+            p.ensure_metadata_headroom(512)?;
+            let (a, old) = p.fs.resolve_parent(LIVE, from.as_ref().as_bytes())?;
+            let (b, new) = p.fs.resolve_parent(LIVE, to.as_ref().as_bytes())?;
+            p.fs.exchange(LIVE, a, old, b, new)
+        })
+    }
+
     fn remove(&self, path: &OsStr, directory: bool) -> Result<()> {
         self.transact(|p| {
             p.ensure_metadata_headroom(512)?;

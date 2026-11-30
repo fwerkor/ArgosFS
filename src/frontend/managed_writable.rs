@@ -1079,7 +1079,10 @@ impl Filesystem for ManagedWritable {
             let mut s = state.write();
             let result = (|| {
                 s.metadata_headroom()?;
-                if !flags.is_empty() && flags != RenameFlags::RENAME_NOREPLACE {
+                if !flags.is_empty()
+                    && flags != RenameFlags::RENAME_NOREPLACE
+                    && flags != RenameFlags::RENAME_EXCHANGE
+                {
                     return Err(ArgosError::Unsupported("rename flags".into()));
                 }
                 let src = s.stat(
@@ -1103,6 +1106,17 @@ impl Filesystem for ManagedWritable {
                 }
                 if let Some(id) = target {
                     who.delete(&dest, &s.stat(id)?)?;
+                }
+                if flags == RenameFlags::RENAME_EXCHANGE {
+                    let target = s
+                        .stat(target.ok_or_else(|| {
+                            ArgosError::NotFound("exchange destination".into())
+                        })?)?;
+                    who.create(&s.stat(parent.0)?, target.kind)?;
+                    let State { fs, view, .. } = &mut *s;
+                    fs.exchange(view, parent.0, &name, newparent.0, &newname)?;
+                    s.maintenance();
+                    return Ok(());
                 }
                 let preserve = target.is_some_and(|id| s.held(id));
                 let State { fs, view, .. } = &mut *s;

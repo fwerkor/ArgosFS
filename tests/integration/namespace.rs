@@ -91,59 +91,6 @@ fn setgid_directories_propagate_group_and_setgid_to_children() {
 }
 
 #[test]
-fn invalid_entry_names_are_rejected_before_metadata_changes() {
-    let tmp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(tmp.path(), config(2, 2), 4, false).unwrap();
-
-    assert_eq!(
-        fs.create_file_at(1, OsStr::new("."), 0o644)
-            .unwrap_err()
-            .errno(),
-        libc::EINVAL
-    );
-    assert_eq!(
-        fs.mkdir_at(1, OsStr::new("bad/name"), 0o755)
-            .unwrap_err()
-            .errno(),
-        libc::EINVAL
-    );
-    assert_eq!(
-        fs.symlink_at(1, OsStr::new(""), std::path::Path::new("/target"))
-            .unwrap_err()
-            .errno(),
-        libc::EINVAL
-    );
-    assert!(fs.fsck(true, true).unwrap().errors.is_empty());
-}
-
-#[test]
-fn entry_names_longer_than_name_max_are_rejected_consistently() {
-    let tmp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(tmp.path(), config(2, 2), 4, false).unwrap();
-    fs.write_file("/source", b"payload", 0o644).unwrap();
-    let source = fs.resolve_path("/source", false).unwrap();
-    let long_name = OsString::from("x".repeat(256));
-
-    for err in [
-        fs.create_file_at(1, &long_name, 0o644).unwrap_err(),
-        fs.mkdir_at(1, &long_name, 0o755).unwrap_err(),
-        fs.symlink_at(1, &long_name, std::path::Path::new("target"))
-            .unwrap_err(),
-        fs.link_at(source, 1, &long_name).unwrap_err(),
-        fs.lookup(1, &long_name).unwrap_err(),
-        fs.unlink_at_as(1, &long_name, 0).unwrap_err(),
-        fs.rmdir_at_as(1, &long_name, 0).unwrap_err(),
-        fs.rename_at(1, OsStr::new("source"), 1, &long_name)
-            .unwrap_err(),
-    ] {
-        assert_eq!(err.errno(), libc::ENAMETOOLONG);
-    }
-
-    assert_eq!(fs.read_file("/source", false).unwrap(), b"payload");
-    assert!(fs.fsck(true, true).unwrap().errors.is_empty());
-}
-
-#[test]
 fn non_root_owner_can_select_a_supplementary_group() {
     let tmp = TempDir::new().unwrap();
     let fs = ArgosFs::create(tmp.path(), config(2, 2), 4, false).unwrap();
@@ -176,23 +123,6 @@ fn non_root_owner_can_select_a_supplementary_group() {
     assert_eq!(unchanged.uid, 65534);
     assert_eq!(unchanged.gid, 65532);
     assert_eq!(fs.metadata_snapshot().txid, txid);
-}
-
-#[test]
-fn unlinking_a_hard_link_updates_the_surviving_inode_ctime() {
-    let tmp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(tmp.path(), config(2, 2), 4, false).unwrap();
-    fs.write_file("/source", b"payload", 0o644).unwrap();
-    let ino = fs.resolve_path("/source", false).unwrap();
-    fs.link_at(ino, 1, OsStr::new("alias")).unwrap();
-    let before = fs.attr_inode(ino).unwrap();
-
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    fs.unlink_at_as(1, OsStr::new("alias"), 0).unwrap();
-
-    let after = fs.attr_inode(ino).unwrap();
-    assert_eq!(after.nlink, 1);
-    assert!(after.ctime > before.ctime);
 }
 
 #[test]
@@ -264,23 +194,6 @@ fn read_and_readdir_do_not_commit_metadata_transactions() {
     assert_eq!(fs.read_inode(ino, 0, 7, true).unwrap(), b"payload");
     assert_eq!(fs.readdir(1).unwrap().len(), 3);
     assert_eq!(fs.metadata_snapshot().txid, txid);
-}
-
-#[test]
-fn non_utf8_directory_entries_round_trip_through_fuse_style_apis() {
-    let tmp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(tmp.path(), config(2, 2), 4, false).unwrap();
-    let raw = OsString::from_vec(vec![b'f', 0xff, b'x']);
-    fs.create_file_at(1, &raw, 0o644).unwrap();
-
-    let attr = fs.lookup(1, &raw).unwrap();
-    let entries = fs.readdir(1).unwrap();
-    let entry = entries
-        .iter()
-        .find(|entry| entry.attr.ino == attr.ino)
-        .unwrap();
-    assert_eq!(entry.name_bytes, raw.as_bytes());
-    assert_eq!(entry.os_name().as_bytes(), raw.as_bytes());
 }
 
 #[test]
@@ -357,31 +270,6 @@ fn add_disk_rejects_duplicate_storage_path() {
 }
 
 #[test]
-fn rename_noop_and_replacement_keep_metadata_consistent() {
-    let tmp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(tmp.path(), config(2, 2), 4, false).unwrap();
-
-    fs.write_file("/a", b"alpha", 0o644).unwrap();
-    let ino = fs.resolve_path("/a", false).unwrap();
-    fs.rename_path("/a", "/a").unwrap();
-    assert_eq!(fs.resolve_path("/a", false).unwrap(), ino);
-    assert_eq!(fs.read_file("/a", true).unwrap(), b"alpha");
-
-    fs.link_at(ino, 1, OsStr::new("b")).unwrap();
-    fs.rename_path("/a", "/b").unwrap();
-    assert_eq!(fs.read_file("/a", true).unwrap(), b"alpha");
-    assert_eq!(fs.read_file("/b", true).unwrap(), b"alpha");
-    assert_eq!(fs.attr_path("/a", false).unwrap().nlink, 2);
-
-    fs.write_file("/c", b"charlie", 0o644).unwrap();
-    fs.rename_path("/c", "/b").unwrap();
-    assert_eq!(fs.read_file("/a", true).unwrap(), b"alpha");
-    assert_eq!(fs.attr_path("/a", false).unwrap().nlink, 1);
-    assert_eq!(fs.read_file("/b", true).unwrap(), b"charlie");
-    assert!(fs.fsck(true, true).unwrap().errors.is_empty());
-}
-
-#[test]
 fn rename_policy_supports_noreplace_exchange_and_sticky_checks() {
     let tmp = TempDir::new().unwrap();
     let fs = ArgosFs::create(tmp.path(), config(2, 2), 4, false).unwrap();
@@ -443,48 +331,6 @@ fn rename_policy_supports_noreplace_exchange_and_sticky_checks() {
 }
 
 #[test]
-fn rename_rejects_invalid_directory_and_type_transitions() {
-    let tmp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(tmp.path(), config(2, 2), 4, false).unwrap();
-
-    fs.mkdir("/dir", 0o755).unwrap();
-    fs.mkdir("/dir/sub", 0o755).unwrap();
-    fs.write_file("/file", b"payload", 0o644).unwrap();
-
-    assert_eq!(
-        fs.rename_path("/file", "/dir").unwrap_err().errno(),
-        libc::EISDIR
-    );
-    assert_eq!(
-        fs.rename_path("/dir", "/file").unwrap_err().errno(),
-        libc::ENOTDIR
-    );
-    assert_eq!(
-        fs.rename_path("/dir", "/dir/sub/moved")
-            .unwrap_err()
-            .errno(),
-        libc::EINVAL
-    );
-
-    assert_eq!(fs.read_file("/file", true).unwrap(), b"payload");
-    assert!(fs.resolve_path("/dir/sub", false).is_ok());
-    assert!(fs.fsck(true, true).unwrap().errors.is_empty());
-}
-
-#[test]
-fn link_at_rejects_missing_inode_without_directory_damage() {
-    let tmp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(tmp.path(), config(2, 2), 4, false).unwrap();
-
-    assert_eq!(
-        fs.link_at(9999, 1, OsStr::new("bad")).unwrap_err().errno(),
-        libc::ENOENT
-    );
-    assert!(fs.lookup(1, OsStr::new("bad")).is_err());
-    assert!(fs.fsck(true, true).unwrap().errors.is_empty());
-}
-
-#[test]
 fn range_write_propagates_read_errors_without_overwriting_existing_data() {
     let _env_guard = env_lock();
     let tmp = TempDir::new().unwrap();
@@ -505,51 +351,4 @@ fn range_write_propagates_read_errors_without_overwriting_existing_data() {
     std::env::set_var("ARGOSFS_KEY", key);
     assert_eq!(fs.read_file("/secret", true).unwrap(), b"original secret");
     std::env::remove_var("ARGOSFS_KEY");
-}
-
-#[test]
-fn unlinked_open_inode_survives_until_explicit_reap() {
-    let tmp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(tmp.path(), config(1, 0), 1, false).unwrap();
-    fs.write_file("/open-unlink", b"still-open", 0o644).unwrap();
-    let ino = fs.resolve_path("/open-unlink", false).unwrap();
-
-    fs.unlink_at_as_preserving_open(1, OsStr::new("open-unlink"), 0)
-        .unwrap();
-    assert!(fs.resolve_path("/open-unlink", false).is_err());
-    assert_eq!(fs.attr_inode(ino).unwrap().nlink, 0);
-    assert_eq!(fs.read_inode(ino, 0, 64, false).unwrap(), b"still-open");
-
-    fs.reap_unlinked_inode(ino).unwrap();
-    assert!(fs.attr_inode(ino).is_err());
-}
-
-#[test]
-fn rename_replacement_can_preserve_open_target_inode() {
-    let tmp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(tmp.path(), config(1, 0), 1, false).unwrap();
-    fs.write_file("/source", b"source", 0o644).unwrap();
-    fs.write_file("/target", b"open-target", 0o644).unwrap();
-    let target_ino = fs.resolve_path("/target", false).unwrap();
-
-    fs.rename_at_with_policy(
-        1,
-        OsStr::new("source"),
-        1,
-        OsStr::new("target"),
-        argosfs::volume::RenamePolicy {
-            preserve_replaced_inode: true,
-            ..argosfs::volume::RenamePolicy::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(fs.read_file("/target", false).unwrap(), b"source");
-    assert_eq!(fs.attr_inode(target_ino).unwrap().nlink, 0);
-    assert_eq!(
-        fs.read_inode(target_ino, 0, 64, false).unwrap(),
-        b"open-target"
-    );
-
-    fs.reap_unlinked_inode(target_ino).unwrap();
-    assert!(fs.attr_inode(target_ino).is_err());
 }
