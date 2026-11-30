@@ -1082,9 +1082,20 @@ configuration publication. Actual 33-member data encoding and one-member
 degraded reconstruction also pass. The prior 32-shard data-plane limit and
 256-additional-interval count limit are removed.
 
-Remaining format work: a truly elastic bootstrap descriptor store is not
-yet implemented. Do not interpret the larger compressed envelope as an
-unbounded topology format.
+The topology descriptor no longer has a fixed bootstrap payload ceiling.
+Versioned canonical votes may reside in independently reserved physical
+extents, authenticated by the fixed anchor and joint-quorum certificate.
+The inactive parity can be enlarged via a staged allocator transition
+without overwriting the preceding parity. Ordinary topology staging
+plans external space automatically; metadata extension/reclaim can stage
+a larger reservation before publishing their own geometry. Both parities
+can also be pre-reserved explicitly. A retiring voter must have sufficient
+reservation for the joint vote; use pre-reservation before very large
+removals. Local tests round-trip a descriptor with 220,000 fragmented
+segments, reopen and repair damaged external votes by quorum, and
+increase reservations after compaction. The representation is still
+materialized in memory and requires contiguous reserved extents; the
+genesis catalog retains the current GF(256) full-width member limit.
 
 Remaining gates, stated plainly:
 

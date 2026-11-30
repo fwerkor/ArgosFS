@@ -112,6 +112,7 @@ impl ManagedPool {
         }
         member_header::preflight_empty(&destination, &fresh, false)?;
         next.replacements = ids.clone();
+        super::segmented::plan_vote_storage(&mut next, 0)?;
         epochs::encode(&next, &self.headers)?;
         let union = self.backend.join_claimed(&destination)?;
         let union_io = self.io.select(&union);

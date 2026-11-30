@@ -80,6 +80,8 @@ pub const REQUIRED_FEATURE_MANAGED_FULL_ADDRESS: u64 = 1 << 15;
 pub const REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH: u64 = 1 << 16;
 /// Fixed bootstrap mirror and separate expandable virtual metadata banks.
 pub const REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS: u64 = 1 << 17;
+/// Configuration votes may reference authenticated external payload extents.
+pub const REQUIRED_FEATURE_MANAGED_ELASTIC_VOTES: u64 = 1 << 18;
 pub(crate) const FIXED_BACKUP_SUPERBLOCK_OFFSET: u64 = 8 * 1024;
 /// Bits 8..15 of optional feature flags identify the erasure-code wire format.
 /// Zero is the implicit legacy ID used by superblocks formatted before #259.
@@ -107,7 +109,8 @@ const SUPPORTED_REQUIRED_FEATURE_FLAGS: u64 = REQUIRED_FEATURE_DELTA_INTEGRITY
     | REQUIRED_FEATURE_MANAGED_ORDERED_ACL
     | REQUIRED_FEATURE_MANAGED_FULL_ADDRESS
     | REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH
-    | REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS;
+    | REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS
+    | REQUIRED_FEATURE_MANAGED_ELASTIC_VOTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RawRegion {

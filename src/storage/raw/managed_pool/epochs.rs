@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 // Fixed bootstrap envelope: leave the remaining reserved allocator space
 // untouched. The payload uses the shared, bounded compressed record codec.
 const SLOT_BYTES: usize = 1024 * 1024;
-const EPOCH_MAGIC: &[u8; 8] = b"ARGMGE02";
+const EPOCH_MAGIC: &[u8; 8] = b"ARGMGE03";
+const EXTERNAL_MAGIC: &[u8; 8] = b"ARGMGX01";
 const CERT_MAGIC: &[u8; 8] = b"ARGMGC01";
 const CERT_BYTES: usize = 4096;
 pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_METADATA
@@ -18,7 +19,8 @@ pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_METADATA
     | REQUIRED_FEATURE_MANAGED_ORDERED_ACL
     | REQUIRED_FEATURE_MANAGED_FULL_ADDRESS
     | REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH
-    | REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS;
+    | REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS
+    | REQUIRED_FEATURE_MANAGED_ELASTIC_VOTES;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Epoch {
@@ -34,6 +36,10 @@ pub(super) struct Epoch {
     /// remain immutable; their original backup area is never allocated.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grown_ends: BTreeMap<String, u64>,
+    /// Each parity has its own reserved physical payload extent. A new vote
+    /// can replace only the inactive parity's reservation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vote_reserves: BTreeMap<String, [Option<RawRegion>; 2]>,
     pub active: Vec<Arena>,
     pub regions: Vec<DataRegion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -56,6 +62,7 @@ impl Epoch {
             k: headers[0].k,
             m: headers[0].m,
             grown_ends: BTreeMap::new(),
+            vote_reserves: BTreeMap::new(),
             active,
             regions,
             segments,
@@ -152,52 +159,190 @@ fn offset(sb: &RawSuperblock, slot: usize) -> Result<u64> {
     }
     Ok(sb.allocator.offset + CATALOG_BYTES as u64 + slot as u64 * SLOT_BYTES as u64)
 }
+fn payload(epoch: &Epoch) -> Result<Vec<u8>> {
+    match super::super::paged_metadata::typed::encode_record(epoch) {
+        Ok(bytes) => Ok(bytes),
+        // The bounded small-record codec is an optimization, not an on-disk
+        // topology limit. Very large descriptors use streaming-friendly JSON.
+        Err(ArgosError::FileTooLarge(_)) => Ok(serde_json::to_vec(epoch)?),
+        Err(err) => Err(err),
+    }
+}
+fn envelope_len(payload: usize) -> Result<usize> {
+    payload
+        .checked_add(80)
+        .and_then(|n| n.checked_add(4095))
+        .map(|n| (n / 4096 * 4096).max(SLOT_BYTES))
+        .ok_or_else(|| bad("configuration descriptor size overflow"))
+}
+pub(super) fn encoded_len(epoch: &Epoch) -> Result<u64> {
+    Ok(envelope_len(payload(epoch)?.len())? as u64)
+}
+pub(super) fn reserve_for(epoch: &Epoch, disk: &str, slot: usize) -> Option<RawRegion> {
+    epoch.vote_reserves.get(disk).and_then(|r| r[slot])
+}
+pub(super) fn slot_capacity(epoch: &Epoch, disk: &str, slot: usize) -> u64 {
+    reserve_for(epoch, disk, slot).map_or(SLOT_BYTES as u64, |r| r.length)
+}
+pub(super) fn can_store(epoch: &Epoch, bytes: u64) -> bool {
+    required_voters(epoch)
+        .iter()
+        .all(|sb| slot_capacity(epoch, &sb.disk_id, (epoch.number % 2) as usize) >= bytes)
+}
 pub(super) fn encode(epoch: &Epoch, headers: &[RawSuperblock]) -> Result<Vec<u8>> {
     epoch.validate(headers)?;
     if epoch.number == 0 {
         return Err(bad("initial epoch has no serialized vote"));
     }
-    let bytes = super::super::paged_metadata::typed::encode_record(epoch)?;
-    if bytes.len() > SLOT_BYTES - 80 {
-        return Err(bad("epoch descriptor exceeds slot"));
+    let bytes = payload(epoch)?;
+    let size = envelope_len(bytes.len())?;
+    if !can_store(epoch, size as u64) {
+        return Err(bad(
+            "configuration descriptor needs a larger physical reservation",
+        ));
     }
-    let mut out = vec![0; SLOT_BYTES];
+    let mut out = vec![0; size];
     out[..8].copy_from_slice(EPOCH_MAGIC);
-    out[8..12].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out[8..16].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
     out[16..48].copy_from_slice(&Sha256::digest(encode_catalog(headers)?));
     out[48..48 + bytes.len()].copy_from_slice(&bytes);
-    let digest = Sha256::digest(&out[..SLOT_BYTES - 32]);
-    out[SLOT_BYTES - 32..].copy_from_slice(&digest);
+    let digest = Sha256::digest(&out[..size - 32]);
+    out[size - 32..].copy_from_slice(&digest);
     Ok(out)
 }
 fn decode(bytes: &[u8], headers: &[RawSuperblock], slot: usize) -> Result<Option<Epoch>> {
-    if bytes.iter().all(|&b| b == 0) {
+    if bytes.len() == SLOT_BYTES && bytes.iter().all(|&b| b == 0) {
         return Ok(None);
     }
-    if &bytes[..8] != EPOCH_MAGIC
-        || bytes[12..16] != [0; 4]
+    let size = bytes.len();
+    let damaged = || ArgosError::CorruptedMetadata("corrupt managed arena epoch vote".into());
+    if size < SLOT_BYTES
+        || !size.is_multiple_of(4096)
+        || &bytes[..8] != EPOCH_MAGIC
         || bytes[16..48] != Sha256::digest(encode_catalog(headers)?)[..]
-        || bytes[SLOT_BYTES - 32..] != Sha256::digest(&bytes[..SLOT_BYTES - 32])[..]
+        || bytes[size - 32..] != Sha256::digest(&bytes[..size - 32])[..]
     {
-        return Err(ArgosError::CorruptedMetadata(
-            "corrupt managed arena epoch vote".into(),
-        ));
+        return Err(damaged());
     }
-    let len = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    if len == 0 || len > SLOT_BYTES - 80 || bytes[48 + len..SLOT_BYTES - 32].iter().any(|&b| b != 0)
+    let len = usize::try_from(u64::from_be_bytes(bytes[8..16].try_into().unwrap()))
+        .map_err(|_| damaged())?;
+    if len == 0
+        || len > size - 80
+        || envelope_len(len)? != size
+        || bytes[48 + len..size - 32].iter().any(|&b| b != 0)
     {
-        return Err(ArgosError::CorruptedMetadata(
-            "invalid epoch vote length".into(),
-        ));
+        return Err(damaged());
     }
-    let epoch: Epoch = super::super::paged_metadata::typed::decode_record(&bytes[48..48 + len])?;
+    let data = &bytes[48..48 + len];
+    let epoch: Epoch = if data.first() == Some(&b'{') {
+        serde_json::from_slice(data)?
+    } else {
+        super::super::paged_metadata::typed::decode_record(data)?
+    };
     epoch.validate(headers)?;
-    if epoch.number == 0 || epoch.number % 2 != slot as u64 {
-        return Err(ArgosError::CorruptedMetadata(
-            "epoch vote stored in incorrect slot".into(),
-        ));
+    if epoch.number == 0 || epoch.number % 2 != slot as u64 || !can_store(&epoch, size as u64) {
+        return Err(damaged());
     }
     Ok(Some(epoch))
+}
+/// Read the fixed bootstrap anchor first. The digest authenticates every
+/// external byte; the decoded epoch must in turn own the exact locator.
+fn read_vote(
+    backend: &dyn StorageBackend,
+    sb: &RawSuperblock,
+    genesis: &[RawSuperblock],
+    slot: usize,
+) -> Result<Option<Epoch>> {
+    let mut anchor = vec![0; SLOT_BYTES];
+    backend.read_at(&sb.disk_id, offset(sb, slot)?, &mut anchor)?;
+    if &anchor[..8] != EXTERNAL_MAGIC {
+        return decode(&anchor, genesis, slot);
+    }
+    let damaged = || ArgosError::CorruptedMetadata("corrupt external configuration vote".into());
+    if anchor[64..80] != sb.device_uuid.as_bytes()[..]
+        || anchor[88..SLOT_BYTES - 32].iter().any(|b| *b != 0)
+        || anchor[SLOT_BYTES - 32..] != Sha256::digest(&anchor[..SLOT_BYTES - 32])[..]
+    {
+        return Err(damaged());
+    }
+    let len = u64::from_be_bytes(anchor[8..16].try_into().unwrap());
+    let region = RawRegion {
+        offset: u64::from_be_bytes(anchor[16..24].try_into().unwrap()),
+        length: u64::from_be_bytes(anchor[24..32].try_into().unwrap()),
+    };
+    let capacity = backend.capacity(&sb.disk_id)?;
+    if len < SLOT_BYTES as u64
+        || len > region.length
+        || !len.is_multiple_of(4096)
+        || region.offset < sb.data.offset
+        || !region.offset.is_multiple_of(4096)
+        || !region.length.is_multiple_of(4096)
+        || region
+            .offset
+            .checked_add(region.length)
+            .is_none_or(|end| end > capacity)
+    {
+        return Err(damaged());
+    }
+    let len = usize::try_from(len).map_err(|_| damaged())?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| bad("configuration vote exceeds available memory"))?;
+    bytes.resize(len, 0);
+    backend.read_at(&sb.disk_id, region.offset, &mut bytes)?;
+    if anchor[32..64] != Sha256::digest(&bytes)[..] {
+        return Err(damaged());
+    }
+    let epoch = decode(&bytes, genesis, slot)?.ok_or_else(damaged)?;
+    if epoch.number != u64::from_be_bytes(anchor[80..88].try_into().unwrap())
+        || reserve_for(&epoch, &sb.disk_id, slot) != Some(region)
+    {
+        return Err(damaged());
+    }
+    Ok(Some(epoch))
+}
+fn write_vote(
+    backend: &dyn StorageBackend,
+    sb: &RawSuperblock,
+    epoch: &Epoch,
+    bytes: &[u8],
+) -> Result<()> {
+    let slot = (epoch.number % 2) as usize;
+    if let Some(region) = reserve_for(epoch, &sb.disk_id, slot) {
+        let capacity = backend.capacity(&sb.disk_id)?;
+        if bytes.len() as u64 > region.length
+            || region
+                .offset
+                .checked_add(region.length)
+                .is_none_or(|end| end > capacity)
+        {
+            return Err(bad("external configuration vote exceeds reserved extent"));
+        }
+        backend.write_at(&sb.disk_id, region.offset, bytes)?;
+        backend.flush_device(&sb.disk_id)?;
+        let mut actual = vec![0; bytes.len()];
+        backend.read_at(&sb.disk_id, region.offset, &mut actual)?;
+        if actual != bytes {
+            return Err(bad("external configuration vote readback failed"));
+        }
+        let mut anchor = vec![0; SLOT_BYTES];
+        anchor[..8].copy_from_slice(EXTERNAL_MAGIC);
+        anchor[8..16].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+        anchor[16..24].copy_from_slice(&region.offset.to_be_bytes());
+        anchor[24..32].copy_from_slice(&region.length.to_be_bytes());
+        anchor[32..64].copy_from_slice(&Sha256::digest(bytes));
+        anchor[64..80].copy_from_slice(sb.device_uuid.as_bytes());
+        anchor[80..88].copy_from_slice(&epoch.number.to_be_bytes());
+        let digest = Sha256::digest(&anchor[..SLOT_BYTES - 32]);
+        anchor[SLOT_BYTES - 32..].copy_from_slice(&digest);
+        write_slot(backend, sb, slot, &anchor)
+    } else {
+        if bytes.len() != SLOT_BYTES {
+            return Err(bad("missing external configuration reservation"));
+        }
+        write_slot(backend, sb, slot, bytes)
+    }
 }
 fn write_slot(
     backend: &dyn StorageBackend,
@@ -205,6 +350,9 @@ fn write_slot(
     slot: usize,
     bytes: &[u8],
 ) -> Result<()> {
+    if bytes.len() != SLOT_BYTES {
+        return Err(bad("invalid fixed configuration anchor size"));
+    }
     let pos = offset(sb, slot)?;
     backend.write_at(&sb.disk_id, pos, bytes)?;
     backend.flush_device(&sb.disk_id)?;
@@ -226,15 +374,15 @@ fn cert_offset(sb: &RawSuperblock, slot: usize) -> Result<u64> {
     offset(sb, 0)?;
     Ok(sb.allocator.offset + (CATALOG_BYTES + 2 * SLOT_BYTES + slot * CERT_BYTES) as u64)
 }
-fn cert_bytes(epoch: &Epoch, headers: &[RawSuperblock], sb: &RawSuperblock) -> Result<Vec<u8>> {
+fn cert_bytes(epoch: &Epoch, identity: [u8; 32], sb: &RawSuperblock) -> Vec<u8> {
     let mut bytes = vec![0; CERT_BYTES];
     bytes[..8].copy_from_slice(CERT_MAGIC);
     bytes[8..16].copy_from_slice(&epoch.number.to_be_bytes());
-    bytes[16..48].copy_from_slice(&Sha256::digest(encode(epoch, headers)?));
+    bytes[16..48].copy_from_slice(&identity);
     bytes[48..64].copy_from_slice(sb.device_uuid.as_bytes());
     let digest = Sha256::digest(&bytes[..CERT_BYTES - 32]);
     bytes[CERT_BYTES - 32..].copy_from_slice(&digest);
-    Ok(bytes)
+    bytes
 }
 fn read_certificate(
     backend: &dyn StorageBackend,
@@ -273,14 +421,13 @@ pub(super) fn certify(
         return Ok(());
     }
     let slot = (epoch.number % 2) as usize;
+    let digest = identity(epoch, genesis)?;
     for sb in supplied
         .iter()
         .filter(|s| contains(&epoch.members, s) || contains(&epoch.previous, s))
     {
-        let expected = cert_bytes(epoch, genesis, sb)?;
-        if read_certificate(backend, sb, slot)?
-            == Some((epoch.number, Sha256::digest(encode(epoch, genesis)?).into()))
-        {
+        let expected = cert_bytes(epoch, digest, sb);
+        if read_certificate(backend, sb, slot)? == Some((epoch.number, digest)) {
             continue;
         }
         let pos = cert_offset(sb, slot)?;
@@ -368,9 +515,7 @@ pub(super) fn select(
                 Err(ArgosError::CorruptedMetadata(_)) => true,
                 Err(err) => return Err(err),
             };
-            let mut bytes = vec![0; SLOT_BYTES];
-            backend.read_at(&sb.disk_id, offset(sb, slot)?, &mut bytes)?;
-            let (epoch, vote) = match decode(&bytes, genesis, slot) {
+            let (epoch, vote) = match read_vote(backend, sb, genesis, slot) {
                 Ok(epoch) => (epoch, false),
                 Err(ArgosError::CorruptedMetadata(_) | ArgosError::Json(_)) => (None, true),
                 Err(err) => return Err(err),
@@ -561,16 +706,15 @@ pub(super) fn repair_damaged(
     for slot in damaged {
         let current = chosen.number > 0 && (chosen.number % 2) as usize == slot.slot;
         if slot.vote {
-            let bytes = if current {
-                encode(chosen, genesis)?
+            if current {
+                write_vote(backend, &slot.sb, chosen, &encode(chosen, genesis)?)?;
             } else {
-                vec![0; SLOT_BYTES]
-            };
-            write_slot(backend, &slot.sb, slot.slot, &bytes)?;
+                write_slot(backend, &slot.sb, slot.slot, &vec![0; SLOT_BYTES])?;
+            }
         }
         if slot.certificate {
             let bytes = if current {
-                cert_bytes(chosen, genesis, &slot.sb)?
+                cert_bytes(chosen, identity(chosen, genesis)?, &slot.sb)
             } else {
                 vec![0; CERT_BYTES]
             };
@@ -606,12 +750,7 @@ pub(super) fn reconcile(
             continue;
         }
         if chosen.number > 0 {
-            write_slot(
-                backend,
-                sb,
-                (chosen.number % 2) as usize,
-                &encode(chosen, genesis)?,
-            )?;
+            write_vote(backend, sb, chosen, &encode(chosen, genesis)?)?;
         }
         if let Some(epoch) = vote.as_ref().filter(|v| v.number > chosen.number) {
             if epoch.number != chosen.number + 1 {
@@ -646,7 +785,7 @@ pub(super) fn publish(
     // All old and new devices are exclusively available for a topology
     // change. Prepare the union before issuing any configuration certificate.
     for sb in &union {
-        write_slot(backend, sb, (epoch.number % 2) as usize, &bytes)?;
+        write_vote(backend, sb, epoch, &bytes)?;
     }
     certify(backend, genesis, epoch, &union)
 }
@@ -696,6 +835,175 @@ mod tests {
         assert_eq!(pool.fs.read_at("saved", id, 0, 100).unwrap(), b"historic");
         pool.fs.audit().unwrap();
     }
+    #[test]
+    fn external_configuration_reservation_reopens_and_repairs_damaged_payload() {
+        let (_dir, paths, mut pool, id) = fixture();
+        let old = pool.fs.capacity_usage().unwrap();
+        pool.reserve_configuration_mounted(2 * MIB).unwrap();
+        assert_eq!(pool.metadata_epoch(), 2);
+        assert!(pool
+            .fs
+            .capacity_usage()
+            .unwrap()
+            .iter()
+            .zip(&old)
+            .all(|(n, o)| n.capacity < o.capacity));
+        for sb in &pool.epoch.members {
+            for slot in 0..2 {
+                assert!(slot_capacity(&pool.epoch, &sb.disk_id, slot) >= 2 * MIB);
+            }
+            let slot = (pool.epoch.number % 2) as usize;
+            let mut magic = [0; 8];
+            pool.backend
+                .read_at(&sb.disk_id, offset(sb, slot).unwrap(), &mut magic)
+                .unwrap();
+            assert_eq!(&magic, EXTERNAL_MAGIC);
+            assert_eq!(
+                read_vote(&pool.backend, sb, &pool.headers, slot).unwrap(),
+                Some(pool.epoch.clone())
+            );
+        }
+        verify(&pool, id);
+        pool.extend_metadata_mounted(MIB).unwrap();
+        let epoch = pool.epoch.clone();
+        let sb = &epoch.members[0];
+        let slot = (epoch.number % 2) as usize;
+        let extent = reserve_for(&epoch, &sb.disk_id, slot).unwrap();
+        pool.backend
+            .write_at(&sb.disk_id, extent.offset + 128, &[0xff; 32])
+            .unwrap();
+        pool.backend.flush_device(&sb.disk_id).unwrap();
+        assert!(read_vote(&pool.backend, sb, &pool.headers, slot).is_err());
+        drop(pool);
+        let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.epoch, epoch);
+        assert_eq!(
+            read_vote(&pool.backend, sb, &pool.headers, slot).unwrap(),
+            Some(epoch.clone())
+        );
+        verify(&pool, id);
+        pool.compact_metadata_mounted().unwrap();
+        verify(&pool, id);
+        let larger = 8 * MIB;
+        pool.reserve_configuration_mounted(larger).unwrap();
+        for sb in &pool.epoch.members {
+            for slot in 0..2 {
+                assert!(slot_capacity(&pool.epoch, &sb.disk_id, slot) >= larger);
+            }
+        }
+        verify(&pool, id);
+        drop(pool);
+        verify(
+            &ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap(),
+            id,
+        );
+    }
+
+    #[test]
+    fn external_configuration_votes_preserve_predecessor_on_interrupted_publication() {
+        for written in [1, 2] {
+            let (_dir, paths, mut pool, id) = fixture();
+            pool.reserve_configuration_mounted(2 * MIB).unwrap();
+            let prior = pool.epoch.clone();
+            pool.extend_metadata_mounted(MIB).unwrap();
+            let staged = pool.epoch.clone();
+            let slot = (staged.number % 2) as usize;
+            for (i, sb) in staged.members.iter().enumerate() {
+                pool.backend
+                    .write_at(
+                        &sb.disk_id,
+                        cert_offset(sb, slot).unwrap(),
+                        &[0; CERT_BYTES],
+                    )
+                    .unwrap();
+                if i >= written {
+                    // No published anchor: the external bytes alone are not
+                    // an eligible vote and do not destroy the predecessor.
+                    write_slot(&pool.backend, sb, slot, &vec![0; SLOT_BYTES]).unwrap();
+                }
+                pool.backend.flush_device(&sb.disk_id).unwrap();
+            }
+            drop(pool);
+            let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+            assert_eq!(
+                pool.epoch.number,
+                if written == 1 {
+                    prior.number
+                } else {
+                    staged.number
+                }
+            );
+            verify(&pool, id);
+            if written == 1 {
+                pool.ensure_metadata_headroom(512).unwrap();
+            }
+            assert_eq!(pool.epoch.number, staged.number);
+            verify(&pool, id);
+        }
+    }
+
+    #[test]
+    fn descriptor_larger_than_inline_slot_round_trips_external_extent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.img");
+        let capacity = 4 * 1024 * MIB;
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(capacity)
+            .unwrap();
+        let mut sb = RawSuperblock::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "disk-0000".into(),
+            0,
+            1,
+            0,
+            65536,
+            capacity,
+            "external".into(),
+        )
+        .unwrap();
+        sb.required_feature_flags = FLAGS | super::super::segmented::FLAG;
+        super::super::segmented::provision_header(&mut sb).unwrap();
+        let headers = vec![sb.clone()];
+        let mut epoch = Epoch::initial(&headers).unwrap();
+        epoch.number = 1;
+        epoch.previous = headers.clone();
+        epoch.source = Some((1, [11; 32]));
+        let region = &mut epoch.regions[0];
+        let end = region.end;
+        let start = region.start + 4096;
+        region.end = start;
+        // A large fragmented geometry with alternating metadata and data
+        // pages. Construct directly to avoid quadratic fixture generation.
+        for i in 0..220_000u64 {
+            let at = start + i * 8192;
+            epoch.segments[0].segments.push(RawRegion {
+                offset: at,
+                length: 4096,
+            });
+            region.additional.push((at + 4096, at + 8192));
+        }
+        region.additional.last_mut().unwrap().1 = end;
+        let size = encoded_len(&epoch).unwrap();
+        assert!(size > SLOT_BYTES as u64, "encoded length {size}");
+        super::super::segmented::plan_vote_storage(&mut epoch, 0).unwrap();
+        let bytes = encode(&epoch, &headers).unwrap();
+        assert!(bytes.len() > SLOT_BYTES);
+        let backend =
+            FileBlockBackend::open_loop_exclusive(vec![(sb.disk_id.clone(), path)]).unwrap();
+        write_vote(&backend, &sb, &epoch, &bytes).unwrap();
+        assert_eq!(
+            read_vote(&backend, &sb, &headers, 1).unwrap(),
+            Some(epoch.clone())
+        );
+        let reserve = reserve_for(&epoch, &sb.disk_id, 1).unwrap();
+        backend
+            .write_at(&sb.disk_id, reserve.offset + 100, &[0xff; 8])
+            .unwrap();
+        assert!(read_vote(&backend, &sb, &headers, 1).is_err());
+    }
+
     #[test]
     fn configuration_descriptor_handles_full_coding_width_and_many_segments() {
         let uuid = Uuid::new_v4();

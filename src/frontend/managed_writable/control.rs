@@ -32,6 +32,10 @@ pub enum ControlRequest {
     CompactMetadata,
     /// Admit newly available physical capacity on already claimed members.
     GrowMembers,
+    ReserveConfiguration {
+        #[arg(long)]
+        bytes: u64,
+    },
     Reconfigure {
         #[arg(long, value_delimiter = ',')]
         add: Vec<PathBuf>,
@@ -161,6 +165,10 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
     }
     let value = match request {
         ControlRequest::Info | ControlRequest::Health | ControlRequest::Audit => unreachable!(),
+        ControlRequest::ReserveConfiguration { bytes } => {
+            pool.reserve_configuration_mounted(bytes)?;
+            json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
+        }
         ControlRequest::GrowMembers => {
             let added = pool.grow_members_mounted()?;
             json!({"epoch":pool.metadata_epoch(),"added_bytes":added,"address_metadata_bytes":pool.metadata_address_bytes(),"capacity":pool.fs.capacity_usage()?})

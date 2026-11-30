@@ -39,13 +39,22 @@ a live object cannot rewrite the identity of a historical snapshot.
 ## Format capacity and logical blocks
 
 The bootstrap catalog supports up to 256 members, matching the current
-full-width GF(256) erasure-code limit. The epoch descriptor uses a versioned
-compressed record inside a 1 MiB slot. Segment lists are no longer subject
-to an independent 128-segment limit; reservation must fit the actual encoded
-epoch before publication. Catalog and epoch envelopes remain bounded.
+full-width GF(256) erasure-code limit. Small topology descriptors fit in
+the bootstrap slot. Larger descriptors are stored in physically reserved
+payload extents; a fixed-location, identity-bound anchor authenticates
+the complete external vote. The two epoch parities have independent
+reservations, and the certificate binds the canonical payload rather
+than its physical location. Staging accounts for the new reservation
+before publication, retaining the preceding parity. The allocator can
+automatically enlarge the descriptor reservation, or administrators can
+pre-reserve both parities using `managed reserve-configuration --bytes`
+or its mounted control-socket equivalent. This removes the fixed 1 MiB
+payload ceiling, but still requires sufficient contiguous free storage
+and memory to decode the configuration. Large removals may need
+pre-reservation on the retiring voters before changing membership.
 Disk numbering uses the full unsigned 32-bit member index range with a
 64-bit next-index sentinel, rather than the previous 10,000-index ceiling.
-The bootstrap feature flag distinguishes the revised wire layout.
+The mandatory bootstrap feature flags distinguish the revised wire layout.
 
 The namespace block size is selected at format time (default 64 KiB,
 powers of two from 4 KiB to 1 MiB). The authenticated lifecycle record and
@@ -60,8 +69,7 @@ A joint-quorum configuration transfers the graph to a disjoint, larger
 virtual metadata bank, admitting only the newly available physical
 suffix; the prior bank and the original tail header remain reserved.
 Shrinking a certified member is rejected. Growth needs complete membership
-and sufficient free staging capacity. An elastic bootstrap descriptor store
-remains open.
+and sufficient free staging capacity.
 
 ## Payload and topology
 

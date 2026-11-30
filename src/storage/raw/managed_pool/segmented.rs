@@ -181,14 +181,17 @@ impl SegmentLayout {
     }
 
     fn reserve(region: &mut DataRegion, bytes: u64) -> Result<RawRegion> {
-        let (low, end) = region
+        // A small island at the physical end must not hide a usable
+        // earlier span. The staged ledger still proves the chosen interval
+        // is free before any metadata or vote is written.
+        let start = region
             .spans()
+            .filter_map(|(low, end)| {
+                end.checked_sub(bytes)
+                    .filter(|start| *start >= low && *start > region.start)
+            })
             .last()
-            .ok_or_else(|| bad("missing data region"))?;
-        let start = end
-            .checked_sub(bytes)
-            .filter(|s| *s >= low && *s > region.start)
-            .ok_or_else(|| bad("insufficient contiguous data tail for metadata bank"))?;
+            .ok_or_else(|| bad("insufficient contiguous data span for metadata bank"))?;
         region.carve_extent(start, bytes)?;
         Ok(RawRegion {
             offset: start,
@@ -296,6 +299,39 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
     {
         return Err(bad("segmented membership geometry mismatch"));
     }
+    for (id, reserves) in &epoch.vote_reserves {
+        let current = headers.iter().find(|sb| &sb.disk_id == id);
+        let sb = current
+            .or_else(|| epoch.previous.iter().find(|sb| &sb.disk_id == id))
+            .ok_or_else(|| bad("unknown configuration reservation member"))?;
+        let limit = if current.is_some() {
+            physical_end(epoch, sb)?
+        } else {
+            MAX_PHYSICAL_BYTES
+        };
+        let backup = genesis_end(sb)?;
+        let mut extents = Vec::new();
+        for r in reserves.iter().flatten() {
+            let end = r
+                .offset
+                .checked_add(r.length)
+                .ok_or_else(|| bad("configuration reservation overflow"))?;
+            if r.length < 1024 * 1024
+                || !r.length.is_multiple_of(PAGE)
+                || !r.offset.is_multiple_of(PAGE)
+                || r.offset < sb.data.offset
+                || end > limit
+                || r.offset < backup && end > sb.backup_superblock_offset
+            {
+                return Err(bad("invalid configuration reservation"));
+            }
+            extents.push((r.offset, end));
+        }
+        extents.sort_unstable();
+        if extents.is_empty() || extents.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err(bad("overlapping or empty configuration reservations"));
+        }
+    }
     for (((sb, layout), arena), region) in headers
         .iter()
         .zip(&epoch.segments)
@@ -354,6 +390,9 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
         if active_bank != 0 && spare.is_none_or(|other| other.arena.offset != base.arena.offset) {
             extents.extend(base.segments.iter().copied());
             extents.push(base.map);
+        }
+        if let Some(reserves) = epoch.vote_reserves.get(&sb.disk_id) {
+            extents.extend(reserves.iter().flatten().copied());
         }
         extents.extend(region.spans().map(|(start, end)| RawRegion {
             offset: start,
@@ -466,7 +505,60 @@ pub(super) fn plan_stage_minimum(
         next.segments.push(target);
         next.regions.push(region);
     }
-    Ok(())
+    plan_vote_storage(next, 0)
+}
+
+/// Reserve the inactive parity's external descriptor when its canonical
+/// encoding outgrows the inline slot. Only staged geometry may allocate
+/// or replace the descriptor extent. The active parity stays untouched.
+pub(super) fn plan_vote_storage(next: &mut epochs::Epoch, requested: u64) -> Result<()> {
+    let ids = next
+        .members
+        .iter()
+        .chain(&next.previous)
+        .map(|sb| sb.disk_id.clone())
+        .collect::<BTreeSet<_>>();
+    next.vote_reserves.retain(|id, _| ids.contains(id));
+    let slot = (next.number % 2) as usize;
+    loop {
+        let needed = epochs::encoded_len(next)?.max(requested);
+        if epochs::can_store(next, needed)
+            && next
+                .members
+                .iter()
+                .all(|sb| epochs::slot_capacity(next, &sb.disk_id, slot) >= needed)
+        {
+            return Ok(());
+        }
+        let capacity = needed
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(PAGE - 1))
+            .map(|n| n / PAGE * PAGE)
+            .ok_or_else(|| bad("configuration reserve overflow"))?;
+        let mut changed = false;
+        for region in &mut next.regions {
+            let old = next
+                .vote_reserves
+                .get(&region.disk_id)
+                .and_then(|r| r[slot]);
+            if old.map_or(1024 * 1024, |r| r.length) >= needed {
+                continue;
+            }
+            if let Some(old) = old {
+                region.reclaim_extent(old.offset, old.length)?;
+            }
+            let reserve = SegmentLayout::reserve(region, capacity)?;
+            next.vote_reserves
+                .entry(region.disk_id.clone())
+                .or_default()[slot] = Some(reserve);
+            changed = true;
+        }
+        if !changed {
+            return Err(bad(
+                "reserve configuration capacity on all current members before removing a voter",
+            ));
+        }
+    }
 }
 
 struct Backend {
@@ -776,8 +868,15 @@ impl ManagedPool {
             .checked_add(1)
             .ok_or_else(|| bad("reclaim epoch exhausted"))?;
         next.previous = next.members.clone();
+        next.vote_reserves
+            .retain(|id, _| next.members.iter().any(|sb| &sb.disk_id == id));
         next.replacements.clear();
         next.source = Some((u64::MAX, [u8::MAX; 32]));
+        let needed = epochs::encoded_len(&next)?;
+        if !epochs::can_store(&next, needed) {
+            self.reserve_configuration_mounted(needed)?;
+            return self.reclaim_metadata_mounted();
+        }
         epochs::encode(&next, &self.headers)?;
         // Intent is persisted under the old geometry, then prove that
         // the intent transaction itself did not allocate a released page.
@@ -805,6 +904,68 @@ impl ManagedPool {
             self.fs.fence_configuration();
         }
         result
+    }
+
+    /// Pre-reserve both configuration parity payloads. The space is taken
+    /// from the certified data ledger using a disjoint staged metadata bank.
+    /// This is also used automatically when a foreground extension needs
+    /// a descriptor larger than its current reserved payload.
+    pub fn reserve_configuration(mut self, bytes: u64) -> Result<Self> {
+        self.reserve_configuration_mounted(bytes)?;
+        Ok(self)
+    }
+    pub fn reserve_configuration_mounted(&mut self, bytes: u64) -> Result<()> {
+        if self.available.len() != self.epoch.members.len()
+            || self.fs.data_regions() != self.epoch.regions
+        {
+            return Err(bad(
+                "configuration reservation requires complete stable pool",
+            ));
+        }
+        for _ in 0..2 {
+            if self.epoch.members.iter().all(|sb| {
+                (0..2).all(|slot| epochs::slot_capacity(&self.epoch, &sb.disk_id, slot) >= bytes)
+            }) {
+                return Ok(());
+            }
+            let mut next = self.epoch.clone();
+            next.number = next
+                .number
+                .checked_add(1)
+                .ok_or_else(|| bad("configuration epoch exhausted"))?;
+            next.previous = self.epoch.members.clone();
+            next.replacements.clear();
+            next.source = Some(self.fs.metadata_identity());
+            plan_stage(&self.epoch, &mut next, None)?;
+            plan_vote_storage(&mut next, bytes)?;
+            epochs::encode(&next, &self.headers)?;
+            let result = (|| {
+                let io = self.io.select(&self.backend);
+                let mut mappings = self.epoch.segments.clone();
+                mappings.extend(next.segments.iter().cloned());
+                let mut staged = self.fs.stage_configuration(
+                    next.active.clone(),
+                    &next.regions,
+                    Some(wrap(io.clone(), &mappings)),
+                )?;
+                epochs::publish(&*io, &self.headers, &next)?;
+                staged.replace_claimed_backend(wrap(io, &next.segments));
+                self.fs = staged;
+                self.epoch = next;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                self.fs.fence_configuration();
+                return Err(err);
+            }
+        }
+        if self.epoch.members.iter().all(|sb| {
+            (0..2).all(|slot| epochs::slot_capacity(&self.epoch, &sb.disk_id, slot) >= bytes)
+        }) {
+            Ok(())
+        } else {
+            Err(bad("configuration payload reservation did not converge"))
+        }
     }
 
     /// Admit growth on already exclusively claimed members. The old
@@ -899,6 +1060,8 @@ impl ManagedPool {
             .checked_add(1)
             .ok_or_else(|| bad("segment epoch exhausted"))?;
         next.previous = next.members.clone();
+        next.vote_reserves
+            .retain(|id, _| next.members.iter().any(|sb| &sb.disk_id == id));
         next.replacements.clear();
         // A pending extension always wins over a fresh allocation: the
         // reservation is already under a durable intent, and re-planning
@@ -967,6 +1130,11 @@ impl ManagedPool {
         }
         // Bound serialized vote size before committing the reservation.
         next.source = Some((u64::MAX, [u8::MAX; 32]));
+        let needed = epochs::encoded_len(&next)?;
+        if !epochs::can_store(&next, needed) {
+            self.reserve_configuration_mounted(needed)?;
+            return self.extend_inner(bytes);
+        }
         epochs::encode(&next, &self.headers)?;
         // Reserve space in the old geometry, certified on every member. No new
         // segment is mapped yet, so even an interrupted reservation cannot

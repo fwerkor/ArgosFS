@@ -129,6 +129,13 @@ pub(super) enum ManagedCommand {
         #[arg(long)]
         bytes: u64,
     },
+    /// Pre-reserve both configuration descriptor payloads.
+    ReserveConfiguration {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long)]
+        bytes: u64,
+    },
     /// Admit larger physical devices without changing member identities.
     GrowMembers {
         #[command(flatten)]
@@ -393,6 +400,13 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
+            );
+        }
+        ManagedCommand::ReserveConfiguration { storage, bytes } => {
+            let pool = storage.open()?.reserve_configuration(bytes)?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
             );
         }
         ManagedCommand::GrowMembers { storage } => {
