@@ -1187,13 +1187,6 @@ fn capos_boot_sequence_scan_replay_fsck_preflight_and_root_mount() {
         let _ = child.kill();
         let out = child.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        // A system root needs `allow_other`, which fusermount only grants when
-        // /etc/fuse.conf contains `user_allow_other`. That is a host policy
-        // decision, not something this test can change.
-        if stderr.contains("allow_other") && stderr.contains("user_allow_other") {
-            eprintln!("skipping root mount assertion: user_allow_other is not configured");
-            return;
-        }
         panic!(
             "root mount did not appear: {}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -1230,11 +1223,13 @@ fn capos_boot_sequence_scan_replay_fsck_preflight_and_root_mount() {
         "8388608",
     ]);
     assert!(!refused.status.success());
-    std::process::Command::new("umount")
+    assert!(std::process::Command::new("fusermount3")
+        .arg("-u")
         .arg(&target)
         .status()
-        .unwrap();
-    let _ = child.wait();
+        .unwrap()
+        .success());
+    assert!(child.wait().unwrap().success());
     let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
     // The write performed through the mounted root survives the unmount.
     assert!(pool.fs.resolve_path("live", b"/sbin/init", false).unwrap() > 1);

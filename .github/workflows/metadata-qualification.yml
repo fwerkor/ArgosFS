@@ -13,8 +13,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: metadata-qualification-${{ github.ref }}
-  cancel-in-progress: true
+  group: metadata-qualification-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 jobs:
   namespace:
     name: Million actual inodes
@@ -67,6 +67,7 @@ jobs:
           sudo modprobe fuse
           test -c /dev/fuse
           sudo chmod a+rw /dev/fuse
+          sudo sh -c 'grep -qxF user_allow_other /etc/fuse.conf 2>/dev/null || printf "%s\n" user_allow_other >>/etc/fuse.conf'
       - run: cargo test --release --locked --lib managed_pool -- --nocapture
       - run: cargo test --release --locked --test managed_pool -- --nocapture
       - name: Run privileged real FUSE tests

@@ -959,16 +959,14 @@ frontend, all measured on a real mount:
 - `statfs` serves cached figures and never takes the state lock, so it stays
   answerable during a synchronous certified commit: 0.5-2.6 ms under four
   concurrent writers, against roughly 1200 ms when it re-read the counters.
-- Handles are opened with `FOPEN_DIRECT_IO`, so a shared writable `mmap` and
-  the `copy_file_range` fast path are refused by the kernel rather than served
-  unsafely. The compat suite asserts the refusal.
-- Writes commit synchronously and are never acknowledged from a dirty buffer.
-  There is no deferred writeback cache, so the counter-based "writes stay
-  dirty until fsync" check does not apply and is skipped.
-- The request-thread count is clamped to at least four, because a commit blocks
-  the worker running it. Four writers can still saturate the pool; the
-  starvation probe therefore asserts the operating point the mount is
-  qualified for rather than a lower-latency one it cannot yet reach.
+- The current direct-I/O frontend does not yet preserve shared writable
+  mmap, copy_file_range and kernel writeback behavior. These are regressions,
+  not accepted limitations: the original mounted compatibility assertions
+  remain required.
+- The statfs regression retains its original two-request-worker configuration,
+  500 ms latency limit and 240 s watchdog. The current request-worker clamp
+  and synchronous commit path need further work; cached statfs alone is not
+  proof of full request responsiveness.
 
 Remaining gates, stated plainly:
 
@@ -981,13 +979,13 @@ Remaining gates, stated plainly:
    made.
 2. Portions of the retained validation harness and several compat scripts
    asserted the retired model: a journal crash point, a parsed `meta.json`, and
-   per-disk health commands. Those sections now assert what the certified
-   engine can prove and say what they no longer cover, rather than passing on
-   behaviour that cannot run.
+   per-disk health commands. The retained validation now explicitly runs
+   certified-engine fault, shard corruption, degraded I/O and evacuation
+   fixtures. Equivalent production-path fault and recovery coverage remains
+   required.
 3. Under sustained concurrent writers, `statfs` is now fast but other
    management requests still wait behind commits on a small worker pool. The
-   probe asserts the qualified operating point; a nonblocking commit path is
-   not implemented.
+   original probe is required; a nonblocking commit path is not implemented.
 4. A small number of excluded concurrency tests in the legacy data plane are
    timing sensitive under high parallelism. They fail on the base commit as
    well; the suite is stable at two threads and serial. They are not used to

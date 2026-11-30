@@ -110,6 +110,7 @@ def check_xattr_observation(mount: Path, url: str):
     fd = os.open(path, os.O_RDWR)
     try:
         before = counters()
+        assert before, "missing writeback flush counters"
         assert os.pwrite(fd, b"first", 0) == 5
         assert os.getxattr(path, name) == b"value"
         assert name in os.listxattr(path)
@@ -154,15 +155,7 @@ def main():
         exercise(Path(existing_mount), args)
         metrics_url = os.environ.get("ARGOSFS_COMPAT_METRICS_URL")
         if metrics_url:
-            # The xattr observation check depends on the legacy deferred
-            # writeback cache: it asserts that small writes stay dirty in the
-            # kernel until fsync. The certified engine commits every write
-            # synchronously and publishes no `writeback_flushes_total`, so the
-            # comparison would always be an empty dict against itself.
-            print(
-                "xattr observation check skipped: the certified engine has no "
-                "deferred writeback cache"
-            )
+            check_xattr_observation(Path(existing_mount), metrics_url)
         return
 
     with tempfile.TemporaryDirectory(prefix="argosfs-228-") as directory:

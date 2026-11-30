@@ -292,17 +292,29 @@ def main() -> int:
         run([str(binary), "encryption-status", str(volume)], repo, out / "logs", secure_env)
     )
 
-    # Crash injection, per-disk health overrides and shard-byte corruption
-    # belong to the retired journal and directory layout. There is no
-    # `ARGOSFS_CRASH_POINT`, no on-disk `meta.json` to locate a shard through,
-    # and no per-disk status command on the certified engine. Instead this
-    # records what the engine can prove here: an overwrite, a snapshot that
-    # keeps the previous content, and a full audit that independently verifies
-    # the allocator and encrypted placement.
+    # The retired on-disk JSON and journal crash hooks cannot exercise the
+    # certified engine. Run its real fault fixtures and retain their logs,
+    # including proof that each named test was discovered and executed.
+    for test_name in (
+        "managed_objects_certificate_failure_recovery_keeps_allocator_and_payload_atomic",
+        "managed_namespace_atomic_write_and_rename_recover_lost_certificate",
+        "managed_native_rs_reconstructs_snapshot_only_object_and_reencodes_layout",
+        "managed_degraded_mount_writes_and_scrubs_snapshot_only_objects",
+        "managed_member_evacuation_persists_exclusion_and_moves_historical_data",
+    ):
+        step = run(
+            [cargo_cmd, "test", "--locked", "--lib", test_name, "--", "--nocapture"],
+            repo, out / "logs",
+        )
+        if "1 passed; 0 failed" not in step["stdout"]:
+            raise RuntimeError(f"required fault fixture did not pass: {test_name}")
+        manifest["steps"].append(step)
+
+    # This separate CLI overwrite verifies ordinary publication, not crash recovery.
     crash_old = dataset / "crash-old.txt"
     crash_new = dataset / "crash-new.txt"
-    crash_old.write_text("before injected crash\n", encoding="utf-8")
-    crash_new.write_text("after injected crash\n", encoding="utf-8")
+    crash_old.write_text("before overwrite\n", encoding="utf-8")
+    crash_new.write_text("after overwrite\n", encoding="utf-8")
     manifest["steps"].append(
         run(
             [str(binary), "put", str(volume), str(crash_old), "/data/crash.txt"],
@@ -330,8 +342,8 @@ def main() -> int:
             secure_env,
         )
     )
-    manifest["crash_replay_sha256"] = sha256(recovered / "crash.txt")
-    if manifest["crash_replay_sha256"] != sha256(crash_new):
+    manifest["overwrite_sha256"] = sha256(recovered / "crash.txt")
+    if manifest["overwrite_sha256"] != sha256(crash_new):
         raise RuntimeError("overwrite did not publish the new content")
     # A full audit must independently agree with the graph after encryption,
     # snapshotting and overwrite.

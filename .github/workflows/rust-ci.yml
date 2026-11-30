@@ -239,6 +239,13 @@ jobs:
         with:
           key: rust-unit-${{ matrix.arch }}
 
+      - name: Prepare required root mount fixture
+        run: |
+          sudo modprobe fuse || true
+          test -c /dev/fuse
+          sudo chmod a+rw /dev/fuse
+          sudo sh -c 'grep -qxF user_allow_other /etc/fuse.conf 2>/dev/null || printf "%s\n" user_allow_other >>/etc/fuse.conf'
+
       - name: Run tests
         env:
           RS_REQUIRE_KERNELS: ${{ matrix.arch == 'arm64' && 'neon,scalar' || 'ssse3,avx2,scalar' }}

@@ -18,11 +18,7 @@ fi
 # fsync writes while statvfs keeps arriving on independent FUSE readers.
 # Keep this on the same conditional mounted-FUSE CI path, so environments
 # without /dev/fuse continue to skip instead of failing the general suite.
-# Four writers saturate the request workers because each certified commit runs
-# synchronously on them. The engine cannot yet serve management requests at
-# low latency under that load, so this probe asserts the operating point the
-# mount is actually qualified for rather than an aspirational one.
-ARGOSFS_FUSE_REQUEST_THREADS=8 ARGOSFS_FUSE_IO_WORKERS=2 ARGOSFS_COMPAT_ENABLE_METRICS=1 \
+ARGOSFS_FUSE_REQUEST_THREADS=2 ARGOSFS_FUSE_IO_WORKERS=2 ARGOSFS_COMPAT_ENABLE_METRICS=1 \
   "$repo_root/scripts/compat/with_fuse_mount.sh" \
-    bash -c 'python3 "$1" --rounds 12 --max-statfs-ms 900' _ \
+    bash -c 'timeout --signal=TERM --kill-after=10s 240s python3 "$1" --rounds 12 --max-statfs-ms 500' _ \
     "$repo_root/tests/fuse_request_starvation.py"

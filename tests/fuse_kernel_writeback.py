@@ -44,14 +44,7 @@ def main():
                     enabled = "kernel writeback enabled" in log_path.read_text()
                     if enabled != writeback:
                         stop(server)
-                        # The certified engine commits every write synchronously
-                        # and never negotiates the kernel writeback cache, so
-                        # this legacy regression has nothing to assert.
-                        print(
-                            "kernel writeback cache is not negotiated by this "
-                            "filesystem; writeback regressions skipped"
-                        )
-                        raise SystemExit(0)
+                        raise RuntimeError("unexpected kernel writeback negotiation")
                     return server
                 time.sleep(0.1)
             server.terminate()
