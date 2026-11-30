@@ -25,6 +25,14 @@ const LARGE_METADATA_REGION_MAX_SIZE: u64 = 1024 * 1024 * 1024;
 // Scale the region with the device so larger cards do not run out of metadata
 // long before they run out of data space.
 const METADATA_CAPACITY_DIVISOR: u64 = 64;
+// Paged metadata stores one authenticated record per inode, directory entry,
+// extended attribute and data block, in 4 KiB COW pages. The legacy JSON
+// checkpoint region was never sized for that record density: the capacity/64
+// default was exhausted after about 84k inodes on a 32 GB member. Reserve a
+// twelfth of the member instead, bounded so large cards keep most of their
+// space for data.
+const PAGED_METADATA_CAPACITY_DIVISOR: u64 = 12;
+const PAGED_METADATA_REGION_MAX_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 pub const SUPERBLOCK_SIZE: usize = 4096;
 pub const DEVICE_LABEL_SIZE: usize = 4096;
 pub const MIN_DEVICE_BYTES: u64 = 20 * 1024 * 1024;
@@ -118,6 +126,36 @@ impl RawSuperblock {
         capacity: u64,
         label: String,
     ) -> Result<Self> {
+        Self::new_with_layout(
+            pool_uuid,
+            device_uuid,
+            disk_id,
+            disk_index,
+            k,
+            m,
+            chunk_size,
+            capacity,
+            label,
+            false,
+        )
+    }
+
+    /// Build a superblock with a metadata reserve sized for the selected
+    /// persistent metadata format. Paged pools need substantially more
+    /// reserved space than the legacy checkpoint format.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_layout(
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        disk_id: String,
+        disk_index: u32,
+        k: u32,
+        m: u32,
+        chunk_size: u64,
+        capacity: u64,
+        label: String,
+        paged: bool,
+    ) -> Result<Self> {
         if k == 0 || k.checked_add(m).is_none() || chunk_size == 0 {
             return Err(ArgosError::Invalid(
                 "invalid raw erasure layout or chunk size".to_string(),
@@ -138,7 +176,7 @@ impl RawSuperblock {
                 "device too small for raw ArgosFS layout: {capacity} bytes, need at least {MIN_DEVICE_BYTES}"
             )));
         }
-        let regions = raw_regions_for_capacity(capacity);
+        let regions = raw_regions_for_capacity_mode(capacity, paged);
         let backup_superblock_offset =
             align_down(capacity.saturating_sub(BACKUP_REGION_SIZE), 4096);
         let data_end = backup_superblock_offset;
@@ -393,12 +431,20 @@ struct RawLayoutRegions {
     data: RawRegion,
 }
 
-fn large_metadata_region_size(capacity: u64) -> u64 {
-    let scaled = align_down(capacity / METADATA_CAPACITY_DIVISOR, RAW_BLOCK_SIZE);
-    scaled.clamp(LARGE_METADATA_REGION_SIZE, LARGE_METADATA_REGION_MAX_SIZE)
+fn large_metadata_region_size(capacity: u64, paged: bool) -> u64 {
+    let (divisor, max) = if paged {
+        (
+            PAGED_METADATA_CAPACITY_DIVISOR,
+            PAGED_METADATA_REGION_MAX_SIZE,
+        )
+    } else {
+        (METADATA_CAPACITY_DIVISOR, LARGE_METADATA_REGION_MAX_SIZE)
+    };
+    let scaled = align_down(capacity / divisor, RAW_BLOCK_SIZE);
+    scaled.clamp(LARGE_METADATA_REGION_SIZE, max)
 }
 
-fn raw_regions_for_capacity(capacity: u64) -> RawLayoutRegions {
+fn raw_regions_for_capacity_mode(capacity: u64, paged: bool) -> RawLayoutRegions {
     if capacity >= LARGE_LAYOUT_MIN_DEVICE_BYTES {
         let journal = RawRegion {
             offset: JOURNAL_REGION_OFFSET,
@@ -406,7 +452,7 @@ fn raw_regions_for_capacity(capacity: u64) -> RawLayoutRegions {
         };
         let metadata = RawRegion {
             offset: journal.offset + journal.length,
-            length: large_metadata_region_size(capacity),
+            length: large_metadata_region_size(capacity, paged),
         };
         let allocator = RawRegion {
             offset: metadata.offset + metadata.length,

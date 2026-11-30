@@ -336,7 +336,7 @@ impl ArgosFs {
         let mut allocators = BTreeMap::new();
         for (index, info) in backend_file.list_devices()?.into_iter().enumerate() {
             let id = format!("disk-{index:04}");
-            let mut sb = raw_store::superblock_for_device(
+            let mut sb = raw_store::superblock_for_device_with_layout(
                 pool_uuid,
                 index,
                 &id,
@@ -345,6 +345,7 @@ impl ArgosFs {
                 config.chunk_size,
                 info.capacity,
                 pool_name,
+                paged,
             )?;
             if paged {
                 sb.required_feature_flags |= raw_format::REQUIRED_FEATURE_PAGED_METADATA

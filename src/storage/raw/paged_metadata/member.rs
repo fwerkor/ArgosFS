@@ -2,7 +2,7 @@ use super::wire::*;
 use super::{Arena, Changes, CommitIo};
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -13,6 +13,18 @@ struct GraphPage {
 }
 
 type Graph = BTreeMap<u64, GraphPage>;
+
+/// Keep a small slice of a nearly full arena available for reclamation.
+/// A transaction that deletes records must still be able to publish its COW
+/// path; without this reserve a totally full arena can never be made smaller.
+fn reclaim_reserve_pages(pages: u64) -> u64 {
+    (pages / 64).clamp(16, 8192)
+}
+
+/// Leave enough pages for at least a header-only follow-up commit. A
+/// reclamation commit may consume the rest of the reserve, but never the
+/// pages needed to publish the root that actually releases its records.
+const RECLAIM_FLOOR_PAGES: u64 = 4;
 
 impl Arena {
     pub(super) fn pages(&self) -> u64 {
@@ -408,6 +420,15 @@ impl Member {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn diag(&self) -> (usize, u64) {
+        (self.graph.len(), self.free_pages())
+    }
+
+    pub(super) fn free_pages(&self) -> u64 {
+        self.free.0.values().copied().sum::<u64>() - self.free.0.keys().sum::<u64>()
+    }
+
     pub(super) fn is_certified(&self, slot: usize) -> bool {
         self.roots[slot].is_some() && self.roots[slot] == self.certificates[slot]
     }
@@ -466,8 +487,11 @@ impl Member {
         slot: usize,
         txid: u64,
         changes: &Changes,
+        allow_reserve: bool,
     ) -> Result<Prepared> {
         let root = self.roots[slot].ok_or_else(|| corrupt("missing base root"))?;
+        let reserve = reclaim_reserve_pages(self.arena.pages());
+        let free = self.free_pages();
         let mut plan = Plan {
             member: self,
             backend,
@@ -492,7 +516,51 @@ impl Member {
             reads: plan.reads,
         };
         self.validate_plan(&prepared)?;
+        // Keep a reclamation reserve that ordinary growth cannot consume.
+        // A low-space transaction may still proceed when replacing the older
+        // root releases at least as many pages as it stages: that is exactly
+        // the commit that repays a preceding deletion.
+        let remaining = free.saturating_sub(prepared.pages.len() as u64);
+        if remaining < RECLAIM_FLOOR_PAGES
+            || (!allow_reserve
+                && remaining < reserve
+                && self.releasing_by_replacing(1 - slot, slot) <= prepared.pages.len() as u64)
+        {
+            return Err(ArgosError::DiskFull {
+                disk_id: self.arena.disk_id.clone(),
+                required: PAGE_SIZE as u64,
+                available: remaining.saturating_mul(PAGE_SIZE as u64),
+            });
+        }
         Ok(prepared)
+    }
+
+    /// Pages reachable from the root that this commit replaces but not from
+    /// the retained current root. Publishing a new root releases exactly this
+    /// set once it is durable.
+    fn releasing_by_replacing(&self, old_slot: usize, current_slot: usize) -> u64 {
+        fn reachable(member: &Member, slot: usize) -> BTreeSet<u64> {
+            let mut seen = BTreeSet::new();
+            let mut pending = member.roots[slot]
+                .and_then(|root| root.tree)
+                .into_iter()
+                .collect::<Vec<_>>();
+            while let Some(ptr) = pending.pop() {
+                if !seen.insert(ptr.page) {
+                    continue;
+                }
+                if let Some(page) = member.graph.get(&ptr.page) {
+                    pending.extend(page.children.iter().copied());
+                }
+            }
+            seen
+        }
+        let replaced = reachable(self, old_slot);
+        if replaced.is_empty() {
+            return 0;
+        }
+        let retained = reachable(self, current_slot);
+        replaced.difference(&retained).count() as u64
     }
 
     fn validate_plan(&self, plan: &Prepared) -> Result<()> {
@@ -815,10 +883,17 @@ impl Plan<'_> {
         self.recycled
             .pop()
             .or_else(|| self.free.next())
-            .ok_or_else(|| ArgosError::DiskFull {
-                disk_id: self.member.arena.disk_id.clone(),
-                required: PAGE_SIZE as u64,
-                available: 0,
+            .ok_or_else(|| {
+                eprintln!(
+                    "DIAG alloc exhausted staged={} recycled={} changes_done",
+                    self.pages.len(),
+                    self.recycled.len()
+                );
+                ArgosError::DiskFull {
+                    disk_id: self.member.arena.disk_id.clone(),
+                    required: PAGE_SIZE as u64,
+                    available: 0,
+                }
             })
     }
 
