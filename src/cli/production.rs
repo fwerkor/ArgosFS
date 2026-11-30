@@ -49,66 +49,6 @@ pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Re
     Ok(pool)
 }
 
-pub(super) fn report(
-    pool: &ManagedPool,
-    backend: BackendKind,
-    mode: RootMountMode,
-) -> rootfs::RootPreflightReport {
-    let total = pool.layout.devices.len();
-    let available = pool.available.len();
-    let degraded = available < total;
-    let readonly = !matches!(
-        mode,
-        RootMountMode::ReadWrite | RootMountMode::DegradedReadWrite
-    );
-    let keys = pool.fs.locked_key_epochs();
-    let keys_ready = keys.as_ref().is_ok_and(Vec::is_empty);
-    let can_mount_readonly = available >= pool.layout.data_shards && keys_ready;
-    // A degraded writable root must have an explicitly selected viable
-    // encoding layout; the normal root entry point never drops parity silently.
-    let can_mount_readwrite =
-        !degraded && keys_ready && pool.fs.view_writable("live").unwrap_or(false);
-    let mut errors = Vec::new();
-    match keys {
-        Ok(locked) if !locked.is_empty() => {
-            errors.push(format!("missing payload keys for epochs {locked:?}"))
-        }
-        Err(e) => errors.push(format!("cannot validate payload key registry: {e}")),
-        _ => {}
-    }
-    if !can_mount_readonly || (!readonly && !can_mount_readwrite) {
-        errors.push(
-            "requested root mode lacks a complete writable layout or sufficient members".into(),
-        );
-    }
-    if degraded && matches!(mode, RootMountMode::ReadOnly) {
-        errors.push("degraded root requires an explicit degraded or recovery mode".into());
-    }
-    rootfs::RootPreflightReport {
-        ok: errors.is_empty(),
-        backend,
-        mode: mode.as_str().into(),
-        total_devices: total,
-        available_devices: available,
-        missing_devices: total - available,
-        redundancy: pool.layout.parity_shards,
-        degraded,
-        readonly,
-        can_mount_readonly,
-        can_mount_readwrite,
-        recommended_mode: if can_mount_readwrite {
-            "rw"
-        } else {
-            "degraded-ro"
-        }
-        .into(),
-        replayed: false,
-        invalid_journal_entries: 0,
-        issues: vec![],
-        errors,
-    }
-}
-
 pub(super) fn mount_root(
     pool: ManagedPool,
     mode: RootMountMode,

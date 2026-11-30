@@ -362,7 +362,7 @@ pub fn run() -> Result<()> {
                 } else {
                     RootMountMode::ReadWrite
                 };
-                let report = production::report(&pool, pool.backend_kind(), mode);
+                let report = rootfs::report_pool(&pool, mode, false);
                 if !report.ok {
                     bail!("mount preflight failed: {}", report.errors.join("; "));
                 }
@@ -406,9 +406,8 @@ pub fn run() -> Result<()> {
         } => {
             let _ = foreground;
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let backend = storage.backend;
             let pool = production::open(storage, true)?;
-            let report = production::report(&pool, backend, mode);
+            let report = rootfs::report_pool(&pool, mode, true);
             if !report.ok {
                 bail!("root preflight failed: {}", report.errors.join("; "));
             }
@@ -423,9 +422,8 @@ pub fn run() -> Result<()> {
         }
         Command::PreflightRoot { storage, mode } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let backend = storage.backend;
             let pool = production::open(storage, true)?;
-            let report = production::report(&pool, backend, mode);
+            let report = rootfs::report_pool(&pool, mode, true);
             print_preflight_report(&report, json)?;
             if !report.ok {
                 bail!("root preflight failed: {}", report.errors.join("; "));
@@ -447,9 +445,8 @@ pub fn run() -> Result<()> {
         }
         Command::MountRecovery { storage, target } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let backend = storage.backend;
             let pool = production::open(storage, true)?;
-            let report = production::report(&pool, backend, RootMountMode::Recovery);
+            let report = rootfs::report_pool(&pool, RootMountMode::Recovery, false);
             if !report.ok {
                 bail!("root preflight failed: {}", report.errors.join("; "));
             }

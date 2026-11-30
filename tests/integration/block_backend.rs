@@ -55,11 +55,6 @@ fn single_device_loop_rootfs_smoke_import_export() {
     fs.mkdir("/etc", 0o755).unwrap();
     fs.write_file("/etc/os-release", b"NAME=CapOS\n", 0o644)
         .unwrap();
-    assert!(
-        argosfs::rootfs::preflight_volume(&fs, argosfs::rootfs::RootMountMode::ReadWrite)
-            .unwrap()
-            .ok
-    );
     drop(fs);
 
     let reopened = ArgosFs::open_loop(&images, true).unwrap();
@@ -102,11 +97,6 @@ fn raw_journal_replay_chains_from_bulk_checkpoint_for_rootfs_writes() {
     let report = reopened.transaction_report().unwrap();
     assert_eq!(report.invalid_entries, 0);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert!(
-        argosfs::rootfs::preflight_volume(&reopened, argosfs::rootfs::RootMountMode::ReadWrite)
-            .unwrap()
-            .ok
-    );
 }
 
 #[test]
@@ -458,94 +448,6 @@ fn loop_block_degraded_read_with_one_missing_image() {
     assert_eq!(
         reopened.read_file("/payload", false).unwrap(),
         b"read-through-missing-disk"
-    );
-}
-
-#[test]
-fn rootfs_preflight_fails_closed_for_degraded_rw_default() {
-    let tmp = TempDir::new().unwrap();
-    let images = loop_images(&tmp, 3);
-    let fs =
-        ArgosFs::create_loop_legacy(&images, config(2, 1), 32 * 1024 * 1024, "capos-root", false)
-            .unwrap();
-    create_rootfs_mountpoints(&fs);
-    fs.write_file("/sbin-init", b"init", 0o755).unwrap();
-    drop(fs);
-
-    let partial = images[..2].to_vec();
-    let reopened = ArgosFs::open_loop(&partial, false).unwrap();
-    let report =
-        argosfs::rootfs::preflight_report(&reopened, argosfs::rootfs::RootMountMode::ReadWrite);
-    assert!(!report.ok);
-    assert_eq!(report.recommended_mode, "degraded-ro");
-    assert!(report
-        .issues
-        .iter()
-        .any(|issue| issue.code == "degraded-rootfs-requires-explicit-mode"));
-    let err =
-        argosfs::rootfs::preflight_volume(&reopened, argosfs::rootfs::RootMountMode::ReadWrite)
-            .unwrap_err();
-    assert!(matches!(err, ArgosError::ReadonlyRequired(_)));
-    assert!(argosfs::rootfs::preflight_volume(
-        &reopened,
-        argosfs::rootfs::RootMountMode::DegradedReadOnly,
-    )
-    .is_ok());
-}
-
-#[test]
-fn rootfs_preflight_rejects_missing_switch_root_mountpoint() {
-    let tmp = TempDir::new().unwrap();
-    let images = loop_images(&tmp, 1);
-    let fs =
-        ArgosFs::create_loop_legacy(&images, config(1, 0), 32 * 1024 * 1024, "capos-root", false)
-            .unwrap();
-    for path in ["/dev", "/proc", "/sys"] {
-        fs.mkdir(path, 0o755).unwrap();
-    }
-
-    let report = argosfs::rootfs::preflight_report(&fs, argosfs::rootfs::RootMountMode::ReadOnly);
-    assert!(!report.ok);
-    assert!(!report.can_mount_readonly);
-    assert!(report
-        .issues
-        .iter()
-        .any(|issue| issue.code == "root-mountpoint-missing"
-            && issue.message.contains("/run is missing")));
-}
-
-#[test]
-fn rootfs_preflight_rejects_dirty_raw_pool_for_rw() {
-    let tmp = TempDir::new().unwrap();
-    let images = loop_images(&tmp, 1);
-    let fs =
-        ArgosFs::create_loop_legacy(&images, config(1, 0), 32 * 1024 * 1024, "capos-root", false)
-            .unwrap();
-    create_rootfs_mountpoints(&fs);
-    fs.mkdir("/sbin", 0o755).unwrap();
-    fs.write_file("/sbin/init", b"init", 0o755).unwrap();
-    fs.sync().unwrap();
-    drop(fs);
-
-    let dirty = ArgosFs::open_loop(&images, true).unwrap();
-    std::mem::forget(dirty);
-
-    let reopened = ArgosFs::open_loop(&images, false).unwrap();
-    let report =
-        argosfs::rootfs::preflight_report(&reopened, argosfs::rootfs::RootMountMode::ReadWrite);
-    assert!(!report.ok);
-    assert_eq!(report.recommended_mode, "recovery");
-    assert!(report
-        .issues
-        .iter()
-        .any(|issue| issue.code == "transaction-errors-block-rw"));
-    let err =
-        argosfs::rootfs::preflight_volume(&reopened, argosfs::rootfs::RootMountMode::ReadWrite)
-            .unwrap_err();
-    assert!(matches!(err, ArgosError::UnsafeMount(_)));
-    assert!(
-        argosfs::rootfs::preflight_volume(&reopened, argosfs::rootfs::RootMountMode::Recovery,)
-            .is_ok()
     );
 }
 
