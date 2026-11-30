@@ -907,6 +907,17 @@ impl ManagedObjectGraph {
             if shard.size == 0 || shard.size as u64 > extent.length {
                 return Err(corrupt("invalid managed shard size"));
             }
+            if self.degraded
+                && !self
+                    .graph
+                    .tree
+                    .members
+                    .iter()
+                    .any(|m| m.arena.disk_id == extent.disk_id)
+            {
+                payloads.push(None);
+                continue;
+            }
             let mut data = vec![0; shard.size];
             let read =
                 self.graph

@@ -345,6 +345,11 @@ impl ManagedPool {
             ));
         }
         if needs_audit {
+            for (disk, result) in fs.repair_metadata_members()? {
+                result.map_err(|err| {
+                    ArgosError::CorruptedMetadata(format!("metadata recovery on {disk}: {err}"))
+                })?;
+            }
             fs.audit()?;
         }
         let union_io = io.select(&union);
@@ -582,6 +587,22 @@ impl ManagedPool {
         Ok(report.status != crate::types::DiskStatus::Online
             || report.predicted_failure
             || report.risk_score >= threshold)
+    }
+    pub fn evacuation_layout(&self, disk: &str) -> Result<ObjectLayout> {
+        let mut layout = self.layout.clone();
+        if !layout.devices.iter().any(|id| id == disk) {
+            return Err(bad("unknown member"));
+        }
+        layout.devices.retain(|id| id != disk);
+        if layout.devices.is_empty() {
+            return Err(bad("cannot remove the last member"));
+        }
+        if layout.data_shards > 1 {
+            layout.data_shards -= 1;
+        } else {
+            layout.parity_shards -= 1;
+        }
+        Ok(layout)
     }
     pub fn label(&self) -> &str {
         &self.headers[0].label

@@ -72,6 +72,10 @@ pub struct NamespaceInode {
 }
 
 pub(super) fn now_ns() -> u64 {
+    #[cfg(feature = "ztest-clock")]
+    if let Some(seconds) = crate::util::ztest_clock() {
+        return seconds.saturating_mul(1_000_000_000);
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

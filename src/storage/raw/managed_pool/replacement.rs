@@ -17,7 +17,7 @@ impl ManagedPool {
         let report = self.replace_missing_inner(vec![(disk.into(), path)])?;
         Ok((self, report))
     }
-    pub(crate) fn replace_missing_mounted(
+    pub fn replace_missing_mounted(
         &mut self,
         disk: &str,
         path: PathBuf,

@@ -1741,21 +1741,25 @@ impl ManagedFilesystem {
 
     /// Resolve the actual persisted placement for a logical block. Holes
     /// return None; callers do not need a materialized metadata image.
+    pub fn file_object(&self, view: &str, ino: u64, offset: u64) -> Result<Option<Object>> {
+        if !offset.is_multiple_of(BLOCK_SIZE) {
+            return Err(invalid("file block offset must be aligned"));
+        }
+        self.stat(view, ino)?;
+        self.inner
+            .graph
+            .resolve(view, BlockKey { inode: ino, offset })
+    }
+
     pub fn file_block(
         &self,
         view: &str,
         ino: u64,
         offset: u64,
     ) -> Result<Option<crate::types::FileBlock>> {
-        if !offset.is_multiple_of(BLOCK_SIZE) {
-            return Err(invalid("file block offset must be aligned"));
-        }
-        self.stat(view, ino)?;
         Ok(self
-            .inner
-            .graph
-            .resolve(view, BlockKey { inode: ino, offset })?
-            .map(|object| object.placement.encoding))
+            .file_object(view, ino, offset)?
+            .map(|o| o.placement.encoding))
     }
 
     pub fn write_at(

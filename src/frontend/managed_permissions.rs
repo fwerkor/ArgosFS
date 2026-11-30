@@ -14,7 +14,7 @@ use crate::{
 use fuser::Request;
 
 #[derive(Clone, Debug)]
-pub(super) struct Identity {
+pub(crate) struct Identity {
     pub uid: u32,
     pub gid: u32,
     /// `None` means the supplementary groups could not be authenticated, so a
@@ -225,7 +225,7 @@ pub(super) fn open_mask(flags: i32) -> u32 {
     mask
 }
 
-pub(super) fn access_mask(mask: i32) -> u32 {
+pub(crate) fn access_mask(mask: i32) -> u32 {
     (if mask & libc::R_OK != 0 { READ_DATA } else { 0 })
         | (if mask & libc::W_OK != 0 {
             WRITE_DATA

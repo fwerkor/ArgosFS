@@ -600,7 +600,7 @@ impl ManagedPool {
         self.reclaim_metadata_mounted()?;
         Ok(self)
     }
-    pub(crate) fn reclaim_metadata_mounted(&mut self) -> Result<u64> {
+    pub fn reclaim_metadata_mounted(&mut self) -> Result<u64> {
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
         {
@@ -711,7 +711,7 @@ impl ManagedPool {
         self.extend_metadata_mounted(bytes)?;
         Ok(self)
     }
-    pub(crate) fn extend_metadata_mounted(&mut self, bytes: u64) -> Result<()> {
+    pub fn extend_metadata_mounted(&mut self, bytes: u64) -> Result<()> {
         let result = self.extend_inner(bytes);
         if result.is_err() {
             self.fs.fence_configuration();

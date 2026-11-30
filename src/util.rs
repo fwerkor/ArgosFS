@@ -21,6 +21,11 @@ pub fn set_ztest_clock(seconds: u64) {
         .expect("ztest clock already initialized");
 }
 
+#[cfg(feature = "ztest-clock")]
+pub(crate) fn ztest_clock() -> Option<u64> {
+    ZTEST_CLOCK.get().copied()
+}
+
 pub fn now_f64() -> f64 {
     #[cfg(feature = "ztest-clock")]
     if let Some(seconds) = ZTEST_CLOCK.get() {

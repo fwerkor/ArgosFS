@@ -20,7 +20,7 @@ impl ManagedPool {
         self.reconfigure_inner(add, remove, k, m, metadata_bytes, false)?;
         Ok(self)
     }
-    pub(crate) fn reconfigure_mounted(
+    pub fn reconfigure_mounted(
         &mut self,
         add: &[PathBuf],
         remove: &[String],
@@ -40,7 +40,7 @@ impl ManagedPool {
         self.compact_metadata_mounted()?;
         Ok(self)
     }
-    pub(crate) fn compact_metadata_mounted(&mut self) -> Result<u64> {
+    pub fn compact_metadata_mounted(&mut self) -> Result<u64> {
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
         {

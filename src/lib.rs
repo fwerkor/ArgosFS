@@ -29,6 +29,8 @@ pub mod security;
 pub mod storage;
 pub mod util;
 pub mod volume;
+mod volume_api;
+pub use volume_api::Volume;
 
 pub use control::autopilot::AutopilotPolicy;
 pub use control::{autopilot, health};
