@@ -557,7 +557,7 @@ impl ManagedPool {
             self.extend_metadata_mounted(bytes)?;
             return Ok(true);
         }
-        let Some(free) = self.fs.minimum_backed_free_pages()? else {
+        let Some(free) = self.fs.minimum_growth_free_pages()? else {
             return Ok(false);
         };
         if free >= pages {
@@ -615,12 +615,7 @@ impl ManagedPool {
         let mut next = self.epoch.clone();
         let mut released = 0u64;
         let mut drop_spares = BTreeSet::new();
-        // Physical metadata intervals that no surviving segment maps any more.
-        // Releasing these is what makes a middle-of-region growth reversible;
-        // trimming only the logical suffix returns tail capacity.
-        let mut orphaned: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
         for (layout, region) in next.segments.iter_mut().zip(&mut next.regions) {
-            let before = region.clone();
             let used = (highest[&layout.disk_id] + 1) * PAGE;
             let sb = next
                 .members
@@ -666,45 +661,14 @@ impl ManagedPool {
                     drop_spares.insert(layout.disk_id.clone());
                 }
             }
-            let mut mapped = std::iter::once(&*layout)
-                .chain(
-                    next.spare_segments
-                        .iter()
-                        .filter(|s| s.disk_id == layout.disk_id),
-                )
-                .flat_map(|bank| {
-                    bank.segments
-                        .iter()
-                        .copied()
-                        .chain(std::iter::once(bank.map))
-                })
-                .map(|r| (r.offset, r.offset + r.length))
-                .collect::<Vec<_>>();
-            mapped.sort_unstable();
-            // Everything the shorter data geometry gave up and that no bank
-            // still maps is physically free again.
-            for (start, end) in before.spans() {
-                let mut cursor = start;
-                for (a, b) in mapped.iter().filter(|(a, b)| *a < end && start < *b) {
-                    if cursor < *a {
-                        orphaned
-                            .entry(layout.disk_id.clone())
-                            .or_default()
-                            .push((cursor, *a - cursor));
-                    }
-                    cursor = cursor.max(*b);
-                }
-                if cursor < end {
-                    orphaned
-                        .entry(layout.disk_id.clone())
-                        .or_default()
-                        .push((cursor, end - cursor));
-                }
-            }
         }
         next.spare_segments
             .retain(|s| !drop_spares.contains(&s.disk_id));
-        if released == 0 && orphaned.values().all(Vec::is_empty) {
+        // Every released extent was explicitly removed from a metadata
+        // mapping and added to the data geometry above. Existing data spans
+        // are not unclaimed metadata; a no-op must not publish an identical
+        // reclaim intent. Partition validation rejects real holes.
+        if released == 0 {
             return Ok(0);
         }
         next.number = next
@@ -910,6 +874,48 @@ mod tests {
         }
     }
     #[test]
+    fn large_virtual_arena_compacts_after_adding_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..4)
+            .map(|i| {
+                let path = dir.path().join(format!("member-{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(2 * 1024 * 1024 * 1024)
+                    .unwrap();
+                path
+            })
+            .collect();
+        let mut pool =
+            ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "large-address")
+                .unwrap();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"before", &pool.layout)
+            .unwrap();
+        pool.reconfigure_mounted(&paths[3..], &[], 2, 2, None)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"after!", &pool.layout)
+            .unwrap();
+        for _ in 0..2 {
+            pool.compact_metadata_mounted().unwrap();
+            let epoch = pool.metadata_epoch();
+            assert_eq!(pool.reclaim_metadata_mounted().unwrap(), 0);
+            assert_eq!(pool.metadata_epoch(), epoch);
+            pool.fs.audit().unwrap();
+            assert_eq!(pool.fs.read_at("live", id, 0, 6).unwrap(), b"after!");
+        }
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        pool.fs.audit().unwrap();
+        assert_eq!(pool.fs.read_at("live", id, 0, 6).unwrap(), b"after!");
+    }
+
+    #[test]
     fn compaction_and_reclaim_preserve_snapshot_graph_and_release_spare() {
         let (_dir, paths, mut pool) = fixture();
         let id = pool
@@ -1098,7 +1104,8 @@ mod tests {
         let (_dir, paths, mut pool) = fixture();
         let original = pool.metadata_arenas().to_vec();
         let before = pool.metadata_backed_bytes();
-        let free = pool.fs.minimum_backed_free_pages().unwrap().unwrap();
+        let free = pool.fs.minimum_growth_free_pages().unwrap().unwrap();
+        assert!(pool.fs.minimum_backed_free_pages().unwrap().unwrap() > free);
         assert!(!pool.ensure_metadata_headroom(free).unwrap());
         let id = pool
             .fs
@@ -1111,7 +1118,7 @@ mod tests {
         assert_eq!(pool.metadata_arenas(), original);
         assert!(pool.metadata_backed_bytes()[0] > before[0]);
         assert_eq!(pool.fs.read_at("live", id, 0, 4).unwrap(), b"data");
-        assert!(pool.fs.minimum_backed_free_pages().unwrap().unwrap() > free);
+        assert!(pool.fs.minimum_growth_free_pages().unwrap().unwrap() > free);
         drop(pool);
         let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
         assert_eq!(pool.metadata_arenas(), original);

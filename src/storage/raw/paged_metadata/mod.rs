@@ -704,6 +704,12 @@ impl<K: TreeKey> MetadataTree<K> {
                 self.quorum
             )));
         }
+        if !failures.is_empty() {
+            eprintln!(
+                "metadata transaction {} partial member failures: {:?}",
+                identity.0, failures
+            );
+        }
         self.current = identity;
         self.capacity_alerted = false;
         Ok(CommitReport {
@@ -770,7 +776,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 .any(|m| m.root_slot(self.current).is_none())
         {
             return Err(ArgosError::Conflict(
-                "not every configured member has the staged metadata root".into(),
+                format!("not every configured member has the staged metadata root (txid {}, missing {:?}, present {}/{count})", self.current.0, self.members.iter().filter(|m| m.root_slot(self.current).is_none()).map(|m| &m.arena.disk_id).collect::<Vec<_>>(), self.members.len()),
             ));
         }
         for member in &mut self.members {
@@ -1134,6 +1140,22 @@ impl MetadataTree<TypedKey> {
         let mut min = u64::MAX;
         for member in &self.members {
             let Some(free) = member.backed_free(&*self.backend, self.current)? else {
+                return Ok(None);
+            };
+            min = min.min(free);
+        }
+        Ok(Some(min))
+    }
+
+    /// Minimum ordinary allocation headroom, excluding the reclamation
+    /// reserve. Using raw free pages here can miss an impending ENOSPC.
+    pub(crate) fn minimum_growth_free_pages(&self) -> Result<Option<u64>> {
+        if self.members.len() != self.configured_members {
+            return Ok(None);
+        }
+        let mut min = u64::MAX;
+        for member in &self.members {
+            let Some(free) = member.growth_free(&*self.backend, self.current)? else {
                 return Ok(None);
             };
             min = min.min(free);

@@ -660,6 +660,9 @@ impl ManagedFilesystem {
     pub fn minimum_backed_free_pages(&self) -> Result<Option<u64>> {
         self.inner.graph.tree.minimum_backed_free_pages()
     }
+    pub(in crate::storage::raw) fn minimum_growth_free_pages(&self) -> Result<Option<u64>> {
+        self.inner.graph.tree.minimum_growth_free_pages()
+    }
     pub(in crate::storage::raw) fn minimum_free_data_tail(&self) -> Result<u64> {
         let tx = self.edit()?;
         let mut min = u64::MAX;

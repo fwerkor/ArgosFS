@@ -1137,13 +1137,32 @@ impl<K: TreeKey> Member<K> {
     /// kept for reclamation. A fast (allocator-backed) member answers from the
     /// authenticated free aggregate; the resident cursor counts its own free
     /// list.
+    fn reclamation_reserve(&self, backend: &dyn StorageBackend) -> u64 {
+        // The allocator starts after the *data* arena, not after the
+        // enclosing virtual arena (which also contains the allocator map).
+        let backed = backend
+            .metadata_page_limit(&self.data.disk_id, self.data.offset + self.data.length)
+            .unwrap_or(self.data.pages())
+            .min(self.data.pages());
+        reclaim_reserve_pages(backed)
+    }
+
+    pub(super) fn growth_free(
+        &self,
+        backend: &dyn StorageBackend,
+        identity: (u64, Hash),
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .backed_free(backend, identity)?
+            .map(|free| free.saturating_sub(self.reclamation_reserve(backend))))
+    }
+
     fn reclaim_budget(&self, backend: &dyn StorageBackend, keep: usize) -> Result<(u64, u64)> {
-        let reserve = reclaim_reserve_pages(self.arena.pages());
         let remaining = match &self.allocation {
             Some(map) => map.backed_free(backend, self.allocator_root(keep))?,
             None => self.free.iter().count() as u64,
         };
-        Ok((reserve, remaining))
+        Ok((self.reclamation_reserve(backend), remaining))
     }
 
     fn prepare_allocator(
