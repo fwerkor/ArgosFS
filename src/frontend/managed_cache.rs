@@ -105,3 +105,41 @@ impl NamespaceCache {
         Ok((start, page))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::NamespaceKind},
+        types::BackendKind,
+    };
+
+    #[test]
+    fn decoded_cache_tracks_certified_generation_and_fences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.img");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+        let mut pool = ManagedPool::format(BackendKind::LoopBlock, &[path], 1, 0, "cache").unwrap();
+        let fs = &mut pool.fs;
+        let ino = fs
+            .create("live", 1, b"old", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        let cache = NamespaceCache::default();
+        assert_eq!(cache.stat(fs, "live", ino).unwrap().size, 0);
+        let (_, first) = cache.directory_page(fs, "live", 1, 0).unwrap();
+        let (_, second) = cache.directory_page(fs, "live", 1, 0).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        fs.rename("live", 1, b"old", 1, b"new").unwrap();
+        fs.write_at("live", ino, 0, b"abc", &pool.layout).unwrap();
+        assert_eq!(cache.stat(fs, "live", ino).unwrap().size, 3);
+        let (_, updated) = cache.directory_page(fs, "live", 1, 0).unwrap();
+        assert_eq!(updated.0, vec![(b"new".to_vec(), ino)]);
+        assert!(!Arc::ptr_eq(&first, &updated));
+        fs.fence_configuration();
+        assert!(cache.stat(fs, "live", ino).is_err());
+        assert!(cache.directory_page(fs, "live", 1, 0).is_err());
+    }
+}

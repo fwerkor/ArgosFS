@@ -289,6 +289,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn contiguous_write_group_publishes_once_and_preserves_bytes() {
+        use crate::types::BackendKind;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.img");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+        let mut pool =
+            ManagedPool::format(BackendKind::LoopBlock, &[path], 1, 0, "write-group").unwrap();
+        let ino = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        let layout = pool.layout.clone();
+        let mount = ManagedWritable::new_pool(pool, "live".into(), layout).unwrap();
+        let mut state = mount.state.write();
+        let fh = state.handle(ino, libc::O_RDWR, false).unwrap();
+        let (send, recv) = mpsc::channel();
+        let (send2, recv2) = mpsc::channel();
+        let jobs = vec![
+            Job {
+                ino: INodeNo(ino),
+                fh,
+                offset: 4093,
+                data: vec![0x31; 513],
+                reply: Box::new(move |r| send.send(r).unwrap()),
+            },
+            Job {
+                ino: INodeNo(ino),
+                fh,
+                offset: 4606,
+                data: vec![0x72; 4097],
+                reply: Box::new(move |r| send2.send(r).unwrap()),
+            },
+        ];
+        assert!(compatible(&jobs[..1], &BTreeSet::from([ino]), &jobs[1]));
+        let txid = state.fs.txid();
+        execute(&mut state, jobs);
+        assert_eq!(recv.recv().unwrap().unwrap(), 513);
+        assert_eq!(recv2.recv().unwrap().unwrap(), 4097);
+        assert_eq!(state.fs.txid(), txid + 1);
+        assert_eq!(state.counters.lock().grouped_writes, 2);
+        let expected = [vec![0; 4093], vec![0x31; 513], vec![0x72; 4097]].concat();
+        assert_eq!(
+            state.fs.read_at("live", ino, 0, expected.len()).unwrap(),
+            expected
+        );
+        state.fs.audit().unwrap();
+    }
+
+    #[test]
     fn append_uses_kernel_offset_only_in_writeback_mode() {
         assert!(append_at_eof(false, libc::O_WRONLY | libc::O_APPEND));
         assert!(!append_at_eof(true, libc::O_WRONLY | libc::O_APPEND));

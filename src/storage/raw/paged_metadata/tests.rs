@@ -256,6 +256,20 @@ fn torn_body_and_minority_root_preserve_previous_quorum() {
 }
 
 #[test]
+fn confirmed_paired_generation_does_not_rewrite_certificates() {
+    use std::sync::atomic::Ordering;
+    let (_dir, backend, arenas) = fixture(3, 256);
+    let fault = Arc::new(FaultBackend::new(backend));
+    let mut tree = PagedMetadata::format(fault.clone(), POOL, arenas).unwrap();
+    tree.commit(&BTreeMap::from([(1, Some(vec![7; 64]))]))
+        .unwrap();
+    let reads = fault.read_calls.load(Ordering::Relaxed);
+    tree.confirm_all(3).unwrap();
+    assert_eq!(fault.read_calls.load(Ordering::Relaxed), reads);
+    assert_eq!(tree.get(1).unwrap(), Some(vec![7; 64]));
+}
+
+#[test]
 fn prepared_quorum_recovers_after_certificate_failure() {
     let (_dir, backend, arenas) = fixture(3, 128);
     let faults = Arc::new(FaultBackend::new(backend));

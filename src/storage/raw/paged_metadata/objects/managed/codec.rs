@@ -120,13 +120,18 @@ fn encode_with(
     {
         return Err(invalid("encoded object exceeds payload budget"));
     }
-    let mut padded = compressed.clone();
-    padded.resize(shard_size * k, 0);
-    let data_shards = padded
-        .chunks_exact(shard_size)
-        .map(<[u8]>::to_vec)
-        .collect::<Vec<_>>();
-    let shards = RsCodec::new(k, m)?.encode(&data_shards)?;
+    let compressed_size = compressed.len();
+    let shards = if k == 1 && m == 0 {
+        // Single-shard objects need neither padding nor a Reed-Solomon copy.
+        vec![compressed]
+    } else {
+        compressed.resize(shard_size * k, 0);
+        let data_shards = compressed
+            .chunks_exact(shard_size)
+            .map(<[u8]>::to_vec)
+            .collect::<Vec<_>>();
+        RsCodec::new(k, m)?.encode(&data_shards)?
+    };
     let encoding = FileBlock {
         layout_id: layout_id(k, m),
         stripe_id,
@@ -136,7 +141,7 @@ fn encode_with(
         codec: layout.compression,
         encrypted,
         nonce_hex,
-        compressed_size: compressed.len(),
+        compressed_size,
         shard_size,
         shards: shards
             .iter()
@@ -177,7 +182,19 @@ fn decode_with(
             ));
         }
     }
-    let mut compressed = recovered.into_iter().take(k).flatten().collect::<Vec<_>>();
+    decode_data(encoding, recovered.into_iter().take(k).collect(), cipher)
+}
+
+fn decode_data(
+    encoding: &FileBlock,
+    mut shards: Vec<Vec<u8>>,
+    cipher: Option<&ObjectCipher<'_>>,
+) -> Result<Vec<u8>> {
+    let mut compressed = if shards.len() == 1 {
+        shards.pop().unwrap()
+    } else {
+        shards.into_iter().flatten().collect::<Vec<_>>()
+    };
     compressed.truncate(encoding.compressed_size);
     if let Some(epoch) = encoding_epoch(encoding)? {
         let cipher = cipher
@@ -310,12 +327,30 @@ impl ManagedObjectGraph {
             return Ok(None);
         };
         let encoding = &object.placement.encoding;
-        let data = self.decode_object(object.id, encoding, self.read_shards(encoding)?)?;
-        if data.len() as u64 != object.length || hex::encode(Sha256::digest(&data)) != object.digest
-        {
+        let (k, _) = geometry(encoding)?;
+        if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
             return Err(corrupt("object identity mismatch"));
         }
-        Ok(Some(data))
+        let mut shards = self.read_shards_mode(encoding, Some(k))?;
+        if shards[..k].iter().all(Option::is_some) {
+            // read_shards_mode has already authenticated the data shard hashes.
+            // Still verify the complete decoded object's digest and AEAD tag.
+            let epoch = encoding_epoch(encoding)?;
+            if epoch.is_none() && self.active_key_epoch()?.is_some() {
+                return Err(corrupt("plaintext object in encrypted graph"));
+            }
+            let cipher = epoch
+                .map(|epoch| self.cipher(object.id, epoch))
+                .transpose()?;
+            shards.truncate(k);
+            return decode_data(
+                encoding,
+                shards.into_iter().map(Option::unwrap).collect(),
+                cipher.as_ref(),
+            )
+            .map(Some);
+        }
+        self.decode_object(object.id, encoding, shards).map(Some)
     }
     pub(super) fn reencode_data(
         &mut self,
