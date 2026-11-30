@@ -432,9 +432,18 @@ impl Edit<'_> {
         Ok(ledger)
     }
     fn ns_node(&self, ptr: &NsRef) -> Result<NsNode> {
-        let mut node: NsNode = self.require(node_key(ptr.id))?;
+        let key = node_key(ptr.id);
+        let (actual, mut node) = if self.has_local_change(&key) {
+            let node: NsNode = self.require(key)?;
+            (node.body.descriptor(ptr.id)?, node)
+        } else {
+            self.tree.cached_verified(key, |bytes| {
+                let node: NsNode = decode_record(bytes)?;
+                Ok((node.body.descriptor(ptr.id)?, node))
+            })?
+        };
         let ledger = self.ns_ledger(ptr)?;
-        if node.body.descriptor(ptr.id)? != *ptr {
+        if actual != *ptr {
             return Err(corrupt("namespace node identity mismatch"));
         }
         node.refs = ledger.refs;

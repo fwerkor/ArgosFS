@@ -919,6 +919,9 @@ impl ManagedFilesystem {
     pub(crate) fn set_deferred_metadata(&mut self, enabled: bool) -> Result<()> {
         self.inner.graph.tree.set_deferred(enabled)
     }
+    pub(crate) fn set_runtime_metadata_cache(&mut self, enabled: bool) {
+        self.inner.graph.tree.set_runtime_cache(enabled);
+    }
     pub(crate) fn deferred_metadata(&self) -> bool {
         self.inner.graph.tree.deferred()
     }

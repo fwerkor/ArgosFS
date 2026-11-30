@@ -25,9 +25,11 @@ def main():
                         "--disks", "1", "--compression", "none"],
                        check=True, stdout=subprocess.DEVNULL, timeout=90)
 
-        def start(writeback, *, kernel_permissions=True, direct=False):
+        def start(writeback, *, kernel_permissions=True, direct=False, asynchronous=True):
             command = [binary, "mount", str(volume), str(mount), "--foreground",
                        "-o", "allow_other"]
+            if asynchronous:
+                command += ["-o", "async"]
             if not kernel_permissions:
                 command += ["-o", "nfs4_acl"]
             if direct:
@@ -41,7 +43,11 @@ def main():
                 if server.poll() is not None:
                     raise RuntimeError(log_path.read_text())
                 if subprocess.run(["mountpoint", "-q", str(mount)]).returncode == 0:
-                    enabled = "kernel writeback enabled" in log_path.read_text()
+                    log = log_path.read_text()
+                    enabled = "kernel writeback enabled" in log
+                    if asynchronous and not ("deferred metadata enabled" in log or "explicit async mount" in log):
+                        stop(server)
+                        raise RuntimeError("explicit async mount did not enable deferred submission: " + log)
                     if enabled != writeback:
                         stop(server)
                         raise RuntimeError("unexpected kernel writeback negotiation")
@@ -53,7 +59,8 @@ def main():
 
         def stop(server):
             try:
-                subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=20)
+                if subprocess.run(["mountpoint", "-q", str(mount)]).returncode == 0:
+                    subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=20)
                 server.wait(timeout=20)
             finally:
                 if server.poll() is None:
@@ -200,6 +207,34 @@ else:
                 os.fsync(handle.fileno())
         finally:
             stop(server)
+        # Independently test syncfs on an auto mount (deferred when the
+        # kernel negotiates the barrier, otherwise synchronous fallback) and
+        # directory fsync on an explicitly asynchronous mount. A clean
+        # unmount or a second barrier would mask a missing durability boundary.
+        import ctypes
+        for asynchronous, name in [(False, "syncfs-durable"), (True, "fsyncdir-durable")]:
+            server = start(False, asynchronous=asynchronous)
+            try:
+                durable = mount / name
+                durable.write_bytes(b"pool-wide durability")
+                fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    if asynchronous:
+                        os.fsync(fd)
+                    else:
+                        libc = ctypes.CDLL(None, use_errno=True)
+                        assert libc.syncfs(fd) == 0, ctypes.get_errno()
+                finally:
+                    os.close(fd)
+                server.kill()
+                server.wait(timeout=20)
+            finally:
+                stop(server)
+            server = start(False)
+            try:
+                assert (mount / name).read_bytes() == b"pool-wide durability"
+            finally:
+                stop(server)
         server = start(False)
         try:
             assert (mount / "dirty-overlap").read_bytes() == model

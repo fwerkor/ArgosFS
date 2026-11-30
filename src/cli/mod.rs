@@ -161,6 +161,7 @@ pub fn run() -> Result<()> {
                 compression_level,
                 force,
                 chunk_size as u64,
+                strict_durability,
             )?;
         }
         Command::Scan { storage } => {

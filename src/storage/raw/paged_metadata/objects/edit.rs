@@ -95,6 +95,9 @@ impl<'a> Edit<'a> {
         })
     }
 
+    pub(super) fn has_local_change(&self, key: &TypedKey) -> bool {
+        self.changes.contains_key(key)
+    }
     pub(super) fn require<T: DeserializeOwned>(&self, key: TypedKey) -> Result<T> {
         self.get(key)?
             .ok_or_else(|| corrupt("missing logical edit record"))
@@ -143,9 +146,15 @@ impl<'a> Edit<'a> {
         Ok(ledger)
     }
     fn node(&self, ptr: NodeRef) -> Result<Node> {
-        let mut node: Node = self.require(id_key(NODE, ptr.id))?;
+        let key = id_key(NODE, ptr.id);
+        let (actual, mut node) = if self.changes.contains_key(&key) {
+            let node: Node = self.require(key)?;
+            (node.body.descriptor(ptr.id)?, node)
+        } else {
+            cached_block_body(self.tree, ptr.id)?
+        };
         let ledger = self.node_ledger(ptr)?;
-        if node.body.descriptor(ptr.id)? != ptr {
+        if actual != ptr {
             return Err(corrupt("logical node descriptor mismatch"));
         }
         node.refs = ledger.refs;

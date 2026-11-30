@@ -259,6 +259,7 @@ pub(super) fn mkfs_host(
     compression_level: i32,
     force: bool,
     block_size: u64,
+    strict_durability: bool,
 ) -> Result<()> {
     if !(-7..=22).contains(&compression_level) {
         bail!("compression level out of range");
@@ -283,6 +284,7 @@ pub(super) fn mkfs_host(
         ManagedPool::format_with_block_size(BackendKind::Host, &paths, k, m, "host", block_size)?;
     pool.fs
         .set_compression_policy(compression, compression_level)?;
+    pool.fs.set_strict_durability(strict_durability)?;
     pool.fs.sync()?;
     println!(
         "{}",

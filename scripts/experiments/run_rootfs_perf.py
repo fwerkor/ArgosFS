@@ -299,6 +299,7 @@ def run_argosfs_loop_variant(
         ]
     )
 
+    explicit_async = default_policy and os.environ.get("ARGOSFS_EXPERIMENT_FORCE_ASYNC") == "1"
     proc = subprocess.Popen(
         [
             str(bin_path),
@@ -310,7 +311,7 @@ def run_argosfs_loop_variant(
             "--target",
             str(mountpoint),
             "--foreground",
-        ],
+        ] + (["-o", "async"] if explicit_async else []),
         cwd=REPO,
         text=True,
         stdout=subprocess.PIPE,
@@ -331,7 +332,9 @@ def run_argosfs_loop_variant(
                 "reason": (
                     "ArgosFS loop backend mounted through FUSE mount-root"
                     + (
-                        " with the default bounded group-commit policy"
+                        " with explicit async metadata policy"
+                        if explicit_async
+                        else " with the default mount policy"
                         if default_policy
                         else (
                             " with batched metadata commit and deferred data flush"

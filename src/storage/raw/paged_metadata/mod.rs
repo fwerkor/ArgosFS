@@ -118,6 +118,23 @@ pub(crate) struct ReplicaHealth {
     pub last_member_errors: BTreeMap<String, String>,
 }
 
+type DecodedValue = (usize, Box<dyn std::any::Any + Send + Sync>);
+struct DecodedCache<K> {
+    entries: BTreeMap<K, DecodedValue>,
+    bytes: usize,
+}
+impl<K: Ord> DecodedCache<K> {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+    fn remove(&mut self, key: &K) {
+        if let Some((charge, _)) = self.entries.remove(key) {
+            self.bytes -= charge;
+        }
+    }
+}
+
 pub struct MetadataTree<K: TreeKey> {
     backend: Arc<dyn StorageBackend>,
     namespace: Hash,
@@ -131,7 +148,9 @@ pub struct MetadataTree<K: TreeKey> {
     pending_bytes: usize,
     pending_ops: usize,
     deferred: bool,
+    runtime_cache: bool,
     visible_revision: u64,
+    decoded_cache: parking_lot::Mutex<DecodedCache<K>>,
     point_budget: usize,
     point_cache: parking_lot::Mutex<typed_cache::State<K>>,
     capacity_alerted: bool,
@@ -407,7 +426,12 @@ impl<K: TreeKey> MetadataTree<K> {
             pending_bytes: 0,
             pending_ops: 0,
             deferred: false,
+            runtime_cache: false,
             visible_revision: 0,
+            decoded_cache: parking_lot::Mutex::new(DecodedCache {
+                entries: BTreeMap::new(),
+                bytes: 0,
+            }),
             point_budget: 0,
             point_cache: parking_lot::Mutex::new(typed_cache::State::default()),
             capacity_alerted: false,
@@ -442,7 +466,15 @@ impl<K: TreeKey> MetadataTree<K> {
             self.flush_pending()?;
         }
         self.deferred = enabled;
+        self.set_runtime_cache(enabled);
         Ok(())
+    }
+    pub(crate) fn set_runtime_cache(&mut self, enabled: bool) {
+        self.runtime_cache = enabled;
+        self.decoded_cache.get_mut().clear();
+        for member in &mut self.members {
+            member.set_plan_cache(enabled);
+        }
     }
     pub(crate) fn deferred(&self) -> bool {
         self.deferred
@@ -474,6 +506,7 @@ impl<K: TreeKey> MetadataTree<K> {
             })
             .collect::<Result<Vec<_>>>()?;
         for (key, value, absent) in changes {
+            self.decoded_cache.get_mut().remove(&key);
             let charge =
                 |v: &Option<Vec<u8>>| key.encoded_len() + v.as_ref().map_or(0, Vec::len) + 64;
             if let Some(old) = self.pending.remove(&key) {
@@ -512,6 +545,7 @@ impl<K: TreeKey> MetadataTree<K> {
         if let Err(error) = self.commit(&changes) {
             self.fenced = true;
             self.point_cache.get_mut().clear();
+            self.decoded_cache.get_mut().clear();
             return Err(error);
         }
         Ok(())
@@ -634,6 +668,13 @@ impl<K: TreeKey> MetadataTree<K> {
                 for key in changes.keys() {
                     cache.remove(key);
                 }
+            }
+        }
+        if snapshot.is_some() {
+            self.decoded_cache.get_mut().clear();
+        } else {
+            for key in changes.keys() {
+                self.decoded_cache.get_mut().remove(key);
             }
         }
         self.visible_revision = self.visible_revision.wrapping_add(1);
@@ -1012,8 +1053,49 @@ impl<K: TreeKey> MetadataTree<K> {
         Ok(report)
     }
 
+    /// Cache decoded authenticated immutable node records, not authorization
+    /// results or reference counts. Bound the charge using the expanded
+    /// envelope length and invalidate by key before any visible replacement.
+    pub(super) fn cached_verified<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: K,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        if self.runtime_cache && !self.fenced {
+            let cache = self.decoded_cache.lock();
+            if let Some((_, entry)) = cache.entries.get(&key) {
+                return entry
+                    .downcast_ref::<T>()
+                    .cloned()
+                    .ok_or_else(|| wire::corrupt("decoded metadata cache type mismatch"));
+            }
+        }
+        let bytes = self
+            .get(key.clone())?
+            .ok_or_else(|| wire::corrupt("missing decoded metadata record"))?;
+        let value = decode(&bytes)?;
+        if self.runtime_cache && !self.fenced {
+            let expanded = bytes
+                .get(8..12)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+                .unwrap_or(bytes.len());
+            let charge = expanded.saturating_mul(4).saturating_add(256);
+            const BUDGET: usize = 16 * 1024 * 1024;
+            if charge <= BUDGET {
+                let mut cache = self.decoded_cache.lock();
+                if cache.bytes > BUDGET - charge {
+                    cache.clear();
+                }
+                cache.remove(&key);
+                cache.bytes += charge;
+                cache.entries.insert(key, (charge, Box::new(value.clone())));
+            }
+        }
+        Ok(value)
+    }
     pub fn set_point_cache_budget(&mut self, budget: usize) {
         self.point_cache.get_mut().clear();
+        self.decoded_cache.get_mut().clear();
         self.point_budget = budget;
     }
     pub fn point_cache_info(&self) -> CacheInfo {

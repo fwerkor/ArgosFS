@@ -250,6 +250,7 @@ pub struct ManagedWritable {
     writes: write_group::Queue,
     deferred_worker: Option<DeferredWorker>,
     strict_durability: bool,
+    explicit_async: bool,
     creates: create_group::Queue,
     /// State-locking requests run on workers; the receiver returns immediately
     /// after dispatch except when applying bounded-queue backpressure.
@@ -271,7 +272,7 @@ impl DeferredWorker {
             .spawn(move || {
                 let mut maintenance_tick = 0u64;
                 while matches!(
-                    receiver.recv_timeout(Duration::from_millis(100)),
+                    receiver.recv_timeout(Duration::from_millis(500)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
                     let mut s = state.write();
@@ -448,6 +449,7 @@ impl ManagedWritable {
             workers,
             deferred_worker: None,
             strict_durability,
+            explicit_async: false,
             cache_mode: CacheMode::Auto,
             kernel_posix_acl: true,
         })
@@ -483,6 +485,11 @@ impl Filesystem for ManagedWritable {
                 "managed metadata requires negotiated ACL/umask capabilities",
             )
         })?;
+        if self.kernel_posix_acl {
+            let _ = cfg.add_capabilities(
+                InitFlags::FUSE_DO_READDIRPLUS | InitFlags::FUSE_READDIRPLUS_AUTO,
+            );
+        }
         if !self.kernel_posix_acl && self.cache_mode == CacheMode::Writeback {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -500,21 +507,31 @@ impl Filesystem for ManagedWritable {
                 "kernel writeback is unavailable",
             ));
         }
-        if cfg.kernel_abi() < fuser_crate::Version(7, 36) || cfg!(target_os = "macos") {
-            self.strict_durability = true;
-        }
+        // SYNCFS opcode support alone is insufficient. Ordinary FUSE mounts
+        // did not receive filesystem-wide sync requests until the privileged
+        // FUSE_HAS_SYNCFS capability was added. Never silently acknowledge
+        // volatile metadata if the kernel cannot deliver that barrier.
+        let syncfs_supported =
+            !cfg!(target_os = "macos") && cfg.add_capabilities(InitFlags::FUSE_HAS_SYNCFS).is_ok();
+        let defer = !self.strict_durability && (syncfs_supported || self.explicit_async);
         let mut state = self.state.write();
         state.kernel_writeback = enabled;
         state.counters.lock().kernel_writeback = enabled;
-        if !self.strict_durability {
-            state
-                .fs
-                .set_deferred_metadata(true)
-                .map_err(std::io::Error::other)?;
-        }
+        state
+            .fs
+            .set_deferred_metadata(defer)
+            .map_err(std::io::Error::other)?;
+        state.fs.set_runtime_metadata_cache(true);
         drop(state);
-        if !self.strict_durability {
+        if defer {
             self.deferred_worker = Some(DeferredWorker::start(self.state.clone())?);
+            if syncfs_supported {
+                eprintln!("argosfs: deferred metadata enabled (filesystem-wide sync negotiated)");
+            } else {
+                eprintln!("argosfs: explicit async mount: kernel cannot forward syncfs; use file/directory fsync or clean unmount for durability");
+            }
+        } else if !self.strict_durability {
+            eprintln!("argosfs: synchronous metadata fallback: kernel cannot forward syncfs; -o async explicitly accepts this limitation");
         }
         if enabled {
             eprintln!("argosfs: kernel writeback enabled");
@@ -576,8 +593,8 @@ impl Filesystem for ManagedWritable {
             match result {
                 Ok(n) => {
                     s.lookup_ref(n.id);
-                    // Keep mutable name entries uncached: an ordered ACL can
-                    // change on the parent while this mount is active.
+                    // Kernel POSIX mode may cache positive dentries; ordered
+                    // ACL mode keeps lookup and attributes daemon-authoritative.
                     reply.entry_with_ttls(
                         &attribute_ttl(kernel_posix_acl, &n),
                         &attribute_ttl(kernel_posix_acl, &n),
@@ -1465,6 +1482,95 @@ impl Filesystem for ManagedWritable {
             }
         });
     }
+    fn readdirplus(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        if !self.kernel_posix_acl {
+            reply.error(Errno::ENOSYS);
+            return;
+        }
+        let who = Identity::request(req);
+        let state = self.state.clone();
+        self.workers.submit(move || {
+            let s = state.read();
+            if s.get(ino, fh, true).is_none() {
+                reply.error(Errno::EBADF);
+                return;
+            }
+            let mut accepted = Vec::new();
+            let result = (|| -> Result<()> {
+                let node = s.stat(ino.0)?;
+                who.check(&node, READ_DATA)?;
+                // Search permission is needed to prime name/attribute entries.
+                // With kernel permissions active, fallback to ordinary
+                // READDIR is preferable to leaking cached inaccessible attrs.
+                let search = who.check(&node, EXECUTE).is_ok();
+                let ttl = if search { ATTR_TTL } else { TTL };
+                if offset == 0 && reply.add(ino, 1, ".", &ttl, &attr(&node), Generation(0)) {
+                    return Ok(());
+                }
+                if offset <= 1 {
+                    let parent = s.stat(node.parent)?;
+                    if reply.add(
+                        INodeNo(node.parent),
+                        2,
+                        "..",
+                        &ttl,
+                        &attr(&parent),
+                        Generation(0),
+                    ) {
+                        return Ok(());
+                    }
+                }
+                let mut index = offset.saturating_sub(2);
+                loop {
+                    let (start, page) = s
+                        .namespace_cache
+                        .directory_page(&s.fs, &s.view, ino.0, index)?;
+                    let (entries, more) = page.as_ref();
+                    let skip = (index - start) as usize;
+                    if skip >= entries.len() {
+                        return Ok(());
+                    }
+                    for (name, id) in &entries[skip..] {
+                        let n = s.stat(*id)?;
+                        index = index.checked_add(1).ok_or_else(|| {
+                            ArgosError::Invalid("directory cookie overflow".into())
+                        })?;
+                        let ttl = if search { attribute_ttl(true, &n) } else { TTL };
+                        if reply.add(
+                            INodeNo(*id),
+                            index + 2,
+                            OsStr::from_bytes(name),
+                            &ttl,
+                            &attr(&n),
+                            Generation(0),
+                        ) {
+                            return Ok(());
+                        }
+                        accepted.push(*id);
+                    }
+                    if !*more {
+                        return Ok(());
+                    }
+                }
+            })();
+            match result {
+                Ok(()) => {
+                    for id in accepted {
+                        s.lookup_ref(id);
+                    }
+                    reply.ok();
+                }
+                Err(e) => reply.error(errno(&e)),
+            }
+        });
+    }
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
         match self.statfs.lock().values {
             Some((blocks, free_blocks, free_files)) => reply.statfs(
@@ -1713,6 +1819,10 @@ pub(crate) fn mount_pool_with_config(
         .mount_options
         .iter()
         .any(|o| matches!(o, MountOption::Sync | MountOption::DirSync));
+    filesystem.explicit_async = config
+        .mount_options
+        .iter()
+        .any(|o| matches!(o, MountOption::Async));
     let MountServices {
         monitor_only,
         metrics,

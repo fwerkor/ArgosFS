@@ -272,10 +272,16 @@ struct NodeLedger<P> {
     refs: u64,
 }
 
+fn cached_block_body(tree: &TypedMetadata, id: u64) -> Result<(NodeRef, Node)> {
+    tree.cached_verified(id_key(NODE, id), |bytes| {
+        let node: Node = decode_record(bytes)?;
+        Ok((node.body.descriptor(id)?, node))
+    })
+}
 fn verified_node(tree: &TypedMetadata, ptr: NodeRef) -> Result<Node> {
-    let mut node: Node = required(tree, id_key(NODE, ptr.id))?;
+    let (actual, mut node) = cached_block_body(tree, ptr.id)?;
     let ledger: NodeLedger<NodeRef> = required(tree, id_key(NODE_REF, ptr.id))?;
-    if ledger.pointer != ptr || ledger.refs == 0 || node.body.descriptor(ptr.id)? != ptr {
+    if ledger.pointer != ptr || ledger.refs == 0 || actual != ptr {
         return Err(corrupt("logical block node identity mismatch"));
     }
     node.refs = ledger.refs;

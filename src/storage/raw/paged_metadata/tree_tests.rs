@@ -799,3 +799,41 @@ fn deferred_overlay_scan_publication_and_failure() {
     ));
     assert!(tree.audit_allocators().values().all(Result::is_ok));
 }
+
+#[test]
+fn deferred_verified_cache_tracks_edits_and_reused_pages() {
+    use super::typed::{decode_record, encode_record, Domain};
+    use std::cell::Cell;
+    let (_dir, backend, arenas) = fixture(1, 512);
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    tree.set_point_cache_budget(16 * 1024);
+    tree.set_deferred(true).unwrap();
+    let key = Domain::Inode.inode_prefix(1);
+    let calls = Cell::new(0);
+    let load = |bytes: &[u8]| -> Result<u64> {
+        calls.set(calls.get() + 1);
+        decode_record(bytes)
+    };
+    for epoch in 0..20u64 {
+        tree.commit_foreground(TypedChanges::from([(
+            key.clone(),
+            Some(encode_record(&epoch).unwrap()),
+        )]))
+        .unwrap();
+        let before = calls.get();
+        assert_eq!(tree.cached_verified(key.clone(), load).unwrap(), epoch);
+        assert_eq!(tree.cached_verified(key.clone(), load).unwrap(), epoch);
+        assert_eq!(calls.get(), before + 1);
+        tree.flush_pending().unwrap();
+        assert_eq!(tree.cached_verified(key.clone(), load).unwrap(), epoch);
+        assert!(tree.audit_allocators().values().all(Result::is_ok));
+    }
+    tree.commit_foreground(TypedChanges::from([(key.clone(), None)]))
+        .unwrap();
+    assert!(tree.cached_verified(key.clone(), load).is_err());
+    tree.flush_pending().unwrap();
+    drop(tree);
+    let tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    assert_eq!(tree.get(key).unwrap(), None);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}

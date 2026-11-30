@@ -87,6 +87,8 @@ struct Level {
     span: u64,
 }
 
+type PlanCache = BTreeMap<(usize, u64, u8), (Ref, Node)>;
+
 #[derive(Debug)]
 pub struct AllocationMap {
     arena: Arena,
@@ -94,6 +96,7 @@ pub struct AllocationMap {
     levels: Vec<Level>,
     required: u64,
     reads: AtomicUsize,
+    plan_cache: parking_lot::Mutex<Option<PlanCache>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -161,6 +164,7 @@ impl AllocationMap {
             levels,
             required,
             reads: AtomicUsize::new(0),
+            plan_cache: parking_lot::Mutex::new(None),
         })
     }
 
@@ -236,6 +240,38 @@ impl AllocationMap {
             }
             _ => Err(corrupt("invalid allocator node type")),
         }
+    }
+
+    pub(super) fn set_plan_cache(&mut self, enabled: bool) {
+        *self.plan_cache.get_mut() = enabled.then(BTreeMap::new);
+    }
+    fn read_plan_node(
+        &self,
+        backend: &dyn StorageBackend,
+        level: usize,
+        index: u64,
+        reference: Option<Ref>,
+    ) -> Result<Node> {
+        let Some(reference) = reference else {
+            return Ok(Self::empty(level));
+        };
+        let key = (level, index, reference.slot);
+        {
+            let cache = self.plan_cache.lock();
+            if let Some((identity, node)) = cache.as_ref().and_then(|c| c.get(&key)) {
+                if *identity == reference {
+                    return Ok(node.clone());
+                }
+            }
+        }
+        let node = self.read_node(backend, level, index, Some(reference))?;
+        if let Some(cache) = self.plan_cache.lock().as_mut() {
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(key, (reference, node.clone()));
+        }
+        Ok(node)
     }
 
     fn read_node(
@@ -409,7 +445,7 @@ impl AllocationMap {
             out.extend(pages.iter().map(|&page| (page, 0)));
             return Ok(());
         };
-        match self.read_node(backend, level, index, Some(reference))? {
+        match self.read_plan_node(backend, level, index, Some(reference))? {
             Node::Leaf(counts) => {
                 out.extend(
                     pages
@@ -537,7 +573,7 @@ impl AllocationMap {
             result.extend((from.max(start)..start + span).take(limit - result.len()));
             return Ok(());
         };
-        let node = self.read_node(backend, level, index, Some(reference))?;
+        let node = self.read_plan_node(backend, level, index, Some(reference))?;
         if reference.free == 0 {
             return Ok(());
         }
@@ -629,11 +665,11 @@ impl AllocationMap {
         if changes.is_empty() {
             return Ok(roots[0]);
         }
-        let old = self.read_node(backend, level, index, roots[0])?;
+        let old = self.read_plan_node(backend, level, index, roots[0])?;
         let retained = if roots[0] == roots[1] {
             old.clone()
         } else {
-            self.read_node(backend, level, index, roots[1])?
+            self.read_plan_node(backend, level, index, roots[1])?
         };
         let mut new = old.clone();
         match (&mut new, &retained) {
@@ -717,6 +753,12 @@ impl AllocationMap {
             .iter()
             .map(|(&offset, bytes)| (offset, bytes.as_slice()))
             .collect::<Vec<_>>();
+        if let Some(cache) = self.plan_cache.lock().as_mut() {
+            cache.retain(|&(level, index, slot), _| {
+                self.address(level, index, slot)
+                    .is_ok_and(|offset| !plan.writes.contains_key(&offset))
+            });
+        }
         backend.write_batch(&self.arena.disk_id, &writes)
     }
 

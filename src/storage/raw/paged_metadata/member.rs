@@ -692,6 +692,8 @@ impl FreePages {
     }
 }
 
+type PlanCache<K> = BTreeMap<u64, (Ptr, Node<K>)>;
+
 pub(super) struct Member<K: TreeKey> {
     pub(super) arena: Arena,
     data: Arena,
@@ -704,9 +706,39 @@ pub(super) struct Member<K: TreeKey> {
     graph: Graph,
     free: FreePages,
     key: std::marker::PhantomData<K>,
+    plan_cache: parking_lot::Mutex<Option<PlanCache<K>>>,
 }
 
 impl<K: TreeKey> Member<K> {
+    pub(super) fn set_plan_cache(&mut self, enabled: bool) {
+        *self.plan_cache.get_mut() = enabled.then(BTreeMap::new);
+        if let Some(map) = self.allocation.as_mut() {
+            map.set_plan_cache(enabled);
+        }
+    }
+
+    // The cache is only used by COW planning. Recovery, audit and post-write
+    // verification always read the actual device. A logical digest is not a
+    // physical address identity; evict every page before it can be overwritten.
+    fn read_plan_node(&self, backend: &dyn StorageBackend, ptr: Ptr) -> Result<(Node<K>, usize)> {
+        {
+            let cache = self.plan_cache.lock();
+            if let Some((identity, node)) = cache.as_ref().and_then(|c| c.get(&ptr.page)) {
+                if *identity == ptr {
+                    return Ok((node.clone(), 0));
+                }
+            }
+        }
+        let node = self.data.read_node(backend, ptr)?;
+        if let Some(cache) = self.plan_cache.lock().as_mut() {
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(ptr.page, (ptr, node.clone()));
+        }
+        Ok((node, 1))
+    }
+
     pub(super) fn open(
         backend: &dyn StorageBackend,
         arena: Arena,
@@ -757,6 +789,7 @@ impl<K: TreeKey> Member<K> {
             graph: Graph::new(),
             free: FreePages::default(),
             key: std::marker::PhantomData,
+            plan_cache: parking_lot::Mutex::new(None),
         };
         if full {
             match member.scan_graph(backend) {
@@ -1302,8 +1335,8 @@ impl<K: TreeKey> Member<K> {
                 .ok_or_else(|| corrupt("physical reference count underflow"))?;
             counts.insert(ptr.page, count);
             if count == 0 {
-                let node = self.data.read_node::<K>(backend, ptr)?;
-                plan.reads += 1;
+                let (node, reads) = self.read_plan_node(backend, ptr)?;
+                plan.reads += reads;
                 let children = node.children();
                 if rebuilt.is_none() {
                     let missing = children
@@ -1404,6 +1437,11 @@ impl<K: TreeKey> Member<K> {
             .iter()
             .map(|(&id, page)| Ok((self.arena.offset_of(id)?, page.bytes.as_slice())))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(cache) = self.plan_cache.lock().as_mut() {
+            for id in plan.pages.keys() {
+                cache.remove(id);
+            }
+        }
         backend.write_batch(&self.arena.disk_id, &writes)?;
         let allocation = plan
             .allocation
@@ -1773,8 +1811,9 @@ impl<K: TreeKey> Plan<'_, K> {
                 .cloned()
                 .ok_or_else(|| corrupt("missing decoded staged page"));
         }
-        self.reads += 1;
-        self.member.data.read_node(self.backend, ptr)
+        let (node, reads) = self.member.read_plan_node(self.backend, ptr)?;
+        self.reads += reads;
+        Ok(node)
     }
 
     fn alloc(&mut self) -> Result<u64> {
