@@ -950,10 +950,12 @@ Converted to the segmented engine:
 Mounted-FUSE properties worth stating because they differ from the retired
 frontend, all measured on a real mount:
 
-- Authorization is the filesystem's own. An inode without an NFSv4 ACL uses
-  POSIX DAC; an inode with one uses the ordered ACEs alone. `-o
-  default_permissions` is ignored with a warning, because kernel DAC would run
-  first and defeat every grant.
+- The daemon evaluates POSIX DAC and named POSIX ACLs or ordered NFSv4 ACEs.
+  Explicit `-o default_permissions` is ignored with a warning, but Linux's
+  negotiated POSIX ACL capability also enables kernel permission checks.
+  Consequently, NFSv4 grants overriding mode-bit denials on real mounts are
+  not yet qualified. Do not treat the daemon-only ACL tests as proof of this
+  behavior.
 - A fresh pool's namespace root belongs to the identity that ran `mkfs`.
   Ownership by uid 0 made an unprivileged mount unable to create anything.
 - `statfs` serves cached figures and never takes the state lock, so it stays
@@ -1006,6 +1008,16 @@ entries (84,291 inodes, 9.2 GB copied) of a roughly 333k-entry backup.
 The mount still reported `rw`, offline inspection listed no errors, and the
 verifier reported 157,328 unverified shards on stopping. The root cause is
 unconfirmed; verifier shutdown alone is not evidence of write fencing.
+
+The dedicated real-FUSE regression is now implemented in
+`scripts/qualification/large_mounted_namespace.py` and registered in metadata
+qualification CI. Small loop-image smoke runs passed the ninth-member addition,
+rsync copies, checksum/namespace comparisons and post-copy operations, but the
+first metadata compaction failed with `not every configured member has the
+staged metadata root` after the topology epoch changed. The four-entry workload
+also reproduces it. Changing the reclamation reserve calculation alone did not
+resolve this failure; that experimental change was discarded. Full-size,
+raw-loop, fault-injection and physical-device qualification remain open.
 
 Acceptance checklist (all outstanding until demonstrated on the final engine):
 
