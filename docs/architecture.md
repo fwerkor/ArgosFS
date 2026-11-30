@@ -53,9 +53,15 @@ member headers agree on this value. Range operations, sparse mappings,
 audits and topology changes use the persisted value. Existing pools cannot
 change block size by mounting with a different argument.
 
-An elastic bootstrap descriptor store and online growth of the physical
-member itself remain open format design items. Metadata segment growth
-within a member's existing address space is a different operation.
+Physical members can grow while leased via `managed grow-members` or
+the mounted control socket's `grow-members`. The immutable genesis
+headers and a fixed-location mirror are independent of the new device end.
+A joint-quorum configuration transfers the graph to a disjoint, larger
+virtual metadata bank, admitting only the newly available physical
+suffix; the prior bank and the original tail header remain reserved.
+Shrinking a certified member is rejected. Growth needs complete membership
+and sufficient free staging capacity. An elastic bootstrap descriptor store
+remains open.
 
 ## Payload and topology
 

@@ -1073,9 +1073,18 @@ at format time, validated during reopen and used in namespace audit.
 Real 4 KiB, 128 KiB and 1 MiB pool tests cover cross-block writes, holes,
 truncate, topology addition, snapshots and reopen.
 
-Remaining format work: a truly elastic bootstrap descriptor store and
-physical-member capacity growth are not implemented. Do not interpret
-the larger compressed envelope as an unbounded topology format.
+Physical member growth now uses a certified, staged allocator geometry
+transition, stable header identities and high disjoint virtual banks.
+An immutable fixed-location bootstrap mirror allows recovery after the
+physical end has moved. Tests cover two successive grows, one-member
+growth, compaction, snapshots, primary-header damage, and minority/majority
+configuration publication. Actual 33-member data encoding and one-member
+degraded reconstruction also pass. The prior 32-shard data-plane limit and
+256-additional-interval count limit are removed.
+
+Remaining format work: a truly elastic bootstrap descriptor store is not
+yet implemented. Do not interpret the larger compressed envelope as an
+unbounded topology format.
 
 Remaining gates, stated plainly:
 

@@ -115,6 +115,7 @@ impl ManagedPool {
         next.replacements.clear();
         next.source = Some(self.fs.metadata_identity());
         next.members.retain(|sb| !removed.contains(&sb.disk_id));
+        next.grown_ends.retain(|id, _| !removed.contains(id));
         next.k = k;
         next.m = m;
         let mut ids = Vec::new();

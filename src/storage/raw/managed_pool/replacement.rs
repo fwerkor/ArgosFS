@@ -102,8 +102,10 @@ impl ManagedPool {
             .filter(|sb| ids.contains(&sb.disk_id))
         {
             let capacity = destination.capacity(&sb.disk_id)?;
-            if sb.backup_superblock_offset.checked_add(BACKUP_REGION_SIZE) != Some(capacity) {
-                return Err(bad("replacement requires the same aligned device capacity"));
+            if capacity < super::segmented::admitted_capacity(&self.epoch, sb)? {
+                return Err(bad(
+                    "replacement must fit the complete certified member capacity",
+                ));
             }
             sb.device_uuid = Uuid::new_v4();
             fresh.push(sb.clone());

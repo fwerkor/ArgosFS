@@ -346,13 +346,13 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
 /// Largest contiguous free suffix of this member's data region.
 pub(super) fn free_tail(tx: &edit::Edit<'_>, region: &DataRegion) -> Result<u64> {
     let lower = Bound::Included(offset_key(&region.disk_id, region.start)?);
-    let upper = Bound::Excluded(offset_key(&region.disk_id, region.end)?);
+    let upper = Bound::Excluded(offset_key(&region.disk_id, region.data_end())?);
     let Some((key, value)) = tx.seek(lower, upper, ScanOrder::Descending)? else {
         return Ok(0);
     };
     let range = checked_range(tx, region, &key, &value)?;
     Ok(
-        if range.offset.checked_add(range.length) == Some(region.end) {
+        if range.offset.checked_add(range.length) == Some(region.data_end()) {
             range.length
         } else {
             0
@@ -592,6 +592,44 @@ pub(super) fn remove_region(tx: &mut edit::Edit<'_>, region: &DataRegion) -> Res
 /// Extend the data region into a retired metadata reservation. The caller
 /// must stage this edit in a disjoint tree and publish a new configuration
 /// before any allocation in the extension can reach the data plane.
+/// Transform physical capacity in a staged, disjoint metadata bank.
+/// Every removed byte must be free in the predecessor. Only newly
+/// admitted bytes are added to the free indexes.
+pub(super) fn transition_region(
+    tx: &mut edit::Edit<'_>,
+    old: &DataRegion,
+    new: &DataRegion,
+) -> Result<()> {
+    old.validate_geometry()?;
+    new.validate_geometry()?;
+    if old.disk_id != new.disk_id || old.start != new.start || old.block_size != new.block_size {
+        return Err(invalid("invalid staged data geometry"));
+    }
+    if old.additional == new.additional && old.end > new.end {
+        return shrink_tail(tx, old, new.end);
+    }
+    let mut removals = Vec::new();
+    for (start, end) in old.spans() {
+        let mut cursor = start;
+        for (a, b) in new.spans().filter(|(a, b)| *a < end && start < *b) {
+            let a = a.max(start);
+            let b = b.min(end);
+            if cursor < a {
+                removals.push((cursor, a - cursor));
+            }
+            cursor = b;
+        }
+        if cursor < end {
+            removals.push((cursor, end - cursor));
+        }
+    }
+    let mut common = old.clone();
+    for (start, length) in removals {
+        common = reserve_tail_interval(tx, &common, start, length)?;
+    }
+    grow_region(tx, &common, new)
+}
+
 pub(super) fn grow_region(
     tx: &mut edit::Edit<'_>,
     old: &DataRegion,

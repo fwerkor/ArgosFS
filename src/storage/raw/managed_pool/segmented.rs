@@ -18,6 +18,46 @@ pub(super) struct SegmentLayout {
     pub max_pages: u64,
     pub segments: Vec<RawRegion>,
 }
+// Physical addresses remain below the virtual metadata namespace even
+// after a device grows. Each virtual bank has independent map geometry.
+const VIRTUAL_BASE: u64 = 1 << 62;
+const BANK_STRIDE: u64 = 1 << 60;
+const MAX_PHYSICAL_BYTES: u64 = 1 << 59;
+
+fn genesis_end(sb: &RawSuperblock) -> Result<u64> {
+    sb.backup_superblock_offset
+        .checked_add(BACKUP_REGION_SIZE)
+        .ok_or_else(|| bad("genesis capacity overflow"))
+}
+fn physical_end(epoch: &epochs::Epoch, sb: &RawSuperblock) -> Result<u64> {
+    let base = genesis_end(sb)?;
+    let end = epoch.grown_ends.get(&sb.disk_id).copied().unwrap_or(base);
+    if end < base || end > MAX_PHYSICAL_BYTES || !end.is_multiple_of(PAGE) {
+        return Err(bad("invalid certified physical capacity"));
+    }
+    Ok(end)
+}
+fn address_pages(epoch: &epochs::Epoch, sb: &RawSuperblock) -> Result<u64> {
+    SegmentLayout::address_capacity(sb)?
+        .checked_add((physical_end(epoch, sb)? - genesis_end(sb)?) / PAGE)
+        .ok_or_else(|| bad("member address capacity overflow"))
+}
+fn virtual_arena(disk: &str, bank: u8, pages: u64) -> Result<Arena> {
+    let length = pages
+        .checked_mul(PAGE)
+        .and_then(|n| n.checked_add(AllocationMap::required_bytes(pages).ok()?))
+        .filter(|n| *n <= BANK_STRIDE)
+        .ok_or_else(|| bad("virtual arena capacity overflow"))?;
+    if bank > 2 {
+        return Err(bad("invalid virtual bank"));
+    }
+    Ok(Arena {
+        disk_id: disk.into(),
+        offset: VIRTUAL_BASE + u64::from(bank) * BANK_STRIDE,
+        length,
+    })
+}
+
 impl SegmentLayout {
     /// Provision the authenticated radix map for every page the member could
     /// physically back, not an arbitrary multiple of the starting segment.
@@ -65,23 +105,12 @@ impl SegmentLayout {
             .checked_sub(map_len)
             .filter(|n| *n >= 8 * PAGE)
             .ok_or_else(|| bad("initial metadata segment too small"))?;
-        let base = sb
-            .backup_superblock_offset
-            .checked_add(BACKUP_REGION_SIZE)
-            .ok_or_else(|| bad("virtual base overflow"))?;
-        let length = max_pages
-            .checked_mul(PAGE)
-            .and_then(|n| n.checked_add(map_len))
-            .ok_or_else(|| bad("virtual arena overflow"))?;
-        base.checked_add(length)
-            .ok_or_else(|| bad("virtual address overflow"))?;
+        if genesis_end(sb)? > MAX_PHYSICAL_BYTES {
+            return Err(bad("member exceeds physical address namespace"));
+        }
         Ok(Self {
             disk_id: sb.disk_id.clone(),
-            arena: Arena {
-                disk_id: sb.disk_id.clone(),
-                offset: base,
-                length,
-            },
+            arena: virtual_arena(&sb.disk_id, 0, max_pages)?,
             map: RawRegion {
                 offset: sb.metadata.offset + initial,
                 length: map_len,
@@ -97,26 +126,34 @@ impl SegmentLayout {
         self.segments.iter().map(|s| s.length).sum()
     }
     fn bank(&self, base: &Self) -> Result<u8> {
-        if self.arena == base.arena {
-            Ok(0)
-        } else if self.arena.disk_id == base.arena.disk_id
-            && self.arena.length == base.arena.length
-            && base.arena.offset.checked_add(base.arena.length) == Some(self.arena.offset)
-        {
-            Ok(1)
-        } else {
-            Err(bad("invalid segmented virtual bank"))
+        if self.disk_id != base.disk_id || self.arena.disk_id != base.disk_id {
+            return Err(bad("invalid segmented virtual member"));
         }
+        let offset = self
+            .arena
+            .offset
+            .checked_sub(VIRTUAL_BASE)
+            .ok_or_else(|| bad("invalid virtual bank"))?;
+        if !offset.is_multiple_of(BANK_STRIDE) || offset / BANK_STRIDE > 2 {
+            return Err(bad("invalid segmented virtual bank"));
+        }
+        let bank = (offset / BANK_STRIDE) as u8;
+        if self.arena != virtual_arena(&self.disk_id, bank, self.max_pages)? {
+            return Err(bad("invalid segmented arena geometry"));
+        }
+        Ok(bank)
     }
 
-    fn validate(&self, base: &Self) -> Result<u8> {
+    fn validate(&self, base: &Self, max_pages: u64) -> Result<u8> {
         let bank = self.bank(base)?;
-        if self.disk_id != base.disk_id
-            || self.max_pages != base.max_pages
-            || self.map.length != base.map.length
+        if self.max_pages < base.max_pages
+            || self.max_pages > max_pages
+            || self.map.length != AllocationMap::required_bytes(self.max_pages)?
             || self.segments.is_empty()
-            || bank == 0 && (self.map != base.map || self.segments[0] != base.segments[0])
-            || self.arena.offset.checked_add(self.arena.length).is_none()
+            || bank == 0
+                && (self.max_pages != base.max_pages
+                    || self.map != base.map
+                    || self.segments[0] != base.segments[0])
         {
             return Err(bad("invalid segment genesis geometry"));
         }
@@ -144,12 +181,15 @@ impl SegmentLayout {
     }
 
     fn reserve(region: &mut DataRegion, bytes: u64) -> Result<RawRegion> {
-        let start = region
-            .end
+        let (low, end) = region
+            .spans()
+            .last()
+            .ok_or_else(|| bad("missing data region"))?;
+        let start = end
             .checked_sub(bytes)
-            .filter(|s| *s > region.start)
+            .filter(|s| *s >= low && *s > region.start)
             .ok_or_else(|| bad("insufficient contiguous data tail for metadata bank"))?;
-        region.end = start;
+        region.carve_extent(start, bytes)?;
         Ok(RawRegion {
             offset: start,
             length: bytes,
@@ -166,40 +206,82 @@ impl SegmentLayout {
         Ok(())
     }
 
-    fn second_bank(base: &Self, region: &mut DataRegion, bytes: u64) -> Result<Self> {
-        if bytes < 8 * PAGE || bytes > base.max_pages * PAGE || !bytes.is_multiple_of(PAGE) {
+    fn staging_bank(
+        base: &Self,
+        bank: u8,
+        pages: u64,
+        region: &mut DataRegion,
+        bytes: u64,
+    ) -> Result<Self> {
+        if bank == 0 || bytes < 8 * PAGE || bytes > pages * PAGE || !bytes.is_multiple_of(PAGE) {
             return Err(bad("invalid staging bank capacity"));
         }
-        let mut arena = base.arena.clone();
-        arena.offset = arena
-            .offset
-            .checked_add(arena.length)
-            .ok_or_else(|| bad("virtual bank overflow"))?;
-        arena
-            .offset
-            .checked_add(arena.length)
-            .ok_or_else(|| bad("virtual bank overflow"))?;
-        let map = Self::reserve(region, base.map.length)?;
+        let arena = virtual_arena(&base.disk_id, bank, pages)?;
+        let map = Self::reserve(region, AllocationMap::required_bytes(pages)?)?;
         let segment = Self::reserve(region, bytes)?;
         Ok(Self {
             disk_id: base.disk_id.clone(),
             arena,
             map,
-            max_pages: base.max_pages,
+            max_pages: pages,
             segments: vec![segment],
         })
+    }
+
+    /// Genesis metadata lives below the data region and remains reserved.
+    /// All other inactive physical extents can return to the data ledger.
+    fn release_inactive(&self, base: &Self, region: &mut DataRegion) -> Result<u64> {
+        let genesis = self.bank(base)? == 0;
+        let mut released = 0u64;
+        for segment in self.segments.iter().skip(usize::from(genesis)) {
+            region.reclaim_extent(segment.offset, segment.length)?;
+            released = released
+                .checked_add(segment.length)
+                .ok_or_else(|| bad("reclaim overflow"))?;
+        }
+        if !genesis {
+            region.reclaim_extent(self.map.offset, self.map.length)?;
+            released = released
+                .checked_add(self.map.length)
+                .ok_or_else(|| bad("reclaim overflow"))?;
+        }
+        Ok(released)
     }
 }
 
 pub(super) fn provision_header(sb: &mut RawSuperblock) -> Result<()> {
     SegmentLayout::provision(sb)
 }
+pub(super) fn validate_physical_capacity(
+    epoch: &epochs::Epoch,
+    backend: &dyn StorageBackend,
+) -> Result<()> {
+    for device in backend.list_devices()? {
+        let sb = epoch
+            .members
+            .iter()
+            .find(|sb| sb.disk_id == device.device_id)
+            .ok_or_else(|| bad("unknown member in active backend"))?;
+        if device.capacity < physical_end(epoch, sb)? {
+            return Err(bad("certified member capacity is no longer available"));
+        }
+    }
+    Ok(())
+}
+pub(super) fn admitted_capacity(epoch: &epochs::Epoch, sb: &RawSuperblock) -> Result<u64> {
+    physical_end(epoch, sb)
+}
+
 pub(super) fn initial(headers: &[RawSuperblock]) -> Result<Vec<SegmentLayout>> {
     headers.iter().map(SegmentLayout::initial).collect()
 }
 pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Result<()> {
     let headers = &epoch.members;
-    if epoch.segments.len() != headers.len()
+    if epoch
+        .grown_ends
+        .keys()
+        .any(|id| !headers.iter().any(|sb| &sb.disk_id == id))
+        || epoch.segments.len() != headers.len()
         || epoch.active.len() != headers.len()
         || epoch.regions.len() != headers.len()
         || epoch.spare_segments.len() > headers.len()
@@ -221,8 +303,9 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
         .zip(&epoch.regions)
     {
         let base = SegmentLayout::initial(sb)?;
-        let active_bank = layout.validate(&base)?;
-        if &layout.arena != arena {
+        let pages = address_pages(epoch, sb)?;
+        let active_bank = layout.validate(&base, pages)?;
+        if &layout.arena != arena || layout.max_pages != pages {
             return Err(bad("segmented logical arena changed"));
         }
         let spare = epoch
@@ -230,17 +313,22 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
             .iter()
             .find(|s| s.disk_id == sb.disk_id);
         if let Some(spare) = spare {
-            if spare.validate(&base)? == active_bank {
+            if spare.validate(&base, pages)? == active_bank {
                 return Err(bad("duplicate segmented bank"));
             }
-        } else if active_bank != 0 {
-            return Err(bad("missing genesis metadata bank"));
         }
-        let data_end = sb
+        let original_data_end = sb
             .data
             .offset
             .checked_add(sb.data.length)
             .ok_or_else(|| bad("data end overflow"))?;
+        let original_end = genesis_end(sb)?;
+        let admitted_end = physical_end(epoch, sb)?;
+        let data_end = if admitted_end == original_end {
+            original_data_end
+        } else {
+            admitted_end
+        };
         region.validate_geometry()?;
         if region.disk_id != sb.disk_id
             || region.start != sb.data.offset
@@ -263,6 +351,10 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
             extents.extend(bank.segments.iter().copied());
             extents.push(bank.map);
         }
+        if active_bank != 0 && spare.is_none_or(|other| other.arena.offset != base.arena.offset) {
+            extents.extend(base.segments.iter().copied());
+            extents.push(base.map);
+        }
         extents.extend(region.spans().map(|(start, end)| RawRegion {
             offset: start,
             length: end - start,
@@ -273,12 +365,16 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
             if cursor == metadata_end {
                 cursor = sb.data.offset;
             }
+            if cursor == original_data_end && admitted_end > original_end {
+                cursor = original_end;
+            }
             let end = extent
                 .offset
                 .checked_add(extent.length)
                 .ok_or_else(|| bad("segment overflow"))?;
             if extent.offset != cursor
                 || cursor < metadata_end && end > metadata_end
+                || cursor < original_data_end && end > original_data_end
                 || end > data_end
             {
                 return Err(bad("segmented physical partition mismatch"));
@@ -335,13 +431,32 @@ pub(super) fn plan_stage_minimum(
                 block_size: PAGE,
                 additional: Vec::new(),
             });
+        let old_end = physical_end(old, sb)?;
+        let new_end = physical_end(next, sb)?;
+        let pages = address_pages(next, sb)?;
+        if new_end < old_end {
+            return Err(bad("cannot shrink certified member"));
+        }
+        if new_end > old_end {
+            region.reclaim_extent(old_end, new_end - old_end)?;
+        }
         let mut target = if let Some(active) = old.segments.iter().find(|s| s.disk_id == sb.disk_id)
         {
             next.spare_segments.push(active.clone());
-            if let Some(spare) = old.spare_segments.iter().find(|s| s.disk_id == sb.disk_id) {
+            let active_bank = active.bank(&base)?;
+            let spare = old.spare_segments.iter().find(|s| s.disk_id == sb.disk_id);
+            if let Some(spare) = spare.filter(|s| s.max_pages == pages) {
                 spare.clone()
             } else {
-                SegmentLayout::second_bank(&base, &mut region, minimum)?
+                if let Some(spare) = spare {
+                    spare.release_inactive(&base, &mut region)?;
+                }
+                if active_bank != 0 && pages == base.max_pages {
+                    base
+                } else {
+                    let bank = if active_bank == 1 { 2 } else { 1 };
+                    SegmentLayout::staging_bank(&base, bank, pages, &mut region, minimum)?
+                }
             }
         } else {
             base
@@ -544,11 +659,15 @@ impl ManagedPool {
         }
         let actual = self.fs.data_regions();
         if actual != self.epoch.regions {
-            let bytes = self.epoch.regions[0]
-                .end
-                .checked_sub(actual[0].end)
-                .filter(|n| *n > 0)
+            let intervals = self
+                .fs
+                .pending_segment_intervals(&self.epoch.regions)?
                 .ok_or_else(|| bad("invalid pending metadata extension"))?;
+            let bytes = intervals
+                .first()
+                .map(|(_, _, n)| *n)
+                .filter(|n| *n > 0 && intervals.iter().all(|(_, _, length)| length == n))
+                .ok_or_else(|| bad("inconsistent pending metadata extension"))?;
             self.extend_metadata_mounted(bytes)?;
             return Ok(true);
         }
@@ -612,7 +731,6 @@ impl ManagedPool {
                 .find(|sb| sb.disk_id == layout.disk_id)
                 .ok_or_else(|| bad("missing member header"))?;
             let base = SegmentLayout::initial(sb)?;
-            let active_genesis = layout.bank(&base)? == 0;
             // Only a logical suffix of the active bank can be removed: the
             // remaining virtual-to-physical translation must be identical.
             // Its physical position no longer needs to border the data tail.
@@ -632,21 +750,14 @@ impl ManagedPool {
                 .iter_mut()
                 .find(|s| s.disk_id == layout.disk_id)
             {
-                // The inactive bank has no referenced pages. Keep only the
-                // mandatory genesis map and first segment, if applicable.
-                let keep = usize::from(!active_genesis);
-                while other.segments.len() > keep {
-                    let last = other.segments.pop().unwrap();
-                    region.reclaim_extent(last.offset, last.length)?;
-                    released = released
-                        .checked_add(last.length)
-                        .ok_or_else(|| bad("reclaim total overflow"))?;
-                }
-                if active_genesis {
-                    region.reclaim_extent(other.map.offset, other.map.length)?;
-                    released = released
-                        .checked_add(other.map.length)
-                        .ok_or_else(|| bad("reclaim total overflow"))?;
+                released = released
+                    .checked_add(other.release_inactive(&base, region)?)
+                    .ok_or_else(|| bad("reclaim total overflow"))?;
+                // Preserve the genesis descriptor as a reusable small bank.
+                // Its reserved bytes are never admitted to the data ledger.
+                if other.bank(&base)? == 0 {
+                    *other = base;
+                } else {
                     drop_spares.insert(layout.disk_id.clone());
                 }
             }
@@ -689,6 +800,70 @@ impl ManagedPool {
                 .complete_segment_reclaim(next.number, &next.regions)?;
             self.epoch = next;
             Ok(released)
+        })();
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+
+    /// Admit growth on already exclusively claimed members. The old
+    /// header identities, backup region, payload offsets and active
+    /// metadata bank remain unchanged until a joint quorum certifies the
+    /// staged root and its enlarged allocator geometry.
+    pub fn grow_members(mut self) -> Result<Self> {
+        self.grow_members_mounted()?;
+        Ok(self)
+    }
+    pub fn grow_members_mounted(&mut self) -> Result<u64> {
+        if self.available.len() != self.epoch.members.len()
+            || self.fs.data_regions() != self.epoch.regions
+        {
+            return Err(bad("member growth requires complete stable pool"));
+        }
+        let backend = self.backend.refresh_claimed_capacities()?;
+        let mut next = self.epoch.clone();
+        let mut added = 0u64;
+        for sb in &next.members {
+            let old = physical_end(&self.epoch, sb)?;
+            let new = backend.capacity(&sb.disk_id)? / PAGE * PAGE;
+            if new < old || new > MAX_PHYSICAL_BYTES {
+                return Err(bad("invalid physical capacity growth"));
+            }
+            if new > old {
+                added = added
+                    .checked_add(new - old)
+                    .ok_or_else(|| bad("growth total overflow"))?;
+                next.grown_ends.insert(sb.disk_id.clone(), new);
+            }
+        }
+        if added == 0 {
+            return Ok(0);
+        }
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("growth epoch exhausted"))?;
+        next.previous = self.epoch.members.clone();
+        next.replacements.clear();
+        next.source = Some(self.fs.metadata_identity());
+        plan_stage(&self.epoch, &mut next, None)?;
+        epochs::encode(&next, &self.headers)?;
+        let result = (|| {
+            let union_io = self.io.select(&backend);
+            let mut mappings = self.epoch.segments.clone();
+            mappings.extend(next.segments.iter().cloned());
+            let mut staged = self.fs.stage_configuration(
+                next.active.clone(),
+                &next.regions,
+                Some(wrap(union_io.clone(), &mappings)),
+            )?;
+            epochs::publish(&*union_io, &self.headers, &next)?;
+            staged.replace_claimed_backend(wrap(union_io, &next.segments));
+            self.fs = staged;
+            self.backend = backend;
+            self.epoch = next;
+            Ok(added)
         })();
         if result.is_err() {
             self.fs.fence_configuration();

@@ -349,6 +349,7 @@ impl ManagedPool {
             return Err(bad("insufficient current managed members"));
         }
         let backend = union.subset_claimed(&present)?;
+        segmented::validate_physical_capacity(&epoch, &backend)?;
         let tree = TypedMetadata::open(
             segmented::wrap(io.select(&backend), &epoch.segments),
             *pool.as_bytes(),

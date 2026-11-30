@@ -487,6 +487,24 @@ impl FileBlockBackend {
             devices: Arc::new(devices),
         })
     }
+    /// Refresh sizes on the already leased file descriptions. Never reopen
+    /// by pathname (which could refer to a different device).
+    pub(crate) fn refresh_claimed_capacities(&self) -> Result<Self> {
+        let mut devices = BTreeMap::new();
+        for (id, device) in self.devices.iter() {
+            let mut next = Self::duplicate_device(device)?;
+            next.capacity = detect_capacity(&mut next.file)?;
+            if next.capacity < device.capacity {
+                return Err(ArgosError::UnsafeMount(format!("member {id} shrank")));
+            }
+            devices.insert(id.clone(), next);
+        }
+        Ok(Self {
+            kind: self.kind,
+            devices: Arc::new(devices),
+        })
+    }
+
     pub(crate) fn subset_claimed(&self, ids: &BTreeSet<String>) -> Result<Self> {
         let mut devices = BTreeMap::new();
         for id in ids {
@@ -847,8 +865,21 @@ fn open_block_device(
         } else {
             libc::LOCK_SH
         };
-        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
-            return Err(ArgosError::Io(std::io::Error::last_os_error()));
+        // A newly attached block device can briefly be held by udev/blkid.
+        // A bounded retry still requires the real exclusive lease; ordinary
+        // image locks and permanent contention remain fail-closed.
+        for attempt in 0..=20 {
+            if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if !metadata.file_type().is_block_device()
+                || error.kind() != std::io::ErrorKind::WouldBlock
+                || attempt == 20
+            {
+                return Err(ArgosError::Io(error));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
     let shard_file = if random_data_reads && !exclusive {

@@ -1,9 +1,8 @@
 //! Physical member discovery and inspection independent of the metadata engine.
 use super::format::{
-    RawDeviceLabel, RawSuperblock, DEVICE_LABEL_OFFSET, DEVICE_LABEL_SIZE,
-    PRIMARY_SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE,
+    RawDeviceLabel, RawSuperblock, DEVICE_LABEL_OFFSET, DEVICE_LABEL_SIZE, SUPERBLOCK_SIZE,
 };
-use super::member_header::{backup_superblock_offset_for_capacity, read_superblock_with_backup};
+use super::member_header::read_superblock_with_backup;
 use crate::backend::{FileBlockBackend, StorageBackend};
 use crate::error::{ArgosError, Result};
 use crate::storage::guard::GuardedBackend;
@@ -83,26 +82,7 @@ pub fn inspect_device(kind: BackendKind, path: PathBuf) -> Result<(RawSuperblock
     )?;
     let id = "disk-0000".to_string();
     let capacity = backend.capacity(&id)?;
-    let mut sb = vec![0u8; SUPERBLOCK_SIZE];
-    backend.read_at(&id, PRIMARY_SUPERBLOCK_OFFSET, &mut sb)?;
-    let decode = |bytes: &[u8]| -> Result<RawSuperblock> {
-        let superblock = RawSuperblock::decode(bytes)?;
-        superblock.validate_device_capacity(capacity)?;
-        Ok(superblock)
-    };
-    let superblock = match decode(&sb) {
-        Ok(superblock) => superblock,
-        Err(primary_err) => {
-            let mut backup = vec![0u8; SUPERBLOCK_SIZE];
-            let backup_offset = backup_superblock_offset_for_capacity(capacity);
-            backend.read_at(&id, backup_offset, &mut backup)?;
-            decode(&backup).map_err(|backup_err| {
-                ArgosError::IncompatibleFormat(format!(
-                    "primary superblock failed ({primary_err}); backup superblock failed ({backup_err})"
-                ))
-            })?
-        }
-    };
+    let (superblock, _) = read_superblock_with_backup(&*backend, &id, capacity)?;
     let label = read_label_with_backup(&*backend, &id, &superblock)?;
     Ok((superblock, label))
 }

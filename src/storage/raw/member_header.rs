@@ -1,8 +1,9 @@
 //! Shared physical member envelope: protected-region checks, redundant
 //! superblocks and labels. Independent of namespace or metadata storage.
 use super::format::{
-    align_down, RawSuperblock, BACKUP_REGION_SIZE, DEVICE_LABEL_OFFSET, PRIMARY_SUPERBLOCK_OFFSET,
-    PROTECTIVE_HEADER_OFFSET, SUPERBLOCK_SIZE,
+    align_down, RawSuperblock, BACKUP_REGION_SIZE, DEVICE_LABEL_OFFSET,
+    FIXED_BACKUP_SUPERBLOCK_OFFSET, PRIMARY_SUPERBLOCK_OFFSET, PROTECTIVE_HEADER_OFFSET,
+    REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS, SUPERBLOCK_SIZE,
 };
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
@@ -91,6 +92,9 @@ pub(crate) fn initialize_member_headers(
         header[..16].copy_from_slice(PROTECTIVE_MAGIC);
         backend.write_at(&device_id, PROTECTIVE_HEADER_OFFSET, &header)?;
         backend.write_at(&device_id, PRIMARY_SUPERBLOCK_OFFSET, &sb.encode())?;
+        if sb.required_feature_flags & REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS != 0 {
+            backend.write_at(&device_id, FIXED_BACKUP_SUPERBLOCK_OFFSET, &sb.encode())?;
+        }
         backend.write_at(&device_id, DEVICE_LABEL_OFFSET, &sb.device_label().encode())?;
         backend.write_at(&device_id, sb.backup_superblock_offset, &sb.encode())?;
         backend.write_at(
@@ -145,6 +149,26 @@ fn read_superblock_with_backup_once(
     match primary_result {
         Ok(sb) => Ok((sb, "primary")),
         Err(primary_err) => {
+            let mut fixed = [0; SUPERBLOCK_SIZE];
+            if let Ok(sb) = backend
+                .read_at(
+                    &device_id.to_string(),
+                    FIXED_BACKUP_SUPERBLOCK_OFFSET,
+                    &mut fixed,
+                )
+                .and_then(|()| RawSuperblock::decode(&fixed))
+                .and_then(|sb| {
+                    if sb.required_feature_flags & REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS == 0 {
+                        return Err(ArgosError::IncompatibleFormat(
+                            "not an elastic bootstrap mirror".into(),
+                        ));
+                    }
+                    sb.validate_device_capacity(capacity)?;
+                    Ok(sb)
+                })
+            {
+                return Ok((sb, "fixed-backup"));
+            }
             let mut backup = vec![0u8; SUPERBLOCK_SIZE];
             let backup_offset = backup_superblock_offset_for_capacity(capacity);
             backend

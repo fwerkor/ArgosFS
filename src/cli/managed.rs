@@ -129,6 +129,11 @@ pub(super) enum ManagedCommand {
         #[arg(long)]
         bytes: u64,
     },
+    /// Admit larger physical devices without changing member identities.
+    GrowMembers {
+        #[command(flatten)]
+        storage: Selector,
+    },
     /// Pack live metadata into a disjoint bank and reclaim eligible reserves.
     CompactMetadata {
         #[command(flatten)]
@@ -388,6 +393,13 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
+            );
+        }
+        ManagedCommand::GrowMembers { storage } => {
+            let pool = storage.open()?.grow_members()?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"address_metadata_bytes":pool.metadata_address_bytes(),"capacity":pool.fs.capacity_usage()?})
             );
         }
         ManagedCommand::CompactMetadata { storage } => {

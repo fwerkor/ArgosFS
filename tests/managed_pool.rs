@@ -1696,3 +1696,119 @@ fn invalid_namespace_block_size_is_rejected_before_formatting() {
     }
     assert!(ManagedPool::format(BackendKind::LoopBlock, &paths, 1, 0, "valid").is_ok());
 }
+
+#[test]
+fn online_member_growth_expands_data_and_metadata_address_space_and_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 3);
+    let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "growth").unwrap();
+    let uuid = pool.pool_uuid;
+    let id = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    pool.fs
+        .write_at("live", id, 0, b"original", &pool.layout)
+        .unwrap();
+    pool.fs.fork_view("live", "saved", false).unwrap();
+    pool.fs
+        .write_at("live", id, 0, b"modified", &pool.layout)
+        .unwrap();
+    let old_address = pool.metadata_address_bytes();
+    let old_usage = pool.fs.capacity_usage().unwrap();
+    let old_epoch = pool.metadata_epoch();
+    assert_eq!(pool.grow_members_mounted().unwrap(), 0);
+    assert_eq!(pool.metadata_epoch(), old_epoch);
+    // Grow only one member first. The same live, leased handle adopts it.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&paths[0])
+        .unwrap()
+        .set_len(128 * 1024 * 1024)
+        .unwrap();
+    assert_eq!(pool.grow_members_mounted().unwrap(), 64 * 1024 * 1024);
+    assert_eq!(pool.pool_uuid, uuid);
+    let after = pool.metadata_address_bytes();
+    assert!(after[0] > old_address[0]);
+    assert_eq!(&after[1..], &old_address[1..]);
+    assert!(pool.fs.capacity_usage().unwrap()[0].capacity > old_usage[0].capacity);
+    assert_eq!(pool.fs.read_at("live", id, 0, 32).unwrap(), b"modified");
+    assert_eq!(pool.fs.read_at("saved", id, 0, 32).unwrap(), b"original");
+    pool.fs.audit().unwrap();
+    pool.reclaim_metadata_mounted().unwrap();
+    pool.compact_metadata_mounted().unwrap();
+    assert_eq!(pool.metadata_address_bytes(), after);
+    pool.fs.audit().unwrap();
+    drop(pool);
+    let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(pool.pool_uuid, uuid);
+    assert_eq!(pool.metadata_address_bytes(), after);
+    // A second resize grows all three members, including an already
+    // enlarged member. Both the staged and predecessor banks stay valid.
+    for path in &paths {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(160 * 1024 * 1024)
+            .unwrap();
+    }
+    assert_eq!(pool.grow_members_mounted().unwrap(), 224 * 1024 * 1024);
+    let bigger = pool.metadata_address_bytes();
+    assert!(bigger.iter().zip(after).all(|(a, b)| *a > b));
+    pool.fs.audit().unwrap();
+    pool.fs
+        .write_at("live", id, 1024 * 1024, b"sparse", &pool.layout)
+        .unwrap();
+    pool.fs.sync().unwrap();
+    drop(pool);
+    // The original physical tail mirror is no longer at the end of the
+    // device. Damage the primary header, not the fixed bootstrap mirror.
+    use std::os::unix::fs::FileExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&paths[0])
+        .unwrap()
+        .write_all_at(
+            &[0xff; 4096],
+            argosfs::raw_format::PRIMARY_SUPERBLOCK_OFFSET,
+        )
+        .unwrap();
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(pool.metadata_address_bytes(), bigger);
+    assert_eq!(
+        pool.fs.read_at("live", id, 1024 * 1024, 16).unwrap(),
+        b"sparse"
+    );
+    assert_eq!(pool.fs.read_at("saved", id, 0, 32).unwrap(), b"original");
+    pool.fs.audit().unwrap();
+}
+
+#[test]
+fn actual_wide_object_encoding_survives_one_missing_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 33);
+    let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 32, 1, "wide").unwrap();
+    let id = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let data: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+    pool.fs
+        .write_at("live", id, 0, &data, &pool.layout)
+        .unwrap();
+    assert_eq!(
+        pool.fs
+            .file_block("live", id, 0)
+            .unwrap()
+            .unwrap()
+            .shards
+            .len(),
+        33
+    );
+    pool.fs.audit().unwrap();
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+    assert_eq!(pool.fs.read_at("live", id, 0, data.len()).unwrap(), data);
+    pool.fs.audit().unwrap();
+}

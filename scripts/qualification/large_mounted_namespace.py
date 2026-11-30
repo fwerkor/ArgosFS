@@ -116,6 +116,10 @@ class Pool:
                 if not device.startswith("/dev/loop") or not device[9:].isdigit():
                     raise RuntimeError(f"invalid loop device path: {device!r}")
             self.devices.append(device)
+        if not self.args.images:
+            # udev/blkid may briefly take a shared device lease after LOOP_SET_FD.
+            # Wait for probing before requiring exclusive ownership.
+            run("udevadm", "settle", "--timeout=60", timeout=65)
         self.command(
             "mkfs", "--backend", "loop" if self.args.images else "raw",
             self.selector, ",".join(self.devices[:8]), "--k", 4, "--m", 4,

@@ -705,13 +705,7 @@ impl ManagedFilesystem {
                     if old.start != region.start || old.block_size != region.block_size {
                         return Err(invalid("invalid reserve geometry"));
                     }
-                    if region.contains_region(old) {
-                        free::grow_region(tx, old, region)?;
-                    } else if old.additional == region.additional {
-                        free::shrink_tail(tx, old, region.end)?;
-                    } else {
-                        return Err(invalid("unsupported staged data geometry change"));
-                    }
+                    free::transition_region(tx, old, region)?;
                 } else {
                     free::add_region(tx, region)?;
                 }

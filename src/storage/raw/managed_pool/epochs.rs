@@ -17,7 +17,8 @@ pub(super) const FLAGS: u64 = REQUIRED_FEATURE_MANAGED_METADATA
     | REQUIRED_FEATURE_MANAGED_BLOCK_AGGREGATES
     | REQUIRED_FEATURE_MANAGED_ORDERED_ACL
     | REQUIRED_FEATURE_MANAGED_FULL_ADDRESS
-    | REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH;
+    | REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH
+    | REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Epoch {
@@ -29,6 +30,10 @@ pub(super) struct Epoch {
     pub next_disk_index: u64,
     pub k: u32,
     pub m: u32,
+    /// Physical capacity admitted by a certified resize. Genesis headers
+    /// remain immutable; their original backup area is never allocated.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub grown_ends: BTreeMap<String, u64>,
     pub active: Vec<Arena>,
     pub regions: Vec<DataRegion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -50,6 +55,7 @@ impl Epoch {
             next_disk_index: headers.len() as u64,
             k: headers[0].k,
             m: headers[0].m,
+            grown_ends: BTreeMap::new(),
             active,
             regions,
             segments,
@@ -742,6 +748,52 @@ mod tests {
         let mut corrupt = bytes;
         corrupt[100] ^= 0xff;
         assert!(decode(&corrupt, &headers, 1).is_err());
+    }
+
+    #[test]
+    fn interrupted_physical_growth_recovers_old_or_new_capacity_by_quorum() {
+        for written in [1, 2] {
+            let (_dir, paths, mut pool, id) = fixture();
+            let original = pool.metadata_address_bytes();
+            for path in &paths {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_len(192 * MIB)
+                    .unwrap();
+            }
+            assert_eq!(pool.grow_members_mounted().unwrap(), 288 * MIB);
+            let expanded = pool.metadata_address_bytes();
+            let backend = pool.fs.metadata_backend();
+            for (i, sb) in pool.epoch.members.iter().enumerate() {
+                backend
+                    .write_at(&sb.disk_id, cert_offset(sb, 1).unwrap(), &[0; CERT_BYTES])
+                    .unwrap();
+                if i >= written {
+                    write_slot(&*backend, sb, 1, &vec![0; SLOT_BYTES]).unwrap();
+                }
+                backend.flush_device(&sb.disk_id).unwrap();
+            }
+            drop(backend);
+            drop(pool);
+            let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+            assert_eq!(pool.metadata_epoch(), u64::from(written >= 2));
+            assert_eq!(
+                pool.metadata_address_bytes(),
+                if written >= 2 {
+                    expanded.clone()
+                } else {
+                    original
+                }
+            );
+            verify(&pool, id);
+            if written == 1 {
+                assert_eq!(pool.grow_members_mounted().unwrap(), 288 * MIB);
+            }
+            assert_eq!(pool.metadata_address_bytes(), expanded);
+            verify(&pool, id);
+        }
     }
 
     #[test]

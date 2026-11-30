@@ -27,7 +27,7 @@ pub use replacement::ReplacementReport;
 
 const REGION: u16 = 8;
 const FREE: u16 = 9;
-const MAX_SHARDS: usize = 32;
+const MAX_SHARDS: usize = 256;
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -50,10 +50,7 @@ impl DataRegion {
         self.additional.last().map_or(self.end, |(_, end)| *end)
     }
     pub(crate) fn validate_geometry(&self) -> Result<()> {
-        if !(4096..=65536).contains(&self.block_size)
-            || !self.block_size.is_power_of_two()
-            || self.additional.len() > 256
-        {
+        if !(4096..=65536).contains(&self.block_size) || !self.block_size.is_power_of_two() {
             return Err(invalid("invalid managed data geometry"));
         }
         let mut previous = None;
