@@ -27,6 +27,9 @@ runs use the full workload with five iterations. Only the checked-out ArgosFS
 revision is built; PRs do not build or benchmark their base revision. Scenario
 order rotates between iterations, and loop images are removed after each
 iteration to bound disk use.
+The recorded old-engine results remain the performance acceptance baseline
+for the metadata transition (see [metadata performance plan](metadata-performance-plan.md));
+this is assessed separately from the CI report.
 
 Each run writes a table to the Actions job summary and uploads:
 

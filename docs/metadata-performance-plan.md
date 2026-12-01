@@ -4,7 +4,7 @@ Status: active; PR #383 must not be merged on the basis of correctness tests alo
 
 ## Historical baseline (same host, Release, FUSE, three-run medians)
 
-These archived measurements document the original regression, not a requirement to maintain or build the retired engine.
+These archived measurements remain the minimum performance acceptance baseline for the current engine. They do not require maintaining the retired engine or rebuilding it in CI. The full-workload old-main measurements below also remain acceptance references for their corresponding workload.
 
 | Metric | main 1edbce23 default | main strict | PR ea0d7a9a |
 |---|---:|---:|---:|
@@ -35,7 +35,7 @@ Default writable mounts use bounded asynchronous metadata submission when filesy
 - [ ] P1: deferred mounts move maintenance and capacity refresh to the background (2 s); refine reclamation budgets, capacity pressure reservation and synchronous-path costs.
 - [ ] P1: sequential extent/data layout, payload batching, chunk size and fsync throughput tuning. Contiguous verified readback and bounded first-record seeks implemented; changing chunk size alone did not help. Deferred data flush/readback batching implemented; further measurement and optimization required.
 - [ ] Qualification: bounded dirty memory, visible uncommitted reads, deletion/range ordering, quota/ENOSPC, sync boundaries, snapshots, kill/reopen before and after publication, degraded replica/allocator failure injection, real FUSE and CapOS QEMU, randomized workload, Clippy. Verify synchronous and default paths separately.
-- [ ] Performance: qualify the current metadata engine with three or more repetitions, same-runner comparisons against native filesystems, cold/warm and fsync-separated workloads; check scaling beyond 256 files and report latency/memory. Use measurements of the current architecture for regression analysis; the retired engine is not a required build or benchmark baseline. Do not weaken correctness to pass benchmarks.
+- [ ] Performance: restore at least the old default throughput on all four baseline metrics, for both the quick and full workloads, using three or more repetitions under matched host, workload, build, and durability conditions. Compare current-engine measurements with the recorded old-engine results; use dedicated local qualification for matched measurements and CI for current-engine comparisons against native filesystems, without building or benchmarking the retired engine in CI. Check cold/warm and fsync-separated workloads, scaling beyond 256 files, latency and memory. Do not weaken correctness to pass benchmarks.
 
 ## Progress log
 

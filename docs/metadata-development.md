@@ -1268,7 +1268,8 @@ regressions exercise the three barriers and combined GC.
 
 PR performance reports benchmark the checked-out ArgosFS implementation
 against the native filesystems on the same runner. The retired metadata
-engine is not built or measured as part of CI.
+engine is not built or measured as part of CI. Its recorded performance
+remains the minimum acceptance baseline in the metadata performance plan.
 
 ### Batch COW path planning
 
