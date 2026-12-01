@@ -3,13 +3,13 @@ use super::managed_cache::NamespaceCache;
 use super::managed_permissions::{access_mask, open_mask, xattr_mask, Identity};
 use crate::acl::nfs4::*;
 use crate::error::{ArgosError, Result};
-use crate::storage::raw::paged_metadata::objects::{
-    ManagedFilesystem, NamespaceInode, NamespaceKind,
-};
-use fuser::{
+use crate::frontend::fuse::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     LockOwner, MountOption, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry,
     ReplyLseek, ReplyOpen, ReplyXattr, Request,
+};
+use crate::storage::raw::paged_metadata::objects::{
+    ManagedFilesystem, NamespaceInode, NamespaceKind,
 };
 use std::{
     ffi::OsStr,
@@ -92,11 +92,15 @@ pub(super) fn errno(err: &ArgosError) -> Errno {
 }
 
 impl Filesystem for ManagedReadonly {
-    fn init(&mut self, _: &Request, cfg: &mut fuser::KernelConfig) -> std::io::Result<()> {
+    fn init(
+        &mut self,
+        _: &Request,
+        cfg: &mut crate::frontend::fuse::KernelConfig,
+    ) -> std::io::Result<()> {
         if !self.kernel_posix_acl {
             return Ok(());
         }
-        cfg.add_capabilities(fuser::InitFlags::FUSE_POSIX_ACL)
+        cfg.add_capabilities(crate::frontend::fuse::InitFlags::FUSE_POSIX_ACL)
             .map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
@@ -143,8 +147,8 @@ impl Filesystem for ManagedReadonly {
         &self,
         req: &Request,
         ino: INodeNo,
-        mask: fuser::AccessFlags,
-        reply: fuser::ReplyEmpty,
+        mask: crate::frontend::fuse::AccessFlags,
+        reply: crate::frontend::fuse::ReplyEmpty,
     ) {
         if mask.bits() & libc::W_OK != 0 {
             reply.error(Errno::EROFS);
@@ -170,7 +174,7 @@ impl Filesystem for ManagedReadonly {
             Err(err) => reply.error(errno(&err)),
         }
     }
-    fn statfs(&self, _: &Request, _: INodeNo, reply: fuser::ReplyStatfs) {
+    fn statfs(&self, _: &Request, _: INodeNo, reply: crate::frontend::fuse::ReplyStatfs) {
         match self.fs.capacity_usage() {
             Ok(usage) => {
                 let total = usage.iter().fold(0u64, |n, u| n.saturating_add(u.capacity));
@@ -367,13 +371,15 @@ pub fn mount(
     mountpoint: impl AsRef<Path>,
     kernel_posix_acl: bool,
 ) -> Result<()> {
-    let mut config = Config::default();
-    config.mount_options = vec![
-        MountOption::RO,
-        MountOption::NoSuid,
-        MountOption::NoDev,
-        MountOption::FSName("argosfs".into()),
-    ];
+    let config = Config {
+        mount_options: vec![
+            MountOption::RO,
+            MountOption::NoSuid,
+            MountOption::NoDev,
+            MountOption::FSName("argosfs".into()),
+        ],
+        ..Default::default()
+    };
     mount_with_monitor(fs, view, mountpoint, config, None, None, kernel_posix_acl)
 }
 pub(crate) fn mount_with_monitor(
@@ -404,5 +410,5 @@ pub(crate) fn mount_with_monitor(
             })
         })
         .transpose()?;
-    fuser::mount2(filesystem, mountpoint, &config).map_err(ArgosError::Io)
+    crate::frontend::fuse::mount(filesystem, mountpoint, &config).map_err(ArgosError::Io)
 }

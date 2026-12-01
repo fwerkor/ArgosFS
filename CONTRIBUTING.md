@@ -17,12 +17,11 @@ regression coverage over large, unreviewable patches.
 
 ## Development setup
 
-ArgosFS targets Linux, uses Rust **1.87 or newer**, and requires `libfuse3`
-headers and `pkg-config` to build its FUSE frontend. For a Debian/Ubuntu host:
+ArgosFS targets Linux, uses Rust **1.87 or newer**, and implements the Linux FUSE protocol natively. For a Debian/Ubuntu host:
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libfuse3-dev fuse3 smartmontools
+sudo apt-get install -y build-essential pkg-config fuse3 smartmontools
 rustup toolchain install stable --component rustfmt clippy
 ```
 

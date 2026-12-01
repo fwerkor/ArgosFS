@@ -23,7 +23,7 @@
             cargoLock.lockFile = ./Cargo.lock;
 
             nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.fuse3 pkgs.zstd ];
+            buildInputs = [ pkgs.zstd ];
 
             # Rootfs systemd/initramfs units are shipped as examples, not
             # enabled automatically on an arbitrary user's root filesystem.

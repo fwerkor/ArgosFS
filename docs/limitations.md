@@ -1,8 +1,7 @@
 # Limitations
 
 ArgosFS rootfs support is currently implemented as a FUSE filesystem, not a
-Linux kernel filesystem. The initramfs must include the daemon, libfuse3 runtime
-libraries, and kernel FUSE support. The daemon must be started before
+Linux kernel filesystem. The initramfs must include the daemon and kernel FUSE support. The daemon must be started before
 `switch_root` and kept alive after handoff.
 
 The loop/raw backend now uses real block offsets and raw metadata regions, but

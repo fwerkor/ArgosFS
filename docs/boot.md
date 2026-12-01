@@ -25,7 +25,7 @@ Store it as `/etc/argosfs/root-pool.json` in the initramfs trust boundary.
 
 ## Generic initramfs flow
 
-1. Install the `argosfs` binary and libfuse3 runtime dependencies.
+1. Install the `argosfs` binary and ensure kernel FUSE support.
 2. Load FUSE and make the selected devices available.
 3. Replay and check the pool.
 4. Run root preflight for the requested mode.

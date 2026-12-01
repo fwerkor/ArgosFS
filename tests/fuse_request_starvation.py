@@ -5,7 +5,7 @@ Example: python3 tests/fuse_request_starvation.py --binary target/release/argosf
 
 Four files issue concurrent writes and fsyncs, while a fifth thread measures
 statvfs responsiveness. Unlike a two-writer test this saturates the previous
-four-thread fuser event loop. No external Python packages or real disks needed.
+native FUSE event loop. No external Python packages or real disks needed.
 """
 
 import argparse

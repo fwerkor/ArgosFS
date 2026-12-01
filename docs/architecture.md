@@ -95,6 +95,18 @@ pressure and sustained maintenance interaction remain qualification targets.
 
 ## Mount, security and administration
 
+The native Linux FUSE endpoint lives in `src/frontend/fuse/`. It reads
+kernel messages from `/dev/fuse`, validates native-endian ABI fields and
+writes atomic replies with `writev`. It supports Linux ABI 7.23 through 7.40
+and negotiates only implemented capabilities. The daemon has no dependency
+on fuser or libfuse. Root mounts use the kernel mount syscall; unprivileged
+mounts use the system fusermount helper only to acquire the device descriptor.
+Kernel locking falls back to local VFS locks rather than advertising remote
+locking. Bounded directory buffers, batch forget, extended INIT, kernel
+writeback, READDIRPLUS and negotiated SYNCFS are implemented. Ordinary
+mounts still use synchronous publication if the kernel cannot forward
+filesystem-wide sync; explicit async mounts retain their documented policy.
+
 FUSE uses the shared leased volume. The writable path supports bounded
 request queues and grouped publication; committed capacity and commit
 counters are exposed without waiting for namespace mutations. Stateful

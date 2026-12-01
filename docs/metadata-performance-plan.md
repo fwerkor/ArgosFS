@@ -213,3 +213,18 @@ No allocator or wire-format change.
 Quick same-host Release medians (3 explicit async runs): 78.19 / 2019.10 / 186.98 / 15938.95. Automatic strict fallback (3 runs): 69.51 / 2881.94 / 36.16 / 12709.85. Units are write/read MiB/s and create/stat files/s. The small-file and stat results improved over phase 12, but sequential write/read were lower in these short runs; retain the simpler proven discard path and verify with longer interleaved workloads. All 327 library tests passed (11 ignored), strict Clippy and real FUSE regressions passed.
 
 Performance gate remains open: focus on small-file write and close handling, longer interleaved comparisons, and full CapOS/topology qualification.
+
+
+### Native Linux FUSE transport
+
+The downstream fuser copy is replaced by the ArgosFS-specific native ABI
+endpoint. The callback surface, metadata engine and durability policies
+remain unchanged. Root mounts use the kernel syscall and ordinary users
+use the system fusermount helper solely for descriptor acquisition. No
+libfuse library is linked. The transport owns request bounds, capability
+negotiation, atomic replies, session authorization, lifecycle and reader
+threads. The full real FUSE and POSIX suites remain required; the SYNCFS
+negotiation is exercised synthetically when the host kernel lacks support.
+Exact sparse seek remains tested on the buffered mount policy, since Linux
+does not flush dirty writeback pages before LSEEK. The separate real kernel
+writeback regression remains mandatory.

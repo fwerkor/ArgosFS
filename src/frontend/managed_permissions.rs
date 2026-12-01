@@ -6,12 +6,12 @@
 //! the mode bits deny and a DENY entry can withhold one the mode bits allow.
 //! Kernel `default_permissions` must not be enabled alongside this, or the
 //! kernel would apply POSIX DAC first and silently defeat every ACL grant.
+use crate::frontend::fuse::Request;
 use crate::{
     acl::nfs4::*,
     error::{ArgosError, Result},
     storage::raw::paged_metadata::objects::{NamespaceInode, NamespaceKind},
 };
-use fuser::Request;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Identity {

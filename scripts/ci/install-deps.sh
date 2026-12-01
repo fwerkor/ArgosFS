@@ -64,7 +64,7 @@ if [[ ${1:-} == --benchmark ]]; then
 	# never interrupt dpkg while it is configuring installed packages.
 	packages=(
 		build-essential e2fsprogs xfsprogs btrfs-progs f2fs-tools
-		zfsutils-linux fuse3 libfuse3-dev libssl-dev pkg-config
+		zfsutils-linux fuse3 libssl-dev pkg-config
 	)
 	if ! (apt_get -o APT::Update::Error-Mode=any update &&
 		apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"); then
@@ -106,7 +106,7 @@ apt_get install -y --no-install-recommends \
 	gawk \
 	gettext \
 	git \
-	libfuse3-dev \
+	\
 	libncurses-dev \
 	libssl-dev \
 	pkg-config \

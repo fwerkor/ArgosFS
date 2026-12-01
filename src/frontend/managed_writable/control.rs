@@ -529,20 +529,25 @@ mod tests {
         let pool =
             ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "mounted").unwrap();
         let layout = pool.layout.clone();
-        let fs = ManagedWritable::new_pool(pool, "live".into(), layout).unwrap();
+        let mut fs = ManagedWritable::new_pool(pool, "live".into(), layout).unwrap();
+        // Linux does not flush dirty writeback pages before LSEEK.
+        // Keep exact sparse-seek assertions in the buffered mount mode.
+        fs.cache_mode = CacheMode::Buffered;
         let socket = dir.path().join("control.sock");
         let server = Server::start(&socket, fs.state.clone(), None).unwrap();
         assert_eq!(std::fs::metadata(&socket).unwrap().mode() & 0o777, 0o600);
         let mountpoint = dir.path().join("mnt");
         std::fs::create_dir(&mountpoint).unwrap();
-        let mut config = Config::default();
-        config.n_threads = Some(8);
-        config.mount_options = vec![
-            MountOption::NoSuid,
-            MountOption::NoDev,
-            MountOption::FSName("managed-control-test".into()),
-        ];
-        let session = fuser_crate::spawn_mount(fs, &mountpoint, &config).unwrap();
+        let config = Config {
+            n_threads: Some(8),
+            mount_options: vec![
+                MountOption::NoSuid,
+                MountOption::NoDev,
+                MountOption::FSName("managed-control-test".into()),
+            ],
+            ..Default::default()
+        };
+        let session = crate::frontend::fuse::spawn_mount(fs, &mountpoint, &config).unwrap();
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(true)

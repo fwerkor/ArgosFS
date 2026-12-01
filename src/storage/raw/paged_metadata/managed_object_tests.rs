@@ -737,13 +737,15 @@ fn managed_namespace_readonly_fuse_snapshot_mount() {
     fs.rename("live", 1, b"file", 1, b"changed").unwrap();
     let mountpoint = dir.path().join("mnt");
     std::fs::create_dir(&mountpoint).unwrap();
-    let mut config = fuser::Config::default();
-    config.mount_options = vec![
-        fuser::MountOption::RO,
-        fuser::MountOption::NoSuid,
-        fuser::MountOption::NoDev,
-    ];
-    let session = fuser_crate::spawn_mount(
+    let config = crate::frontend::fuse::Config {
+        mount_options: vec![
+            crate::frontend::fuse::MountOption::RO,
+            crate::frontend::fuse::MountOption::NoSuid,
+            crate::frontend::fuse::MountOption::NoDev,
+        ],
+        ..Default::default()
+    };
+    let session = crate::frontend::fuse::spawn_mount(
         crate::frontend::managed_readonly::ManagedReadonly::new(fs, "saved".into()).unwrap(),
         &mountpoint,
         &config,
@@ -1166,12 +1168,14 @@ fn managed_acl_grants_rights_that_posix_mode_bits_deny() {
     .unwrap();
     let mountpoint = dir.path().join("acl-mnt");
     std::fs::create_dir(&mountpoint).unwrap();
-    let mut config = fuser_crate::Config::default();
-    config.mount_options = vec![
-        fuser_crate::MountOption::NoSuid,
-        fuser_crate::MountOption::NoDev,
-    ];
-    let _session = fuser_crate::spawn_mount(
+    let config = crate::frontend::fuse::Config {
+        mount_options: vec![
+            crate::frontend::fuse::MountOption::NoSuid,
+            crate::frontend::fuse::MountOption::NoDev,
+        ],
+        ..Default::default()
+    };
+    let _session = crate::frontend::fuse::spawn_mount(
         crate::frontend::managed_writable::ManagedWritable::new(fs, "live".into(), layout).unwrap(),
         &mountpoint,
         &config,
@@ -1221,12 +1225,14 @@ fn managed_namespace_writable_fuse_open_unlink_and_reopen() {
     std::fs::create_dir(&mountpoint).unwrap();
     // Authorization is the filesystem's own: POSIX DAC for inodes without an
     // ACL and the ordered ACL alone for inodes with one.
-    let mut config = fuser_crate::Config::default();
-    config.mount_options = vec![
-        fuser_crate::MountOption::NoSuid,
-        fuser_crate::MountOption::NoDev,
-    ];
-    let session = fuser_crate::spawn_mount(
+    let config = crate::frontend::fuse::Config {
+        mount_options: vec![
+            crate::frontend::fuse::MountOption::NoSuid,
+            crate::frontend::fuse::MountOption::NoDev,
+        ],
+        ..Default::default()
+    };
+    let session = crate::frontend::fuse::spawn_mount(
         crate::frontend::managed_writable::ManagedWritable::new(fs, "live".into(), layout).unwrap(),
         &mountpoint,
         &config,

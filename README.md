@@ -45,7 +45,7 @@ ArgosFS is implemented in Rust for memory safety and future kernel-adjacent
 reuse. The data plane uses mature crates rather than hand-rolled primitives:
 
 - Native GF(256) Reed–Solomon engine with portable runtime-dispatched SIMD.
-- `fuser`/libfuse3 for the Linux filesystem mount frontend.
+- Native Rust Linux FUSE protocol endpoint (direct `/dev/fuse` I/O).
 - `zstd` and `lz4_flex` for transparent block compression.
 - `chacha20poly1305` and `argon2` for built-in authenticated encryption.
 - `io-uring`, `O_DIRECT`, and mmap-backed read staging for advanced I/O.
@@ -121,19 +121,18 @@ cargo install argosfs --locked
 nix profile install github:fwerkor/ArgosFS
 ~~~
 
-Binary archives are Linux-specific and require compatible FUSE3/glibc
-runtime libraries. Building and mounting ArgosFS also require the relevant
-system permissions and FUSE/kernel support.
+Binary archives are Linux-specific and require compatible glibc. Mounting
+requires kernel FUSE support and appropriate permissions; ordinary users
+use the system `fusermount3` helper.
 
 ## Build
 
-ArgosFS requires Rust 1.89 or newer. The FUSE frontend also needs libfuse3
-headers and `pkg-config` at build time.
+ArgosFS requires Rust 1.89 or newer. The native FUSE frontend requires no libfuse headers or library.
 
 Install the required system packages:
 
 ```bash
-sudo apt-get install -y build-essential pkg-config libfuse3-dev fuse3 smartmontools
+sudo apt-get install -y build-essential pkg-config fuse3 smartmontools
 curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup default stable
@@ -246,7 +245,7 @@ ancestor quotas before committing the operation.
 decimal, octal (`755` or `0o755`), and hex (`0x...`) syntax.
 
 `mount --foreground` is accepted for compatibility with service files and
-scripts. The current libfuse frontend runs in the foreground either way.
+scripts. The native FUSE frontend runs in the foreground either way.
 
 Encryption reads the key from `ARGOSFS_KEY` or `ARGOSFS_KEY_FILE` during normal
 operation. Use `--key-file` or `--passphrase-stdin` when enabling encryption.
@@ -284,7 +283,7 @@ argosfs mount-root --pool-config /etc/argosfs/root-pool.json \
   --target /newroot --mode rw --foreground
 ```
 
-An initramfs must include the binary, libfuse3, `/dev/fuse`, stable device
+An initramfs must include the binary, `/dev/fuse`, stable device
 identification, and the replay/fsck/preflight/mount sequence before
 `switch_root`. See `docs/rootfs.md`, `docs/boot.md`, `docs/capos-rootfs.md`, and
 `integrations/` for complete flows. The positional `mount ROOT MOUNTPOINT`

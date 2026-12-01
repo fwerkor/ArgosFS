@@ -1,7 +1,7 @@
 //! Production block-pool operations using the certified namespace directly.
 use super::*;
+use crate::frontend::fuse::{Config, MountOption, SessionACL};
 use crate::storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::NamespaceKind};
-use fuser::{Config, MountOption, SessionACL};
 
 pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Result<ManagedPool> {
     // A host selector names the volume root; its members are derived, so a
@@ -68,20 +68,20 @@ pub(super) fn mount_root(
     {
         bail!("privileged root mount options require root");
     }
-    let mut config = Config::default();
     // FUSE request readers dispatch stateful work to execution queues.
-    config.n_threads = Some(
-        std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(8),
-    );
-    // The filesystem performs all authorization itself: POSIX DAC for inodes
-    // without an NFSv4 ACL, and the ordered ACL alone for inodes that have one.
-    // Kernel `default_permissions` would apply POSIX DAC first and make every
-    // ACL grant unreachable, so it must never be enabled here.
-    config.mount_options = vec![MountOption::FSName("argosfs".into())];
+    // Do not add default_permissions in ordered ACL mode: its DAC check
+    // would precede the authoritative ordered ACL.
+    let mut config = Config {
+        n_threads: Some(
+            std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 64))
+                .unwrap_or(8),
+        ),
+        mount_options: vec![MountOption::FSName("argosfs".into())],
+        ..Default::default()
+    };
     if readonly {
         config.mount_options.push(MountOption::RO);
     }

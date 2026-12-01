@@ -177,7 +177,7 @@ PKG_MAINTAINER:=FWERKOR
 PKG_LICENSE:=Apache-2.0
 PKG_LICENSE_FILES:=LICENSE
 
-PKG_BUILD_DEPENDS:=rust/host fuse3 argosfs/host
+PKG_BUILD_DEPENDS:=rust/host argosfs/host
 PKG_BUILD_PARALLEL:=1
 HOST_BUILD_PARALLEL:=1
 
@@ -185,9 +185,9 @@ include $(INCLUDE_DIR)/host-build.mk
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
 
-HOST_FUSE3_PKG_CONFIG_LIBDIR:=$(ARGOSFS_SYSTEM_PKG_CONFIG_LIBDIR)
-ifeq ($(strip $(HOST_FUSE3_PKG_CONFIG_LIBDIR)),)
-HOST_FUSE3_PKG_CONFIG_LIBDIR:=$(shell env -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_PATH -u PKG_CONFIG_SYSROOT_DIR PATH=/usr/local/bin:/usr/bin:/bin pkg-config --variable pc_path pkg-config 2>/dev/null)
+HOST_SYSTEM_PKG_CONFIG_LIBDIR:=$(ARGOSFS_SYSTEM_PKG_CONFIG_LIBDIR)
+ifeq ($(strip $(HOST_SYSTEM_PKG_CONFIG_LIBDIR)),)
+HOST_SYSTEM_PKG_CONFIG_LIBDIR:=$(shell env -u PKG_CONFIG_LIBDIR -u PKG_CONFIG_PATH -u PKG_CONFIG_SYSROOT_DIR PATH=/usr/local/bin:/usr/bin:/bin pkg-config --variable pc_path pkg-config 2>/dev/null)
 endif
 
 CARGO_PKG_VARS += \
@@ -208,7 +208,7 @@ define Package/argosfs
   SUBMENU:=Filesystem
   TITLE:=ArgosFS root filesystem daemon and tools
   URL:=https://github.com/fwerkor/argosfs
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +libfuse3 +fuse3-utils +kmod-fuse +libpthread
+  DEPENDS:=$(RUST_ARCH_DEPENDS) +fuse3-utils +kmod-fuse +libpthread
 endef
 
 define Package/argosfs/description
@@ -234,7 +234,7 @@ define Host/Compile
 		CARGO_HTTP_MULTIPLEXING=false \
 		CARGO_NET_RETRY=10 \
 		PKG_CONFIG_ALLOW_CROSS=0 \
-		PKG_CONFIG_LIBDIR="$(STAGING_DIR_HOSTPKG)/lib/pkgconfig:$(STAGING_DIR_HOST)/lib/pkgconfig:$(HOST_FUSE3_PKG_CONFIG_LIBDIR)" \
+		PKG_CONFIG_LIBDIR="$(STAGING_DIR_HOSTPKG)/lib/pkgconfig:$(STAGING_DIR_HOST)/lib/pkgconfig:$(HOST_SYSTEM_PKG_CONFIG_LIBDIR)" \
 		CARGO_TARGET_DIR="$(HOST_BUILD_DIR)/target" \
 		cargo build --bin argosfs --locked
 endef
@@ -335,7 +335,7 @@ SH
 	test -f package/utils/argosfs/Makefile
 	grep -q 'PKG_SOURCE_URL:=https://github.com/fwerkor/argosfs' package/utils/argosfs/Makefile
 	grep -q 'PKG_SOURCE_VERSION:=main' package/utils/argosfs/Makefile
-	grep -q 'libfuse3' package/utils/argosfs/Makefile
+	grep -q 'fuse3-utils' package/utils/argosfs/Makefile
 	grep -q 'ARGOSFS_CI_LOCAL_SOURCE' package/utils/argosfs/Makefile
 	grep -q 'define Image/mkfs/argosfs' include/image.mk
 	grep -q -- '--defer-journal-flush' include/image.mk
@@ -452,7 +452,6 @@ verify_capos_argosfs_config() {
 	echo "CapOS target $target ArgosFS rootfs defconfig passed"
 }
 
-PKG_CONFIG_LIBDIR="$system_pkg_config_libdir" pkg-config --exists fuse3
 cargo build --manifest-path "$artifacts/argosfs-src/Cargo.toml" --bin argosfs --locked
 "$artifacts/argosfs-src/target/debug/argosfs" --help >/dev/null
 if [ "$capos_prune_cargo_target" = "1" ]; then

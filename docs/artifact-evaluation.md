@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Linux with libfuse3, `/dev/fuse`, Python 3, Rust stable, `attr`, `acl`, and
+- Linux with `/dev/fuse`, Python 3, Rust stable, `attr`, `acl`, and
   smartmontools
 - optional: QEMU, pjdfstest, xfstests, Btrfs/ZFS/mdadm tools for full baselines
 

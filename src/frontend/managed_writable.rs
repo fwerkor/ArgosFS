@@ -10,11 +10,11 @@ use std::sync::Arc;
 pub(crate) mod control;
 mod create_group;
 mod write_group;
+use crate::frontend::fuse::*;
 use crate::storage::raw::paged_metadata::objects::{
     InodeUpdate, ManagedFilesystem, NamespaceInode, NamespaceKind, ObjectLayout,
 };
 pub use control::{control_request, ControlRequest};
-use fuser::*;
 use parking_lot::RwLock;
 use std::{
     collections::BTreeMap,
@@ -354,7 +354,7 @@ impl WorkerPool {
     fn submit(&self, job: impl FnOnce() + Send + 'static) {
         if let Some(sender) = &self.sender {
             // A disconnected receiver drops the owned FUSE reply, which
-            // fuser completes with EIO.
+            // the native reply guard completes with EIO.
             let _ = sender.send(Box::new(job));
         }
     }
@@ -1733,21 +1733,22 @@ pub fn mount(
     layout: ObjectLayout,
     mountpoint: impl AsRef<Path>,
 ) -> Result<()> {
-    let mut config = Config::default();
-    // Request readers dispatch stateful work to bounded execution queues.
-    config.n_threads = Some(
-        std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(8),
-    );
-    config.mount_options = vec![
-        MountOption::NoSuid,
-        MountOption::NoDev,
-        MountOption::FSName("argosfs".into()),
-    ];
-    fuser::mount2(ManagedWritable::new(fs, view, layout)?, mountpoint, &config)
+    let config = Config {
+        n_threads: Some(
+            std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 64))
+                .unwrap_or(8),
+        ),
+        mount_options: vec![
+            MountOption::NoSuid,
+            MountOption::NoDev,
+            MountOption::FSName("argosfs".into()),
+        ],
+        ..Default::default()
+    };
+    crate::frontend::fuse::mount(ManagedWritable::new(fs, view, layout)?, mountpoint, &config)
         .map_err(ArgosError::Io)
 }
 
@@ -1762,20 +1763,21 @@ pub fn mount_pool(
     socket: Option<&Path>,
     kernel_posix_acl: bool,
 ) -> Result<()> {
-    let mut config = Config::default();
-    // Request readers dispatch stateful work to bounded execution queues.
-    config.n_threads = Some(
-        std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(8),
-    );
-    config.mount_options = vec![
-        MountOption::NoSuid,
-        MountOption::NoDev,
-        MountOption::FSName("argosfs".into()),
-    ];
+    let config = Config {
+        n_threads: Some(
+            std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 64))
+                .unwrap_or(8),
+        ),
+        mount_options: vec![
+            MountOption::NoSuid,
+            MountOption::NoDev,
+            MountOption::FSName("argosfs".into()),
+        ],
+        ..Default::default()
+    };
     mount_pool_with_config(
         pool,
         view,
@@ -1869,5 +1871,5 @@ pub(crate) fn mount_pool_with_config(
             }
         })
         .transpose()?;
-    fuser::mount2(filesystem, mountpoint, &config).map_err(ArgosError::Io)
+    crate::frontend::fuse::mount(filesystem, mountpoint, &config).map_err(ArgosError::Io)
 }

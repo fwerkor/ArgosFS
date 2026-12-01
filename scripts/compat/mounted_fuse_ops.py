@@ -634,7 +634,7 @@ def check_statfs_during_concurrent_sync_writes(root):
         for tid in os.listdir(task_dir):
             with open(f"{task_dir}/{tid}/comm", encoding="utf-8") as comm:
                 name = comm.read().strip()
-            if name.startswith("fuser-"):
+            if name.startswith("argosfs-fuse-") and name.removeprefix("argosfs-fuse-").isdigit():
                 workers.add(name)
         require(
             len(workers) >= 4,

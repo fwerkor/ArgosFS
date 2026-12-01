@@ -78,7 +78,7 @@ sudo chroot /mnt/argos-root /bin/sh
 
 An initramfs image must contain:
 
-- the `argosfs` binary and libfuse3 runtime libraries;
+- the `argosfs` binary;
 - `/dev/fuse` support in the kernel and initramfs device tree;
 - a stable way to discover all loop images or raw devices;
 - the encryption key source when encryption is enabled;

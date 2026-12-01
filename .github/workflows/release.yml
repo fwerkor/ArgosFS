@@ -55,7 +55,7 @@ jobs:
       - name: Install FUSE build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfuse3-dev fuse3
+          sudo apt-get install -y --no-install-recommends pkg-config fuse3
       - name: Install Rust
         run: scripts/ci/install-rust.sh stable
       - uses: Swatinem/rust-cache@v2
@@ -88,7 +88,7 @@ jobs:
       - name: Install FUSE build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfuse3-dev fuse3
+          sudo apt-get install -y --no-install-recommends pkg-config fuse3
       - name: Install Rust
         run: scripts/ci/install-rust.sh stable
       - uses: Swatinem/rust-cache@v2
@@ -222,7 +222,7 @@ jobs:
         if: steps.registry.outputs.publish == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libfuse3-dev fuse3
+          sudo apt-get install -y --no-install-recommends pkg-config fuse3
       - name: Install Rust
         if: steps.registry.outputs.publish == 'true'
         run: scripts/ci/install-rust.sh stable

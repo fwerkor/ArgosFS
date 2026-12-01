@@ -188,7 +188,7 @@ then point selected generic tests at that mount from an xfstests checkout.
 Recommended local prerequisites:
 
 ```bash
-sudo apt-get install -y build-essential pkg-config libfuse3-dev fuse3 attr acl \
+sudo apt-get install -y build-essential pkg-config fuse3 attr acl \
   perl python3
 ```
 
