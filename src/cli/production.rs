@@ -49,6 +49,31 @@ pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Re
     Ok(pool)
 }
 
+/// CLI spelling of the payload readback policy.
+#[derive(Clone, Copy)]
+enum VerifyWriteOption {
+    Default,
+    Sampled,
+    Full,
+    None,
+}
+
+impl VerifyWriteOption {
+    fn resolve(
+        self,
+    ) -> crate::storage::raw::paged_metadata::objects::WriteVerification {
+        use crate::storage::raw::paged_metadata::objects::WriteVerification;
+        match self {
+            Self::Full => WriteVerification::Full,
+            // `none` still keeps the per-shard digest in the certified record,
+            // so a later read detects corruption; it only skips the immediate
+            // re-read of a fresh write.
+            Self::None => WriteVerification::Sampled(u32::MAX),
+            Self::Default | Self::Sampled => WriteVerification::default(),
+        }
+    }
+}
+
 pub(super) fn mount_root(
     pool: ManagedPool,
     mode: RootMountMode,
@@ -88,6 +113,7 @@ pub(super) fn mount_root(
 
     use crate::frontend::managed_writable::CacheMode;
     let mut cache_mode = CacheMode::Auto;
+    let mut verify_write = VerifyWriteOption::Default;
     let kernel_posix_acl = !options
         .iter()
         .flat_map(|s| s.split(','))
@@ -139,6 +165,13 @@ pub(super) fn mount_root(
             "noexec" => config.mount_options.push(MountOption::NoExec),
             "noatime" => config.mount_options.push(MountOption::NoAtime),
             "atime" => config.mount_options.push(MountOption::Atime),
+            // Payload readback policy. Every staged shard is hashed and that
+            // digest is certified, so a later read still detects corruption;
+            // this only chooses how much of a fresh write is re-read before
+            // the metadata that references it is published.
+            "verify_write" => verify_write = VerifyWriteOption::Sampled,
+            "verify_write=full" => verify_write = VerifyWriteOption::Full,
+            "verify_write=none" => verify_write = VerifyWriteOption::None,
             "sync" => config.mount_options.push(MountOption::Sync),
             "async" => config.mount_options.push(MountOption::Async),
             "dirsync" => config.mount_options.push(MountOption::DirSync),
@@ -179,6 +212,7 @@ pub(super) fn mount_root(
                 metrics,
                 cache_mode,
                 kernel_posix_acl,
+                verify_write: verify_write.resolve(),
             },
         )?;
     }
@@ -313,6 +347,26 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
     if parts.contains(&"..") {
         bail!("invalid destination path");
     }
+    // A tree import holds the exclusive pool lease and is restartable: an
+    // interrupted run leaves published directories and files behind and a
+    // rerun adopts them. Deferring publication therefore cannot lose
+    // acknowledged work in a way an operator could not recover, and it turns
+    // an per-block authenticated transaction (with its body, root and
+    // certificate barriers plus readback) into one bounded group per batch of
+    // source files. The final sync below is the durability boundary, and any
+    // failure drops the staged overlay instead of publishing it.
+    pool.fs.set_deferred_metadata(true)?;
+    let staged = import_tree_entries(pool, source, &parts);
+    if let Err(error) = staged {
+        let _ = pool.fs.set_deferred_metadata(false);
+        return Err(error);
+    }
+    pool.fs.set_deferred_metadata(false)?;
+    pool.fs.sync()?;
+    Ok(())
+}
+
+fn import_tree_entries(pool: &mut ManagedPool, source: &Path, parts: &[&str]) -> Result<()> {
     let mut base = 1;
     for part in parts {
         base = match pool.fs.lookup("live", base, part.as_bytes())? {
@@ -398,19 +452,31 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
                 )?,
             };
             let mut file = fs::File::open(path)?;
-            let mut buf = vec![0; 64 * 1024];
+            // Group whole 64 KiB windows into one compound transaction per
+            // batch. Import holds the exclusive lease and the source file is
+            // immutable to us, so batching cannot reorder observable writes;
+            // it only stops paying a certified transaction per window.
+            const IMPORT_BATCH_BYTES: usize = 1024 * 1024;
+            let mut buf = vec![0; IMPORT_BATCH_BYTES];
             let mut offset = 0;
             loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
+                let mut filled = 0;
+                while filled < buf.len() {
+                    let n = file.read(&mut buf[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled == 0 {
                     break;
                 }
                 pool.ensure_metadata_headroom(512)?;
-                if buf[..n].iter().any(|&b| b != 0) {
+                if buf[..filled].iter().any(|&b| b != 0) {
                     pool.fs
-                        .write_at("live", id, offset, &buf[..n], &pool.layout)?;
+                        .write_at("live", id, offset, &buf[..filled], &pool.layout)?;
                 }
-                offset += n as u64;
+                offset += filled as u64;
             }
             pool.fs.truncate("live", id, offset, &pool.layout)?;
             if meta.nlink() > 1 {
@@ -454,7 +520,6 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
         import_attributes(pool, &path, id)?;
         pool.fs.maintenance_step()?;
     }
-    pool.fs.sync()?;
     Ok(())
 }
 

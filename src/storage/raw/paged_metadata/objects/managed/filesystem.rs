@@ -319,6 +319,20 @@ impl ManagedFilesystem {
     pub(crate) fn metadata_replica_health(&self) -> super::super::super::ReplicaHealth {
         self.inner.graph.tree.replica_health()
     }
+    /// Payload readback policy for this handle. The mount and offline
+    /// repairs may choose different levels; the default samples.
+    pub fn set_write_verification(
+        &mut self,
+        verification: crate::storage::raw::paged_metadata::objects::WriteVerification,
+    ) {
+        self.inner.set_write_verification(verification);
+    }
+    pub fn write_verification(
+        &self,
+    ) -> crate::storage::raw::paged_metadata::objects::WriteVerification {
+        self.inner.write_verification()
+    }
+
     pub fn metadata_cache_info(&self) -> super::super::super::CacheInfo {
         self.inner.graph.tree.point_cache_info()
     }

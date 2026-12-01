@@ -262,11 +262,38 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
     Ok(())
 }
 
+/// How much staged payload the write path reads back before publishing the
+/// metadata that references it.
+///
+/// Every payload write is already hashed in memory and the shard digest is
+/// part of the certified record, so a later read still detects corruption.
+/// Re-reading every extent through the page cache costs a second full pass
+/// over the payload inside the durability barrier. Sampling keeps the
+/// detection probability across a workload while restoring write throughput,
+/// and an explicit full mode remains available for qualification runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteVerification {
+    /// Read back one extent per this many, plus the first of every device.
+    Sampled(u32),
+    /// Read back every staged extent before publication.
+    Full,
+}
+
+impl Default for WriteVerification {
+    fn default() -> Self {
+        // 16 keeps a 1/16 chance per extent: a 128 MiB sequential write still
+        // performs roughly 8 verified extents, and any systematic device
+        // defect is caught by the first extent of each device regardless.
+        Self::Sampled(16)
+    }
+}
+
 pub struct ManagedObjectGraph {
     graph: ObjectGraph,
     regions: BTreeMap<String, DataRegion>,
     degraded: bool,
     keys: BTreeMap<u64, zeroize::Zeroizing<[u8; 32]>>,
+    write_verification: WriteVerification,
 }
 
 impl ManagedObjectGraph {
@@ -310,6 +337,7 @@ impl ManagedObjectGraph {
             graph,
             degraded: false,
             keys: BTreeMap::new(),
+            write_verification: WriteVerification::default(),
             regions: regions
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
@@ -379,11 +407,26 @@ impl ManagedObjectGraph {
             graph,
             degraded,
             keys: BTreeMap::new(),
+            write_verification: WriteVerification::default(),
             regions: regions
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
                 .collect(),
         })
+    }
+
+    pub fn set_write_verification(&mut self, verification: WriteVerification) {
+        self.write_verification = verification;
+        self.graph
+            .tree
+            .set_drain_verify_every(match verification {
+                WriteVerification::Full => 1,
+                WriteVerification::Sampled(every) => every.max(1) as usize,
+            });
+    }
+
+    pub fn write_verification(&self) -> WriteVerification {
+        self.write_verification
     }
 
     pub fn capacity_usage(&self) -> Result<Vec<DataUsage>> {
@@ -665,11 +708,20 @@ impl ManagedObjectGraph {
     }
 
     fn persist_payloads(&mut self, encoding: &FileBlock, payloads: &[Vec<u8>]) -> Result<()> {
-        self.persist_payload_batches(
-            std::iter::once((encoding, payloads.iter().map(Vec::as_slice))),
-            false,
-        )
-        .map(|_| ())
+        // This path publishes outside the deferred overlay, so it covers
+        // offline relocation, repair and re-encoding. Those operations are
+        // evidence for a degraded or repaired member and keep a complete
+        // readback regardless of the foreground sampling policy.
+        let sampling = self.write_verification;
+        self.write_verification = WriteVerification::Full;
+        let result = self
+            .persist_payload_batches(
+                std::iter::once((encoding, payloads.iter().map(Vec::as_slice))),
+                false,
+            )
+            .map(|_| ());
+        self.write_verification = sampling;
+        result
     }
 
     /// One data durability barrier per device per compound transaction.
@@ -698,7 +750,9 @@ impl ManagedObjectGraph {
                 ArgosError::DeviceFailed { .. } | ArgosError::MissingDevice(_)
             )
         };
+        let verification = self.write_verification;
         let tree = &mut self.graph.tree;
+        let graph_verification = verification;
         let result = (|| {
             let mut batches = BTreeMap::<String, Vec<(u64, u64, P)>>::new();
             for (encoding, payloads) in objects {
@@ -726,11 +780,22 @@ impl ManagedObjectGraph {
                     .collect::<Vec<_>>();
                 let result = backend.write_batch(disk, &writes).and_then(|()| {
                     if !defer {
+                        // Sample by position in this device's batch so the
+                        // first extent of every device is always read back and
+                        // the rest are covered at the configured rate.
+                        let sample = match graph_verification {
+                            WriteVerification::Full => 1usize,
+                            WriteVerification::Sampled(every) => every.max(1) as usize,
+                        };
                         let verify = batch
                             .iter()
-                            .map(|(offset, length, data)| (*offset, *length, data.as_ref()))
+                            .enumerate()
+                            .filter(|(index, _)| index % sample == 0)
+                            .map(|(_, (offset, length, data))| (*offset, *length, data.as_ref()))
                             .collect::<Vec<_>>();
-                        super::super::payload::verify_batch(backend, disk, &verify)?;
+                        if !verify.is_empty() {
+                            super::super::payload::verify_batch(backend, disk, &verify)?;
+                        }
                     }
                     Ok(())
                 });

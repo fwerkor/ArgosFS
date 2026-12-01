@@ -255,6 +255,9 @@ pub struct MetadataTree<K: TreeKey> {
     pending_payloads: Vec<payload::PendingPayload>,
     pending_payload_bytes: usize,
     deferred: bool,
+    /// Readback stride for a drained deferred payload group. Set by the
+    /// caller that owns the write-verification policy.
+    drain_verify_every: usize,
     runtime_cache: bool,
     visible_revision: u64,
     decoded_cache: parking_lot::Mutex<DecodedCache<K>>,
@@ -541,6 +544,7 @@ impl<K: TreeKey> MetadataTree<K> {
             pending_payloads: Vec::new(),
             pending_payload_bytes: 0,
             deferred: false,
+            drain_verify_every: 1,
             runtime_cache: false,
             visible_revision: 0,
             decoded_cache: parking_lot::Mutex::new(DecodedCache {
@@ -580,6 +584,12 @@ impl<K: TreeKey> MetadataTree<K> {
             || !self.pending_entries.is_empty()
             || !self.pending_mappings.is_empty()
     }
+    /// Readback stride used when a deferred payload group drains. `1` keeps a
+    /// complete readback before publication, matching offline repair.
+    pub(crate) fn set_drain_verify_every(&mut self, every: usize) {
+        self.drain_verify_every = every.max(1);
+    }
+
     pub(crate) fn set_deferred(&mut self, enabled: bool) -> Result<()> {
         if !enabled {
             self.flush_pending()?;
@@ -972,7 +982,7 @@ impl<K: TreeKey> MetadataTree<K> {
         let visible_cache = std::mem::take(self.decoded_cache.get_mut());
         // A payload verification error is never treated as a metadata-space
         // condition. Only the commit planner can return recoverable DiskFull.
-        let verified = payload::verify_pending(&*self.backend, &payloads);
+        let verified = payload::verify_pending(&*self.backend, &payloads, self.drain_verify_every);
         let result = match verified {
             Ok(()) => match self.commit(&changes) {
                 Err(error @ ArgosError::DiskFull { .. }) if !self.fenced => {
