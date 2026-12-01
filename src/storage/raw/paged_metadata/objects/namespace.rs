@@ -715,7 +715,7 @@ impl Edit<'_> {
         self.ns_add_ref(&root)?;
         self.ns_retire(old)?;
         record.namespace = Some(root);
-        self.put(view_key(view)?, &record)
+        self.put_cached(view_key(view)?, record)
     }
     pub(super) fn ns_set(&mut self, view: &str, key: NsKey, value: Option<NsValue>) -> Result<()> {
         let mut view_record = self.view(view)?;
@@ -744,7 +744,7 @@ impl Edit<'_> {
             self.ns_retire(old)?;
         }
         view_record.namespace = root;
-        self.put(view_key(view)?, &view_record)
+        self.put_cached(view_key(view)?, view_record)
     }
     pub(super) fn ns_get(&self, view: &str, key: &NsKey) -> Result<Option<NsValue>> {
         let mut next = self.view(view)?.namespace;

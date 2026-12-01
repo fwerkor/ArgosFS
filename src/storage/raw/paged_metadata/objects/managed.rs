@@ -883,8 +883,12 @@ impl ManagedObjectGraph {
             },
         };
         tx.index_placement(id, &object.placement)?;
-        tx.put(id_key(OBJECT, id), &object)?;
-        tx.put(id_key(OBJECT_REF, id), &0u64)?;
+        tx.put_verified(
+            id_key(OBJECT, id),
+            encode_binary_record(&object)?,
+            (object.id, object.length),
+        );
+        tx.put_cached(id_key(OBJECT_REF, id), 0u64)?;
         Ok(object)
     }
 
@@ -916,7 +920,7 @@ impl ManagedObjectGraph {
         let mut object: Object = tx.require(id_key(OBJECT, id))?;
         if object.id != id
             || object.placement.revision != expected_revision
-            || tx.require::<u64>(id_key(OBJECT_REF, id))? == 0
+            || tx.object_ref_count(id)? == 0
         {
             return Err(ArgosError::Conflict(
                 "object placement revision changed".into(),

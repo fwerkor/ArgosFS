@@ -267,3 +267,53 @@ negotiation is exercised synthetically when the host kernel lacks support.
 Exact sparse seek remains tested on the buffered mount policy, since Linux
 does not flush dirty writeback pages before LSEEK. The separate real kernel
 writeback regression remains mandatory.
+
+### Phase 16: object edges and typed view/lifecycle reuse
+
+Object incoming counts now accumulate as checked typed net changes in the
+same logical edit; intermediate counts are visible to subsequent operations,
+last-edge retirement remains immediate, and net-zero changes need not
+rewrite the ownership record. Newly constructed object identity/length
+pairs are seeded into the existing verified cache. Views and lifecycle
+records reuse typed decoded values with normal per-key invalidation.
+Unchanged lifecycle state is not materialized. Weighted tier placement
+computes each member's deterministic score once instead of hashing within
+sort comparisons; ordering and digest bytes are unchanged. Short aligned
+writes at or beyond EOF borrow the source rather than allocate/copy a
+partial block. No schema change or independent verification removed.
+
+| Metric | Old main | Phase 15 async | Phase 16 async | Phase 16 auto |
+|---|---:|---:|---:|---:|
+| Sequential write (MiB/s) | 97.45 | 87.31 | 85.20 | 76.90 |
+| Sequential read (MiB/s) | 2274.88 | 2352.83 | 2430.51 | 2590.94 |
+| Small create (/s) | 419.25 | 247.47 | 260.42 | 44.62 |
+| Small stat (/s) | 10481.03 | 24225.25 | 23789.54 | 22873.33 |
+
+Quick same-host Release three-run medians. Modest improvement in small
+create/read; write/stat fluctuate slightly lower. Retain the reduced
+record processing and bounded typed overlay. 330 library tests passed,
+11 ignored, strict Clippy, real FUSE writeback/crash and ordered ACL passed.
+New regression checks staged object counts and unchanged lifecycle omission.
+
+### Interleaved full workload qualification
+
+128 MiB sequential file, 2048 small files, 512 MiB loop image, single member,
+no compression, same host and Release builds. Three alternating old main
+(1edbce23) / phase 16 explicit async runs, medians:
+
+| Metric | Old main | Phase 16 async |
+|---|---:|---:|
+| Sequential write (MiB/s) | 136.51 | 98.36 |
+| Sequential read (MiB/s) | 3225.26 | 2968.29 |
+| Small create (/s) | 378.28 | 197.77 |
+| Small stat (/s) | 6299.18 | 4676.09 |
+
+The large-directory workload exposes remaining scale-dependent overhead;
+quick hot stat measurements do not generalize. The stat test follows
+creation immediately, so differing creation durations and dentry TTL
+expiration confound the cold/warm comparison. Read throughput also varies
+substantially. Separate cold/warm directory and stat tests at matched
+namespace sizes; profile physical COW planning, reclaim, reference deltas,
+metadata capacity reservation and frontend cache behavior as directory
+size grows. Keep correctness and strict durability qualification gates
+open. Full CapOS/topology qualification is not complete.

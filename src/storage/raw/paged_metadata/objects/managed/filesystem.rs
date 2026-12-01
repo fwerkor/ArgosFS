@@ -131,7 +131,6 @@ fn preferred_layout(
     tier: crate::types::StorageTier,
     inode: u64,
 ) -> ObjectLayout {
-    use sha2::{Digest, Sha256};
     let mut result = base.clone();
     result.tier = tier;
     if !base
@@ -162,21 +161,27 @@ fn preferred_layout(
         return result;
     }
     let score = |id: &String| {
-        let mut digest = Sha256::new();
-        digest.update(inode.to_le_bytes());
-        digest.update(id.as_bytes());
-        let hash = digest.finalize();
+        let hash = crate::util::sha256_parts(&[&inode.to_le_bytes(), id.as_bytes()]);
         let bits = u64::from_le_bytes(hash[..8].try_into().unwrap()) >> 11;
         let uniform = (bits as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
         let weight = observations.get(id).and_then(|o| o.weight).unwrap_or(1.0);
         -uniform.ln() / weight
     };
-    result.devices.sort_by(|a, b| {
-        (member_tier(a) != tier)
-            .cmp(&(member_tier(b) != tier))
-            .then_with(|| score(a).total_cmp(&score(b)))
-            .then_with(|| a.cmp(b))
+    // Compute the deterministic weighted score once per member rather
+    // than repeatedly hashing member identities in the sort comparator.
+    let mut ranked = std::mem::take(&mut result.devices)
+        .into_iter()
+        .map(|id| {
+            let rank = (member_tier(&id) != tier, score(&id));
+            (rank, id)
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|(a, aid), (b, bid)| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| aid.cmp(bid))
     });
+    result.devices = ranked.into_iter().map(|(_, id)| id).collect();
     result.devices.truncate(width);
     result.devices.sort();
     result.data_shards = width - result.parity_shards;
@@ -2075,18 +2080,21 @@ impl ManagedFilesystem {
                 };
                 let input = &data[done..done + amount];
                 let mut partial;
-                let bytes = if within == 0 && amount == self.block_size as usize {
-                    input
-                } else {
-                    partial = if start >= node.size {
-                        Vec::new()
+                let bytes =
+                    if within == 0 && (amount == self.block_size as usize || start >= node.size) {
+                        // A new block beginning at or beyond EOF contains no
+                        // old suffix to preserve, even for a short write.
+                        input
                     } else {
-                        self.inner.read_plain(view, key)?.unwrap_or_default()
+                        partial = if start >= node.size {
+                            Vec::new()
+                        } else {
+                            self.inner.read_plain(view, key)?.unwrap_or_default()
+                        };
+                        partial.resize(partial.len().max(within + amount), 0);
+                        partial[within..within + amount].copy_from_slice(input);
+                        &partial
                     };
-                    partial.resize(partial.len().max(within + amount), 0);
-                    partial[within..within + amount].copy_from_slice(input);
-                    &partial
-                };
                 let (object, payloads) =
                     self.inner.stage_native_record(&mut tx, bytes, &placement)?;
                 mappings.insert(

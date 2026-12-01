@@ -14,17 +14,19 @@ pub(super) struct Edit<'a> {
     pub(super) tree: &'a TypedMetadata,
     changes: TypedChanges,
     pub(super) state: Lifecycle,
+    original_state: Lifecycle,
     first_id: u64,
     edit_first_id: u64,
     discarded: BTreeSet<TypedKey>,
     verified: super::super::DecodedCache<TypedKey>,
+    object_counts: BTreeMap<u64, (u64, u64)>,
     block_ledgers: BTreeMap<TypedKey, LedgerEdit<NodeRef>>,
     pub(super) namespace_ledgers: BTreeMap<TypedKey, LedgerEdit<namespace::NsRef>>,
 }
 
 impl<'a> Edit<'a> {
     pub(super) fn new(tree: &'a TypedMetadata) -> Result<Self> {
-        let state: Lifecycle = required(tree, lifecycle_key())?;
+        let state: Lifecycle = tree.cached_verified(lifecycle_key(), decode_record)?;
         let first_id = if tree.has_pending() {
             let durable: Lifecycle = decode_record(
                 &tree
@@ -38,10 +40,12 @@ impl<'a> Edit<'a> {
         Ok(Self {
             tree,
             changes: TypedChanges::new(),
+            original_state: state,
             first_id,
             edit_first_id: state.next_id,
             discarded: BTreeSet::new(),
             verified: Default::default(),
+            object_counts: BTreeMap::new(),
             block_ledgers: BTreeMap::new(),
             namespace_ledgers: BTreeMap::new(),
             state,
@@ -129,7 +133,46 @@ impl<'a> Edit<'a> {
             .ok_or_else(|| corrupt("logical ID exhausted"))?;
         Ok(id)
     }
+    // Object edges follow the same net-change rule as node edges. The
+    // current count is always consulted before each checked increment or
+    // decrement; last-edge retirement is still immediate in the edit.
+    pub(super) fn object_ref_count(&self, id: u64) -> Result<u64> {
+        if let Some((_, count)) = self.object_counts.get(&id) {
+            return Ok(*count);
+        }
+        let key = id_key(OBJECT_REF, id);
+        if let Some(count) = self.local_verified(&key)? {
+            return Ok(count);
+        }
+        if self.has_local_change(&key) {
+            return self.require(key);
+        }
+        self.tree.cached_verified(key, decode_record)
+    }
+
+    fn change_object_count(&mut self, id: u64, current: u64, next: u64) {
+        self.object_counts
+            .entry(id)
+            .and_modify(|v| v.1 = next)
+            .or_insert((current, next));
+    }
+
+    pub(super) fn put_cached<T: Clone + Send + Sync + Serialize + 'static>(
+        &mut self,
+        key: TypedKey,
+        value: T,
+    ) -> Result<()> {
+        let bytes = encode_edit_record(&key, &value)?;
+        self.put_verified(key, bytes, value);
+        Ok(())
+    }
+
     fn materialize_ledgers(&mut self) -> Result<()> {
+        for (id, (original, count)) in std::mem::take(&mut self.object_counts) {
+            if original != count {
+                self.put_cached(id_key(OBJECT_REF, id), count)?;
+            }
+        }
         for (key, edit) in std::mem::take(&mut self.block_ledgers) {
             if edit.original_refs != edit.ledger.refs {
                 self.put_ledger(key, edit.ledger)?;
@@ -192,13 +235,17 @@ impl<'a> Edit<'a> {
     pub(super) fn finish(mut self) -> Result<TypedChanges> {
         self.materialize_ledgers()?;
         let state = self.state;
-        self.put(lifecycle_key(), &state)?;
+        if state != self.original_state {
+            self.put_cached(lifecycle_key(), state)?;
+        }
         Ok(self.changes)
     }
     pub(super) fn finish_foreground(mut self) -> Result<super::super::ForegroundChanges<TypedKey>> {
         self.materialize_ledgers()?;
         let state = self.state;
-        self.put(lifecycle_key(), &state)?;
+        if state != self.original_state {
+            self.put_cached(lifecycle_key(), state)?;
+        }
         Ok(super::super::ForegroundChanges {
             changes: self.changes,
             discarded: self.discarded,
@@ -226,8 +273,16 @@ impl<'a> Edit<'a> {
     }
 
     pub(super) fn view(&self, name: &str) -> Result<View> {
-        self.get(view_key(name)?)?
-            .ok_or_else(|| ArgosError::NotFound(name.into()))
+        let key = view_key(name)?;
+        if let Some(view) = self.local_verified(&key)? {
+            return Ok(view);
+        }
+        let value = if self.has_local_change(&key) {
+            self.get(key)?
+        } else {
+            self.tree.cached_record(key, decode_record)?
+        };
+        value.ok_or_else(|| ArgosError::NotFound(name.into()))
     }
     fn node_ledger(&self, ptr: NodeRef) -> Result<NodeLedger<NodeRef>> {
         let ledger = self.load_ledger(id_key(NODE_REF, ptr.id), &self.block_ledgers)?;
@@ -274,7 +329,9 @@ impl<'a> Edit<'a> {
     }
     fn add_object_ref(&mut self, mapping: Mapping) -> Result<()> {
         let object_key = id_key(OBJECT, mapping.object);
-        let (id, length) = if self.has_local_change(&object_key) {
+        let (id, length) = if let Some(identity) = self.local_verified(&object_key)? {
+            identity
+        } else if self.has_local_change(&object_key) {
             let object: Object = self.require(object_key)?;
             (object.id, object.length)
         } else {
@@ -288,14 +345,12 @@ impl<'a> Edit<'a> {
         if id != mapping.object || length != mapping.length {
             return Err(corrupt("logical object mapping mismatch"));
         }
-        let key = id_key(OBJECT_REF, mapping.object);
-        let count: u64 = self.require(key.clone())?;
-        self.put(
-            key,
-            &count
-                .checked_add(1)
-                .ok_or_else(|| corrupt("object count overflow"))?,
-        )
+        let count = self.object_ref_count(mapping.object)?;
+        let next = count
+            .checked_add(1)
+            .ok_or_else(|| corrupt("object count overflow"))?;
+        self.change_object_count(mapping.object, count, next);
+        Ok(())
     }
     fn create_node(&mut self, body: NodeBody) -> Result<NodeRef> {
         let id = self.id()?;
@@ -519,7 +574,7 @@ impl<'a> Edit<'a> {
         }
         self.retire_node(old)?;
         view.root = next;
-        self.put(view_key(name)?, &view)
+        self.put_cached(view_key(name)?, view)
     }
 
     /// Insert disjoint replacements into each affected logical block node
@@ -603,7 +658,7 @@ impl<'a> Edit<'a> {
             self.retire_node(old)?;
         }
         view.root = Some(root);
-        self.put(view_key(name)?, &view)
+        self.put_cached(view_key(name)?, view)
     }
 
     pub(super) fn replace_mapping(
@@ -665,7 +720,7 @@ impl<'a> Edit<'a> {
             self.retire_node(old)?;
         }
         view.root = next;
-        self.put(view_key(name)?, &view)
+        self.put_cached(view_key(name)?, view)
     }
     pub(super) fn retire_node(&mut self, root: NodeRef) -> Result<()> {
         // An unpublished intermediate root cannot be reachable from a
@@ -742,7 +797,7 @@ impl<'a> Edit<'a> {
             NodeBody::Leaf(entries) => {
                 for (_, mapping) in entries {
                     let key = id_key(OBJECT_REF, mapping.object);
-                    let count: u64 = self.require(key.clone())?;
+                    let count = self.object_ref_count(mapping.object)?;
                     let next = count
                         .checked_sub(1)
                         .ok_or_else(|| corrupt("object refcount underflow"))?;
@@ -753,9 +808,10 @@ impl<'a> Edit<'a> {
                         }
                         self.retire_placement(object.id, object.placement)?;
                         self.remove(id_key(OBJECT, object.id));
+                        self.object_counts.remove(&mapping.object);
                         self.remove(key);
                     } else {
-                        self.put(key, &next)?;
+                        self.change_object_count(mapping.object, count, next);
                     }
                 }
             }
@@ -885,6 +941,48 @@ mod tests {
             !changes.changes.contains_key(&ledger_key),
             "net-zero reference update must not rewrite ledger"
         );
+    }
+
+    #[test]
+    fn net_object_counts_and_unchanged_lifecycle_do_not_materialize() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("object-count.img");
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+        let backend = std::sync::Arc::new(
+            crate::backend::FileBlockBackend::open_loop(&[image], true).unwrap(),
+        );
+        let tree = TypedMetadata::format(
+            backend,
+            [19; 16],
+            vec![Arena {
+                disk_id: "disk-0000".into(),
+                offset: 0,
+                length: 16 * 1024 * 1024,
+            }],
+        )
+        .unwrap();
+        let graph = ObjectGraph::initialize(tree).unwrap();
+        let mut edit = Edit::new(&graph.tree).unwrap();
+        // The count record is staged in this edit. Every subsequent read
+        // must see the typed overlay rather than its initial encoded count.
+        let id = 7;
+        let key = id_key(OBJECT_REF, id);
+        edit.put_cached(key.clone(), 3u64).unwrap();
+        assert_eq!(edit.object_ref_count(id).unwrap(), 3);
+        edit.change_object_count(id, 3, 4);
+        assert_eq!(edit.object_ref_count(id).unwrap(), 4);
+        edit.change_object_count(id, 4, 3);
+        assert_eq!(edit.object_ref_count(id).unwrap(), 3);
+        let changes = edit.finish_foreground().unwrap();
+        assert_eq!(
+            decode_record::<u64>(changes.changes.get(&key).unwrap().as_ref().unwrap()).unwrap(),
+            3
+        );
+        assert!(!changes.changes.contains_key(&lifecycle_key()));
+        assert_eq!(changes.changes.len(), 1);
     }
 
     #[test]

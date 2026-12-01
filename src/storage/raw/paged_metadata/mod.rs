@@ -1198,21 +1198,30 @@ impl<K: TreeKey> MetadataTree<K> {
         key: K,
         decode: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
+        self.cached_record(key, decode)?
+            .ok_or_else(|| wire::corrupt("missing decoded metadata record"))
+    }
+
+    pub(super) fn cached_record<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: K,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
         if self.runtime_cache && !self.fenced {
             if let Some(value) = self.decoded_cache.lock().get(&key)? {
-                return Ok(value);
+                return Ok(Some(value));
             }
         }
-        let bytes = self
-            .get(key.clone())?
-            .ok_or_else(|| wire::corrupt("missing decoded metadata record"))?;
+        let Some(bytes) = self.get(key.clone())? else {
+            return Ok(None);
+        };
         let value = decode(&bytes)?;
         if self.runtime_cache && !self.fenced {
             self.decoded_cache
                 .lock()
                 .remember(key, &bytes, value.clone());
         }
-        Ok(value)
+        Ok(Some(value))
     }
     pub fn set_point_cache_budget(&mut self, budget: usize) {
         self.point_cache.get_mut().clear();

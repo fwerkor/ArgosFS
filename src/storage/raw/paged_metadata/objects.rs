@@ -494,7 +494,9 @@ impl ObjectGraph {
         self.tree.root_hash()
     }
     pub fn lookup(&self, view: &str, key: BlockKey) -> Result<Option<Mapping>> {
-        let view: View = read(&self.tree, view_key(view)?)?
+        let view: View = self
+            .tree
+            .cached_record(view_key(view)?, decode_record)?
             .ok_or_else(|| ArgosError::NotFound("logical view".into()))?;
         let mut next = view.root;
         while let Some(ptr) = next {
@@ -520,7 +522,9 @@ impl ObjectGraph {
         Ok(node.body)
     }
     fn view_block_root(&self, view: &str) -> Result<Option<NodeRef>> {
-        let record: View = read(&self.tree, view_key(view)?)?
+        let record: View = self
+            .tree
+            .cached_record(view_key(view)?, decode_record)?
             .ok_or_else(|| ArgosError::NotFound("logical view".into()))?;
         Ok(record.root)
     }
