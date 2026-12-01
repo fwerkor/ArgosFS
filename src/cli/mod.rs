@@ -95,6 +95,7 @@ pub fn run() -> Result<()> {
             deferred_commit_interval_ms,
             deferred_commit_max_transactions,
             paged_metadata,
+            arena_size,
             legacy_metadata,
             force,
         } => {
@@ -123,6 +124,7 @@ pub fn run() -> Result<()> {
             let fs = match storage.backend {
                 BackendKind::Host => {
                     reject_option(paged_metadata, "--paged-metadata", BackendKind::Host)?;
+                    reject_option(arena_size.is_some(), "--arena-size", BackendKind::Host)?;
                     reject_option(legacy_metadata, "--legacy-metadata", BackendKind::Host)?;
                     reject_option(image_size.is_some(), "--image-size", BackendKind::Host)?;
                     reject_option(
@@ -142,18 +144,14 @@ pub fn run() -> Result<()> {
                     let pool_name = pool_name
                         .or(storage.pool)
                         .unwrap_or_else(|| "argosfs-root".to_string());
-                    let create = if legacy_metadata {
-                        ArgosFs::create_loop_legacy
+                    let image_size = image_size.unwrap_or(DEFAULT_LOOP_IMAGE_SIZE);
+                    if legacy_metadata {
+                        ArgosFs::create_loop_legacy(&paths, config, image_size, &pool_name, force)?
                     } else {
-                        ArgosFs::create_loop
-                    };
-                    create(
-                        &paths,
-                        config,
-                        image_size.unwrap_or(DEFAULT_LOOP_IMAGE_SIZE),
-                        &pool_name,
-                        force,
-                    )?
+                        ArgosFs::create_loop_paged_with_arena(
+                            &paths, config, image_size, &pool_name, force, arena_size,
+                        )?
+                    }
                 }
                 BackendKind::RawBlock => {
                     reject_option(disks.is_some(), "--disks", BackendKind::RawBlock)?;
@@ -168,7 +166,9 @@ pub fn run() -> Result<()> {
                     if legacy_metadata {
                         ArgosFs::create_raw_legacy(&paths, config, &pool_name, force)?
                     } else {
-                        ArgosFs::create_raw(&paths, config, &pool_name, force)?
+                        ArgosFs::create_raw_paged_with_arena(
+                            &paths, config, &pool_name, force, arena_size,
+                        )?
                     }
                 }
             };

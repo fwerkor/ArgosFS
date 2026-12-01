@@ -156,6 +156,38 @@ impl RawSuperblock {
         label: String,
         paged: bool,
     ) -> Result<Self> {
+        Self::new_with_layout_and_metadata(
+            pool_uuid,
+            device_uuid,
+            disk_id,
+            disk_index,
+            k,
+            m,
+            chunk_size,
+            capacity,
+            label,
+            paged,
+            None,
+        )
+    }
+
+    /// Build a superblock and optionally override the per-member metadata
+    /// region size. The override is used by `mkfs --arena-size` for paged
+    /// pools so a namespace can be sized beyond the capacity-derived default.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_layout_and_metadata(
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        disk_id: String,
+        disk_index: u32,
+        k: u32,
+        m: u32,
+        chunk_size: u64,
+        capacity: u64,
+        label: String,
+        paged: bool,
+        metadata_bytes: Option<u64>,
+    ) -> Result<Self> {
         if k == 0 || k.checked_add(m).is_none() || chunk_size == 0 {
             return Err(ArgosError::Invalid(
                 "invalid raw erasure layout or chunk size".to_string(),
@@ -176,10 +208,17 @@ impl RawSuperblock {
                 "device too small for raw ArgosFS layout: {capacity} bytes, need at least {MIN_DEVICE_BYTES}"
             )));
         }
-        let regions = raw_regions_for_capacity_mode(capacity, paged);
+        let regions = raw_regions_for_capacity_mode(capacity, paged, metadata_bytes)?;
         let backup_superblock_offset =
             align_down(capacity.saturating_sub(BACKUP_REGION_SIZE), 4096);
         let data_end = backup_superblock_offset;
+        validate_region_order(
+            regions.journal,
+            regions.metadata,
+            regions.allocator,
+            regions.data,
+            backup_superblock_offset,
+        )?;
         if data_end <= regions.data.offset {
             return Err(ArgosError::Invalid(
                 "device has no usable data region after metadata layout".to_string(),
@@ -444,7 +483,21 @@ fn large_metadata_region_size(capacity: u64, paged: bool) -> u64 {
     scaled.clamp(LARGE_METADATA_REGION_SIZE, max)
 }
 
-fn raw_regions_for_capacity_mode(capacity: u64, paged: bool) -> RawLayoutRegions {
+fn raw_regions_for_capacity_mode(
+    capacity: u64,
+    paged: bool,
+    metadata_bytes: Option<u64>,
+) -> Result<RawLayoutRegions> {
+    if let Some(length) = metadata_bytes {
+        validate_explicit_metadata_size(length)?;
+    }
+    let metadata_length = metadata_bytes.unwrap_or_else(|| {
+        if capacity >= LARGE_LAYOUT_MIN_DEVICE_BYTES {
+            large_metadata_region_size(capacity, paged)
+        } else {
+            METADATA_REGION_SIZE
+        }
+    });
     if capacity >= LARGE_LAYOUT_MIN_DEVICE_BYTES {
         let journal = RawRegion {
             offset: JOURNAL_REGION_OFFSET,
@@ -452,24 +505,63 @@ fn raw_regions_for_capacity_mode(capacity: u64, paged: bool) -> RawLayoutRegions
         };
         let metadata = RawRegion {
             offset: journal.offset + journal.length,
-            length: large_metadata_region_size(capacity, paged),
+            length: metadata_length,
         };
         let allocator = RawRegion {
-            offset: metadata.offset + metadata.length,
+            offset: metadata
+                .offset
+                .checked_add(metadata.length)
+                .ok_or_else(|| ArgosError::Invalid("metadata region offset overflow".into()))?,
             length: ALLOCATOR_REGION_SIZE,
         };
         let data = RawRegion {
-            offset: allocator.offset + allocator.length,
+            offset: allocator
+                .offset
+                .checked_add(allocator.length)
+                .ok_or_else(|| ArgosError::Invalid("allocator region offset overflow".into()))?,
             length: 0,
         };
-        return RawLayoutRegions {
+        return Ok(RawLayoutRegions {
             journal,
             metadata,
             allocator,
             data,
-        };
+        });
     }
-    RawLayoutRegions {
+    // The small layout keeps the historical 1 MiB gap between the journal
+    // and metadata regions. An explicit arena size grows the metadata region
+    // from its usual offset and moves the allocator/data regions after it.
+    if metadata_bytes.is_some() {
+        let journal = RawRegion {
+            offset: JOURNAL_REGION_OFFSET,
+            length: JOURNAL_REGION_SIZE,
+        };
+        let metadata = RawRegion {
+            offset: METADATA_REGION_OFFSET,
+            length: metadata_length,
+        };
+        let allocator = RawRegion {
+            offset: metadata
+                .offset
+                .checked_add(metadata.length)
+                .ok_or_else(|| ArgosError::Invalid("metadata region offset overflow".into()))?,
+            length: ALLOCATOR_REGION_SIZE,
+        };
+        let data = RawRegion {
+            offset: allocator
+                .offset
+                .checked_add(allocator.length)
+                .ok_or_else(|| ArgosError::Invalid("allocator region offset overflow".into()))?,
+            length: 0,
+        };
+        return Ok(RawLayoutRegions {
+            journal,
+            metadata,
+            allocator,
+            data,
+        });
+    }
+    Ok(RawLayoutRegions {
         journal: RawRegion {
             offset: JOURNAL_REGION_OFFSET,
             length: JOURNAL_REGION_SIZE,
@@ -486,7 +578,16 @@ fn raw_regions_for_capacity_mode(capacity: u64, paged: bool) -> RawLayoutRegions
             offset: DATA_REGION_OFFSET,
             length: 0,
         },
+    })
+}
+
+fn validate_explicit_metadata_size(bytes: u64) -> Result<()> {
+    if bytes < 64 * 1024 || !bytes.is_multiple_of(RAW_BLOCK_SIZE) {
+        return Err(ArgosError::Invalid(
+            "metadata arena size must be at least 64 KiB and a multiple of 4096 bytes".into(),
+        ));
     }
+    Ok(())
 }
 
 impl RawDeviceLabel {

@@ -285,6 +285,15 @@ pub(super) enum Command {
         /// Explicitly select the default paged metadata format for raw/loop pools.
         #[arg(long, conflicts_with = "legacy_metadata")]
         paged_metadata: bool,
+        /// Per-member paged metadata arena size (for example 4GiB or 6GiB).
+        /// Default: capacity/12, bounded to 64MiB..4GiB.
+        #[arg(
+            long,
+            value_name = "SIZE",
+            value_parser = parse_byte_size_u64,
+            conflicts_with = "legacy_metadata"
+        )]
+        arena_size: Option<u64>,
         /// Create a raw/loop pool in the original checkpoint/journal format.
         #[arg(long)]
         legacy_metadata: bool,

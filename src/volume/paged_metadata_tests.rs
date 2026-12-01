@@ -356,3 +356,41 @@ fn paged_arena_exhaustion_reports_enospc_and_recovers_after_delete() {
     // The originally failing operation remains retryable.
     assert!(fs.write_file("/f0-retry", b"x", 0o600).is_ok());
 }
+
+#[test]
+fn paged_pool_arena_override_is_used_by_create_and_grown_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir);
+    let arena = 2 * 1024 * 1024u64;
+    let fs = ArgosFs::create_loop_paged_with_arena(
+        &paths,
+        config(false),
+        64 * 1024 * 1024,
+        "arena-size",
+        false,
+        Some(arena),
+    )
+    .unwrap();
+    for path in &paths {
+        let (sb, _) = raw_store::inspect_device(BackendKind::LoopBlock, path.clone()).unwrap();
+        assert_eq!(sb.metadata.length, arena);
+    }
+    fs.write_file("/file", b"data", 0o600).unwrap();
+    fs.mark_clean_unmount().unwrap();
+    drop(fs);
+    let fs = ArgosFs::open_loop(&paths, true).unwrap();
+    assert_eq!(fs.read_file("/file", false).unwrap(), b"data");
+    let added = dir.path().join("added.img");
+    fs.add_block_device(added.clone(), 64 * 1024 * 1024, false)
+        .unwrap();
+    let (sb, _) = raw_store::inspect_device(BackendKind::LoopBlock, added.clone()).unwrap();
+    assert_eq!(sb.metadata.length, arena);
+    fs.write_file("/after", b"after", 0o600).unwrap();
+    fs.mark_clean_unmount().unwrap();
+    drop(fs);
+    let mut all = paths;
+    all.push(added);
+    let fs = ArgosFs::open_loop(&all, false).unwrap();
+    assert_eq!(fs.read_file("/file", false).unwrap(), b"data");
+    assert_eq!(fs.read_file("/after", false).unwrap(), b"after");
+}

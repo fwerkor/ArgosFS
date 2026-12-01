@@ -200,6 +200,10 @@ impl ArgosFs {
         if self.paged_metadata.is_some() {
             self.commit_deferred_locked(&mut meta, false)?;
         }
+        let paged_arena = self
+            .paged_metadata
+            .as_ref()
+            .and_then(|store| store.lock().arena_bytes());
         let before = self.paged_metadata.is_some().then(|| meta.clone());
         let next = meta
             .disks
@@ -212,7 +216,7 @@ impl ArgosFs {
         let pool_uuid = Uuid::parse_str(&meta.uuid)
             .map_err(|err| ArgosError::Invalid(format!("invalid pool UUID: {err}")))?;
         let layout = current_write_layout(&meta)?;
-        let mut sb = raw_store::superblock_for_device_with_layout(
+        let mut sb = raw_store::superblock_for_device_with_arena(
             pool_uuid,
             next,
             &id,
@@ -222,6 +226,7 @@ impl ArgosFs {
             info.capacity,
             &meta.raw_pool.pool_name,
             self.paged_metadata.is_some(),
+            paged_arena,
         )?;
         // A member joining an upgraded pool must reject older writers from
         // its very first persistent superblock. This includes both backup
