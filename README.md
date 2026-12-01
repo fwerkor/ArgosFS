@@ -31,6 +31,9 @@ target/debug/argosfs preflight-root --backend loop --images disk0.img,disk1.img,
 
 New raw/loop pools use authenticated paged metadata by default. Use
 `mkfs --legacy-metadata` when the original checkpoint/journal format is required.
+`mkfs --arena-size SIZE` reserves more per-member paged metadata for a very
+large namespace (the default is capacity/12, bounded to 64 MiB..4 GiB; reserve
+roughly 6 KiB per inode, so 4-6 GiB for 500k inodes).
 Existing pools retain their format; migration is explicitly offline and one-way.
 
 See `docs/cli.md`, `docs/raw-backend.md`, `docs/capos-rootfs.md`, and
