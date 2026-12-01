@@ -608,10 +608,12 @@ impl ManagedObjectGraph {
         Ok(())
     }
 
-    // Pure validation, with no allocator mutation. Native workers can
-    // authenticate independent buffers in parallel; external callers still
-    // run exactly the same checks before handing bytes to the allocator.
-    fn validate_payload_templates(encoding: &FileBlock, payloads: &[Vec<u8>]) -> Result<()> {
+    fn prepare_encoding(
+        regions: &BTreeMap<String, DataRegion>,
+        tx: &mut edit::Edit<'_>,
+        mut encoding: FileBlock,
+        payloads: &[Vec<u8>],
+    ) -> Result<FileBlock> {
         if encoding.shards.is_empty()
             || encoding.shards.len() > MAX_SHARDS
             || encoding.shards.len() != payloads.len()
@@ -619,8 +621,9 @@ impl ManagedObjectGraph {
         {
             return Err(invalid("unsupported managed encoding geometry"));
         }
+        encoding.raw_offset = 0;
         let mut total = 0usize;
-        for (shard, payload) in encoding.shards.iter().zip(payloads) {
+        for (shard, payload) in encoding.shards.iter_mut().zip(payloads) {
             total = total
                 .checked_add(payload.len())
                 .filter(|n| *n <= MAX_PAYLOAD)
@@ -632,35 +635,14 @@ impl ManagedObjectGraph {
             {
                 return Err(invalid("managed shard template or checksum mismatch"));
             }
-        }
-        Ok(())
-    }
-
-    fn allocate_validated_encoding(
-        regions: &BTreeMap<String, DataRegion>,
-        tx: &mut edit::Edit<'_>,
-        mut encoding: FileBlock,
-    ) -> Result<FileBlock> {
-        encoding.raw_offset = 0;
-        for shard in &mut encoding.shards {
             let region = regions
                 .get(&shard.disk_id)
                 .ok_or_else(|| invalid("unconfigured placement device"))?;
             let generation = tx.id()?;
-            let extent = free::allocate(tx, region, shard.size as u64, generation)?;
+            let extent = free::allocate(tx, region, payload.len() as u64, generation)?;
             shard.location = Some(ShardLocation::RawExtent(extent));
         }
         Ok(encoding)
-    }
-
-    fn prepare_encoding(
-        regions: &BTreeMap<String, DataRegion>,
-        tx: &mut edit::Edit<'_>,
-        encoding: FileBlock,
-        payloads: &[Vec<u8>],
-    ) -> Result<FileBlock> {
-        Self::validate_payload_templates(&encoding, payloads)?;
-        Self::allocate_validated_encoding(regions, tx, encoding)
     }
 
     fn persist_payloads(&mut self, encoding: &FileBlock, payloads: &[Vec<u8>]) -> Result<()> {

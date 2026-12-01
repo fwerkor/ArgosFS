@@ -243,14 +243,6 @@ fn decode_data(
     Ok(data)
 }
 
-/// Fully verified native payloads, with no physical allocation yet. Only
-/// the native encoder can construct this value.
-struct NativePrepared {
-    id: u64,
-    encoding: FileBlock,
-    payloads: Vec<Vec<u8>>,
-}
-
 impl ManagedObjectGraph {
     pub(super) fn encode_object(
         &self,
@@ -306,39 +298,6 @@ impl ManagedObjectGraph {
         )?;
         Ok((object, payloads))
     }
-    fn prepare_native_payload(
-        &self,
-        id: u64,
-        data: &[u8],
-        layout: &ObjectLayout,
-    ) -> Result<NativePrepared> {
-        let (encoding, payloads) = self.encode_object(id, data, layout)?;
-        self.ensure_layout_available(&encoding)?;
-        Self::validate_payload_templates(&encoding, &payloads)?;
-        self.verify_native_source(id, &encoding, &payloads, data)?;
-        Ok(NativePrepared {
-            id,
-            encoding,
-            payloads,
-        })
-    }
-
-    fn stage_prepared_native(
-        &self,
-        tx: &mut edit::Edit<'_>,
-        prepared: NativePrepared,
-    ) -> Result<(Object, Vec<Vec<u8>>)> {
-        let NativePrepared {
-            id,
-            encoding,
-            payloads,
-        } = prepared;
-        let encoding = Self::allocate_validated_encoding(&self.regions, tx, encoding)?;
-        verify_placement(&encoding)?;
-        let object = Self::record_verified_placement(tx, id, encoding)?;
-        Ok((object, payloads))
-    }
-
     pub(super) fn stage_native_record(
         &self,
         tx: &mut edit::Edit<'_>,
@@ -346,54 +305,18 @@ impl ManagedObjectGraph {
         layout: &ObjectLayout,
     ) -> Result<(Object, Vec<Vec<u8>>)> {
         let id = tx.id()?;
-        let prepared = self.prepare_native_payload(id, data, layout)?;
-        self.stage_prepared_native(tx, prepared)
+        let (encoding, payloads) = self.encode_object(id, data, layout)?;
+        self.ensure_layout_available(&encoding)?;
+        // prepare_encoding authenticates every exact payload buffer and
+        // allocates its extent. The native encoder already has all shards;
+        // invoking the recovery decoder would rehash them and copy them all.
+        let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads)?;
+        self.verify_native_source(id, &encoding, &payloads, data)?;
+        let object = Self::record_verified_placement(tx, id, encoding)?;
+        Ok((object, payloads))
     }
-
-    /// Parallelize only pure preparation. Logical IDs are reserved in order
-    /// and extent allocation/ownership updates stay on the single canonical
-    /// writer. No worker writes payloads or touches the edit plan.
-    pub(super) fn stage_native_aligned_batch(
-        &self,
-        tx: &mut edit::Edit<'_>,
-        blocks: &[&[u8]],
-        layout: &ObjectLayout,
-    ) -> Result<Vec<(Object, Vec<Vec<u8>>)>> {
-        if blocks.len() < 2 || blocks.len() > 8 {
-            return Err(invalid("invalid native preparation batch"));
-        }
-        let jobs = blocks
-            .iter()
-            .map(|data| Ok((tx.id()?, *data)))
-            .collect::<Result<Vec<_>>>()?;
-        let prepared = std::thread::scope(|scope| {
-            let workers = jobs
-                .into_iter()
-                .map(|(id, data)| {
-                    scope.spawn(move || self.prepare_native_payload(id, data, layout))
-                })
-                .collect::<Vec<_>>();
-            // Join every worker, including on errors. Preserve the canonical
-            // block order regardless of completion order.
-            workers
-                .into_iter()
-                .map(|worker| {
-                    worker.join().unwrap_or_else(|_| {
-                        Err(ArgosError::Message("native encoder worker panicked".into()))
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-        prepared
-            .into_iter()
-            .map(|p| self.stage_prepared_native(tx, p))
-            .collect()
-    }
-
     /// Verify the native encoding against the exact caller bytes after
-    /// validate_payload_templates has authenticated every shard. This is strictly a
+    /// prepare_encoding has authenticated every shard. This is strictly a
     /// private construction path; external encodings and degraded reads
     /// continue to use the full recovery verifier.
     fn verify_native_source(
@@ -404,6 +327,7 @@ impl ManagedObjectGraph {
         source: &[u8],
     ) -> Result<()> {
         let (k, m) = geometry(encoding)?;
+        verify_placement(encoding)?;
         if payloads.len() != k + m || encoding.raw_size != source.len() {
             return Err(corrupt("native encoding source geometry mismatch"));
         }
@@ -412,7 +336,7 @@ impl ManagedObjectGraph {
             return Err(corrupt("plaintext object in encrypted graph"));
         }
         if k == 1 && m == 0 && epoch.is_none() && encoding.codec == Compression::None {
-            // The independent shard hash check covers
+            // The independent shard hash check in prepare_encoding covers
             // the raw digest as well. Equality with the source is stronger
             // than rehashing the same source and payload a third time.
             if payloads[0] != source

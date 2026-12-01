@@ -88,3 +88,83 @@ All 325 non-ignored library tests passed (11 ignored); all-target/all-feature st
 | Small stat (/s) | 10481.03 | 4394.18 | 11745.50 | 9333.10 |
 
 Three-run medians, same quick workload, current default 64 KiB. Stat has recovered in explicit async mode, while writes and creates remain below the old baseline. Phase 7 writeback profiling (256 KiB block size, 16 MiB) measured 0.019 s write submission plus 0.617 s fsync, daemon CPU 0.65 s, 12 foreground write transactions and 2 certified generations. This indicates CPU work still dominates despite data barrier batching. The test Xeon Gold 6138 has AVX2/AVX-512 but no SHA-NI. Native encoding currently repeats payload and plaintext SHA-256 in generation, placement validation, reconstruction and object validation; profile the individual stages and remove provably redundant computation while retaining independent content/placement verification. Also batch free-space allocations and reduce logical edit overhead; do not change default block size just to optimize sequential tests. Remaining capacity pressure, large topology, CapOS/QEMU and performance qualification stay open. Do not merge on these results alone.
+
+### Phase 8: measured native checksum amplification (cc863dd3)
+
+A temporary instrumented Release build of bb8a30ba, exercised by two 16 MiB
+writes (writeback and direct, 256 KiB logical blocks), recorded 42 foreground
+write transactions and 144 object preparations. The timings below are summed
+across the writer thread and nested scopes overlap:
+
+| Stage | Time (ms) |
+|---|---:|
+| Total write_many | 1296.12 |
+| Decode and verify | 599.28 |
+| Encode object | 403.13 |
+| Prepare encoding | 199.39 |
+| Free allocation (within prepare) | 3.94 |
+| Placement indexing | 3.79 |
+| Mapping tree | 3.48 |
+| Namespace tree | 1.10 |
+
+This is direct evidence that the remaining sequential bottleneck was data
+codec/checksum CPU, not allocator or COW tree structure. The native construction
+path now independently validates every encoded shard hash once, authenticates
+decoded raw bytes/AEAD and compares exact source bytes without running recovery
+on complete native shard sets or repeating the raw digest. The single plaintext,
+uncompressed shard shares the raw digest; its independent payload checksum and
+exact comparison remain. External encodings and degraded recovery retain their
+full verifier. Address-independent physical pages reuse the identical logical
+and physical digest after canonical validation; retained object edges cache
+authenticated identity/length instead of repeatedly decoding placement records.
+
+On the Xeon Gold 6138 (no SHA-NI), a Release microbenchmark of 128 MiB per
+measurement showed Rust SHA-256 at 184.7–199.0 MiB/s versus ring at
+332.6–356.5 MiB/s across 4 KiB–1 MiB inputs. The x86-64-only pinned ring 0.17.14
+backend provides runtime optimized SHA-256; other architectures retain sha2.
+Twelve boundary/large-message differential cases and a known SHA-256 vector
+confirm identical digests. No format or checksum algorithm change. Cold
+streaming hash paths retain sha2. Dependency locks for root, ztest and fuzz
+were updated without unrelated version upgrades.
+
+### Phase 9: independent native payload preparation (8438541a)
+
+Pure native encoding and verification run on bounded scoped workers for
+aligned blocks; only the canonical writer reserves IDs and allocates
+authenticated extents and builds ownership/mapping edits. Workers never
+publish roots or write payloads. All join before staging, errors discard the
+unpublished edit. The first implementation spawned per-block threads and
+did not improve the quick sequential workload. Follow-up grouped multiple
+blocks per worker to reduce startup overhead; this also failed to improve
+the workload. The production parallel preparation experiment is removed;
+the new multi-block encrypted regression is retained. Added encrypted 2+1 parity,
+compression, snapshot and deferred-write reopen regression.
+
+| Metric | Old main | Phase 7 async | Phase 8 async | Phase 9 async |
+|---|---:|---:|---:|---:|
+| Sequential write (MiB/s) | 97.45 | 24.95 | 67.20 | 65.78 |
+| Sequential read (MiB/s) | 2274.88 | 2121.27 | 1898.81 | 2179.96 |
+| Small create (/s) | 419.25 | 129.08 | 128.57 | 135.84 |
+| Small stat (/s) | 10481.03 | 11745.50 | 13146.36 | 13290.24 |
+
+Three-run quick same-host Release medians, explicit async. Phase 8 auto
+strict fallback: 60.39 / 2693.48 / 37.57 / 11352.10; phase 9 auto:
+64.55 / 2819.55 / 36.92 / 11918.33 (same units). Phase 8 and 9 real FUSE
+writeback/crash and ordered ACL regressions passed, 326 non-ignored library
+tests passed, strict Clippy passed; the additional encrypted parallel
+regression passed separately.
+
+Instrumented phase-7 small-file decomposition (256 files): create and
+close empty files took 0.712 s (~359/s); open/write 3200 bytes/close the
+existing files took 1.458 s, with only 0.464 s within write_many. The next
+small-file optimization should profile FUSE open/write/flush/release and
+namespace cache invalidation rather than redesign the logical trees.
+
+The grouped-worker trial (64 blocks, at most four scoped workers) achieved
+60.22 / 2442.77 / 137.02 / 12518.32 in explicit async quick-test medians.
+It did not justify retaining a more complex production path, so the serial
+phase-8 implementation is the final selected code. The optimization plan
+retains parallel codec work as an experimental opportunity only if a persistent
+worker pool can demonstrate a reproducible gain on longer workloads. The
+new encrypted multi-block snapshot/reopen regression is retained. No wire
+format change or integrity relaxation was introduced by the selected changes.

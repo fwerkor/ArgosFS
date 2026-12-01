@@ -2039,30 +2039,6 @@ impl ManagedFilesystem {
         let mut mappings = BTreeMap::new();
         let mut inodes = BTreeMap::new();
         let mut total_payload = 0usize;
-        let mut append = |key: BlockKey, object: Object, payloads: Vec<Vec<u8>>| -> Result<()> {
-            mappings.insert(
-                key,
-                Mapping {
-                    object: object.id,
-                    length: object.length,
-                },
-            );
-            for payload in &payloads {
-                total_payload = total_payload
-                    .checked_add(payload.len())
-                    .filter(|n| *n <= MAX_PAYLOAD)
-                    .ok_or_else(|| invalid("compound encoded payload budget exceeded"))?;
-            }
-            staged.push((object.placement.encoding, payloads));
-            Ok(())
-        };
-        // Avoid spawning threads for tiny blocks. For large aligned runs,
-        // bound independent preparation by both raw and estimated encoded
-        // bytes (including conservative compression/AEAD expansion).
-        let block_size = self.block_size as usize;
-        let parallelism = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(8);
         for &(ino, offset, data) in writes {
             let mut node = ns::inode(&tx, view, ino)?;
             if node.kind != NamespaceKind::File {
@@ -2076,36 +2052,8 @@ impl ManagedFilesystem {
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| invalid("file offset overflow"))?;
             ns::quota::resize(&mut tx, view, ino, node.size, node.size.max(logical_end))?;
-            let encoded_bound = (block_size + block_size / 8 + 1024)
-                .div_ceil(placement.data_shards.max(1))
-                .saturating_mul(placement.devices.len().max(1));
-            let max_parallel = parallelism.min((16 * 1024 * 1024) / encoded_bound.max(1));
             let mut done = 0;
             while done < data.len() {
-                let group = ((data.len() - done) / block_size).min(max_parallel);
-                if (offset + done as u64).is_multiple_of(self.block_size)
-                    && group >= 2
-                    && group * block_size >= 256 * 1024
-                {
-                    let blocks = data[done..done + group * block_size]
-                        .chunks_exact(block_size)
-                        .collect::<Vec<_>>();
-                    let prepared = self
-                        .inner
-                        .stage_native_aligned_batch(&mut tx, &blocks, &placement)?;
-                    for (index, (object, payloads)) in prepared.into_iter().enumerate() {
-                        append(
-                            BlockKey {
-                                inode: ino,
-                                offset: offset + done as u64 + (index * block_size) as u64,
-                            },
-                            object,
-                            payloads,
-                        )?;
-                    }
-                    done += group * block_size;
-                    continue;
-                }
                 let current = offset + done as u64;
                 let start = current / self.block_size * self.block_size;
                 let within = (current - start) as usize;
@@ -2130,7 +2078,20 @@ impl ManagedFilesystem {
                 };
                 let (object, payloads) =
                     self.inner.stage_native_record(&mut tx, bytes, &placement)?;
-                append(key, object, payloads)?;
+                mappings.insert(
+                    key,
+                    Mapping {
+                        object: object.id,
+                        length: object.length,
+                    },
+                );
+                for payload in &payloads {
+                    total_payload = total_payload
+                        .checked_add(payload.len())
+                        .filter(|n| *n <= MAX_PAYLOAD)
+                        .ok_or_else(|| invalid("compound encoded payload budget exceeded"))?;
+                }
+                staged.push((object.placement.encoding, payloads));
                 done += amount;
             }
             node.size = node.size.max(logical_end);

@@ -2712,7 +2712,7 @@ fn managed_deferred_payload_corruption_fences_before_metadata_publication() {
 }
 
 #[test]
-fn managed_parallel_aligned_encrypted_parity_preserves_snapshot_and_reopens() {
+fn managed_aligned_encrypted_parity_preserves_snapshot_and_reopens() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
     let block_size = 256 * 1024;
