@@ -67,6 +67,36 @@ def main():
                     server.terminate()
                     server.wait(timeout=20)
 
+        # pjdfstest chmod/12.t: a write-authorized nonowner must be able
+        # to write a set-id file, but must not acquire chmod authority.
+        if os.geteuid() == 0:
+            for writeback in (False, True):
+                server = start(writeback)
+                try:
+                    setid = mount / "setid-write"
+                    setid.write_bytes(b"x")
+                    for mode in (0o4777, 0o2777, 0o6777):
+                        setid.chmod(mode)
+                        subprocess.run([sys.executable, "-c", """
+import os, stat, sys
+path = sys.argv[1]
+try:
+    os.chmod(path, 0o777)
+except PermissionError:
+    pass
+else:
+    raise AssertionError("nonowner chmod unexpectedly succeeded")
+with open(path, "r+b", buffering=0) as f:
+    assert f.write(b"y") == 1
+    assert stat.S_IMODE(os.fstat(f.fileno()).st_mode) == 0o777
+    os.fsync(f.fileno())
+""", str(setid)], user=65534, group=65534, extra_groups=[],
+                            check=True, timeout=30)
+                        assert setid.stat().st_mode & 0o7777 == 0o777
+                    setid.unlink()
+                finally:
+                    stop(server)
+
         file = mount / "data"
         expected = bytearray(b"A" * 16384)
         server = start(True)

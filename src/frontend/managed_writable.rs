@@ -691,6 +691,7 @@ impl Filesystem for ManagedWritable {
         reply: ReplyAttr,
     ) {
         let who = Identity::request(req);
+        let kernel_posix_acl = self.kernel_posix_acl;
         let state = self.state.clone();
         self.workers.submit(move || {
             let mut s = state.write();
@@ -699,8 +700,31 @@ impl Filesystem for ManagedWritable {
                 let n = s.stat(ino.0)?;
                 let acl_authorized = n.nfs4_acl.is_some();
                 let owner_or_root = who.uid == 0 || who.uid == n.uid;
-                if mode.is_some() {
-                    who.check(&n, WRITE_ACL)?;
+                if let Some(mode) = mode {
+                    // Without HANDLE_KILLPRIV, Linux performs privilege-bit
+                    // removal before an unprivileged write via SETATTR(MODE).
+                    // POSIX ACL negotiation enables default_permissions:
+                    // explicit chmod has already passed setattr_prepare.
+                    // Permit only a write-authorized removal of existing
+                    // set-id bits, never a grant or an ordered-ACL bypass.
+                    let requested = mode & 0o7777;
+                    let removed = n.mode & !requested;
+                    let kill_setid = kernel_posix_acl
+                        && !acl_authorized
+                        && n.kind == NamespaceKind::File
+                        && uid.is_none()
+                        && gid.is_none()
+                        && size.is_none()
+                        && atime.is_none()
+                        && mtime.is_none()
+                        && requested & !n.mode == 0
+                        && removed != 0
+                        && removed & !0o6000 == 0;
+                    if kill_setid && !owner_or_root {
+                        who.check(&n, WRITE_DATA)?;
+                    } else {
+                        who.check(&n, WRITE_ACL)?;
+                    }
                 }
                 if uid.is_some() || gid.is_some() {
                     who.check(&n, WRITE_OWNER)?;
