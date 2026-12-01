@@ -402,3 +402,54 @@ regressions passed. Next investigate the third foreground edit per small
 file and cold directory lookup/attribute amplification; transfer private
 ownership in the block-mapping path only after measuring it. CapOS and
 broader qualification remain open.
+
+### Native FUSE transport measurements
+
+The native frontend encodes fixed-size entry, attr, open, create, write,
+xattr-size and statfs responses in stack buffers. Authorized POSIX misses
+use a five-second negative dentry TTL; the mount exclusively owns the
+namespace, and ordinary VFS create/link/rename/unlink invalidate these
+entries. Ordered ACL mode remains uncached; positive entry TTL is bounded
+by both parent and child authorization policy. A real kernel fixture
+observed one LOOKUP for 1,000 repeated missing-name stats. Compatibility
+checks exercise create, rename, link, mkdir, symlink and removal after
+cached misses.
+
+Native invalidation notifications support attributes, data ranges and
+individual names. Real mounted tests validate attribute refresh and
+positive-entry invalidation. On Linux 7.0.0-28-generic, invalidating a
+cached negative name after an out-of-band create returned ENOENT and did
+not clear the miss. Do not treat this as success or enable negative caching
+for externally mutable namespaces. Notifications must run outside engine
+locks and request handlers because the kernel can synchronously write back.
+No unconditional notification is added to the hot path.
+
+FUSE_DEV_IOC_CLONE and ownership transfer of receive buffers for writes of
+at least 256 KiB are available for experiments. The latter avoids the
+transport-to-transaction payload copy, keeps compact allocations for small
+writes, and bounds both retained and outstanding full-size buffers to 16.
+At the limit it falls back to compact copying. These mechanisms are opt-in
+via ARGOSFS_FUSE_CLONE_FD=1 and ARGOSFS_FUSE_REUSE_WRITE_BUFFERS=1.
+
+Same candidate Release binary (source based on 5ccf8063), single-member
+host volume, compression disabled, explicit async and direct I/O. Four
+concurrent writers each wrote 96 MiB in 1 MiB calls, fsynced, then four
+threads issued 40,000 repeated missing-name stats in total. Three
+interleaved runs per mode, payload readback verified, medians:
+
+| Transport | Write MiB/s | Missing stat/s |
+|---|---:|---:|
+| Shared fd, compact copy | 100.29 | 36454.32 |
+| Cloned fd, compact copy | 94.81 | 35381.59 |
+| Cloned fd, receive-buffer ownership transfer | 97.69 | 32836.87 |
+
+The preliminary 64 MiB run also failed to show a reliable improvement
+(101.62 / 98.34 / 94.52 MiB/s). No speedup is claimed for clone or buffer
+reuse; default remains shared fd and compact copy. The final bounded-pool
+and notification changes were made after these measurements. The native
+transport does not claim kernel-to-userspace zero-copy: the receive-buffer
+transfer avoids only an extra userspace copy. FUSE-over-io_uring is not
+implemented by this change. The test host reports enable_uring=N;
+the kernel's per-CPU registration and commit-and-fetch lifecycle needs
+a separately qualified transport with a functional kernel capability.
+Do not negotiate FUSE_OVER_IO_URING without such an implementation.
