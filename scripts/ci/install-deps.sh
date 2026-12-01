@@ -52,12 +52,16 @@ apt_get() {
 }
 
 case "${1:-}" in
-	""|--benchmark) ;;
-	*) echo "usage: $0 [--benchmark]" >&2; exit 2 ;;
+	""|--benchmark|--sve) ;;
+	*) echo "usage: $0 [--benchmark|--sve]" >&2; exit 2 ;;
 esac
 
 disable_unused_microsoft_feed
 prefer_stable_ubuntu_mirrors
+if [[ ${1:-} == --sve ]]; then
+	apt_get install -y --no-install-recommends qemu-user
+	exit 0
+fi
 if [[ ${1:-} == --benchmark ]]; then
 	# A failed archive can otherwise consume several minutes per package
 	# before the outer retry even starts. Download separately, so retries
