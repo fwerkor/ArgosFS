@@ -7,6 +7,8 @@ pub(super) struct Edit<'a> {
     changes: TypedChanges,
     pub(super) state: Lifecycle,
     first_id: u64,
+    edit_first_id: u64,
+    discarded: BTreeSet<TypedKey>,
 }
 
 impl<'a> Edit<'a> {
@@ -26,6 +28,8 @@ impl<'a> Edit<'a> {
             tree,
             changes: TypedChanges::new(),
             first_id,
+            edit_first_id: state.next_id,
+            discarded: BTreeSet::new(),
             state,
         })
     }
@@ -65,6 +69,7 @@ impl<'a> Edit<'a> {
     }
     pub(super) fn put(&mut self, key: TypedKey, value: &impl Serialize) -> Result<()> {
         let bytes = encode_edit_record(&key, value)?;
+        self.discarded.remove(&key);
         self.changes.insert(key, Some(bytes));
         Ok(())
     }
@@ -74,15 +79,27 @@ impl<'a> Edit<'a> {
     pub(super) fn is_new_id(&self, id: u64) -> bool {
         id >= self.first_id && id < self.state.next_id
     }
-    pub(super) fn discard_new(&mut self, key: TypedKey) -> Result<()> {
-        match self.changes.remove(&key) {
-            Some(Some(_)) if self.tree.get(key.clone())?.is_none() => Ok(()),
-            Some(Some(_)) | None if self.tree.get(key.clone())?.is_some() => {
-                self.changes.insert(key, None);
-                Ok(())
-            }
-            _ => Err(corrupt("unpublished node is absent from edit overlay")),
+    pub(super) fn discard_new(&mut self, key: TypedKey, id: u64) -> Result<()> {
+        if !self.is_new_id(id) {
+            return Err(corrupt("discard of a certified node"));
         }
+        let local = self.changes.remove(&key);
+        if id >= self.edit_first_id {
+            // The identifier was reserved by this very edit. No certified
+            // or earlier pending record can own it.
+            if matches!(local, Some(Some(_))) && !self.tree.pending.contains_key(&key) {
+                return Ok(());
+            }
+        } else if !matches!(local, Some(None))
+            && matches!(self.tree.pending.get(&key), Some(Some(_)))
+        {
+            // Keep a tombstone for read-your-writes inside this edit, and
+            // tell the overlay publisher that no durable tombstone is needed.
+            self.changes.insert(key.clone(), None);
+            self.discarded.insert(key);
+            return Ok(());
+        }
+        Err(corrupt("unpublished node is absent from edit overlay"))
     }
     pub(super) fn id(&mut self) -> Result<u64> {
         let id = self.state.next_id;
@@ -95,6 +112,14 @@ impl<'a> Edit<'a> {
         let state = self.state;
         self.put(lifecycle_key(), &state)?;
         Ok(self.changes)
+    }
+    pub(super) fn finish_foreground(mut self) -> Result<super::super::ForegroundChanges<TypedKey>> {
+        let state = self.state;
+        self.put(lifecycle_key(), &state)?;
+        Ok(super::super::ForegroundChanges {
+            changes: self.changes,
+            discarded: self.discarded,
+        })
     }
     pub(super) fn view(&self, name: &str) -> Result<View> {
         self.get(view_key(name)?)?
@@ -572,8 +597,8 @@ impl<'a> Edit<'a> {
         let node = self.node(ptr)?;
         let transient = self.is_new_id(ptr.id);
         if transient {
-            self.discard_new(id_key(NODE, ptr.id))?;
-            self.discard_new(id_key(NODE_REF, ptr.id))?;
+            self.discard_new(id_key(NODE, ptr.id), ptr.id)?;
+            self.discard_new(id_key(NODE_REF, ptr.id), ptr.id)?;
         } else {
             self.remove(id_key(NODE, ptr.id));
             self.remove(id_key(NODE_REF, ptr.id));

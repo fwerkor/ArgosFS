@@ -497,8 +497,8 @@ impl Edit<'_> {
         let node = self.ns_node(ptr)?;
         let transient = self.is_new_id(ptr.id);
         if transient {
-            self.discard_new(node_key(ptr.id))?;
-            self.discard_new(node_ref_key(ptr.id))?;
+            self.discard_new(node_key(ptr.id), ptr.id)?;
+            self.discard_new(node_ref_key(ptr.id), ptr.id)?;
         } else {
             self.remove(node_key(ptr.id));
             self.remove(node_ref_key(ptr.id));

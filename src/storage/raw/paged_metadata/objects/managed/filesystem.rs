@@ -1221,8 +1221,8 @@ impl ManagedFilesystem {
         let id = Self::stage_create_node(
             &mut tx, view, parent, name, kind, mode, umask, owner, target, rdev,
         )?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(id)
     }
     /// Atomic batch of regular empty files under a single parent. Uses
@@ -1366,8 +1366,8 @@ impl ManagedFilesystem {
             );
         }
         tx.ns_insert_batch(view, updates)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(inodes)
     }
     #[allow(clippy::too_many_arguments)]
@@ -1557,8 +1557,8 @@ impl ManagedFilesystem {
         }
         inode.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, inode)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
     pub fn removexattr(&mut self, view: &str, id: u64, name: &str) -> Result<()> {
@@ -1575,8 +1575,8 @@ impl ManagedFilesystem {
         }
         inode.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, inode)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
     pub fn set_attributes(
@@ -1604,8 +1604,8 @@ impl ManagedFilesystem {
         }
         inode.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, inode)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
     pub fn directory_quota(&self, view: &str, dir: u64) -> Result<(Option<u64>, u64)> {
@@ -1618,8 +1618,8 @@ impl ManagedFilesystem {
     pub fn set_directory_quota(&mut self, view: &str, dir: u64, limit: Option<u64>) -> Result<()> {
         let mut tx = self.edit()?;
         ns::quota::set_limit(&mut tx, view, dir, limit)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
     pub fn link(&mut self, view: &str, ino: u64, parent: u64, name: &[u8]) -> Result<()> {
@@ -1643,8 +1643,8 @@ impl ManagedFilesystem {
         ns::quota::edge_change(&mut tx, view, parent, ino, true)?;
         ns::set_child(&mut tx, view, parent, name, Some(ino))?;
         Self::touch_dir(&mut tx, view, parent, 0)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
     fn remove_link(
@@ -1707,8 +1707,8 @@ impl ManagedFilesystem {
         let id = ns::child(&tx, view, parent, name)?
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))?;
         Self::remove_link(&mut tx, view, parent, name, id, preserve)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
     pub fn rename(&mut self, view: &str, from: u64, old: &[u8], to: u64, new: &[u8]) -> Result<()> {
@@ -1784,8 +1784,8 @@ impl ManagedFilesystem {
         }
         node.ctime_ns = ns::now_ns();
         ns::set_inode(&mut tx, view, node)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
     /// Atomically exchange two existing directory entries, including
@@ -1852,8 +1852,8 @@ impl ManagedFilesystem {
         b.ctime_ns = a.ctime_ns;
         ns::set_inode(&mut tx, view, a)?;
         ns::set_inode(&mut tx, view, b)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
 
@@ -1871,8 +1871,8 @@ impl ManagedFilesystem {
         tx.remove_inode_blocks(view, id, 0)?;
         tx.ns_set(view, NsKey::Inode(id), None)?;
         tx.ns_set(view, NsKey::Orphan(id), None)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(true)
     }
     pub fn pending_orphans(&self, view: &str, limit: usize) -> Result<Vec<u64>> {
@@ -1961,7 +1961,7 @@ impl ManagedFilesystem {
         node.mode &= !0o6000;
         node.xattrs.remove(ns::SECURITY_CAPABILITY);
         ns::set_inode(&mut tx, view, node)?;
-        let changes = tx.finish()?;
+        let changes = tx.finish_foreground()?;
         self.inner.commit_foreground_payloads(
             changes,
             staged
@@ -2114,7 +2114,7 @@ impl ManagedFilesystem {
         }
         tx.replace_mappings_batch(view, mappings)?;
         tx.ns_insert_batch(view, inodes)?;
-        let changes = tx.finish()?;
+        let changes = tx.finish_foreground()?;
         self.inner.commit_foreground_payloads(
             changes,
             staged
@@ -2221,7 +2221,7 @@ impl ManagedFilesystem {
         node.mode &= !0o6000;
         node.xattrs.remove(ns::SECURITY_CAPABILITY);
         ns::set_inode(&mut tx, view, node)?;
-        let changes = tx.finish()?;
+        let changes = tx.finish_foreground()?;
         self.inner.commit_foreground_payloads(
             changes,
             staged
@@ -2328,8 +2328,8 @@ impl ManagedFilesystem {
         }
         ns::quota::resize(&mut tx, view, ino, old_size, size)?;
         ns::set_inode(&mut tx, view, inode)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit_foreground(changes)?;
+        let changes = tx.finish_foreground()?;
+        self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
 

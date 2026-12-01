@@ -47,6 +47,14 @@ pub(super) enum SnapshotEdit<K> {
 
 /// Sorted, unique changes. None deletes a record; Some(empty) is a value.
 pub type TreeChanges<K> = BTreeMap<K, Option<Vec<u8>>>;
+
+/// Foreground graph edits can prove that a deleted node was allocated after
+/// the durable lifecycle cursor. Such keys exist only in the pending overlay.
+struct ForegroundChanges<K> {
+    changes: TreeChanges<K>,
+    discarded: BTreeSet<K>,
+}
+
 #[cfg(test)]
 pub type Changes = TreeChanges<u64>;
 pub type TypedChanges = TreeChanges<TypedKey>;
@@ -498,22 +506,31 @@ impl<K: TreeKey> MetadataTree<K> {
     /// Accept one already validated foreground edit into a bounded overlay.
     /// All edits in the overlay target the same next certified generation.
     /// The durable identity is not advanced until the entire batch publishes.
+    #[cfg(test)]
     pub(crate) fn commit_foreground(&mut self, changes: TreeChanges<K>) -> Result<()> {
-        self.commit_foreground_with_payloads(changes, Vec::new())
+        self.commit_foreground_edit(ForegroundChanges {
+            changes,
+            discarded: BTreeSet::new(),
+        })
+    }
+
+    fn commit_foreground_edit(&mut self, edit: ForegroundChanges<K>) -> Result<()> {
+        self.commit_foreground_with_payloads(edit, Vec::new())
     }
 
     fn commit_foreground_with_payloads(
         &mut self,
-        changes: TreeChanges<K>,
+        edit: ForegroundChanges<K>,
         payloads: Vec<payload::PendingPayload>,
     ) -> Result<()> {
+        let ForegroundChanges { changes, discarded } = edit;
         if changes.is_empty() && !payloads.is_empty() {
             return Err(ArgosError::Invalid(
                 "deferred payload without metadata ownership edit".into(),
             ));
         }
         if !self.deferred {
-            if !payloads.is_empty() {
+            if !payloads.is_empty() || !discarded.is_empty() {
                 return Err(ArgosError::Invalid(
                     "unexpected deferred payloads in strict mode".into(),
                 ));
@@ -531,10 +548,21 @@ impl<K: TreeKey> MetadataTree<K> {
                 "metadata transaction ID exhausted".into(),
             ));
         }
+        // The graph supplies this evidence only for monotonically allocated
+        // node IDs newer than the certified lifecycle cursor. Check that
+        // every hinted deletion actually removes a visible pending value.
+        for key in &discarded {
+            if !matches!(changes.get(key), Some(None))
+                || !matches!(self.pending.get(key), Some(Some(_)))
+            {
+                return Err(wire::corrupt("invalid unpublished record discard"));
+            }
+        }
         let changes = changes
             .into_iter()
             .map(|(key, value)| {
-                let absent = value.is_none() && self.get_durable(key.clone())?.is_none();
+                let absent = value.is_none()
+                    && (discarded.contains(&key) || self.get_durable(key.clone())?.is_none());
                 Ok((key, value, absent))
             })
             .collect::<Result<Vec<_>>>()?;

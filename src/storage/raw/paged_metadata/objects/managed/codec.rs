@@ -374,7 +374,7 @@ impl ManagedObjectGraph {
         let mut tx = edit::Edit::new(&self.graph.tree)?;
         let (object, payloads) = self.stage_native(&mut tx, view, key, data, layout)?;
         namespace_edit(&mut tx)?;
-        let changes = tx.finish()?;
+        let changes = tx.finish_foreground()?;
         self.commit_foreground_payloads(
             changes,
             std::iter::once((&object.placement.encoding, payloads.as_slice())),

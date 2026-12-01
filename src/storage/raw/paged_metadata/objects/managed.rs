@@ -757,7 +757,7 @@ impl ManagedObjectGraph {
     // repairs, relocations and maintenance retain immediate verification.
     fn commit_foreground_payloads<'a>(
         &mut self,
-        changes: TypedChanges,
+        changes: super::super::ForegroundChanges<TypedKey>,
         objects: impl Iterator<Item = (&'a FileBlock, &'a [Vec<u8>])>,
     ) -> Result<()> {
         let defer = self.graph.tree.deferred();
