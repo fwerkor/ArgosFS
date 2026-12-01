@@ -202,6 +202,27 @@ fn certified_batch_updates_many_records_with_shared_paths() {
 }
 
 #[test]
+fn certified_record_float_roundtrip_regression() {
+    use super::typed::{decode_record, encode_record};
+    // Exact crashing fuzz input, including its record envelope.
+    for (record, expected) in [
+        (
+            b"ARV3\x02\x00\x00\x00\x08\x00\x00\x008368E-69",
+            8.368e-66_f64,
+        ),
+        (
+            b"ARV3\x02\x00\x00\x00\x08\x00\x00\x0054220e24",
+            5.422e28_f64,
+        ),
+    ] {
+        let value: serde_json::Value = decode_record(record).unwrap();
+        let round: serde_json::Value = decode_record(&encode_record(&value).unwrap()).unwrap();
+        assert_eq!(value, round);
+        assert_eq!(value.as_f64().unwrap().to_bits(), expected.to_bits());
+    }
+}
+
+#[test]
 fn certified_record_envelope_and_atomic_parent_index() {
     use super::typed::{decode_record, encode_record, Domain};
     let (_dir, backend, arenas) = fixture(1, 128);
