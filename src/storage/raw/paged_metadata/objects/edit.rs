@@ -131,8 +131,19 @@ impl<'a> Edit<'a> {
         self.put(id_key(NODE_REF, ptr.id), &ledger)
     }
     fn add_object_ref(&mut self, mapping: Mapping) -> Result<()> {
-        let object: Object = self.require(id_key(OBJECT, mapping.object))?;
-        if object.id != mapping.object || object.length != mapping.length {
+        let object_key = id_key(OBJECT, mapping.object);
+        let (id, length) = if self.has_local_change(&object_key) {
+            let object: Object = self.require(object_key)?;
+            (object.id, object.length)
+        } else {
+            // A COW leaf retains edges to existing objects. It only needs
+            // identity and logical length, not a decoded stripe descriptor.
+            self.tree.cached_verified(object_key, |bytes| {
+                let object: Object = decode_record(bytes)?;
+                Ok((object.id, object.length))
+            })?
+        };
+        if id != mapping.object || length != mapping.length {
             return Err(corrupt("logical object mapping mismatch"));
         }
         let key = id_key(OBJECT_REF, mapping.object);

@@ -7,7 +7,6 @@
 use super::Arena;
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -291,7 +290,7 @@ impl AllocationMap {
             self.address(level, index, reference.slot)?,
             &mut bytes,
         )?;
-        let digest: Digest32 = Sha256::digest(bytes).into();
+        let digest: Digest32 = crate::util::sha256(&bytes);
         if digest != reference.hash {
             return Err(ArgosError::Checksum(
                 "physical allocator page digest mismatch".into(),
@@ -375,7 +374,7 @@ impl AllocationMap {
             Ref {
                 slot,
                 free,
-                hash: Sha256::digest(bytes).into(),
+                hash: crate::util::sha256(&bytes),
             },
             bytes,
         ))

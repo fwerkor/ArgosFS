@@ -351,13 +351,19 @@ pub struct PlacementOwner {
 }
 
 fn verify_encoding(encoding: &FileBlock, plaintext: &[u8]) -> Result<()> {
-    if encoding.raw_size == 0
-        || encoding.raw_size != plaintext.len()
-        || encoding.raw_sha256 != hex::encode(Sha256::digest(plaintext))
-        || encoding.stripe_id.is_empty()
-        || encoding.shards.is_empty()
+    if encoding.raw_size != plaintext.len()
+        || encoding.raw_sha256 != crate::util::sha256_hex(plaintext)
     {
         return Err(invalid("encoding does not match verified object bytes"));
+    }
+    verify_placement(encoding)
+}
+
+/// Structural ownership validation shared by the external and native codec
+/// paths. Content verification is deliberately performed before this step.
+fn verify_placement(encoding: &FileBlock) -> Result<()> {
+    if encoding.raw_size == 0 || encoding.stripe_id.is_empty() || encoding.shards.is_empty() {
+        return Err(invalid("empty object encoding"));
     }
     let mut slots = BTreeSet::new();
     for shard in &encoding.shards {
@@ -669,8 +675,7 @@ impl ObjectGraph {
             return Ok(None);
         };
         let data = decode(&object.placement.encoding)?;
-        if data.len() as u64 != object.length || hex::encode(Sha256::digest(&data)) != object.digest
-        {
+        if data.len() as u64 != object.length || crate::util::sha256_hex(&data) != object.digest {
             return Err(ArgosError::Checksum(
                 "logical object content verification failed".into(),
             ));

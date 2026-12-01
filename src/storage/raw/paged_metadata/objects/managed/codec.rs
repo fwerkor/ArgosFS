@@ -97,7 +97,7 @@ fn encode_with(
     }
     let mut compressed =
         crate::data::compression::compress(data, layout.compression, layout.compression_level)?;
-    let digest = hex::encode(Sha256::digest(data));
+    let digest = crate::util::sha256_hex(data);
     let (stripe_id, nonce_hex, encrypted) = if let Some(cipher) = cipher {
         let (nonce, ciphertext) = crypto::encrypt_with_key(
             cipher.key,
@@ -132,12 +132,17 @@ fn encode_with(
             .collect::<Vec<_>>();
         RsCodec::new(k, m)?.encode(&data_shards)?
     };
+    // With a single uncompressed plaintext shard the raw and shard
+    // digests cover exactly the same bytes. The allocator independently
+    // verifies the shard hash before staging any ownership.
+    let identity_payload =
+        k == 1 && m == 0 && !encrypted && layout.compression == Compression::None;
     let encoding = FileBlock {
         layout_id: layout_id(k, m),
         stripe_id,
         raw_offset: 0,
         raw_size: data.len(),
-        raw_sha256: digest,
+        raw_sha256: digest.clone(),
         codec: layout.compression,
         encrypted,
         nonce_hex,
@@ -151,7 +156,11 @@ fn encode_with(
                 disk_id: layout.devices[slot].clone(),
                 location: None,
                 relpath: Default::default(),
-                sha256: hex::encode(Sha256::digest(bytes)),
+                sha256: if identity_payload {
+                    digest.clone()
+                } else {
+                    crate::util::sha256_hex(bytes)
+                },
                 checksum_block_size: 0,
                 subblock_sha256: Vec::new(),
                 size: bytes.len(),
@@ -175,7 +184,7 @@ fn decode_with(
     let recovered = RsCodec::reconstruct_cached(k, m, shards)?;
     for (i, bytes) in recovered.iter().enumerate() {
         if bytes.len() != encoding.shard_size
-            || hex::encode(Sha256::digest(bytes)) != encoding.shards[i].sha256
+            || crate::util::sha256_hex(bytes) != encoding.shards[i].sha256
         {
             return Err(ArgosError::Checksum(
                 "managed RS reconstructed shard mismatch".into(),
@@ -226,8 +235,7 @@ fn decode_data(
         Compression::Zstd => zstd::bulk::decompress(&compressed, encoding.raw_size)
             .map_err(|_| corrupt("managed Zstd decode failed"))?,
     };
-    if data.len() != encoding.raw_size || hex::encode(Sha256::digest(&data)) != encoding.raw_sha256
-    {
+    if data.len() != encoding.raw_size || crate::util::sha256_hex(&data) != encoding.raw_sha256 {
         return Err(ArgosError::Checksum(
             "managed RS object content mismatch".into(),
         ));
@@ -299,17 +307,60 @@ impl ManagedObjectGraph {
         let id = tx.id()?;
         let (encoding, payloads) = self.encode_object(id, data, layout)?;
         self.ensure_layout_available(&encoding)?;
-        let object = Self::stage_object_record(
-            &self.regions,
-            tx,
-            id,
-            encoding,
-            &payloads,
-            |encoding, shards| {
-                self.decode_object(id, encoding, shards.iter().cloned().map(Some).collect())
-            },
-        )?;
+        // prepare_encoding authenticates every exact payload buffer and
+        // allocates its extent. The native encoder already has all shards;
+        // invoking the recovery decoder would rehash them and copy them all.
+        let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads)?;
+        self.verify_native_source(id, &encoding, &payloads, data)?;
+        let object = Self::record_verified_placement(tx, id, encoding)?;
         Ok((object, payloads))
+    }
+    /// Verify the native encoding against the exact caller bytes after
+    /// prepare_encoding has authenticated every shard. This is strictly a
+    /// private construction path; external encodings and degraded reads
+    /// continue to use the full recovery verifier.
+    fn verify_native_source(
+        &self,
+        id: u64,
+        encoding: &FileBlock,
+        payloads: &[Vec<u8>],
+        source: &[u8],
+    ) -> Result<()> {
+        let (k, m) = geometry(encoding)?;
+        verify_placement(encoding)?;
+        if payloads.len() != k + m || encoding.raw_size != source.len() {
+            return Err(corrupt("native encoding source geometry mismatch"));
+        }
+        let epoch = encoding_epoch(encoding)?;
+        if epoch.is_none() && self.active_key_epoch()?.is_some() {
+            return Err(corrupt("plaintext object in encrypted graph"));
+        }
+        if k == 1 && m == 0 && epoch.is_none() && encoding.codec == Compression::None {
+            // The independent shard hash check in prepare_encoding covers
+            // the raw digest as well. Equality with the source is stronger
+            // than rehashing the same source and payload a third time.
+            if payloads[0] != source
+                || encoding.compressed_size != source.len()
+                || encoding.shards[0].sha256 != encoding.raw_sha256
+            {
+                return Err(ArgosError::Checksum(
+                    "native plaintext source mismatch".into(),
+                ));
+            }
+        } else {
+            let cipher = epoch.map(|epoch| self.cipher(id, epoch)).transpose()?;
+            // All encoded shard hashes have already been independently
+            // verified. No shard is missing, so recovery is unnecessary.
+            // Decode the data shards, authenticate the raw digest/AEAD, and
+            // compare exact bytes to the input.
+            let decoded = decode_data(encoding, payloads[..k].to_vec(), cipher.as_ref())?;
+            if decoded != source {
+                return Err(ArgosError::Checksum(
+                    "native decoded source mismatch".into(),
+                ));
+            }
+        }
+        Ok(())
     }
     pub(super) fn write_native_with_edit(
         &mut self,

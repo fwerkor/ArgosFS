@@ -1,7 +1,6 @@
 //! Fixed-size authenticated pages. The logical digest excludes physical page
 //! numbers so replicas with different allocation histories can vote together.
 use crate::error::{ArgosError, Result};
-use sha2::{Digest, Sha256};
 
 pub(super) const PAGE_SIZE: usize = 4096;
 const TRAILER: usize = PAGE_SIZE - 32;
@@ -160,7 +159,7 @@ pub(super) fn corrupt(message: impl Into<String>) -> ArgosError {
 }
 
 fn hash(bytes: &[u8]) -> Hash {
-    Sha256::digest(bytes).into()
+    crate::util::sha256(bytes)
 }
 
 fn write_ptr(out: &mut Vec<u8>, ptr: Option<Ptr>, logical: bool) {
@@ -423,15 +422,30 @@ impl<K: TreeKey> Node<K> {
         out[HEADER..HEADER + payload.len()].copy_from_slice(&payload);
         Ok(out)
     }
+    /// Without physical child addresses the two canonical page images
+    /// coincide. This is common for inline leaves and terminal blob pages.
+    fn address_independent(&self) -> bool {
+        match self {
+            Self::Leaf(entries) => entries.iter().all(|(_, v)| matches!(v, Value::Inline(_))),
+            Self::Blob { next, .. } => next.is_none(),
+            _ => false,
+        }
+    }
+
     pub(super) fn encode(&self) -> Result<(Bytes, Hash)> {
         let mut out = self.encode_body(false)?;
         let physical = hash(&out[..TRAILER]);
         out[TRAILER..].copy_from_slice(&physical);
-        let logical = hash(&self.encode_body(true)?[..TRAILER]);
+        let logical = if self.address_independent() {
+            physical
+        } else {
+            hash(&self.encode_body(true)?[..TRAILER])
+        };
         Ok((out, logical))
     }
     pub(super) fn decode(bytes: &Bytes, expected: Hash) -> Result<Self> {
-        if &bytes[..8] != K::PAGE_MAGIC || hash(&bytes[..TRAILER]) != bytes[TRAILER..] {
+        let physical = hash(&bytes[..TRAILER]);
+        if &bytes[..8] != K::PAGE_MAGIC || physical != bytes[TRAILER..] {
             return Err(ArgosError::Checksum(
                 "metadata page physical checksum mismatch".into(),
             ));
@@ -493,7 +507,16 @@ impl<K: TreeKey> Node<K> {
             }
             _ => return Err(corrupt("unknown or malformed metadata page type")),
         };
-        if !input.0.is_empty() || hash(&node.encode_body(true)?[..TRAILER]) != expected {
+        // Still run the canonical encoder to validate key order, limits,
+        // and padding. Reuse the physical digest only when the canonical
+        // bytes are exactly the bytes already hashed.
+        let canonical = node.encode_body(true)?;
+        let logical = if node.address_independent() && canonical[..TRAILER] == bytes[..TRAILER] {
+            physical
+        } else {
+            hash(&canonical[..TRAILER])
+        };
+        if !input.0.is_empty() || logical != expected {
             return Err(ArgosError::Checksum(
                 "metadata page Merkle digest mismatch".into(),
             ));

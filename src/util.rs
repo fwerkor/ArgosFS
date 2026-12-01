@@ -37,10 +37,24 @@ pub fn now_f64() -> f64 {
         .as_secs_f64()
 }
 
+/// SHA-256 with identical wire output on every architecture. The x86-64
+/// backend has runtime dispatch for both SHA extensions and older SIMD CPUs.
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ring::digest::digest(&ring::digest::SHA256, data)
+            .as_ref()
+            .try_into()
+            .expect("fixed SHA-256 output")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Sha256::digest(data).into()
+    }
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
+    hex::encode(sha256(data))
 }
 
 pub fn content_hash_hex(data: &[u8]) -> String {
@@ -338,6 +352,20 @@ pub fn relative_or_absolute(base: &Path, stored: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dispatched_sha256_matches_portable_reference() {
+        use sha2::{Digest, Sha256};
+        let data: Vec<u8> = (0..1024 * 1024).map(|n| (n % 251) as u8).collect();
+        for n in [0, 1, 55, 56, 63, 64, 65, 4095, 4096, 65536, 262144, 1048576] {
+            let expected: [u8; 32] = Sha256::digest(&data[..n]).into();
+            assert_eq!(super::sha256(&data[..n]), expected);
+        }
+        assert_eq!(
+            super::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -631,7 +631,7 @@ impl ManagedObjectGraph {
             if payload.is_empty()
                 || shard.location.is_some()
                 || shard.size != payload.len()
-                || shard.sha256 != hex::encode(Sha256::digest(payload))
+                || shard.sha256 != crate::util::sha256_hex(payload)
             {
                 return Err(invalid("managed shard template or checksum mismatch"));
             }
@@ -843,6 +843,16 @@ impl ManagedObjectGraph {
     ) -> Result<Object> {
         let encoding = Self::prepare_encoding(regions, tx, encoding, payloads)?;
         verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
+        Self::record_verified_placement(tx, id, encoding)
+    }
+
+    // Callers must validate encoded shard hashes and decoded source content
+    // before staging a placement. This helper does not perform data I/O.
+    fn record_verified_placement(
+        tx: &mut edit::Edit<'_>,
+        id: u64,
+        encoding: FileBlock,
+    ) -> Result<Object> {
         let object = Object {
             id,
             length: encoding.raw_size as u64,
@@ -978,7 +988,7 @@ impl ManagedObjectGraph {
                     .tree
                     .backend
                     .read_shard_at(&extent.disk_id, extent.offset, &mut data);
-            if read.is_ok() && hex::encode(Sha256::digest(&data)) == shard.sha256 {
+            if read.is_ok() && crate::util::sha256_hex(&data) == shard.sha256 {
                 payloads.push(Some(data));
             } else {
                 payloads.push(None);

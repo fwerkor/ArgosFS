@@ -62,7 +62,7 @@ impl ManagedObjectGraph {
                 let mut restored = RsCodec::reconstruct_cached(k, m, shards)?;
                 for (actual, expected) in restored.iter().zip(&encoding.shards) {
                     if actual.len() != expected.size
-                        || hex::encode(Sha256::digest(actual)) != expected.sha256
+                        || crate::util::sha256_hex(actual) != expected.sha256
                     {
                         return Err(ArgosError::Checksum(format!(
                             "replacement reconstructed shard mismatch for object {}",
