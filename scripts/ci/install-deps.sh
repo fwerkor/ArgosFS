@@ -32,7 +32,7 @@ disable_unused_microsoft_feed() {
 
 apt_get() {
 	local attempt
-	local max_attempts=4
+	local max_attempts=${APT_MAX_ATTEMPTS:-4}
 	for ((attempt = 1; attempt <= max_attempts; attempt++)); do
 		if sudo apt-get \
 			-o Acquire::ForceIPv4=true \
@@ -51,46 +51,58 @@ apt_get() {
 	done
 }
 
+use_azure_ubuntu_mirror() {
+	local source
+	if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+		printf '%s\n' 'https://azure.archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+	fi
+	for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+		[[ -f "$source" ]] || continue
+		sudo sed -i 's|https://archive.ubuntu.com/ubuntu|https://azure.archive.ubuntu.com/ubuntu|g' "$source"
+	done
+}
+
+# Download before invoking dpkg, so a mirror outage cannot interrupt package
+# configuration. Apply the same fallback to all required dependency sets.
+install_required_packages() {
+	local -a packages=("$@")
+	if [[ ${GITHUB_ACTIONS:-} == true && $(dpkg --print-architecture) == amd64 ]]; then
+		# Fail over promptly instead of spending every retry on the same mirror.
+		if ! (APT_MAX_ATTEMPTS=1 apt_get -o APT::Update::Error-Mode=any update &&
+			APT_MAX_ATTEMPTS=1 apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"); then
+			echo 'warning: primary Ubuntu archive unavailable; retrying via Azure mirror' >&2
+			use_azure_ubuntu_mirror
+			apt_get -o APT::Update::Error-Mode=any update
+			apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"
+		fi
+	else
+		apt_get -o APT::Update::Error-Mode=any update
+		apt_get install -y --download-only --no-install-recommends "${packages[@]}"
+	fi
+	apt_get install -y --no-download --no-install-recommends "${packages[@]}"
+}
+
 case "${1:-}" in
-	""|--benchmark) ;;
-	*) echo "usage: $0 [--benchmark]" >&2; exit 2 ;;
+	""|--benchmark|--sve) ;;
+	*) echo "usage: $0 [--benchmark|--sve]" >&2; exit 2 ;;
 esac
 
 disable_unused_microsoft_feed
 prefer_stable_ubuntu_mirrors
-if [[ ${1:-} == --benchmark ]]; then
-	# A failed archive can otherwise consume several minutes per package
-	# before the outer retry even starts. Download separately, so retries
-	# never interrupt dpkg while it is configuring installed packages.
-	packages=(
-		build-essential e2fsprogs xfsprogs btrfs-progs f2fs-tools
-		zfsutils-linux fuse3 libssl-dev pkg-config
-	)
-	if ! (apt_get -o APT::Update::Error-Mode=any update &&
-		apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"); then
-		# The hosted amd64 runner normally uses the Azure Ubuntu mirror.
-		# Retry via that independent endpoint if archive.ubuntu.com fails.
-		# Keep package signature verification and the full dependency set.
-		if [[ ${GITHUB_ACTIONS:-} != true || $(dpkg --print-architecture) != amd64 ]]; then
-			exit 1
-		fi
-		echo 'warning: primary Ubuntu archive unavailable; retrying via Azure mirror' >&2
-		if [[ -f /etc/apt/apt-mirrors.txt ]]; then
-			printf '%s\n' 'https://azure.archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-		fi
-		for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-			[[ -f "$source" ]] || continue
-			sudo sed -i 's|https://archive.ubuntu.com/ubuntu|https://azure.archive.ubuntu.com/ubuntu|g' "$source"
-		done
-		apt_get -o APT::Update::Error-Mode=any update
-		apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"
-	fi
-	apt_get install -y --no-download --no-install-recommends "${packages[@]}"
-	exit 0
-fi
+case "${1:-}" in
+	--benchmark)
+		install_required_packages \
+			build-essential e2fsprogs xfsprogs btrfs-progs f2fs-tools \
+			zfsutils-linux fuse3 libssl-dev pkg-config
+		exit 0
+		;;
+	--sve)
+		install_required_packages qemu-user
+		exit 0
+		;;
+esac
 
-apt_get update
-apt_get install -y --no-install-recommends \
+install_required_packages \
 	acl \
 	attr \
 	autoconf \
@@ -106,7 +118,6 @@ apt_get install -y --no-install-recommends \
 	gawk \
 	gettext \
 	git \
-	\
 	libncurses-dev \
 	libssl-dev \
 	pkg-config \

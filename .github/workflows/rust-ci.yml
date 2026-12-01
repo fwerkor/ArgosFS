@@ -264,7 +264,7 @@ jobs:
       - name: Test SVE and SVE2 vector lengths
         if: matrix.arch == 'x86_64'
         run: |
-          sudo apt-get install -y qemu-user
+          scripts/ci/install-deps.sh --sve
           rustup target add aarch64-unknown-linux-musl
           scripts/ci/test-erasure-sve.sh
 
