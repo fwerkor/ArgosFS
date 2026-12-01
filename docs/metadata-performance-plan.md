@@ -696,3 +696,8 @@ Remaining architecture work (do not treat this phase as completion):
 * Repeat matched old-main/candidate long workloads, concurrency, strict
   fallback, fault injection, CapOS and multi-member qualification before
   merging PR383.
+
+Phase 21 was rebased onto bc13c3af, retaining the concurrent kernel-authorized
+set-id removal fix and FUSE qualification notes. The combined source passed
+strict Clippy; the Release benchmark predates these concurrent frontend
+changes and must not be described as a fresh qualification of the combined tip.
