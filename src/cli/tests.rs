@@ -563,7 +563,7 @@ fn mkfs_has_only_one_metadata_format() {
             .command,
         Command::Mkfs { .. }
     ));
-    for flag in ["--paged-metadata", "--legacy-metadata"] {
+    for flag in ["--paged-metadata", "--legacy-metadata", "--arena-size"] {
         assert!(
             matches!(Cli::try_parse_from(["argosfs", "mkfs", "--images", "disk.img", flag]), Err(e) if e.kind() == ErrorKind::UnknownArgument)
         );
