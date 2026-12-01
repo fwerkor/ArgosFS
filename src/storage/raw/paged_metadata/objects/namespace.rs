@@ -540,13 +540,27 @@ impl Edit<'_> {
         Ok(())
     }
     fn ns_create(&mut self, body: NsBody) -> Result<NsRef> {
+        self.ns_create_transferring(body, &[])
+    }
+
+    /// A transferred edge is the exact same authenticated pointer from an
+    /// exclusive, never-certified parent that this edit consumes. The
+    /// caller must discard that parent; the child count is unchanged.
+    fn ns_create_transferring(&mut self, body: NsBody, transferred: &[bool]) -> Result<NsRef> {
         let id = self.id()?;
         let bytes = canonical_binary(&body)?;
         let ptr = body.descriptor_from_canonical(id, &bytes)?;
         if let NsBody::Branch(children) = &body {
-            for child in children {
-                self.ns_add_ref(child)?;
+            if !transferred.is_empty() && transferred.len() != children.len() {
+                return Err(corrupt("namespace transfer mask mismatch"));
             }
+            for (index, child) in children.iter().enumerate() {
+                if !transferred.get(index).copied().unwrap_or(false) {
+                    self.ns_add_ref(child)?;
+                }
+            }
+        } else if !transferred.is_empty() {
+            return Err(corrupt("namespace transfer on leaf"));
         }
         let record = encode_binary_payload(bytes)?;
         let node = std::sync::Arc::new(NsNode { body, refs: 0 });
@@ -640,15 +654,21 @@ impl Edit<'_> {
         &mut self,
         root: &NsRef,
         updates: &[(NsKey, NsValue)],
-    ) -> Result<Vec<NsRef>> {
+        may_consume: bool,
+    ) -> Result<(Vec<NsRef>, bool)> {
         if updates.is_empty() {
-            return Ok(vec![root.clone()]);
+            return Ok((vec![root.clone()], false));
         }
         let node = self.ns_node(root)?;
         if node.refs == 0 {
             return Err(corrupt("unowned batch namespace node"));
         }
-        match node.body {
+        // Only an incoming edge that will be removed by the caller can be
+        // consumed. The monotonic lifecycle bound excludes every node
+        // reachable from either certified recovery root. The count excludes
+        // shared in-flight ownership. On error the whole edit is discarded.
+        let consume = may_consume && self.is_new_id(root.id) && node.refs == 1;
+        let roots = match node.body {
             NsBody::Leaf(entries) => {
                 let mut merged = entries.into_iter().collect::<BTreeMap<_, _>>();
                 for (key, value) in updates {
@@ -661,10 +681,11 @@ impl Edit<'_> {
                 merged
                     .chunks(NS_FANOUT)
                     .map(|part| self.ns_create(NsBody::Leaf(part.to_vec())))
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?
             }
             NsBody::Branch(children) => {
                 let mut output = Vec::new();
+                let mut released = Vec::new();
                 let mut remaining = updates;
                 let count = children.len();
                 for (i, child) in children.iter().enumerate() {
@@ -673,15 +694,44 @@ impl Edit<'_> {
                     } else {
                         remaining.partition_point(|(key, _)| key <= &child.max)
                     };
-                    output.extend(self.ns_batch_update(child, &remaining[..n])?);
+                    if n == 0 {
+                        // Transfer an unchanged outgoing edge only when the
+                        // old parent is consumed. Otherwise create a new edge.
+                        output.push((child.clone(), consume));
+                    } else {
+                        let (next, consumed) =
+                            self.ns_batch_update(child, &remaining[..n], consume)?;
+                        if consume && !consumed {
+                            released.push(child.clone());
+                        }
+                        output.extend(next.into_iter().map(|ptr| (ptr, false)));
+                    }
                     remaining = &remaining[n..];
                 }
-                output
-                    .chunks(NS_FANOUT)
-                    .map(|part| self.ns_create(NsBody::Branch(part.to_vec())))
-                    .collect()
+                let mut roots = Vec::new();
+                for part in output.chunks(NS_FANOUT) {
+                    let body = NsBody::Branch(part.iter().map(|(ptr, _)| ptr.clone()).collect());
+                    let mask = part
+                        .iter()
+                        .map(|(_, transfer)| *transfer)
+                        .collect::<Vec<_>>();
+                    roots.push(self.ns_create_transferring(body, &mask)?);
+                }
+                // New edges are established first, so releasing a replaced
+                // child cannot prematurely free any retained descendants.
+                for child in released {
+                    self.ns_release(&child)?;
+                }
+                roots
             }
+        };
+        if consume {
+            // All old outgoing edges were transferred, released, or
+            // consumed recursively. Do not traverse and release them again.
+            self.discard_new(node_key(root.id), root.id)?;
+            self.discard_new(node_ref_key(root.id), root.id)?;
         }
+        Ok((roots, consume))
     }
     pub(super) fn ns_insert_batch(
         &mut self,
@@ -702,7 +752,7 @@ impl Edit<'_> {
             .take()
             .ok_or_else(|| corrupt("missing namespace root"))?;
         let updates = updates.into_iter().collect::<Vec<_>>();
-        let mut roots = self.ns_batch_update(&old, &updates)?;
+        let (mut roots, consumed) = self.ns_batch_update(&old, &updates, true)?;
         while roots.len() > 1 {
             roots = roots
                 .chunks(NS_FANOUT)
@@ -713,7 +763,9 @@ impl Edit<'_> {
             .pop()
             .ok_or_else(|| corrupt("empty batch namespace root"))?;
         self.ns_add_ref(&root)?;
-        self.ns_retire(old)?;
+        if !consumed {
+            self.ns_retire(old)?;
+        }
         record.namespace = Some(root);
         self.put_cached(view_key(view)?, record)
     }
@@ -1122,10 +1174,9 @@ pub(super) fn child(tx: &Edit<'_>, view: &str, parent: u64, name: &[u8]) -> Resu
     }
 }
 pub(super) fn set_inode(tx: &mut Edit<'_>, view: &str, inode: NamespaceInode) -> Result<()> {
-    tx.ns_set(
+    tx.ns_insert_batch(
         view,
-        NsKey::Inode(inode.id),
-        Some(NsValue::Inode(Box::new(inode))),
+        BTreeMap::from([(NsKey::Inode(inode.id), NsValue::Inode(Box::new(inode)))]),
     )
 }
 pub(super) fn set_child(
