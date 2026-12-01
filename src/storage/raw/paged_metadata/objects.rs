@@ -504,6 +504,9 @@ impl ObjectGraph {
         self.tree.root_hash()
     }
     pub fn lookup(&self, view: &str, key: BlockKey) -> Result<Option<Mapping>> {
+        if let Some(mapping) = self.tree.pending_mappings.get(&(view.to_owned(), key)) {
+            return Ok(Some(*mapping));
+        }
         let view: View = self
             .tree
             .cached_record(view_key(view)?, decode_record)?
@@ -596,9 +599,33 @@ impl ObjectGraph {
             }
         }
     }
+    fn pending_inode_mappings(
+        &self,
+        view: &str,
+        inode: u64,
+    ) -> impl Iterator<Item = (BlockKey, Mapping)> + '_ {
+        let lower = (view.to_owned(), BlockKey { inode, offset: 0 });
+        let upper = (
+            view.to_owned(),
+            BlockKey {
+                inode,
+                offset: u64::MAX,
+            },
+        );
+        self.tree
+            .pending_mappings
+            .range(lower..=upper)
+            .map(|((_, key), mapping)| (*key, *mapping))
+    }
+
     pub fn allocated_sectors(&self, view: &str, inode: u64) -> Result<u64> {
+        let staged: u128 = self
+            .pending_inode_mappings(view, inode)
+            .map(|(_, m)| m.length.div_ceil(512) as u128)
+            .sum();
         let Some(root) = self.view_block_root(view)? else {
-            return Ok(0);
+            return u64::try_from(staged)
+                .map_err(|_| corrupt("allocated sector count exceeds u64"));
         };
         let cache = self.tree.runtime_cache && !self.tree.fenced;
         let mut start = root;
@@ -622,7 +649,12 @@ impl ObjectGraph {
                 *self.block_hint.lock() = Some((self.tree.visible_revision(), root, leaf));
             }
         }
-        u64::try_from(count).map_err(|_| corrupt("allocated sector count exceeds u64"))
+        u64::try_from(
+            count
+                .checked_add(staged)
+                .ok_or_else(|| corrupt("allocated sector count overflow"))?,
+        )
+        .map_err(|_| corrupt("allocated sector count exceeds u64"))
     }
     fn next_data(&self, ptr: NodeRef, inode: u64, offset: u64) -> Result<Option<u64>> {
         if inode < ptr.min.inode
@@ -708,11 +740,39 @@ impl ObjectGraph {
         offset: u64,
         hole: bool,
     ) -> Result<Option<u64>> {
-        match (self.view_block_root(view)?, hole) {
-            (Some(root), true) => Ok(Some(self.contiguous_end(root, inode, offset)?)),
-            (Some(root), false) => self.next_data(root, inode, offset),
-            (None, true) => Ok(Some(offset)),
-            (None, false) => Ok(None),
+        let root = self.view_block_root(view)?;
+        if hole {
+            let mut end = if let Some(root) = root {
+                self.contiguous_end(root, inode, offset)?
+            } else {
+                offset
+            };
+            // Appended ranges start beyond all canonical data for this
+            // inode. A gap terminates the contiguous prefix immediately.
+            for (key, mapping) in self.pending_inode_mappings(view, inode) {
+                if key.offset > end {
+                    break;
+                }
+                end = end.max(
+                    key.offset
+                        .checked_add(mapping.length)
+                        .ok_or_else(|| corrupt("staged mapping overflow"))?,
+                );
+            }
+            Ok(Some(end))
+        } else {
+            let canonical = if let Some(root) = root {
+                self.next_data(root, inode, offset)?
+            } else {
+                None
+            };
+            let staged = self
+                .pending_inode_mappings(view, inode)
+                .find_map(|(key, mapping)| {
+                    (key.offset.saturating_add(mapping.length) > offset)
+                        .then_some(key.offset.max(offset))
+                });
+            Ok(canonical.into_iter().chain(staged).min())
         }
     }
     /// Resolve through the current global object table, never historical
@@ -1075,6 +1135,14 @@ fn materialize_inodes(tree: &TypedMetadata) -> Result<super::ForegroundChanges<T
     let mut edit = edit::Edit::new(tree)?;
     for (view, updates) in grouped {
         edit.ns_materialize_batch(&view, updates)?;
+    }
+    let mapping_views: BTreeSet<_> = tree
+        .pending_mappings
+        .keys()
+        .map(|(view, _)| view.clone())
+        .collect();
+    for view in mapping_views {
+        edit.materialize_mappings(&view)?;
     }
     edit.finish_foreground()
 }

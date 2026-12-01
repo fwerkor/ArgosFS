@@ -1976,12 +1976,8 @@ impl ManagedFilesystem {
         node.xattrs.remove(ns::SECURITY_CAPABILITY);
         ns::set_inode(&mut tx, view, node)?;
         let changes = tx.finish_foreground()?;
-        self.inner.commit_foreground_payloads(
-            changes,
-            staged
-                .iter()
-                .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
-        )?;
+        self.inner
+            .commit_foreground_payloads(changes, staged.into_iter())?;
         Ok(ino)
     }
 
@@ -2062,6 +2058,7 @@ impl ManagedFilesystem {
         let mut tx = self.edit()?;
         let mut staged = Vec::new();
         let mut mappings = BTreeMap::new();
+        let mut append_only = true;
         let mut inodes = Vec::new();
         let mut total_payload = 0usize;
         for &(ino, offset, data) in writes {
@@ -2083,6 +2080,7 @@ impl ManagedFilesystem {
                 let start = current / self.block_size * self.block_size;
                 let within = (current - start) as usize;
                 let amount = (self.block_size as usize - within).min(data.len() - done);
+                append_only &= start >= node.size;
                 let key = BlockKey {
                     inode: ino,
                     offset: start,
@@ -2129,7 +2127,11 @@ impl ManagedFilesystem {
             node.xattrs.remove(ns::SECURITY_CAPABILITY);
             inodes.push(node);
         }
-        tx.replace_mappings_batch(view, mappings)?;
+        if append_only && tx.tree.deferred() {
+            tx.stage_append_mappings(view, mappings)?;
+        } else {
+            tx.replace_mappings_batch(view, mappings)?;
+        }
         if tx.tree.deferred() {
             for inode in inodes {
                 tx.stage_file_inode(view, inode)?;
@@ -2149,12 +2151,8 @@ impl ManagedFilesystem {
             )?;
         }
         let changes = tx.finish_foreground()?;
-        self.inner.commit_foreground_payloads(
-            changes,
-            staged
-                .iter()
-                .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
-        )?;
+        self.inner
+            .commit_foreground_payloads(changes, staged.into_iter())?;
         Ok(())
     }
     /// Punch a hole without changing the inode size. Whole mapped
@@ -2256,12 +2254,8 @@ impl ManagedFilesystem {
         node.xattrs.remove(ns::SECURITY_CAPABILITY);
         ns::set_inode(&mut tx, view, node)?;
         let changes = tx.finish_foreground()?;
-        self.inner.commit_foreground_payloads(
-            changes,
-            staged
-                .iter()
-                .map(|(encoding, payloads)| (encoding, payloads.as_slice())),
-        )?;
+        self.inner
+            .commit_foreground_payloads(changes, staged.into_iter())?;
         Ok(())
     }
     /// Shrink removes whole covered Block subtrees without enumerating

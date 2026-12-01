@@ -665,23 +665,34 @@ impl ManagedObjectGraph {
     }
 
     fn persist_payloads(&mut self, encoding: &FileBlock, payloads: &[Vec<u8>]) -> Result<()> {
-        self.persist_payload_batches(std::iter::once((encoding, payloads)), false)
-            .map(|_| ())
+        self.persist_payload_batches(
+            std::iter::once((encoding, payloads.iter().map(Vec::as_slice))),
+            false,
+        )
+        .map(|_| ())
     }
 
     /// One data durability barrier per device per compound transaction.
     /// Each device receives its own ordered batch; independent devices
     /// run concurrently. All scoped workers finish before publication or
     /// error return, so no late I/O can target a reused extent.
-    fn persist_payload_batches<'a>(
+    fn persist_payload_batches<E, I, P>(
         &mut self,
-        objects: impl Iterator<Item = (&'a FileBlock, &'a [Vec<u8>])>,
+        objects: impl Iterator<Item = (E, I)>,
         defer: bool,
-    ) -> Result<Vec<super::super::payload::PendingPayload>> {
+    ) -> Result<Vec<super::super::payload::PendingPayload>>
+    where
+        E: std::borrow::Borrow<FileBlock>,
+        I: IntoIterator<Item = P>,
+        I::IntoIter: ExactSizeIterator,
+        P: AsRef<[u8]> + Into<Vec<u8>> + Sync,
+    {
         let tree = &mut self.graph.tree;
         let result = (|| {
-            let mut batches = BTreeMap::<String, Vec<(u64, u64, &[u8])>>::new();
+            let mut batches = BTreeMap::<String, Vec<(u64, u64, P)>>::new();
             for (encoding, payloads) in objects {
+                let encoding = encoding.borrow();
+                let payloads = payloads.into_iter();
                 if encoding.shards.len() != payloads.len() {
                     return Err(corrupt("prepared shard count mismatch"));
                 }
@@ -697,14 +708,18 @@ impl ManagedObjectGraph {
                 }
             }
             let backend = &*tree.backend;
-            let persist = |disk: &String, batch: &[(u64, u64, &[u8])]| -> Result<()> {
+            let persist = |disk: &String, batch: &[(u64, u64, P)]| -> Result<()> {
                 let writes = batch
                     .iter()
-                    .map(|(offset, _, data)| (*offset, *data))
+                    .map(|(offset, _, data)| (*offset, data.as_ref()))
                     .collect::<Vec<_>>();
                 backend.write_batch(disk, &writes)?;
                 if !defer {
-                    super::super::payload::verify_batch(backend, disk, batch)?;
+                    let verify = batch
+                        .iter()
+                        .map(|(offset, length, data)| (*offset, *length, data.as_ref()))
+                        .collect::<Vec<_>>();
+                    super::super::payload::verify_batch(backend, disk, &verify)?;
                 }
                 Ok(())
             };
@@ -741,7 +756,7 @@ impl ManagedObjectGraph {
                             disk: disk.clone(),
                             offset,
                             length,
-                            bytes: bytes.to_vec(),
+                            bytes: bytes.into(),
                         }
                     })
                 })
@@ -755,10 +770,10 @@ impl ManagedObjectGraph {
 
     // Only foreground edits participate in deferred data durability. Offline
     // repairs, relocations and maintenance retain immediate verification.
-    fn commit_foreground_payloads<'a>(
+    fn commit_foreground_payloads<E: std::borrow::Borrow<FileBlock>>(
         &mut self,
         changes: super::super::ForegroundChanges<TypedKey>,
-        objects: impl Iterator<Item = (&'a FileBlock, &'a [Vec<u8>])>,
+        objects: impl Iterator<Item = (E, Vec<Vec<u8>>)>,
     ) -> Result<()> {
         let defer = self.graph.tree.deferred();
         let pending = self.persist_payload_batches(objects, defer)?;

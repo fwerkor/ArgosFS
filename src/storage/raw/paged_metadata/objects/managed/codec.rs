@@ -377,7 +377,7 @@ impl ManagedObjectGraph {
         let changes = tx.finish_foreground()?;
         self.commit_foreground_payloads(
             changes,
-            std::iter::once((&object.placement.encoding, payloads.as_slice())),
+            std::iter::once((&object.placement.encoding, payloads)),
         )?;
         Ok(object.id)
     }

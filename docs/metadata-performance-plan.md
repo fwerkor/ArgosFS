@@ -770,3 +770,64 @@ The combined source passes 349 library tests (12 ignored) and strict
 Clippy, including the added typed entry undo test. The performance figures
 and real FUSE tests above precede the concurrent capacity changes; a fresh
 combined-tip Release comparison remains necessary.
+
+### Phase 23: append mapping workset and owned payload buffers
+
+Extend the typed deferred workset to append-only block mappings. Eligibility
+requires every written block start to be at or beyond the inode's pre-write
+EOF; distinct compound-write inodes retain this condition independently.
+Every new mapping owns an explicit temporary object reference. The object,
+placement and allocator records participate in the ordinary deferred edit.
+The logical block tree is constructed at the drain, in one sorted update
+per view. Canonical leaves acquire references before temporary ownership is
+released; net reference changes cancel. Overwrites, range removal,
+truncation and other canonical block mutations first materialize the
+pending mappings in the same private edit. No extent is released early.
+
+Point resolution and read-after-write consult the staged mapping.
+Allocated-sector accounting adds the disjoint staged ranges; SEEK_DATA
+and SEEK_HOLE merge canonical and staged append ranges. Snapshots and
+control operations retain their existing drain barriers. Capacity pressure
+includes mapping work (bounded at 4096 entries), and the recoverable ENOSPC
+undo records restore pending mappings together with their object records
+and payloads. Strict mode uses the original immediate canonical path.
+No on-disk schema change.
+
+Foreground encoded shard buffers now move directly into the deferred
+verification batch instead of being copied after device writes. Offline
+and borrowed-buffer callers retain the existing synchronous write/readback
+path. Independent byte-for-byte verification, payload write ordering and
+fencing remain unchanged.
+
+Same-host explicit-async full workload, 128 MiB sequential / 2048 files,
+three alternating Release runs against 5c9bea8e:
+
+| Metric | Baseline | Phase 23 |
+|---|---:|---:|
+| Sequential write (MiB/s) | 100.21 | 111.89 |
+| Sequential read (MiB/s) | 3133.53 | 3863.44 |
+| Small create (/s) | 389.60 | 382.17 |
+| Small stat (/s) | 4966.26 | 4376.47 |
+
+Sequential write pairs: 100.21 -> 105.12, 98.89 -> 112.14,
+104.85 -> 111.89; median +11.7%. Read measurements vary substantially.
+Create median -1.9%, stat -11.9%; do not claim universal improvement.
+Retain the write-path improvements and investigate separate cold stat
+and cache expiry, including pending-map overhead, before final
+qualification. Baseline and candidate Release SHA-256 prefixes 2c5accd0
+and e08eac39 verified. Full final library suite: 350 passed, 12 ignored.
+Strict Clippy, actual FUSE writeback/crash and ordered ACL passed.
+Focused regression covers staged append reads, sector/seek accounting,
+overwrite, hole punch, truncation, snapshot, sync, reopen, audit and
+capacity-undo mapping restoration.
+
+The append-only workset is intentionally narrower than general
+overwrite/range deltas. The global frontend write lock still covers
+allocation, encoding and device writes; independently versioned extent
+reservations, ordered completion and revalidation remain necessary for
+safe pipeline decoupling. Do not confuse the owned-buffer optimization
+with parallel write execution. Before expanding the workset, reprofile
+the pressure-triggered publication, object allocation and native
+device readback costs. Multi-member, strict-mode and CapOS qualification,
+longer concurrency workloads and a freshly interleaved old-main
+comparison remain open.

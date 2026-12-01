@@ -1035,6 +1035,7 @@ fn deferred_background_enospc_retains_pending_work() {
             verified: DecodedCache::default(),
             inodes: BTreeMap::new(),
             entries: BTreeMap::new(),
+            mappings: BTreeMap::new(),
             materialize_inodes: None,
         },
         Vec::new(),
@@ -1062,12 +1063,24 @@ fn deferred_entry_workset_undo_restores_accepted_names() {
     let old = ("live".to_owned(), 1, b"accepted".to_vec());
     let new = ("live".to_owned(), 1, b"rejected".to_vec());
     let other = ("live".to_owned(), 1, b"retained".to_vec());
+    let mapping_key = (
+        "live".to_owned(),
+        objects::BlockKey {
+            inode: 2,
+            offset: 0,
+        },
+    );
+    let mapping = objects::Mapping {
+        object: 42,
+        length: 512,
+    };
     let initial = ForegroundChanges {
         changes: TypedChanges::new(),
         discarded: BTreeSet::new(),
         verified: DecodedCache::default(),
         inodes: BTreeMap::new(),
         entries: BTreeMap::from([(old.clone(), Some(2)), (other.clone(), Some(3))]),
+        mappings: BTreeMap::from([(mapping_key.clone(), Some(mapping))]),
         materialize_inodes: None,
     };
     tree.stage_foreground(initial, Vec::new()).unwrap();
@@ -1079,13 +1092,16 @@ fn deferred_entry_workset_undo_restores_accepted_names() {
         verified: DecodedCache::default(),
         inodes: BTreeMap::new(),
         entries: BTreeMap::from([(old.clone(), None), (new.clone(), Some(4))]),
+        mappings: BTreeMap::from([(mapping_key.clone(), None)]),
         materialize_inodes: None,
     };
     let undo = tree.pending_undo(&update);
     tree.stage_foreground(update, Vec::new()).unwrap();
     assert!(!tree.pending_entries.contains_key(&old));
     assert_eq!(tree.pending_entries.get(&new), Some(&4));
+    assert!(!tree.pending_mappings.contains_key(&mapping_key));
     tree.restore_pending(undo);
+    assert_eq!(tree.pending_mappings.get(&mapping_key), Some(&mapping));
     assert_eq!(tree.pending_entries.get(&old), Some(&2));
     assert_eq!(tree.pending_entries.get(&other), Some(&3));
     assert!(!tree.pending_entries.contains_key(&new));

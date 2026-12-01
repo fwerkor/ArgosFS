@@ -3006,3 +3006,81 @@ fn managed_typed_create_visible_rank_and_structural_mutation() {
     assert_eq!(fs.readdir("saved", dir, None, 100).unwrap().0.len(), 50);
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_deferred_append_mapping_visibility_and_ownership() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let id = fs
+        .create("live", 1, b"append", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let b = fs.block_size();
+    fs.write_at("live", id, 0, &vec![1; b as usize], &layout)
+        .unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.set_deferred_metadata(true).unwrap();
+    let before = fs.txid();
+    fs.write_at("live", id, b, &vec![2; b as usize], &layout)
+        .unwrap();
+    fs.write_at("live", id, 3 * b, b"abc", &layout).unwrap();
+    assert_eq!(fs.txid(), before);
+    assert_eq!(
+        fs.stat("live", id).unwrap().allocated_sectors,
+        2 * b / 512 + 1
+    );
+    assert_eq!(fs.read_at("live", id, b, 8).unwrap(), vec![2; 8]);
+    assert_eq!(fs.read_at("live", id, 3 * b, 3).unwrap(), b"abc");
+    assert_eq!(
+        fs.seek_data_or_hole("live", id, 0, libc::SEEK_HOLE)
+            .unwrap(),
+        2 * b
+    );
+    assert_eq!(
+        fs.seek_data_or_hole("live", id, 2 * b, libc::SEEK_DATA)
+            .unwrap(),
+        3 * b
+    );
+    assert_eq!(
+        fs.seek_data_or_hole("live", id, 3 * b, libc::SEEK_HOLE)
+            .unwrap(),
+        3 * b + 3
+    );
+    assert_eq!(fs.stat("saved", id).unwrap().size, b);
+    // An overwrite consumes the staged edges in the same edit; the
+    // previous certified snapshot is not modified.
+    fs.write_at("live", id, b + 4, b"XYZ", &layout).unwrap();
+    assert_eq!(
+        fs.read_at("live", id, b, 8).unwrap(),
+        b"\x02\x02\x02\x02XYZ\x02"
+    );
+    fs.write_at("live", id, 4 * b, b"tail", &layout).unwrap();
+    fs.punch_hole("live", id, 3 * b, b, &layout).unwrap();
+    assert_eq!(
+        fs.seek_data_or_hole("live", id, 2 * b, libc::SEEK_DATA)
+            .unwrap(),
+        4 * b
+    );
+    fs.truncate("live", id, 2 * b, &layout).unwrap();
+    assert_eq!(fs.stat("live", id).unwrap().allocated_sectors, 2 * b / 512);
+    fs.sync().unwrap();
+    fs.audit().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.stat("live", id).unwrap().size, 2 * b);
+    assert_eq!(fs.read_at("live", id, b + 4, 3).unwrap(), b"XYZ");
+    assert_eq!(fs.read_at("saved", id, 0, 8).unwrap(), vec![1; 8]);
+    fs.audit().unwrap();
+}

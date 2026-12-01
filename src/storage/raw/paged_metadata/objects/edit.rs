@@ -22,6 +22,7 @@ pub(super) struct Edit<'a> {
     verified: super::super::DecodedCache<TypedKey>,
     pub(super) inode_changes: super::super::InodeChanges,
     pub(super) entry_changes: super::super::EntryChanges,
+    mapping_changes: super::super::MappingChanges,
     object_counts: BTreeMap<u64, (u64, u64)>,
     block_ledgers: BTreeMap<TypedKey, LedgerEdit<NodeRef>>,
     pub(super) namespace_ledgers: BTreeMap<TypedKey, LedgerEdit<namespace::NsRef>>,
@@ -51,6 +52,7 @@ impl<'a> Edit<'a> {
             verified: Default::default(),
             inode_changes: Default::default(),
             entry_changes: Default::default(),
+            mapping_changes: Default::default(),
             object_counts: BTreeMap::new(),
             block_ledgers: BTreeMap::new(),
             namespace_ledgers: BTreeMap::new(),
@@ -264,6 +266,8 @@ impl<'a> Edit<'a> {
             || !self.tree.pending_inodes.is_empty()
             || !self.entry_changes.is_empty()
             || !self.tree.pending_entries.is_empty()
+            || !self.mapping_changes.is_empty()
+            || !self.tree.pending_mappings.is_empty()
         {
             return Err(corrupt("direct commit with unmaterialized inode workset"));
         }
@@ -286,6 +290,7 @@ impl<'a> Edit<'a> {
             verified: self.verified,
             inodes: self.inode_changes,
             entries: self.entry_changes,
+            mappings: self.mapping_changes,
             materialize_inodes: Some(super::materialize_inodes),
         })
     }
@@ -608,6 +613,7 @@ impl<'a> Edit<'a> {
         if lower > upper {
             return Ok(());
         }
+        self.materialize_mappings(name)?;
         let mut view = self.view(name)?;
         if !view.writable {
             return Err(ArgosError::PermissionDenied(
@@ -744,7 +750,76 @@ impl<'a> Edit<'a> {
         Ok((roots, consume))
     }
 
+    /// Append-only mappings are disjoint from the pre-write file's
+    /// logical extent. Each staged mapping owns one object reference
+    /// until the canonical leaf acquires it. This is not an unowned
+    /// payload or a second persistent mapping index.
+    pub(super) fn stage_append_mappings(
+        &mut self,
+        view: &str,
+        updates: BTreeMap<BlockKey, Mapping>,
+    ) -> Result<()> {
+        if !self.tree.deferred() {
+            return self.replace_mappings_batch(view, updates);
+        }
+        if !self.view(view)?.writable {
+            return Err(ArgosError::PermissionDenied(
+                "immutable logical view".into(),
+            ));
+        }
+        for (key, mapping) in updates {
+            let staged = (view.to_owned(), key);
+            if self.mapping_changes.contains_key(&staged)
+                || self.tree.pending_mappings.contains_key(&staged)
+            {
+                return Err(corrupt("duplicate staged append mapping"));
+            }
+            self.add_object_ref(mapping)?;
+            self.mapping_changes.insert(staged, Some(mapping));
+        }
+        Ok(())
+    }
+
+    pub(super) fn materialize_mappings(&mut self, view: &str) -> Result<()> {
+        if self.tree.pending_mappings.is_empty() && self.mapping_changes.is_empty() {
+            return Ok(());
+        }
+        let mut updates = BTreeMap::new();
+        for ((v, key), mapping) in &self.tree.pending_mappings {
+            if v == view && !self.mapping_changes.contains_key(&(v.clone(), *key)) {
+                updates.insert(*key, *mapping);
+            }
+        }
+        for ((v, key), mapping) in &self.mapping_changes {
+            if v == view {
+                if let Some(mapping) = mapping {
+                    updates.insert(*key, *mapping);
+                }
+            }
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        // The new leaves acquire their references first. Drop the
+        // temporary owner only once the new canonical root is complete.
+        self.replace_mappings_canonical(view, updates.clone())?;
+        for (key, mapping) in updates {
+            self.release_object_ref(mapping)?;
+            self.mapping_changes.insert((view.to_owned(), key), None);
+        }
+        Ok(())
+    }
+
     pub(super) fn replace_mappings_batch(
+        &mut self,
+        view: &str,
+        updates: BTreeMap<BlockKey, Mapping>,
+    ) -> Result<()> {
+        self.materialize_mappings(view)?;
+        self.replace_mappings_canonical(view, updates)
+    }
+
+    fn replace_mappings_canonical(
         &mut self,
         name: &str,
         updates: BTreeMap<BlockKey, Mapping>,
@@ -794,6 +869,7 @@ impl<'a> Edit<'a> {
         key: BlockKey,
         mapping: Option<Mapping>,
     ) -> Result<()> {
+        self.materialize_mappings(name)?;
         let mut view = self.view(name)?;
         if !view.writable {
             return Err(ArgosError::PermissionDenied(
