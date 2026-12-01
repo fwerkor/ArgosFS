@@ -6,7 +6,11 @@ use std::{
     path::Path,
     time::{Duration, SystemTime},
 };
+mod buffer;
+pub use buffer::WritePayload;
 mod filesystem;
+mod notify;
+pub use notify::Notifier;
 mod reply;
 mod session;
 mod wire;
@@ -175,6 +179,7 @@ pub struct Config {
     pub n_threads: Option<usize>,
 }
 pub struct KernelConfig {
+    notifier: Notifier,
     supported: u64,
     enabled: u64,
     max_write: u32,
@@ -184,6 +189,9 @@ pub struct KernelConfig {
     congestion_threshold: u16,
 }
 impl KernelConfig {
+    pub fn notifier(&self) -> Notifier {
+        self.notifier.clone()
+    }
     pub fn add_capabilities(&mut self, flags: InitFlags) -> Result<(), InitFlags> {
         let missing = flags.0 & !self.supported;
         if missing != 0 {

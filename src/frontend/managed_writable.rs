@@ -583,25 +583,32 @@ impl Filesystem for ManagedWritable {
             let result = (|| {
                 let directory = s.stat(parent.0)?;
                 who.check(&directory, EXECUTE)?;
+                let entry_ttl = attribute_ttl(kernel_posix_acl, &directory);
                 let id = match name.as_bytes() {
-                    b"." => return Ok(directory),
-                    b".." => directory.parent,
-                    _ => s.child(parent.0, &name)?,
+                    b"." => return Ok((Some(directory), entry_ttl)),
+                    b".." => Some(directory.parent),
+                    _ => s
+                        .namespace_cache
+                        .lookup(&s.fs, &s.view, parent.0, name.as_bytes())?,
                 };
-                s.stat(id)
+                Ok((id.map(|id| s.stat(id)).transpose()?, entry_ttl))
             })();
             match result {
-                Ok(n) => {
+                Ok((Some(n), entry_ttl)) => {
                     s.lookup_ref(n.id);
-                    // Kernel POSIX mode may cache positive dentries; ordered
-                    // ACL mode keeps lookup and attributes daemon-authoritative.
+                    let attr_ttl = attribute_ttl(kernel_posix_acl, &n);
                     reply.entry_with_ttls(
-                        &attribute_ttl(kernel_posix_acl, &n),
-                        &attribute_ttl(kernel_posix_acl, &n),
+                        &attr_ttl,
+                        &entry_ttl.min(attr_ttl),
                         &attr(&n),
                         Generation(0),
                     );
                 }
+                // The exclusive lease prevents out-of-band namespace changes.
+                // Linux VFS invalidates dentries on create/link/rename/unlink.
+                // Never cache a denial or an ordered-ACL lookup.
+                Ok((None, entry_ttl)) if !entry_ttl.is_zero() => reply.negative(&entry_ttl),
+                Ok((None, _)) => reply.error(Errno::from_i32(libc::ENOENT)),
                 Err(e) => reply.error(errno(&e)),
             }
         });
@@ -1007,7 +1014,7 @@ impl Filesystem for ManagedWritable {
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
-        data: &[u8],
+        data: WritePayload,
         _: WriteFlags,
         _: OpenFlags,
         _: Option<LockOwner>,
@@ -1510,7 +1517,11 @@ impl Filesystem for ManagedWritable {
                 // With kernel permissions active, fallback to ordinary
                 // READDIR is preferable to leaking cached inaccessible attrs.
                 let search = who.check(&node, EXECUTE).is_ok();
-                let ttl = if search { ATTR_TTL } else { TTL };
+                let ttl = if search {
+                    attribute_ttl(true, &node)
+                } else {
+                    TTL
+                };
                 if offset == 0 && reply.add(ino, 1, ".", &ttl, &attr(&node), Generation(0)) {
                     return Ok(());
                 }
@@ -1542,7 +1553,7 @@ impl Filesystem for ManagedWritable {
                         index = index.checked_add(1).ok_or_else(|| {
                             ArgosError::Invalid("directory cookie overflow".into())
                         })?;
-                        let ttl = if search { attribute_ttl(true, &n) } else { TTL };
+                        let ttl = ttl.min(attribute_ttl(true, &n));
                         if reply.add(
                             INodeNo(*id),
                             index + 2,

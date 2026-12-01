@@ -96,7 +96,7 @@ pub trait Filesystem: Send + Sync + 'static {
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
-        data: &[u8],
+        data: WritePayload,
         _: WriteFlags,
         _: OpenFlags,
         _: Option<LockOwner>,

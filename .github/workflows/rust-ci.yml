@@ -433,7 +433,7 @@ jobs:
           set -euo pipefail
           binary=$(cargo test --release --locked --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' | tail -n 1)
           test -x "$binary"
-          for test in managed_namespace_readonly_fuse_snapshot_mount managed_namespace_writable_fuse_open_unlink_and_reopen mounted_configuration_preserves_open_handles_and_history; do
+          for test in managed_namespace_readonly_fuse_snapshot_mount managed_namespace_writable_fuse_open_unlink_and_reopen mounted_configuration_preserves_open_handles_and_history native_fuse_precise_cache_invalidation; do
             "$binary" --list | grep -E "::${test}: test$"
             sudo "$binary" "$test" --ignored --nocapture
           done

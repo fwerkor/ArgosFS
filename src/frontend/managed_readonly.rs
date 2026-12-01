@@ -115,25 +115,27 @@ impl Filesystem for ManagedReadonly {
             Identity::check_request(req, &directory, EXECUTE)?;
             let entry_ttl = self.ttl(&directory);
             let id = match name.as_bytes() {
-                b"." => return Ok((directory, entry_ttl)),
-                b".." => directory.parent,
+                b"." => return Ok((Some(directory), entry_ttl)),
+                b".." => Some(directory.parent),
                 name => self
                     .namespace_cache
-                    .lookup(&self.fs, &self.view, parent.0, name)?
-                    .ok_or_else(|| ArgosError::NotFound("directory entry".into()))?,
+                    .lookup(&self.fs, &self.view, parent.0, name)?,
             };
-            Ok((self.stat(id)?, entry_ttl))
+            Ok((id.map(|id| self.stat(id)).transpose()?, entry_ttl))
         })();
         match result {
-            Ok((node, entry_ttl)) => reply.entry_with_ttls(
+            Ok((Some(node), entry_ttl)) => reply.entry_with_ttls(
                 &self.ttl(&node),
                 &entry_ttl.min(self.ttl(&node)),
                 &attr(&node),
                 Generation(0),
             ),
+            Ok((None, entry_ttl)) if !entry_ttl.is_zero() => reply.negative(&entry_ttl),
+            Ok((None, _)) => reply.error(Errno::from_i32(libc::ENOENT)),
             Err(err) => reply.error(errno(&err)),
         }
     }
+
     fn getattr(&self, req: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         match self.stat(ino.0).and_then(|n| {
             Identity::check_request(req, &n, READ_ATTRIBUTES)?;

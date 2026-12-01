@@ -679,6 +679,35 @@ def check_statfs_during_concurrent_sync_writes(root):
     log("passed", "statfs-under-parallel-sync-write", f"max_latency_sec={max(latencies):.3f}")
 
 
+def check_negative_dentry_coherence(root):
+    # Populate negative dentries, then exercise the kernel's invalidation
+    # on every namespace operation that can replace them.
+    first = path(root, b"negative-cache-first")
+    second = path(root, b"negative-cache-second")
+    linked = path(root, b"negative-cache-link")
+    directory = path(root, b"negative-cache-dir")
+    for name in (first, second, linked, directory):
+        require(not os.path.lexists(name), "unexpected existing negative-cache fixture")
+        require(not os.path.lexists(name), "inconsistent cached miss")
+    with open(first, "wb") as f:
+        f.write(b"negative cache coherence")
+    require(os.path.isfile(first), "cached miss survived create")
+    os.rename(first, second)
+    require(not os.path.lexists(first) and os.path.isfile(second), "rename left stale dentry")
+    os.link(second, linked)
+    require(os.stat(second).st_ino == os.stat(linked).st_ino, "cached miss survived link")
+    os.mkdir(directory)
+    require(os.path.isdir(directory), "cached miss survived mkdir")
+    os.unlink(linked)
+    require(not os.path.lexists(linked), "unlink left stale positive dentry")
+    os.symlink(b"negative-cache-second", linked)
+    require(os.path.islink(linked), "cached miss survived symlink")
+    os.unlink(linked)
+    os.unlink(second)
+    os.rmdir(directory)
+    require(not os.path.lexists(directory), "rmdir left stale positive dentry")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(f"usage: {sys.argv[0]} MOUNTPOINT")
@@ -688,6 +717,7 @@ def main():
 
     checks = [
         check_file_io,
+        check_negative_dentry_coherence,
         check_metadata,
         check_xattrs,
         check_xattr_lifecycle,

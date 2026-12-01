@@ -17,12 +17,51 @@ impl Encode for Vec<u8> {
         self.extend_from_slice(&n.to_ne_bytes());
     }
 }
+// Fixed-size wire responses never need a heap allocation.
+struct Fixed<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+impl<const N: usize> Fixed<N> {
+    fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+    fn append(&mut self, bytes: &[u8]) {
+        self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+}
+impl<const N: usize> std::ops::Deref for Fixed<N> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+impl<const N: usize> Encode for Fixed<N> {
+    fn u16(&mut self, n: u16) {
+        self.append(&n.to_ne_bytes());
+    }
+    fn u32(&mut self, n: u32) {
+        self.append(&n.to_ne_bytes());
+    }
+    fn u64(&mut self, n: u64) {
+        self.append(&n.to_ne_bytes());
+    }
+}
 pub(super) fn send(fd: &File, unique: u64, error: i32, data: &[u8]) -> io::Result<()> {
+    send_status(fd, unique, -error, data)
+}
+
+/// Positive status with unique=0 is a kernel notification, not an errno.
+pub(super) fn send_status(fd: &File, unique: u64, status: i32, data: &[u8]) -> io::Result<()> {
     let len = u32::try_from(16usize + data.len())
         .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
     let mut header = [0; 16];
     header[..4].copy_from_slice(&len.to_ne_bytes());
-    header[4..8].copy_from_slice(&(-error).to_ne_bytes());
+    header[4..8].copy_from_slice(&status.to_ne_bytes());
     header[8..].copy_from_slice(&unique.to_ne_bytes());
     let iov = [
         libc::iovec {
@@ -123,7 +162,7 @@ impl ReplyXattr {
         self.0.finish(0, bytes);
     }
     pub fn size(self, size: u32) {
-        let mut b = Vec::with_capacity(8);
+        let mut b = Fixed::<8>::new();
         b.u32(size);
         b.u32(0);
         self.0.finish(0, &b);
@@ -132,7 +171,7 @@ impl ReplyXattr {
 fn time(t: SystemTime) -> Duration {
     t.duration_since(UNIX_EPOCH).unwrap_or_default()
 }
-fn attr(b: &mut Vec<u8>, a: &FileAttr) {
+fn attr(b: &mut impl Encode, a: &FileAttr) {
     let times = [time(a.atime), time(a.mtime), time(a.ctime)];
     for n in [a.ino.0, a.size, a.blocks] {
         b.u64(n);
@@ -155,7 +194,7 @@ fn attr(b: &mut Vec<u8>, a: &FileAttr) {
         b.u32(n);
     }
 }
-fn entry(b: &mut Vec<u8>, at: &Duration, et: &Duration, a: &FileAttr, g: Generation) {
+fn entry(b: &mut impl Encode, at: &Duration, et: &Duration, a: &FileAttr, g: Generation) {
     for n in [a.ino.0, g.0, et.as_secs(), at.as_secs()] {
         b.u64(n);
     }
@@ -163,24 +202,32 @@ fn entry(b: &mut Vec<u8>, at: &Duration, et: &Duration, a: &FileAttr, g: Generat
     b.u32(at.subsec_nanos());
     attr(b, a);
 }
-fn opened(b: &mut Vec<u8>, h: FileHandle, f: FopenFlags) {
+fn opened(b: &mut impl Encode, h: FileHandle, f: FopenFlags) {
     b.u64(h.0);
     b.u32(f.0);
     b.u32(0);
 }
 impl ReplyEntry {
+    /// An authoritative negative lookup, with a bounded kernel dentry TTL.
+    /// A zero node ID is the Linux FUSE negative-entry response.
+    pub fn negative(self, ttl: &Duration) {
+        let mut b = [0u8; 128];
+        b[16..24].copy_from_slice(&ttl.as_secs().to_ne_bytes());
+        b[32..36].copy_from_slice(&ttl.subsec_nanos().to_ne_bytes());
+        self.0.finish(0, &b);
+    }
     pub fn entry(self, ttl: &Duration, a: &FileAttr, g: Generation) {
         self.entry_with_ttls(ttl, ttl, a, g);
     }
     pub fn entry_with_ttls(self, at: &Duration, et: &Duration, a: &FileAttr, g: Generation) {
-        let mut b = Vec::with_capacity(128);
+        let mut b = Fixed::<128>::new();
         entry(&mut b, at, et, a, g);
         self.0.finish(0, &b);
     }
 }
 impl ReplyAttr {
     pub fn attr(self, ttl: &Duration, a: &FileAttr) {
-        let mut b = Vec::with_capacity(104);
+        let mut b = Fixed::<104>::new();
         b.u64(ttl.as_secs());
         b.u32(ttl.subsec_nanos());
         b.u32(0);
@@ -190,7 +237,7 @@ impl ReplyAttr {
 }
 impl ReplyOpen {
     pub fn opened(self, h: FileHandle, f: FopenFlags) {
-        let mut b = Vec::with_capacity(16);
+        let mut b = Fixed::<16>::new();
         opened(&mut b, h, f);
         self.0.finish(0, &b);
     }
@@ -204,7 +251,7 @@ impl ReplyCreate {
         h: FileHandle,
         f: FopenFlags,
     ) {
-        let mut b = Vec::with_capacity(144);
+        let mut b = Fixed::<144>::new();
         entry(&mut b, ttl, ttl, a, g);
         opened(&mut b, h, f);
         self.0.finish(0, &b);
@@ -212,7 +259,7 @@ impl ReplyCreate {
 }
 impl ReplyWrite {
     pub fn written(self, n: u32) {
-        let mut b = Vec::with_capacity(8);
+        let mut b = Fixed::<8>::new();
         b.u32(n);
         b.u32(0);
         self.0.finish(0, &b);
@@ -236,7 +283,7 @@ impl ReplyStatfs {
         namelen: u32,
         frsize: u32,
     ) {
-        let mut b = Vec::with_capacity(80);
+        let mut b = Fixed::<80>::new();
         for n in [blocks, bfree, bavail, files, ffree] {
             b.u64(n);
         }

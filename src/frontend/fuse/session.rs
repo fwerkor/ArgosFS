@@ -246,18 +246,58 @@ fn receive(fd: &File, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
 }
+// FUSE_DEV_IOC_CLONE = _IOR(229, 0, uint32_t), Linux x86-64/AArch64 UAPI.
+fn clone_channel(original: &File) -> io::Result<File> {
+    let fd = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")?;
+    let source = original.as_raw_fd() as u32;
+    if unsafe { libc::ioctl(fd.as_raw_fd(), 0x8004_e500u32 as _, &source) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+fn channels(original: &Arc<File>, count: usize) -> Vec<Arc<File>> {
+    let mut result = vec![original.clone()];
+    if count > 1 && std::env::var("ARGOSFS_FUSE_CLONE_FD").as_deref() == Ok("1") {
+        for _ in 1..count {
+            match clone_channel(original) {
+                Ok(fd) => result.push(Arc::new(fd)),
+                Err(e) => {
+                    eprintln!("argosfs: FUSE fd cloning unavailable ({e}); using shared channel");
+                    result.truncate(1);
+                    break;
+                }
+            }
+        }
+        if result.len() == count {
+            eprintln!("argosfs: {} independent FUSE channels", count);
+        }
+    }
+    result.resize_with(count, || original.clone());
+    result
+}
+
 fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> io::Result<()> {
     let owner = unsafe { libc::geteuid() };
     let readers = config.n_threads.unwrap_or(1).clamp(1, 64);
     let fs = parking_lot::RwLock::new(Some(fs));
+    let channels = channels(&fd, readers);
+    // Enable experimental transport mechanisms only for measured workloads.
+    let pool = (std::env::var("ARGOSFS_FUSE_REUSE_WRITE_BUFFERS").as_deref() == Ok("1"))
+        .then(|| Arc::new(super::buffer::BufferPool::default()));
     let result = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(readers);
         let fs = &fs;
-        for n in 0..readers {
-            let fd = &fd;
+        for (n, channel) in channels.iter().enumerate() {
+            let mount_fd = &fd;
+            let fd = channel;
+            let pool = pool.as_ref();
             let builder = thread::Builder::new().name(format!("argosfs-fuse-{n}"));
             match builder.spawn_scoped(scope, move || {
-                let mut buf = vec![0; wire::BUFFER_SIZE];
+                let mut buf = pool.map_or_else(|| vec![0; wire::BUFFER_SIZE], |pool| pool.take());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
                         let n = receive(fd, &mut buf)?;
@@ -278,7 +318,8 @@ fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> i
                         let Some(fs) = guard.as_ref() else {
                             continue;
                         };
-                        if let Err(e) = wire::dispatch(fs, fd, message, config.acl, owner) {
+                        if let Err(e) = wire::dispatch(fs, fd, &mut buf, n, pool, config.acl, owner)
+                        {
                             // ENOENT is a kernel-cancelled reply, not a dead mount.
                             if e.raw_os_error() == Some(libc::ENOENT) {
                                 continue;
@@ -289,13 +330,13 @@ fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> i
                 }))
                 .unwrap_or_else(|_| Err(io::Error::other("FUSE reader panicked")));
                 if result.is_err() {
-                    let _ = detach(path, fd, true);
+                    let _ = detach(path, mount_fd, true);
                 }
                 result
             }) {
                 Ok(h) => handles.push(h),
                 Err(e) => {
-                    let _ = detach(path, fd, true);
+                    let _ = detach(path, mount_fd, true);
                     return Err(e);
                 }
             }
@@ -361,6 +402,9 @@ pub struct BackgroundSession {
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 impl BackgroundSession {
+    pub fn notifier(&self) -> Notifier {
+        Notifier::new(&self.fd)
+    }
     pub fn umount_and_join(mut self) -> io::Result<()> {
         detach(&self.path, &self.fd, false)?;
         self.join()

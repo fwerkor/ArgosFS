@@ -110,7 +110,7 @@ fn parse(bytes: &[u8]) -> io::Result<(Header, Bytes<'_>)> {
 }
 /// INIT is processed before spawning request readers. We accept modern Linux
 /// layouts (7.23+), and advertise only capabilities whose semantics we implement.
-pub(super) fn init(fs: &mut impl Filesystem, fd: &File, bytes: &[u8]) -> io::Result<bool> {
+pub(super) fn init(fs: &mut impl Filesystem, fd: &Arc<File>, bytes: &[u8]) -> io::Result<bool> {
     let (h, b) = parse(bytes)?;
     if h.opcode != INIT {
         return Err(bad());
@@ -142,6 +142,7 @@ pub(super) fn init(fs: &mut impl Filesystem, fd: &File, bytes: &[u8]) -> io::Res
     // xattr inputs, security extensions or passthrough.
     let enabled = supported & ((1 << 0) | (1 << 5) | (1 << 12) | (1 << 18) | MAX_PAGES | INIT_EXT);
     let mut cfg = KernelConfig {
+        notifier: Notifier::new(fd),
         supported,
         enabled,
         max_write: 128 * 1024,
@@ -189,11 +190,56 @@ fn permitted(h: &Header, acl: SessionACL, owner: u32) -> bool {
 pub(super) fn dispatch(
     fs: &impl Filesystem,
     fd: &Arc<File>,
-    bytes: &[u8],
+    buffer: &mut Vec<u8>,
+    length: usize,
+    pool: Option<&Arc<super::buffer::BufferPool>>,
     acl: SessionACL,
     owner: u32,
 ) -> io::Result<()> {
-    let (h, b) = parse(bytes)?;
+    let (h, b) = parse(buffer.get(..length).ok_or_else(bad)?)?;
+    if h.opcode == WRITE {
+        if !permitted(&h, acl, owner) {
+            return send(fd, h.unique, libc::EACCES, &[]);
+        }
+        let args = (|| -> io::Result<_> {
+            let flags = b.u32(20)?;
+            let lock = if flags & 2 != 0 {
+                Some(LockOwner(b.u64(24)?))
+            } else {
+                None
+            };
+            let size = b.u32(16)? as usize;
+            b.at(40, size)?;
+            if size > MAX_WRITE {
+                return Err(bad());
+            }
+            Ok((
+                FileHandle(b.u64(0)?),
+                b.u64(8)?,
+                size,
+                WriteFlags(flags),
+                OpenFlags(b.u32(32)? as i32),
+                lock,
+            ))
+        })();
+        let (fh, offset, size, flags, open_flags, lock) = match args {
+            Ok(args) => args,
+            Err(_) => return send(fd, h.unique, libc::EINVAL, &[]),
+        };
+        let data = WritePayload::receive(buffer, HEADER + 40..HEADER + 40 + size, pool);
+        fs.write(
+            &h.req,
+            h.ino,
+            fh,
+            offset,
+            data,
+            flags,
+            open_flags,
+            lock,
+            ReplyWrite::new(Reply::new(fd.clone(), h.unique)),
+        );
+        return Ok(());
+    }
     // FORGET has no response. In-flight durable transactions cannot be
     // interrupted; the kernel must wait for their original outcome.
     if h.opcode == FORGET {
@@ -344,26 +390,6 @@ pub(super) fn dispatch(
                     ReplyData::new(reply()),
                 );
             }
-            WRITE => {
-                let flags = b.u32(20)?;
-                let lock = if flags & 2 != 0 {
-                    Some(LockOwner(b.u64(24)?))
-                } else {
-                    None
-                };
-                let data = b.at(40, b.u32(16)? as usize)?;
-                fs.write(
-                    r,
-                    ino,
-                    fh()?,
-                    b.u64(8)?,
-                    data,
-                    WriteFlags(flags),
-                    OpenFlags(b.u32(32)? as i32),
-                    lock,
-                    ReplyWrite::new(reply()),
-                );
-            }
             STATFS => fs.statfs(r, ino, ReplyStatfs::new(reply())),
             RELEASE => {
                 let flags = b.u32(12)?;
@@ -491,6 +517,15 @@ mod tests {
     use super::*;
     use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
 
+    fn dispatch(
+        fs: &impl Filesystem,
+        fd: &Arc<File>,
+        bytes: &[u8],
+        acl: SessionACL,
+        owner: u32,
+    ) -> io::Result<()> {
+        super::dispatch(fs, fd, &mut bytes.to_vec(), bytes.len(), None, acl, owner)
+    }
     fn channel() -> (Arc<File>, UnixDatagram) {
         let (a, b) = UnixDatagram::pair().unwrap();
         b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -567,7 +602,7 @@ mod tests {
             ino: INodeNo,
             fh: FileHandle,
             off: u64,
-            data: &[u8],
+            data: WritePayload,
             _: WriteFlags,
             _: OpenFlags,
             lock: Option<LockOwner>,
@@ -575,7 +610,7 @@ mod tests {
         ) {
             assert_eq!((ino.0, fh.0, off), (99, 41, 9));
             assert_eq!(lock, Some(LockOwner(88)));
-            assert_eq!(data, b"abc");
+            assert_eq!(data.as_slice(), b"abc");
             reply.written(3);
         }
         fn syncfs(&self, _: &Request, _: INodeNo, reply: ReplyEmpty) {
