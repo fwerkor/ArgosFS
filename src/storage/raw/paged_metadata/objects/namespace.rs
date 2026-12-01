@@ -322,6 +322,10 @@ pub(super) fn validate_name(name: &[u8]) -> Result<()> {
 
 impl NsBody {
     fn descriptor(&self, id: u64) -> Result<NsRef> {
+        self.descriptor_from_canonical(id, &canonical_binary(self)?)
+    }
+
+    fn descriptor_from_canonical(&self, id: u64, bytes: &[u8]) -> Result<NsRef> {
         let (min, max, level, records) = match self {
             Self::Leaf(entries) => {
                 if entries.is_empty()
@@ -374,13 +378,14 @@ impl NsBody {
                 )
             }
         };
-        let mut digest = Sha256::new();
-        digest.update(b"ArgosFS/NamespaceNode/binary-v1\0");
-        digest.update(id.to_be_bytes());
-        digest.update(canonical_binary(self)?);
+        let digest = crate::util::sha256_parts(&[
+            b"ArgosFS/NamespaceNode/binary-v1\0",
+            &id.to_be_bytes(),
+            bytes,
+        ]);
         Ok(NsRef {
             id,
-            digest: digest.finalize().into(),
+            digest,
             min,
             max,
             level,
@@ -425,15 +430,17 @@ pub(super) fn initial_root(uid: u32, gid: u32) -> Result<(NsRef, NsNode)> {
 
 impl Edit<'_> {
     fn ns_ledger(&self, ptr: &NsRef) -> Result<NodeLedger<NsRef>> {
-        let ledger: NodeLedger<NsRef> = self.require(node_ref_key(ptr.id))?;
+        let ledger = self.load_ledger(node_ref_key(ptr.id), &self.namespace_ledgers)?;
         if ledger.pointer != *ptr {
             return Err(corrupt("namespace ledger identity mismatch"));
         }
         Ok(ledger)
     }
-    fn ns_shared_node(&self, ptr: &NsRef) -> Result<(std::sync::Arc<NsNode>, u64)> {
+    fn ns_shared_body(&self, ptr: &NsRef) -> Result<std::sync::Arc<NsNode>> {
         let key = node_key(ptr.id);
-        let (actual, node) = if self.has_local_change(&key) {
+        let (actual, node) = if let Some(verified) = self.local_verified(&key)? {
+            verified
+        } else if self.has_local_change(&key) {
             let node: NsNode = self.require(key)?;
             (node.body.descriptor(ptr.id)?, std::sync::Arc::new(node))
         } else {
@@ -442,11 +449,15 @@ impl Edit<'_> {
                 Ok((node.body.descriptor(ptr.id)?, std::sync::Arc::new(node)))
             })?
         };
-        let ledger = self.ns_ledger(ptr)?;
         if actual != *ptr {
             return Err(corrupt("namespace node identity mismatch"));
         }
-        Ok((node, ledger.refs))
+        Ok(node)
+    }
+
+    fn ns_shared_node(&self, ptr: &NsRef) -> Result<(std::sync::Arc<NsNode>, u64)> {
+        let ledger = self.ns_ledger(ptr)?;
+        Ok((self.ns_shared_body(ptr)?, ledger.refs))
     }
 
     fn ns_node(&self, ptr: &NsRef) -> Result<NsNode> {
@@ -457,12 +468,18 @@ impl Edit<'_> {
     }
 
     pub(super) fn ns_add_ref(&mut self, ptr: &NsRef) -> Result<()> {
-        let mut ledger = self.ns_ledger(ptr)?;
-        ledger.refs = ledger
+        let ledger = self.ns_ledger(ptr)?;
+        let refs = ledger
             .refs
             .checked_add(1)
             .ok_or_else(|| corrupt("namespace reference overflow"))?;
-        self.put(node_ref_key(ptr.id), &ledger)
+        Self::change_ledger(
+            &mut self.namespace_ledgers,
+            node_ref_key(ptr.id),
+            ledger,
+            refs,
+        );
+        Ok(())
     }
     pub(super) fn ns_retire(&mut self, root: NsRef) -> Result<()> {
         // An intermediate COW root has never been visible to any
@@ -486,15 +503,21 @@ impl Edit<'_> {
         )
     }
     pub(super) fn ns_release(&mut self, ptr: &NsRef) -> Result<()> {
-        let mut ledger = self.ns_ledger(ptr)?;
-        ledger.refs = ledger
+        let ledger = self.ns_ledger(ptr)?;
+        let refs = ledger
             .refs
             .checked_sub(1)
             .ok_or_else(|| corrupt("namespace reference underflow"))?;
-        if ledger.refs > 0 {
-            return self.put(node_ref_key(ptr.id), &ledger);
+        if refs > 0 {
+            Self::change_ledger(
+                &mut self.namespace_ledgers,
+                node_ref_key(ptr.id),
+                ledger,
+                refs,
+            );
+            return Ok(());
         }
-        let node = self.ns_node(ptr)?;
+        let node = self.ns_shared_body(ptr)?;
         let transient = self.is_new_id(ptr.id);
         if transient {
             self.discard_new(node_key(ptr.id), ptr.id)?;
@@ -503,14 +526,14 @@ impl Edit<'_> {
             self.remove(node_key(ptr.id));
             self.remove(node_ref_key(ptr.id));
         }
-        if let NsBody::Branch(children) = node.body {
+        if let NsBody::Branch(children) = &node.body {
             for child in children {
                 if transient {
                     // This outgoing reference existed only in the
                     // unpublished overlay, even when the child is old.
-                    self.ns_release(&child)?;
+                    self.ns_release(child)?;
                 } else {
-                    self.ns_retire(child)?;
+                    self.ns_retire(child.clone())?;
                 }
             }
         }
@@ -518,16 +541,19 @@ impl Edit<'_> {
     }
     fn ns_create(&mut self, body: NsBody) -> Result<NsRef> {
         let id = self.id()?;
-        let ptr = body.descriptor(id)?;
+        let bytes = canonical_binary(&body)?;
+        let ptr = body.descriptor_from_canonical(id, &bytes)?;
         if let NsBody::Branch(children) = &body {
             for child in children {
                 self.ns_add_ref(child)?;
             }
         }
-        self.put(node_key(id), &NsNode { body, refs: 0 })?;
-        self.put(
+        let record = encode_binary_payload(bytes)?;
+        let node = std::sync::Arc::new(NsNode { body, refs: 0 });
+        self.put_verified(node_key(id), record, (ptr.clone(), node));
+        self.put_ledger(
             node_ref_key(id),
-            &NodeLedger {
+            NodeLedger {
                 pointer: ptr.clone(),
                 refs: 0,
             },

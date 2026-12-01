@@ -214,6 +214,45 @@ Quick same-host Release medians (3 explicit async runs): 78.19 / 2019.10 / 186.9
 
 Performance gate remains open: focus on small-file write and close handling, longer interleaved comparisons, and full CapOS/topology qualification.
 
+### Phases 14–15: eliminate repeated canonical validation and reference rewrites
+
+The authenticated logical node is serialized once for its domain-separated
+digest and record envelope. Newly constructed nodes carry their verified
+descriptors and decoded values through the local edit and visible overlay.
+Successful certification retains the cache of exactly the published values;
+failed publication fences the writer and clears the cache. Other mutations
+invalidate changed keys. The bounded decoded cache is 16 MiB, and the local
+edit cache has its own 16 MiB bound. Ledger reads retain descriptor identity
+checks and reflect staged reference changes. Recovery, audit and device
+readback still perform their independent verification.
+
+Block and namespace incoming references are accumulated as typed net changes
+within each edit. Each addition/removal retains checked arithmetic and
+descriptor identity validation; zero-reference nodes still release or retire
+their outgoing edges according to the existing certified lifecycle rules.
+Net-zero count changes no longer serialize or rewrite a ledger. The last-edge
+path reuses the verified ledger rather than retrieving it again. The x86-64
+SHA-256 backend now also handles multipart logical-node hashing with the
+same domain and input bytes. No record schema or disk format change.
+
+| Metric | Old main | Phase 13 async | Phase 15 async | Phase 15 auto |
+|---|---:|---:|---:|---:|
+| Sequential write (MiB/s) | 97.45 | 78.19 | 87.31 | 71.33 |
+| Sequential read (MiB/s) | 2274.88 | 2019.10 | 2352.83 | 2366.09 |
+| Small create (/s) | 419.25 | 186.98 | 247.47 | 43.02 |
+| Small stat (/s) | 10481.03 | 15938.95 | 24225.25 | 27016.55 |
+
+Same-host quick Release, three runs per mode; auto uses the older-kernel
+strict fallback. 327 nonignored library tests passed, plus two new focused
+tests (net-zero ledger update and byte-equivalent canonical node encoding
+and digest); the extended cache test proves no redecoding after publication.
+Strict all-target/all-feature Clippy and actual FUSE writeback/crash and
+ordered ACL tests passed. Performance gate remains open for small-file
+combined creation/write/close, automatic strict fallback, longer interleaved
+workloads, degraded topology and full CapOS qualification. Next prioritize
+typed object reference-count accumulation, unchanged view/lifecycle record
+reuse, and eliminating repeat data-layout checks that do not cross an
+independent integrity boundary.
 
 ### Native Linux FUSE transport
 

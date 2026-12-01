@@ -1,5 +1,13 @@
 use super::*;
 
+/// Accumulate refcount changes as typed values. A COW rewrite often adds
+/// an edge to a retained child and releases the old edge in the same edit.
+/// Only the final net change needs serialization and publication.
+pub(super) struct LedgerEdit<P> {
+    original_refs: u64,
+    ledger: NodeLedger<P>,
+}
+
 /// The single canonical edit plan is computed before any member-local
 /// physical COW plan. IDs and reference deltas are therefore replica-neutral.
 pub(super) struct Edit<'a> {
@@ -9,6 +17,9 @@ pub(super) struct Edit<'a> {
     first_id: u64,
     edit_first_id: u64,
     discarded: BTreeSet<TypedKey>,
+    verified: super::super::DecodedCache<TypedKey>,
+    block_ledgers: BTreeMap<TypedKey, LedgerEdit<NodeRef>>,
+    pub(super) namespace_ledgers: BTreeMap<TypedKey, LedgerEdit<namespace::NsRef>>,
 }
 
 impl<'a> Edit<'a> {
@@ -30,6 +41,9 @@ impl<'a> Edit<'a> {
             first_id,
             edit_first_id: state.next_id,
             discarded: BTreeSet::new(),
+            verified: Default::default(),
+            block_ledgers: BTreeMap::new(),
+            namespace_ledgers: BTreeMap::new(),
             state,
         })
     }
@@ -69,11 +83,15 @@ impl<'a> Edit<'a> {
     }
     pub(super) fn put(&mut self, key: TypedKey, value: &impl Serialize) -> Result<()> {
         let bytes = encode_edit_record(&key, value)?;
+        self.verified.remove(&key);
         self.discarded.remove(&key);
         self.changes.insert(key, Some(bytes));
         Ok(())
     }
     pub(super) fn remove(&mut self, key: TypedKey) {
+        self.block_ledgers.remove(&key);
+        self.namespace_ledgers.remove(&key);
+        self.verified.remove(&key);
         self.changes.insert(key, None);
     }
     pub(super) fn is_new_id(&self, id: u64) -> bool {
@@ -83,6 +101,9 @@ impl<'a> Edit<'a> {
         if !self.is_new_id(id) {
             return Err(corrupt("discard of a certified node"));
         }
+        self.block_ledgers.remove(&key);
+        self.namespace_ledgers.remove(&key);
+        self.verified.remove(&key);
         let local = self.changes.remove(&key);
         if id >= self.edit_first_id {
             // The identifier was reserved by this very edit. No certified
@@ -108,52 +129,148 @@ impl<'a> Edit<'a> {
             .ok_or_else(|| corrupt("logical ID exhausted"))?;
         Ok(id)
     }
+    fn materialize_ledgers(&mut self) -> Result<()> {
+        for (key, edit) in std::mem::take(&mut self.block_ledgers) {
+            if edit.original_refs != edit.ledger.refs {
+                self.put_ledger(key, edit.ledger)?;
+            }
+        }
+        for (key, edit) in std::mem::take(&mut self.namespace_ledgers) {
+            if edit.original_refs != edit.ledger.refs {
+                self.put_ledger(key, edit.ledger)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_ledger<P: Clone + Send + Sync + DeserializeOwned + 'static>(
+        &self,
+        key: TypedKey,
+        staged: &BTreeMap<TypedKey, LedgerEdit<P>>,
+    ) -> Result<NodeLedger<P>> {
+        if let Some(edit) = staged.get(&key) {
+            return Ok(edit.ledger.clone());
+        }
+        if let Some(ledger) = self.local_verified(&key)? {
+            return Ok(ledger);
+        }
+        if self.has_local_change(&key) {
+            return self.require(key);
+        }
+        self.tree.cached_verified(key, decode_record)
+    }
+
+    pub(super) fn change_ledger<P>(
+        staged: &mut BTreeMap<TypedKey, LedgerEdit<P>>,
+        key: TypedKey,
+        mut ledger: NodeLedger<P>,
+        refs: u64,
+    ) {
+        let original_refs = staged
+            .get(&key)
+            .map_or(ledger.refs, |edit| edit.original_refs);
+        ledger.refs = refs;
+        staged.insert(
+            key,
+            LedgerEdit {
+                original_refs,
+                ledger,
+            },
+        );
+    }
+
+    pub(super) fn put_ledger<P: Clone + Send + Sync + Serialize + 'static>(
+        &mut self,
+        key: TypedKey,
+        ledger: NodeLedger<P>,
+    ) -> Result<()> {
+        let bytes = encode_binary_record(&ledger)?;
+        self.put_verified(key, bytes, ledger);
+        Ok(())
+    }
+
     pub(super) fn finish(mut self) -> Result<TypedChanges> {
+        self.materialize_ledgers()?;
         let state = self.state;
         self.put(lifecycle_key(), &state)?;
         Ok(self.changes)
     }
     pub(super) fn finish_foreground(mut self) -> Result<super::super::ForegroundChanges<TypedKey>> {
+        self.materialize_ledgers()?;
         let state = self.state;
         self.put(lifecycle_key(), &state)?;
         Ok(super::super::ForegroundChanges {
             changes: self.changes,
             discarded: self.discarded,
+            verified: self.verified,
         })
     }
+    // Newly validated nodes and typed ledgers carry their exact canonical
+    // bytes and matching decoded values together through publication.
+    pub(super) fn put_verified<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        key: TypedKey,
+        bytes: Vec<u8>,
+        value: T,
+    ) {
+        self.discarded.remove(&key);
+        self.verified.remember(key.clone(), &bytes, value);
+        self.changes.insert(key, Some(bytes));
+    }
+
+    pub(super) fn local_verified<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: &TypedKey,
+    ) -> Result<Option<T>> {
+        self.verified.get(key)
+    }
+
     pub(super) fn view(&self, name: &str) -> Result<View> {
         self.get(view_key(name)?)?
             .ok_or_else(|| ArgosError::NotFound(name.into()))
     }
     fn node_ledger(&self, ptr: NodeRef) -> Result<NodeLedger<NodeRef>> {
-        let ledger: NodeLedger<NodeRef> = self.require(id_key(NODE_REF, ptr.id))?;
+        let ledger = self.load_ledger(id_key(NODE_REF, ptr.id), &self.block_ledgers)?;
         if ledger.pointer != ptr {
             return Err(corrupt("logical node ledger identity mismatch"));
         }
         Ok(ledger)
     }
-    fn node(&self, ptr: NodeRef) -> Result<Node> {
+    fn node_body(&self, ptr: NodeRef) -> Result<Node> {
         let key = id_key(NODE, ptr.id);
-        let (actual, mut node) = if self.changes.contains_key(&key) {
+        let (actual, node) = if let Some(verified) = self.local_verified(&key)? {
+            verified
+        } else if self.changes.contains_key(&key) {
             let node: Node = self.require(key)?;
             (node.body.descriptor(ptr.id)?, node)
         } else {
             cached_block_body(self.tree, ptr.id)?
         };
-        let ledger = self.node_ledger(ptr)?;
         if actual != ptr {
             return Err(corrupt("logical node descriptor mismatch"));
         }
+        Ok(node)
+    }
+
+    fn node(&self, ptr: NodeRef) -> Result<Node> {
+        let ledger = self.node_ledger(ptr)?;
+        let mut node = self.node_body(ptr)?;
         node.refs = ledger.refs;
         Ok(node)
     }
     pub(super) fn add_node_ref(&mut self, ptr: NodeRef) -> Result<()> {
-        let mut ledger = self.node_ledger(ptr)?;
-        ledger.refs = ledger
+        let ledger = self.node_ledger(ptr)?;
+        let refs = ledger
             .refs
             .checked_add(1)
             .ok_or_else(|| corrupt("logical node count overflow"))?;
-        self.put(id_key(NODE_REF, ptr.id), &ledger)
+        Self::change_ledger(
+            &mut self.block_ledgers,
+            id_key(NODE_REF, ptr.id),
+            ledger,
+            refs,
+        );
+        Ok(())
     }
     fn add_object_ref(&mut self, mapping: Mapping) -> Result<()> {
         let object_key = id_key(OBJECT, mapping.object);
@@ -182,7 +299,8 @@ impl<'a> Edit<'a> {
     }
     fn create_node(&mut self, body: NodeBody) -> Result<NodeRef> {
         let id = self.id()?;
-        let ptr = body.descriptor(id)?;
+        let bytes = canonical_binary(&body)?;
+        let ptr = body.descriptor_from_canonical(id, &bytes)?;
         match &body {
             NodeBody::Leaf(entries) => {
                 for (_, mapping) in entries {
@@ -195,10 +313,12 @@ impl<'a> Edit<'a> {
                 }
             }
         }
-        self.put(id_key(NODE, id), &Node { body, refs: 0 })?;
-        self.put(
+        let record = encode_binary_payload(bytes)?;
+        let node = Node { body, refs: 0 };
+        self.put_verified(id_key(NODE, id), record, (ptr, node));
+        self.put_ledger(
             id_key(NODE_REF, id),
-            &NodeLedger {
+            NodeLedger {
                 pointer: ptr,
                 refs: 0,
             },
@@ -586,15 +706,21 @@ impl<'a> Edit<'a> {
         )
     }
     pub(super) fn release_node(&mut self, ptr: NodeRef) -> Result<()> {
-        let mut ledger = self.node_ledger(ptr)?;
-        ledger.refs = ledger
+        let ledger = self.node_ledger(ptr)?;
+        let refs = ledger
             .refs
             .checked_sub(1)
             .ok_or_else(|| corrupt("logical node refcount underflow"))?;
-        if ledger.refs != 0 {
-            return self.put(id_key(NODE_REF, ptr.id), &ledger);
+        if refs != 0 {
+            Self::change_ledger(
+                &mut self.block_ledgers,
+                id_key(NODE_REF, ptr.id),
+                ledger,
+                refs,
+            );
+            return Ok(());
         }
-        let node = self.node(ptr)?;
+        let node = self.node_body(ptr)?;
         let transient = self.is_new_id(ptr.id);
         if transient {
             self.discard_new(id_key(NODE, ptr.id), ptr.id)?;
@@ -718,5 +844,73 @@ impl<'a> Edit<'a> {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::raw::paged_metadata::Arena;
+
+    #[test]
+    fn net_reference_edits_do_not_rewrite_unchanged_ledgers() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("ledger.img");
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+        let backend = std::sync::Arc::new(
+            crate::backend::FileBlockBackend::open_loop(&[image], true).unwrap(),
+        );
+        let tree = TypedMetadata::format(
+            backend,
+            [19; 16],
+            vec![Arena {
+                disk_id: "disk-0000".into(),
+                offset: 0,
+                length: 16 * 1024 * 1024,
+            }],
+        )
+        .unwrap();
+        let graph =
+            ObjectGraph::initialize_with(tree, false, TypedChanges::new(), Some(65536)).unwrap();
+        let mut edit = Edit::new(&graph.tree).unwrap();
+        let root = edit.view("live").unwrap().namespace.unwrap();
+        let ledger_key = namespace::node_ref_key(2);
+        edit.ns_add_ref(&root).unwrap();
+        edit.ns_release(&root).unwrap();
+        let changes = edit.finish_foreground().unwrap();
+        assert!(
+            !changes.changes.contains_key(&ledger_key),
+            "net-zero reference update must not rewrite ledger"
+        );
+    }
+
+    #[test]
+    fn block_node_canonical_payload_matches_record_and_legacy_digest() {
+        use sha2::{Digest, Sha256};
+        let body = NodeBody::Leaf(vec![(
+            BlockKey {
+                inode: 1,
+                offset: 0,
+            },
+            Mapping {
+                object: 7,
+                length: 4096,
+            },
+        )]);
+        let bytes = canonical_binary(&body).unwrap();
+        let ptr = body.descriptor_from_canonical(3, &bytes).unwrap();
+        let mut reference = Sha256::new();
+        reference.update(b"ArgosFS/BlockNode/binary-v1\0");
+        reference.update(3u64.to_be_bytes());
+        reference.update(&bytes);
+        let expected: [u8; 32] = reference.finalize().into();
+        assert_eq!(ptr.digest, expected);
+        assert_eq!(
+            encode_binary_payload(bytes).unwrap(),
+            encode_binary_record(&Node { body, refs: 0 }).unwrap()
+        );
     }
 }

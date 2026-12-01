@@ -826,6 +826,11 @@ fn deferred_verified_cache_tracks_edits_and_reused_pages() {
         assert_eq!(calls.get(), before + 1);
         tree.flush_pending().unwrap();
         assert_eq!(tree.cached_verified(key.clone(), load).unwrap(), epoch);
+        assert_eq!(
+            calls.get(),
+            before + 1,
+            "certification must retain verified overlay values"
+        );
         assert!(tree.audit_allocators().values().all(Result::is_ok));
     }
     tree.commit_foreground(TypedChanges::from([(key.clone(), None)]))

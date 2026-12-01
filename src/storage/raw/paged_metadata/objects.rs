@@ -5,12 +5,13 @@
 //! the final reserved object domains, but does not advertise final feature
 //! negotiation. ManagedObjectGraph integrates an experimental disk-resident
 //! data allocator without exposing it to the legacy volume adapter.
-use super::typed::{canonical_binary, decode_record, encode_binary_record, encode_record};
+use super::typed::{
+    canonical_binary, decode_record, encode_binary_payload, encode_binary_record, encode_record,
+};
 use super::{ScanOrder, ScanWindow, TypedChanges, TypedKey, TypedMetadata};
 use crate::error::{ArgosError, Result};
 use crate::types::{FileBlock, PhysicalExtent, ShardLocation};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
@@ -176,6 +177,10 @@ enum NodeBody {
 
 impl NodeBody {
     fn descriptor(&self, id: u64) -> Result<NodeRef> {
+        self.descriptor_from_canonical(id, &canonical_binary(self)?)
+    }
+
+    fn descriptor_from_canonical(&self, id: u64, bytes: &[u8]) -> Result<NodeRef> {
         let (min, max, last_end, level) = match self {
             Self::Leaf(items) => {
                 if items.is_empty()
@@ -260,13 +265,14 @@ impl NodeBody {
                 },
             )?,
         };
-        let mut digest = Sha256::new();
-        digest.update(b"ArgosFS/BlockNode/binary-v1\0");
-        digest.update(id.to_be_bytes());
-        digest.update(canonical_binary(self)?);
+        let digest = crate::util::sha256_parts(&[
+            b"ArgosFS/BlockNode/binary-v1\0",
+            &id.to_be_bytes(),
+            bytes,
+        ]);
         Ok(NodeRef {
             id,
-            digest: digest.finalize().into(),
+            digest,
             min,
             max,
             last_end,
@@ -300,7 +306,8 @@ fn cached_block_body(tree: &TypedMetadata, id: u64) -> Result<(NodeRef, Node)> {
 }
 fn verified_node(tree: &TypedMetadata, ptr: NodeRef) -> Result<Node> {
     let (actual, mut node) = cached_block_body(tree, ptr.id)?;
-    let ledger: NodeLedger<NodeRef> = required(tree, id_key(NODE_REF, ptr.id))?;
+    let ledger: NodeLedger<NodeRef> =
+        tree.cached_verified(id_key(NODE_REF, ptr.id), decode_record)?;
     if ledger.pointer != ptr || ledger.refs == 0 || actual != ptr {
         return Err(corrupt("logical block node identity mismatch"));
     }
