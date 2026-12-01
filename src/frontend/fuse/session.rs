@@ -289,13 +289,13 @@ fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> i
                 }))
                 .unwrap_or_else(|_| Err(io::Error::other("FUSE reader panicked")));
                 if result.is_err() {
-                    let _ = detach(path, &fd, true);
+                    let _ = detach(path, fd, true);
                 }
                 result
             }) {
                 Ok(h) => handles.push(h),
                 Err(e) => {
-                    let _ = detach(path, &fd, true);
+                    let _ = detach(path, fd, true);
                     return Err(e);
                 }
             }
