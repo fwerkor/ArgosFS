@@ -332,7 +332,8 @@ impl ManagedFilesystem {
         self.leased
     }
     fn edit(&self) -> Result<edit::Edit<'_>> {
-        edit::Edit::new(&self.inner.graph.tree)
+        Ok(edit::Edit::new(&self.inner.graph.tree)?
+            .with_read_hints(&self.inner.graph.namespace_hints))
     }
     /// Physical capacity (not logical capacity under a selected RS layout).
     /// O(number of members) authenticated counter reads; no inode scan.

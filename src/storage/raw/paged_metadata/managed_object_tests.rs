@@ -2764,3 +2764,87 @@ fn managed_aligned_encrypted_parity_preserves_snapshot_and_reopens() {
     assert_eq!(fs.read_at("saved", ino, 0, old.len()).unwrap(), old);
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_private_block_reuse_and_read_hints_follow_exact_view() {
+    use super::super::objects::{FileCreate, ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    fs.set_deferred_metadata(true).unwrap();
+    let dir = fs
+        .create("live", 1, b"dir", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let names: Vec<_> = (0..80).map(|i| format!("file-{i:03}")).collect();
+    let requests: Vec<_> = names
+        .iter()
+        .map(|name| FileCreate {
+            parent: dir,
+            name: name.as_bytes(),
+            mode: 0o600,
+            umask: 0,
+            uid: 0,
+            gid: 0,
+        })
+        .collect();
+    let ids = fs.create_files("live", &requests).unwrap();
+    let payload = vec![17u8; 1024];
+    for &id in &ids {
+        fs.write_at("live", id, 0, &payload, &layout).unwrap();
+    }
+    fs.sync().unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    // Repeated lookups populate all namespace and block leaf hints.
+    for _ in 0..2 {
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(
+                fs.lookup("live", dir, names[i].as_bytes()).unwrap(),
+                Some(id)
+            );
+            assert_eq!(fs.stat("live", id).unwrap().allocated_sectors, 2);
+            assert_eq!(fs.read_at("live", id, 0, 1024).unwrap(), payload);
+        }
+    }
+    // Replace mappings at both interior and boundary inodes; the private
+    // block root may reuse its ID but not its old descriptor.
+    let changed = vec![29u8; 1536];
+    for &i in &[0, 15, 16, 31, 32, 47, 63, 79] {
+        let id = ids[i];
+        fs.write_at("live", id, 0, &changed, &layout).unwrap();
+        fs.truncate("live", id, 512, &layout).unwrap();
+        assert_eq!(fs.stat("live", id).unwrap().allocated_sectors, 1);
+        assert_eq!(fs.read_at("live", id, 0, 1024).unwrap(), changed[..512]);
+        assert_eq!(fs.read_at("saved", id, 0, 1024).unwrap(), payload);
+        assert_eq!(fs.stat("saved", id).unwrap().allocated_sectors, 2);
+    }
+    fs.rename("live", dir, names[31].as_bytes(), dir, b"renamed")
+        .unwrap();
+    assert_eq!(fs.lookup("live", dir, names[31].as_bytes()).unwrap(), None);
+    assert_eq!(fs.lookup("live", dir, b"renamed").unwrap(), Some(ids[31]));
+    assert_eq!(
+        fs.lookup("saved", dir, names[31].as_bytes()).unwrap(),
+        Some(ids[31])
+    );
+    fs.sync().unwrap();
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    fs.set_deferred_metadata(true).unwrap();
+    for &i in &[0, 15, 16, 31, 32, 47, 63, 79] {
+        assert_eq!(fs.stat("live", ids[i]).unwrap().allocated_sectors, 1);
+        assert_eq!(fs.stat("saved", ids[i]).unwrap().allocated_sectors, 2);
+    }
+    fs.audit().unwrap();
+}

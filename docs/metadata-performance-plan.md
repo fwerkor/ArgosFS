@@ -453,3 +453,66 @@ implemented by this change. The test host reports enable_uring=N;
 the kernel's per-CPU registration and commit-and-fetch lifecycle needs
 a separately qualified transport with a functional kernel capability.
 Do not negotiate FUSE_OVER_IO_URING without such an implementation.
+
+### Phase 19–20: attribute writeback attribution, private block COW and read locality
+
+Rebased onto f048ae58, including the concurrent native FUSE transport work.
+The initial three-run full-workload baseline was 96.86 / 3544.25 /
+243.32 / 4127.58 (write/read MiB/s, create/stat files/s).
+
+A temporary request trace on eight ordinary small files identified exactly
+one WRITE followed by SETATTR with valid mask 0x460 (MTIME, FH, CTIME)
+per file. Kernel mtime precedes userspace write completion. Discarding
+the request or substituting the daemon's later timestamp would be a
+semantic change. The existing timestamp semantics are preserved, but
+the authenticated inode from the exclusive frontend guard is reused
+instead of performing another pre-update stat; unchanged-size updates
+return the resulting attributes directly. Size changes still recompute
+allocation accounting. The trace was isolated from production sources.
+
+Block mapping batches transfer exact unchanged child/object edges and
+reuse exclusive, never-certified node IDs under the same lifecycle
+and unique-ownership conditions as the namespace path. Replacement
+objects establish new ownership before old references are released;
+retired extents still use the existing delayed reclamation. Shared
+and certified nodes remain COW. Sorted merges avoid rebuilding maps.
+
+Bounded read locality hints remember namespace leaves per key class
+and one block leaf. They are bound to the complete root descriptor
+and visible revision, only enabled with the runtime cache, and never
+admit local uncommitted edits. Leaf descriptors and current ownership
+are verified on hits. Sector accounting uses a hinted leaf only when
+the inode is strictly interior to its inode range, proving adjacent
+leaves cannot hold any blocks of that inode. Boundary cases retain
+full traversal; branch ranges are located by binary partition.
+Recovery and audit do not use the new hints. No schema change.
+
+Three alternating 128 MiB / 2048-file full Release runs per comparison,
+explicit async, same host:
+
+| Metric | Phase 19 baseline | Phase 19 candidate | Phase 20 baseline | Phase 20 candidate |
+|---|---:|---:|---:|---:|
+| Sequential write (MiB/s) | 100.57 | 96.39 | 101.51 | 101.80 |
+| Sequential read (MiB/s) | 3389.92 | 3059.92 | 3095.57 | 3216.70 |
+| Small create (/s) | 245.77 | 251.67 | 243.82 | 275.18 |
+| Small stat (/s) | 3850.25 | 4126.83 | 4458.87 | 4275.40 |
+
+Phase 20 improves full small-file throughput 12.9% in the matched
+comparison; sequential results are effectively close and immediate
+stat fluctuates lower. A separate single cold/warm comparison at
+matched 2048-file directory size (six-second TTL expiration):
+cold listing 54844 -> 74899/s, cold stat 2556 -> 2911/s, daemon CPU
+0.61 -> 0.56 s for cold stat, immediate warm stat 46432 -> 49248/s.
+Stat following listing 4615 -> 4528/s. The single cold pair is
+exploratory rather than a statistically established gain.
+
+339 library tests passed, 12 ignored, plus the focused 80-file
+private block reuse / view-hint regression (snapshot, overwrite,
+truncate, rename, reopen and full audit). Strict Clippy, real FUSE
+writeback/crash and ordered ACL regressions passed. Full CapOS,
+larger/degraded topology and old-main performance qualification
+remain open. No claim of a major breakthrough this round. Further
+work should investigate repeated namespace inode materialization
+within timestamp-only edits, durable/visible cache generations and
+physical COW costs on sustained, longer workloads rather than
+discarding valid kernel timestamp requests.

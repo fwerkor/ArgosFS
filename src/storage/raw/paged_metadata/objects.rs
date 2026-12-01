@@ -391,6 +391,8 @@ fn verify_placement(encoding: &FileBlock) -> Result<()> {
 
 pub struct ObjectGraph {
     tree: TypedMetadata,
+    namespace_hints: parking_lot::Mutex<namespace::ReadHints>,
+    block_hint: parking_lot::Mutex<Option<(u64, NodeRef, NodeRef)>>,
 }
 
 impl ObjectGraph {
@@ -459,7 +461,11 @@ impl ObjectGraph {
             })?),
         );
         tree.commit(&changes)?;
-        Ok(Self { tree })
+        Ok(Self {
+            tree,
+            namespace_hints: Default::default(),
+            block_hint: Default::default(),
+        })
     }
 
     pub fn open(tree: TypedMetadata) -> Result<Self> {
@@ -484,7 +490,11 @@ impl ObjectGraph {
         if let Some(root) = live.root {
             verified_node(&tree, root)?;
         }
-        Ok(Self { tree })
+        Ok(Self {
+            tree,
+            namespace_hints: Default::default(),
+            block_hint: Default::default(),
+        })
     }
 
     pub fn txid(&self) -> u64 {
@@ -498,20 +508,40 @@ impl ObjectGraph {
             .tree
             .cached_record(view_key(view)?, decode_record)?
             .ok_or_else(|| ArgosError::NotFound("logical view".into()))?;
-        let mut next = view.root;
+        let Some(root) = view.root else {
+            return Ok(None);
+        };
+        let mut next = Some(root);
+        let cache = self.tree.runtime_cache && !self.tree.fenced;
+        if cache {
+            if let Some((revision, cached_root, leaf)) = *self.block_hint.lock() {
+                if revision == self.tree.visible_revision()
+                    && cached_root == root
+                    && leaf.min <= key
+                    && key <= leaf.max
+                {
+                    next = Some(leaf);
+                }
+            }
+        }
         while let Some(ptr) = next {
             let node = verified_node(&self.tree, ptr)?;
             match node.body {
                 NodeBody::Leaf(items) => {
+                    if cache {
+                        *self.block_hint.lock() = Some((self.tree.visible_revision(), root, ptr));
+                    }
                     return Ok(items
                         .binary_search_by_key(&key, |(k, _)| *k)
                         .ok()
-                        .map(|index| items[index].1))
+                        .map(|index| items[index].1));
                 }
                 NodeBody::Branch(children) => {
+                    let index = children.partition_point(|child| child.max < key);
                     next = children
-                        .into_iter()
-                        .find(|child| child.min <= key && key <= child.max)
+                        .get(index)
+                        .filter(|child| child.min <= key)
+                        .copied()
                 }
             }
         }
@@ -528,7 +558,7 @@ impl ObjectGraph {
             .ok_or_else(|| ArgosError::NotFound("logical view".into()))?;
         Ok(record.root)
     }
-    fn inode_sectors(&self, ptr: NodeRef, inode: u64) -> Result<u128> {
+    fn inode_sectors(&self, ptr: NodeRef, inode: u64, hint: &mut Option<NodeRef>) -> Result<u128> {
         if inode < ptr.min.inode || inode > ptr.max.inode {
             return Ok(0);
         }
@@ -539,28 +569,60 @@ impl ObjectGraph {
             return Ok(ptr.mapped_sectors);
         }
         match body {
-            NodeBody::Leaf(items) => Ok(items
-                .iter()
-                .filter(|(key, _)| key.inode == inode)
-                .map(|(_, m)| m.length.div_ceil(512) as u128)
-                .sum()),
-            NodeBody::Branch(children) => children.into_iter().try_fold(0u128, |sum, child| {
-                let count = if child.min.inode == inode && child.max.inode == inode {
-                    child.mapped_sectors
-                } else {
-                    self.inode_sectors(child, inode)?
-                };
-                sum.checked_add(count)
-                    .ok_or_else(|| corrupt("allocated sector count overflow"))
-            }),
+            NodeBody::Leaf(items) => {
+                if ptr.min.inode < inode && inode < ptr.max.inode {
+                    *hint = Some(ptr);
+                }
+                let start = items.partition_point(|(key, _)| key.inode < inode);
+                let end = start + items[start..].partition_point(|(key, _)| key.inode == inode);
+                Ok(items[start..end]
+                    .iter()
+                    .map(|(_, m)| m.length.div_ceil(512) as u128)
+                    .sum())
+            }
+            NodeBody::Branch(children) => {
+                let start = children.partition_point(|child| child.max.inode < inode);
+                let end =
+                    start + children[start..].partition_point(|child| child.min.inode <= inode);
+                children[start..end].iter().try_fold(0u128, |sum, child| {
+                    let count = if child.min.inode == inode && child.max.inode == inode {
+                        child.mapped_sectors
+                    } else {
+                        self.inode_sectors(*child, inode, hint)?
+                    };
+                    sum.checked_add(count)
+                        .ok_or_else(|| corrupt("allocated sector count overflow"))
+                })
+            }
         }
     }
     pub fn allocated_sectors(&self, view: &str, inode: u64) -> Result<u64> {
         let Some(root) = self.view_block_root(view)? else {
             return Ok(0);
         };
-        u64::try_from(self.inode_sectors(root, inode)?)
-            .map_err(|_| corrupt("allocated sector count exceeds u64"))
+        let cache = self.tree.runtime_cache && !self.tree.fenced;
+        let mut start = root;
+        if cache {
+            if let Some((revision, cached_root, leaf)) = *self.block_hint.lock() {
+                // Strict interior: ordered, non-overlapping key ranges
+                // prove no adjacent leaf can contain this inode's blocks.
+                if revision == self.tree.visible_revision()
+                    && cached_root == root
+                    && leaf.min.inode < inode
+                    && inode < leaf.max.inode
+                {
+                    start = leaf;
+                }
+            }
+        }
+        let mut hint = None;
+        let count = self.inode_sectors(start, inode, &mut hint)?;
+        if cache {
+            if let Some(leaf) = hint {
+                *self.block_hint.lock() = Some((self.tree.visible_revision(), root, leaf));
+            }
+        }
+        u64::try_from(count).map_err(|_| corrupt("allocated sector count exceeds u64"))
     }
     fn next_data(&self, ptr: NodeRef, inode: u64, offset: u64) -> Result<Option<u64>> {
         if inode < ptr.min.inode

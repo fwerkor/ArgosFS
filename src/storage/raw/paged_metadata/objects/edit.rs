@@ -12,6 +12,7 @@ pub(super) struct LedgerEdit<P> {
 /// physical COW plan. IDs and reference deltas are therefore replica-neutral.
 pub(super) struct Edit<'a> {
     pub(super) tree: &'a TypedMetadata,
+    read_hints: Option<&'a parking_lot::Mutex<namespace::ReadHints>>,
     changes: TypedChanges,
     pub(super) state: Lifecycle,
     original_state: Lifecycle,
@@ -39,6 +40,7 @@ impl<'a> Edit<'a> {
         };
         Ok(Self {
             tree,
+            read_hints: None,
             changes: TypedChanges::new(),
             original_state: state,
             first_id,
@@ -51,6 +53,27 @@ impl<'a> Edit<'a> {
             state,
         })
     }
+    pub(super) fn with_read_hints(
+        mut self,
+        hints: &'a parking_lot::Mutex<namespace::ReadHints>,
+    ) -> Self {
+        self.read_hints = Some(hints);
+        self
+    }
+
+    pub(super) fn read_hints(&self) -> Option<&parking_lot::Mutex<namespace::ReadHints>> {
+        // Never admit an uncommitted private edit into a shared path cache.
+        if self.tree.runtime_cache
+            && !self.tree.fenced
+            && self.changes.is_empty()
+            && self.namespace_ledgers.is_empty()
+        {
+            self.read_hints
+        } else {
+            None
+        }
+    }
+
     pub(super) fn get<T: DeserializeOwned>(&self, key: TypedKey) -> Result<Option<T>> {
         match self.changes.get(&key) {
             Some(value) => value.as_deref().map(decode_record).transpose(),
