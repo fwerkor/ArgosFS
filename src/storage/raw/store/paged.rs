@@ -376,7 +376,13 @@ fn write_report(
                     .cloned()
                     .unwrap_or_else(|| "paged member lacks current root".into()),
             );
-            result.unavailable_devices.insert(disk);
+            // Only a fatal device failure makes this member's data shards
+            // unavailable. A full arena, a stale root or a checksum/readback
+            // error is not device loss; quarantining those members would make
+            // a healthy pool look degraded and could fence a writable mount.
+            if report.fatal_failures.contains(&disk) {
+                result.unavailable_devices.insert(disk);
+            }
         }
     }
     result
@@ -703,6 +709,40 @@ mod tests {
         fn capabilities(&self) -> BackendCapabilities {
             self.inner.capabilities()
         }
+    }
+
+    #[test]
+    fn capacity_failure_is_not_reported_as_an_unavailable_device() {
+        let report = crate::storage::raw::paged_metadata::CommitReport {
+            txid: 2,
+            root_hash: [0; 32],
+            members: BTreeMap::from([(
+                "disk-0000".to_string(),
+                crate::storage::raw::paged_metadata::CommitIo::default(),
+            )]),
+            failures: BTreeMap::from([
+                (
+                    "disk-0001".to_string(),
+                    "disk disk-0001 is full: required 4096 bytes, available 0 bytes".to_string(),
+                ),
+                (
+                    "disk-0002".to_string(),
+                    "I/O error: device lost".to_string(),
+                ),
+            ]),
+            capacity_failures: BTreeSet::from(["disk-0001".to_string()]),
+            fatal_failures: BTreeSet::from(["disk-0002".to_string()]),
+        };
+        let allowed = BTreeSet::from([
+            "disk-0000".to_string(),
+            "disk-0001".to_string(),
+            "disk-0002".to_string(),
+        ]);
+        let metrics = CommitMetrics::default();
+        let result = write_report(report, allowed, &metrics);
+        assert!(result.failed_devices.contains_key("disk-0001"));
+        assert!(!result.unavailable_devices.contains("disk-0001"));
+        assert!(result.unavailable_devices.contains("disk-0002"));
     }
 
     #[test]
