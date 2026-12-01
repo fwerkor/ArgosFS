@@ -317,3 +317,9 @@ namespace sizes; profile physical COW planning, reclaim, reference deltas,
 metadata capacity reservation and frontend cache behavior as directory
 size grows. Keep correctness and strict durability qualification gates
 open. Full CapOS/topology qualification is not complete.
+
+The phase-16 benchmark binary and full local suite were built before the
+concurrent native Linux FUSE transport merge (ebd2da3d). The engine changes
+were rebased on that merge and pushed; the combined branch requires fresh
+end-to-end Release qualification. Do not attribute these timings to the
+new native transport.
