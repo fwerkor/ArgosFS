@@ -83,8 +83,8 @@ install_required_packages() {
 }
 
 case "${1:-}" in
-	""|--benchmark|--sve) ;;
-	*) echo "usage: $0 [--benchmark|--sve]" >&2; exit 2 ;;
+	""|--benchmark|--sve|--musl) ;;
+	*) echo "usage: $0 [--benchmark|--sve|--musl]" >&2; exit 2 ;;
 esac
 
 disable_unused_microsoft_feed
@@ -94,6 +94,10 @@ case "${1:-}" in
 		install_required_packages \
 			build-essential e2fsprogs xfsprogs btrfs-progs f2fs-tools \
 			zfsutils-linux fuse3 libssl-dev pkg-config
+		exit 0
+		;;
+	--musl)
+		install_required_packages musl-tools
 		exit 0
 		;;
 	--sve)

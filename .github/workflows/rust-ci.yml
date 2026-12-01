@@ -222,6 +222,12 @@ jobs:
       - name: Check locked dependency compilation
         run: cargo check --locked --bin argosfs
 
+      - name: Check CapOS musl compilation
+        run: |
+          scripts/ci/install-deps.sh --musl
+          rustup target add x86_64-unknown-linux-musl
+          cargo check --locked --bin argosfs --target x86_64-unknown-linux-musl
+
   rust-unit:
     name: Rust tests (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}

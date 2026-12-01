@@ -109,6 +109,8 @@ fn helper_mount(path: &Path, args: &[String]) -> io::Result<File> {
     }
     result.map(File::from)
 }
+// The C ABI uses different integer widths for ancillary lengths on GNU and musl.
+#[allow(clippy::unnecessary_cast)]
 fn recv_fd(sock: &UnixStream) -> io::Result<OwnedFd> {
     // Aligned control buffer large enough for SCM_RIGHTS and one descriptor.
     let mut control = [0usize; 8];
@@ -121,7 +123,7 @@ fn recv_fd(sock: &UnixStream) -> io::Result<OwnedFd> {
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = std::mem::size_of_val(&control);
+    msg.msg_controllen = std::mem::size_of_val(&control) as _;
     loop {
         let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
         if n > 0 {
@@ -143,7 +145,7 @@ fn recv_fd(sock: &UnixStream) -> io::Result<OwnedFd> {
         let mut c = libc::CMSG_FIRSTHDR(&msg);
         while !c.is_null() {
             if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let bytes = (*c).cmsg_len.saturating_sub(libc::CMSG_LEN(0) as usize);
+                let bytes = ((*c).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
                 let ptr = libc::CMSG_DATA(c).cast::<libc::c_int>();
                 for i in 0..bytes / std::mem::size_of::<libc::c_int>() {
                     descriptors.push(OwnedFd::from_raw_fd(ptr.add(i).read_unaligned()));
