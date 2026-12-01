@@ -186,6 +186,14 @@ fn read_superblock_with_backup_once(
                     ) {
                         return backup_err;
                     }
+                    // A completely unreadable member is an I/O outage, not
+                    // evidence of an incompatible on-disk format.
+                    if primary_err.is_fatal_device_error() && backup_err.is_fatal_device_error() {
+                        return ArgosError::DeviceFailed {
+                            disk_id: device_id.to_owned(),
+                            reason: format!("primary superblock: {primary_err}; backup: {backup_err}"),
+                        };
+                    }
                     ArgosError::IncompatibleFormat(format!(
                         "primary superblock failed ({primary_err}); backup superblock failed ({backup_err})"
                     ))

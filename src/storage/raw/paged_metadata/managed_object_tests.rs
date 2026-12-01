@@ -3143,7 +3143,7 @@ fn managed_deferred_overwrites_bridge_canonical_holes_and_preserve_snapshot() {
 #[test]
 fn managed_unpublished_payload_member_outage_preserves_accepted_work() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
-    for deferred in [false, true] {
+    for (deferred, raw_errno) in [(false, false), (true, false), (false, true), (true, true)] {
         let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
         let faults = Arc::new(FaultBackend::new(backend));
         let mut fs = ManagedFilesystem::initialize(
@@ -3170,7 +3170,11 @@ fn managed_unpublished_payload_member_outage_preserves_accepted_work() {
         fs.set_deferred_metadata(deferred).unwrap();
         fs.write_at("live", other, 0, b"accepted", &layout).unwrap();
         let before = fs.txid();
-        *faults.payload_outage.lock() = Some(("disk-0001".into(), ARENA_LEN));
+        if raw_errno {
+            faults.errno_offline.lock().insert("disk-0001".into());
+        } else {
+            *faults.payload_outage.lock() = Some(("disk-0001".into(), ARENA_LEN));
+        }
         let err = fs
             .write_at("live", file, 0, b"rejected", &layout)
             .unwrap_err();
@@ -3180,6 +3184,7 @@ fn managed_unpublished_payload_member_outage_preserves_accepted_work() {
         assert_eq!(fs.read_at("live", file, 0, 8).unwrap(), b"original");
         assert_eq!(fs.read_at("live", other, 0, 8).unwrap(), b"accepted");
         *faults.payload_outage.lock() = None;
+        faults.errno_offline.lock().clear();
         fs.write_at("live", file, 0, b"accepted", &layout).unwrap();
         fs.sync().unwrap();
         fs.audit().unwrap();

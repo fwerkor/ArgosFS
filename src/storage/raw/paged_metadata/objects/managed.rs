@@ -724,15 +724,36 @@ impl ManagedObjectGraph {
                     .iter()
                     .map(|(offset, _, data)| (*offset, data.as_ref()))
                     .collect::<Vec<_>>();
-                backend.write_batch(disk, &writes)?;
-                if !defer {
-                    let verify = batch
-                        .iter()
-                        .map(|(offset, length, data)| (*offset, *length, data.as_ref()))
-                        .collect::<Vec<_>>();
-                    super::super::payload::verify_batch(backend, disk, &verify)?;
-                }
-                Ok(())
+                let result = backend.write_batch(disk, &writes).and_then(|()| {
+                    if !defer {
+                        let verify = batch
+                            .iter()
+                            .map(|(offset, length, data)| (*offset, *length, data.as_ref()))
+                            .collect::<Vec<_>>();
+                        super::super::payload::verify_batch(backend, disk, &verify)?;
+                    }
+                    Ok(())
+                });
+                // Raw block I/O returns errno rather than a typed outage.
+                // Confirm the member itself is unreadable before treating
+                // this unpublished edit as recoverable. A localized write
+                // failure or readback mismatch remains fenced.
+                result.map_err(|error| {
+                    if matches!(error, ArgosError::Io(_)) && error.is_fatal_device_error() {
+                        let offset = crate::storage::raw::format::PRIMARY_SUPERBLOCK_OFFSET;
+                        let _ = backend.drop_cache(disk, offset, 4096);
+                        if backend
+                            .read_at(disk, offset, &mut [0; 4096])
+                            .is_err_and(|probe| probe.is_fatal_device_error())
+                        {
+                            return ArgosError::DeviceFailed {
+                                disk_id: disk.clone(),
+                                reason: error.to_string(),
+                            };
+                        }
+                    }
+                    error
+                })
             };
             if batches.len() <= 1 {
                 for (disk, batch) in &batches {

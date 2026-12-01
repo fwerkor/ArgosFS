@@ -147,6 +147,7 @@ struct FaultBackend {
     inner: Arc<dyn StorageBackend>,
     failures: Mutex<BTreeMap<String, Phase>>,
     offline: Mutex<BTreeSet<String>>,
+    errno_offline: Mutex<BTreeSet<String>>,
     payload_outage: Mutex<Option<(String, u64)>>,
     reads: Mutex<BTreeMap<(String, u64), usize>>,
     read_calls: std::sync::atomic::AtomicUsize,
@@ -159,6 +160,7 @@ impl FaultBackend {
             inner,
             failures: Mutex::new(BTreeMap::new()),
             offline: Mutex::new(BTreeSet::new()),
+            errno_offline: Mutex::new(BTreeSet::new()),
             payload_outage: Mutex::new(None),
             reads: Mutex::new(BTreeMap::new()),
             read_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -166,6 +168,9 @@ impl FaultBackend {
         }
     }
     fn check(&self, disk: &str) -> Result<()> {
+        if self.errno_offline.lock().contains(disk) {
+            return Err(ArgosError::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+        }
         if self.offline.lock().contains(disk) {
             return Err(ArgosError::MissingDevice(disk.into()));
         }

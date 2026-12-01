@@ -276,18 +276,28 @@ impl ManagedPool {
         let mut present = BTreeSet::new();
         let mut supplied = Vec::new();
         let mut uuids = BTreeSet::new();
-        for device in backend.list_devices()? {
-            let (sb, _) = member_header::read_superblock_with_backup(
+        let devices = backend.list_devices()?;
+        let device_count = devices.len();
+        for device in devices {
+            let (sb, _) = match member_header::read_superblock_with_backup(
                 &backend,
                 &device.device_id,
                 device.capacity,
-            )?;
+            ) {
+                Ok(header) => header,
+                Err(error) if degraded && error.is_fatal_device_error() => continue,
+                Err(error) => return Err(error),
+            };
             if !valid_flags(sb.required_feature_flags) || sb.allocator.length < CATALOG_BYTES as u64
             {
                 return Err(bad("not a managed metadata member"));
             }
             let mut bytes = vec![0; CATALOG_BYTES];
-            backend.read_at(&device.device_id, sb.allocator.offset, &mut bytes)?;
+            match backend.read_at(&device.device_id, sb.allocator.offset, &mut bytes) {
+                Ok(()) => {}
+                Err(error) if degraded && error.is_fatal_device_error() => continue,
+                Err(error) => return Err(error),
+            }
             let headers = decode_catalog(&bytes)?;
             if sb.pool_uuid != headers[0].pool_uuid
                 || !uuids.insert(sb.device_uuid)
@@ -307,6 +317,14 @@ impl ManagedPool {
         }
         let headers = catalog.ok_or_else(|| bad("missing managed catalog"))?;
         let pool = headers[0].pool_uuid;
+        // Relabel only verified members, using their already leased file
+        // descriptions. Never infer the identity of an unreadable member
+        // from the caller's path order.
+        let backend = if ids.len() != device_count {
+            backend.subset_claimed(&ids.keys().cloned().collect())?
+        } else {
+            backend
+        };
         let union = backend.relabel(ids)?;
         let io = PoolIo::new(&union, decorate);
         let union_io = io.select(&union);
