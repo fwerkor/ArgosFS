@@ -754,9 +754,9 @@ impl Filesystem for ManagedWritable {
                 let State {
                     fs, view, layout, ..
                 } = &mut *s;
-                fs.update_inode(
+                let updated = fs.update_inode_from_stat(
                     view,
-                    ino.0,
+                    n.clone(),
                     InodeUpdate {
                         mode,
                         owner: (uid.is_some() || gid.is_some())
@@ -768,7 +768,7 @@ impl Filesystem for ManagedWritable {
                     layout,
                 )?;
                 s.maintenance();
-                s.stat(ino.0)
+                Ok(updated)
             })();
             match result {
                 Ok(n) => reply.attr(&TTL, &attr(&n)),
