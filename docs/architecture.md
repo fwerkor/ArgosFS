@@ -103,9 +103,14 @@ on fuser or libfuse. Root mounts use the kernel mount syscall; unprivileged
 mounts use the system fusermount helper only to acquire the device descriptor.
 Kernel locking falls back to local VFS locks rather than advertising remote
 locking. Bounded directory buffers, batch forget, extended INIT, kernel
-writeback, READDIRPLUS and negotiated SYNCFS are implemented. Ordinary
-mounts still use synchronous publication if the kernel cannot forward
-filesystem-wide sync; explicit async mounts retain their documented policy.
+writeback, READDIRPLUS and negotiated SYNCFS are implemented. Writable mounts
+defer metadata publication by default, with `fsync`, snapshot, control and
+clean-unmount barriers as the durability boundaries; `-o sync`/`-o dirsync`
+and `--strict-durability` pools certify every request synchronously instead.
+The negotiated SYNCFS capability is reported in telemetry rather than used to
+decide the policy, because kernels offer it only to servers holding
+`CAP_SYS_ADMIN` in the initial user namespace and a silent downgrade to
+per-request certification costs an authenticated transaction per request.
 
 The optional FUSE-over-io_uring endpoint uses the same filesystem callbacks
 and reply guard as the classic transport. It registers bounded per-CPU

@@ -45,9 +45,9 @@ def main():
                 if subprocess.run(["mountpoint", "-q", str(mount)]).returncode == 0:
                     log = log_path.read_text()
                     enabled = "kernel writeback enabled" in log
-                    if asynchronous and not ("deferred metadata enabled" in log or "explicit async mount" in log):
+                    if asynchronous and "deferred metadata enabled" not in log:
                         stop(server)
-                        raise RuntimeError("explicit async mount did not enable deferred submission: " + log)
+                        raise RuntimeError("deferred metadata was not enabled: " + log)
                     if enabled != writeback:
                         stop(server)
                         raise RuntimeError("unexpected kernel writeback negotiation")

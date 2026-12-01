@@ -138,6 +138,11 @@ pub(crate) struct ManagedMountCounters {
     pub sync_requests: u64,
     pub sync_errors: u64,
     pub kernel_writeback: bool,
+    /// Writable publication policy actually in force. A synchronous mount is
+    /// an explicit operator decision, never a silent fallback, so it has to
+    /// be visible in telemetry.
+    pub deferred_metadata: bool,
+    pub filesystem_wide_sync: bool,
 }
 
 pub(crate) fn render_managed_counters(counters: ManagedMountCounters) -> String {
@@ -191,6 +196,18 @@ pub(crate) fn render_managed_counters(counters: ManagedMountCounters) -> String 
         "argosfs_kernel_writeback_enabled",
         "Negotiated kernel writeback cache",
         u8::from(counters.kernel_writeback) as f64,
+        &[],
+    );
+    emitter.metric(
+        "argosfs_metadata_deferred_enabled",
+        "Writable metadata publication is deferred behind explicit durability barriers",
+        u8::from(counters.deferred_metadata) as f64,
+        &[],
+    );
+    emitter.metric(
+        "argosfs_filesystem_wide_sync_available",
+        "Kernel forwards filesystem-wide sync to the daemon",
+        u8::from(counters.filesystem_wide_sync) as f64,
         &[],
     );
     out
