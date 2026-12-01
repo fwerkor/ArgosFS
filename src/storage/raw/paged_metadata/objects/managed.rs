@@ -687,6 +687,17 @@ impl ManagedObjectGraph {
         I::IntoIter: ExactSizeIterator,
         P: AsRef<[u8]> + Into<Vec<u8>> + Sync,
     {
+        // These buffers target only fresh, privately allocated extents.
+        // No allocator/mapping changes have been accepted or certified.
+        // An explicitly unavailable member can reject this edit without
+        // fencing earlier accepted work. Unknown I/O failures and checksum
+        // mismatches still require reopening, as do publication failures.
+        let unavailable = |err: &ArgosError| {
+            matches!(
+                err,
+                ArgosError::DeviceFailed { .. } | ArgosError::MissingDevice(_)
+            )
+        };
         let tree = &mut self.graph.tree;
         let result = (|| {
             let mut batches = BTreeMap::<String, Vec<(u64, u64, P)>>::new();
@@ -739,7 +750,15 @@ impl ManagedObjectGraph {
                             Err(ArgosError::Message("managed data worker panicked".into()))
                         });
                         if let Err(err) = result {
-                            first.get_or_insert(err);
+                            // Join every worker. An unavailable member must
+                            // not mask a simultaneous integrity/unknown I/O
+                            // failure on another device.
+                            if first
+                                .as_ref()
+                                .is_none_or(|previous| unavailable(previous) && !unavailable(&err))
+                            {
+                                first = Some(err);
+                            }
                         }
                     }
                     first.map_or(Ok(()), Err)
@@ -762,7 +781,7 @@ impl ManagedObjectGraph {
                 })
                 .collect())
         })();
-        if result.is_err() {
+        if result.as_ref().is_err_and(|err| !unavailable(err)) {
             tree.fenced = true;
         }
         result

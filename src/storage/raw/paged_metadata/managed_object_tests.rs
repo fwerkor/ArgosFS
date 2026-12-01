@@ -3139,3 +3139,98 @@ fn managed_deferred_overwrites_bridge_canonical_holes_and_preserve_snapshot() {
     assert_eq!(fs.read_at("saved", id, b + 10, 8).unwrap(), vec![0; 8]);
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_unpublished_payload_member_outage_preserves_accepted_work() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    for deferred in [false, true] {
+        let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
+        let faults = Arc::new(FaultBackend::new(backend));
+        let mut fs = ManagedFilesystem::initialize(
+            TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
+            regions,
+        )
+        .unwrap();
+        let layout = ObjectLayout {
+            data_shards: 2,
+            parity_shards: 1,
+            devices: (0..3).map(|i| format!("disk-{i:04}")).collect(),
+            compression: Compression::None,
+            compression_level: 0,
+            tier: StorageTier::Warm,
+        };
+        let file = fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        let other = fs
+            .create("live", 1, b"other", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        fs.write_at("live", file, 0, b"original", &layout).unwrap();
+        fs.fork_view("live", "saved", false).unwrap();
+        fs.set_deferred_metadata(deferred).unwrap();
+        fs.write_at("live", other, 0, b"accepted", &layout).unwrap();
+        let before = fs.txid();
+        *faults.payload_outage.lock() = Some(("disk-0001".into(), ARENA_LEN));
+        let err = fs
+            .write_at("live", file, 0, b"rejected", &layout)
+            .unwrap_err();
+        assert!(matches!(err, ArgosError::DeviceFailed { .. }), "{err:?}");
+        assert!(!fs.configuration_fenced());
+        assert_eq!(fs.txid(), before);
+        assert_eq!(fs.read_at("live", file, 0, 8).unwrap(), b"original");
+        assert_eq!(fs.read_at("live", other, 0, 8).unwrap(), b"accepted");
+        *faults.payload_outage.lock() = None;
+        fs.write_at("live", file, 0, b"accepted", &layout).unwrap();
+        fs.sync().unwrap();
+        fs.audit().unwrap();
+        drop(fs);
+        let fs =
+            ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
+        assert_eq!(fs.read_at("live", file, 0, 8).unwrap(), b"accepted");
+        assert_eq!(fs.read_at("live", other, 0, 8).unwrap(), b"accepted");
+        assert_eq!(fs.read_at("saved", file, 0, 8).unwrap(), b"original");
+        fs.audit().unwrap();
+    }
+}
+
+#[test]
+fn managed_payload_outage_does_not_mask_another_device_io_failure() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: (0..3).map(|i| format!("disk-{i:04}")).collect(),
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let file = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", file, 0, b"original", &layout).unwrap();
+    let before = fs.txid();
+    *faults.payload_outage.lock() = Some(("disk-0000".into(), ARENA_LEN));
+    faults
+        .failures
+        .lock()
+        .insert("disk-0002".into(), Phase::Body);
+    let err = fs
+        .write_at("live", file, 0, b"rejected", &layout)
+        .unwrap_err();
+    assert!(matches!(err, ArgosError::Io(_)), "{err:?}");
+    assert!(fs.configuration_fenced());
+    assert_eq!(fs.txid(), before);
+    drop(fs);
+    *faults.payload_outage.lock() = None;
+    faults.failures.lock().clear();
+    let fs = ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("live", file, 0, 8).unwrap(), b"original");
+    fs.audit().unwrap();
+}

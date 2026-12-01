@@ -147,6 +147,7 @@ struct FaultBackend {
     inner: Arc<dyn StorageBackend>,
     failures: Mutex<BTreeMap<String, Phase>>,
     offline: Mutex<BTreeSet<String>>,
+    payload_outage: Mutex<Option<(String, u64)>>,
     reads: Mutex<BTreeMap<(String, u64), usize>>,
     read_calls: std::sync::atomic::AtomicUsize,
     flush_calls: std::sync::atomic::AtomicUsize,
@@ -158,6 +159,7 @@ impl FaultBackend {
             inner,
             failures: Mutex::new(BTreeMap::new()),
             offline: Mutex::new(BTreeSet::new()),
+            payload_outage: Mutex::new(None),
             reads: Mutex::new(BTreeMap::new()),
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             flush_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -193,6 +195,17 @@ impl StorageBackend for FaultBackend {
     }
     fn write_at(&self, id: &DeviceId, offset: u64, data: &[u8]) -> Result<()> {
         self.check(id)?;
+        if self
+            .payload_outage
+            .lock()
+            .as_ref()
+            .is_some_and(|(disk, start)| disk == id && offset >= *start)
+        {
+            return Err(ArgosError::DeviceFailed {
+                disk_id: id.clone(),
+                reason: "injected payload member outage".into(),
+            });
+        }
         let phase = match offset / PAGE_SIZE as u64 {
             0..=1 => Phase::Root,
             2..=3 => Phase::Certificate,
