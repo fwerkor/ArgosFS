@@ -2710,3 +2710,51 @@ fn managed_deferred_payload_corruption_fences_before_metadata_publication() {
     assert_eq!(fs.read_at("live", file, 0, 11).unwrap(), b"durable old");
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_parallel_aligned_encrypted_parity_preserves_snapshot_and_reopens() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
+    let block_size = 256 * 1024;
+    let mut fs = ManagedFilesystem::initialize_with_block_size(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+        block_size,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::Lz4,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    fs.add_key_epoch("parallel-test").unwrap();
+    let ino = fs
+        .create("live", 1, b"parallel", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let old: Vec<u8> = (0..4 * block_size)
+        .map(|i| ((i / block_size * 17 + i % 251) % 256) as u8)
+        .collect();
+    let new: Vec<u8> = old.iter().map(|v| v.wrapping_add(53)).collect();
+    let before = fs.txid();
+    fs.write_at("live", ino, 0, &old, &layout).unwrap();
+    assert_eq!(fs.txid(), before + 1);
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.set_deferred_metadata(true).unwrap();
+    let before = fs.txid();
+    fs.write_at("live", ino, 0, &new, &layout).unwrap();
+    assert_eq!(fs.txid(), before);
+    assert_eq!(fs.read_at("live", ino, 0, new.len()).unwrap(), new);
+    assert_eq!(fs.read_at("saved", ino, 0, old.len()).unwrap(), old);
+    fs.sync().unwrap();
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    fs.unlock_epoch(1, "parallel-test").unwrap();
+    assert_eq!(fs.read_at("live", ino, 0, new.len()).unwrap(), new);
+    assert_eq!(fs.read_at("saved", ino, 0, old.len()).unwrap(), old);
+    fs.audit().unwrap();
+}
