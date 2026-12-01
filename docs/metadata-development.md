@@ -1266,10 +1266,9 @@ uncollectable retained root, and never releases placements while a configured
 member still retains an older physical root. Fault-injection and reopen/audit
 regressions exercise the three barriers and combined GC.
 
-PR performance reports also measure the pull request base on the same runner
-and filesystem using the same benchmark harness and Release build mode. The
-artifact contains base/candidate raw samples and median ratios; they remain
-diagnostic until an explicit performance qualification threshold is adopted.
+PR performance reports benchmark the checked-out ArgosFS implementation
+against the native filesystems on the same runner. The retired metadata
+engine is not built or measured as part of CI.
 
 ### Batch COW path planning
 

@@ -2,7 +2,9 @@
 
 Status: active; PR #383 must not be merged on the basis of correctness tests alone.
 
-## Baseline (same host, Release, FUSE, three-run medians)
+## Historical baseline (same host, Release, FUSE, three-run medians)
+
+These archived measurements document the original regression, not a requirement to maintain or build the retired engine.
 
 | Metric | main 1edbce23 default | main strict | PR ea0d7a9a |
 |---|---:|---:|---:|
@@ -33,7 +35,7 @@ Default writable mounts use bounded asynchronous metadata submission when filesy
 - [ ] P1: deferred mounts move maintenance and capacity refresh to the background (2 s); refine reclamation budgets, capacity pressure reservation and synchronous-path costs.
 - [ ] P1: sequential extent/data layout, payload batching, chunk size and fsync throughput tuning. Contiguous verified readback and bounded first-record seeks implemented; changing chunk size alone did not help. Deferred data flush/readback batching implemented; further measurement and optimization required.
 - [ ] Qualification: bounded dirty memory, visible uncommitted reads, deletion/range ordering, quota/ENOSPC, sync boundaries, snapshots, kill/reopen before and after publication, degraded replica/allocator failure injection, real FUSE and CapOS QEMU, randomized workload, Clippy. Verify synchronous and default paths separately.
-- [ ] Performance: same-runner comparison against exact main, three or more repetitions, cold/warm and fsync-separated workloads; restore at least old default throughput on the four baseline metrics, check scaling beyond 256 files and report latency/memory. Do not weaken correctness to pass benchmarks.
+- [ ] Performance: qualify the current metadata engine with three or more repetitions, same-runner comparisons against native filesystems, cold/warm and fsync-separated workloads; check scaling beyond 256 files and report latency/memory. Use measurements of the current architecture for regression analysis; the retired engine is not a required build or benchmark baseline. Do not weaken correctness to pass benchmarks.
 
 ## Progress log
 

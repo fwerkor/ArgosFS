@@ -14,25 +14,11 @@ from collections import defaultdict
 from pathlib import Path
 from unittest.mock import patch
 
-import compare_rootfs_perf as comparison
 import render_rootfs_perf_report as report
 import run_rootfs_perf as runner
 
 
 class FilesystemBenchmarkTests(unittest.TestCase):
-    def test_pr_base_comparison_rejects_incomplete_or_mismatched_workloads(self) -> None:
-        env = {"scenario": "environment", "mode": "quick", "file_mib": 16,
-               "small_files": 256, "seed": 424242, "iterations": 1}
-        row = {**env, "scenario": comparison.SCENARIO, "status": "passed", "iteration": 1,
-               **{key: 10 for key, _ in comparison.METRICS}}
-        candidate = {**row, **{key: 20 for key, _ in comparison.METRICS}}
-        text = comparison.compare([env, row], [env, candidate], "base", "candidate")
-        self.assertIn("2.000x", text)
-        with self.assertRaises(ValueError):
-            comparison.compare([env, row], [env], "base", "candidate")
-        with self.assertRaises(ValueError):
-            comparison.compare([env, row], [env, {**candidate, "small_files": 128}], "base", "candidate")
-
     def test_image_sizes_allow_xfs_minimum(self) -> None:
         mib = 1024 * 1024
         self.assertEqual(runner.filesystem_image_size("quick", "ext4"), 128 * mib)

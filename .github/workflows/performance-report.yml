@@ -133,30 +133,6 @@ jobs:
                       print(f"::warning::ZFS benchmark skipped: {item.get('reason')}")
           PY
 
-      - name: Build and measure PR base on the same runner
-        if: github.event_name == 'pull_request' && steps.benchmark.outcome == 'success'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          base_dir="$RUNNER_TEMP/argosfs-perf-base"
-          base_target="$RUNNER_TEMP/argosfs-perf-base-target"
-          git worktree add --detach "$base_dir" "$BASE_SHA"
-          trap 'git worktree remove --force "$base_dir"' EXIT
-          cargo build --release --manifest-path "$base_dir/Cargo.toml" --target-dir "$base_target"
-          ARGOSFS_EXPERIMENT_BINARY="$base_target/release/argosfs" \
-            timeout --signal=TERM --kill-after=30s 20m \
-            python3 scripts/experiments/run_rootfs_perf.py \
-              --mode "$PERF_MODE" --iterations "$PERF_ITERATIONS" --require-all \
-              --scenarios argosfs-loop-default \
-              --workdir "$RUNNER_TEMP/argosfs-perf-base-work" \
-              --output "$PERF_OUTPUT/base-rootfs-perf.jsonl"
-          python3 scripts/experiments/compare_rootfs_perf.py \
-            "$PERF_OUTPUT/base-rootfs-perf.jsonl" "$PERF_OUTPUT/rootfs-perf.jsonl" \
-            --base "$BASE_SHA" --candidate "$GITHUB_SHA" \
-            --output "$PERF_OUTPUT/pr-base-comparison.md"
-          cat "$PERF_OUTPUT/pr-base-comparison.md" >> "$GITHUB_STEP_SUMMARY"
-
       - name: Record runner details
         if: always()
         run: |

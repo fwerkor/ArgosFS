@@ -23,8 +23,10 @@ The benchmarks measure sequential write throughput including a final
 small-file `stat` rate. Small-file creation does **not** fsync each file.
 
 PRs and main use the quick workload with three iterations. Weekly scheduled
-runs use the full workload with five iterations. Scenario order rotates between
-iterations, and loop images are removed after each iteration to bound disk use.
+runs use the full workload with five iterations. Only the checked-out ArgosFS
+revision is built; PRs do not build or benchmark their base revision. Scenario
+order rotates between iterations, and loop images are removed after each
+iteration to bound disk use.
 
 Each run writes a table to the Actions job summary and uploads:
 

@@ -66,10 +66,6 @@ if [[ ${1:-} == --benchmark ]]; then
 		build-essential e2fsprogs xfsprogs btrfs-progs f2fs-tools
 		zfsutils-linux fuse3 libssl-dev pkg-config
 	)
-	# The PR comparison also builds its base, which may still use fuser.
-	if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
-		packages+=(libfuse3-dev)
-	fi
 	if ! (apt_get -o APT::Update::Error-Mode=any update &&
 		apt_get -o Acquire::Retries=1 install -y --download-only --no-install-recommends "${packages[@]}"); then
 		# The hosted amd64 runner normally uses the Azure Ubuntu mirror.
