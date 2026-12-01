@@ -97,7 +97,7 @@ pressure and sustained maintenance interaction remain qualification targets.
 
 The native Linux FUSE endpoint lives in `src/frontend/fuse/`. It reads
 kernel messages from `/dev/fuse`, validates native-endian ABI fields and
-writes atomic replies with `writev`. It supports Linux ABI 7.23 through 7.40
+writes atomic replies with `writev`. It supports Linux ABI 7.23 through 7.42
 and negotiates only implemented capabilities. The daemon has no dependency
 on fuser or libfuse. Root mounts use the kernel mount syscall; unprivileged
 mounts use the system fusermount helper only to acquire the device descriptor.
@@ -106,6 +106,17 @@ locking. Bounded directory buffers, batch forget, extended INIT, kernel
 writeback, READDIRPLUS and negotiated SYNCFS are implemented. Ordinary
 mounts still use synchronous publication if the kernel cannot forward
 filesystem-wide sync; explicit async mounts retain their documented policy.
+
+The optional FUSE-over-io_uring endpoint uses the same filesystem callbacks
+and reply guard as the classic transport. It registers bounded per-CPU
+request slots and combines reply submission with fetching the next request.
+The classic device channel remains available for lifecycle and notification
+messages. Enable it for qualification with `ARGOSFS_FUSE_URING=required`;
+`ARGOSFS_FUSE_URING=1` permits pre-negotiation fallback on unsupported
+kernels. It is not the default until real-kernel qualification and measured
+benefit are established. The initial ring implementation uses ordinary
+payload buffers, not kernel-to-userspace zero-copy.
+
 
 FUSE uses the shared leased volume. The writable path supports bounded
 request queues and grouped publication; committed capacity and commit

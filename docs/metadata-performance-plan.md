@@ -516,3 +516,32 @@ work should investigate repeated namespace inode materialization
 within timestamp-only edits, durable/visible cache generations and
 physical COW costs on sustained, longer workloads rather than
 discarding valid kernel timestamp requests.
+
+
+### Native FUSE ring transport and batched lookup release
+
+The optional ABI 7.42 FUSE-over-io_uring transport is implemented in
+`src/frontend/fuse/uring.rs`. It preflights module enablement, CPU topology
+and URING_CMD support, negotiates FUSE_OVER_IO_URING only after successful
+preflight, and uses bounded REGISTER / COMMIT_AND_FETCH slots. The
+classic device still carries lifecycle messages and notifications.
+The shared reply guard and engine queues preserve the existing durability
+policy. Startup incompatibility falls back before negotiation in opt-in
+mode; a failure after negotiation terminates the mount rather than silently
+switching protocols. Cancellation is drained before releasing registered
+memory; an unrecoverable cancellation failure retains affected buffers for
+safety until process exit. Required mode fails if no ring request is processed.
+
+The default path now batches FORGET processing in groups of up to 128
+references per engine lock acquisition. The existing mounted notification
+test also verifies actual page-cache range invalidation.
+
+New protocol tests cover SQE128 field encoding, ring request/reply layout,
+CPU slot bounds and negotiation. Local kernel 7.0.0-28-generic has
+enable_uring=N in a shared user namespace; no global parameter was changed.
+The actual ring path is not yet qualified and is not enabled by default.
+The existing Rust CI workflow provides the manual
+full_native_fuse_uring input, which requires a capable hosted runner and
+fails rather than counting classic fallback as a successful ring test.
+This implementation does not negotiate newer kernel buffer pools or
+kernel-to-userspace zero-copy. No ring throughput improvement is claimed.
