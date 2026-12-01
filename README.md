@@ -7,12 +7,11 @@
 ArgosFS is a self-driving, erasure-coded filesystem with a Rust core and FUSE
 frontend. It now has three storage backends:
 
-- `HostFsBackend` for development and compatibility, storing shards as ordinary
-  files under a host directory.
+- `HostFsBackend` using sparse member files under a host directory.
 - `LoopBlockBackend` for unprivileged raw-layout testing over fixed-size image
   files.
 - `RawBlockBackend` for real block devices and partitions using ArgosFS
-  superblocks, labels, allocator state, journal, metadata checkpoints, and data
+  certified configuration, segmented metadata, allocator state and payload
   extents directly on the device.
 
 HostFsBackend is not the recommended CapOS rootfs backend. CapOS rootfs support
@@ -94,13 +93,11 @@ reuse. The data plane uses mature crates rather than hand-rolled primitives:
   preference when sysfs exposes disk node locality.
 - Transparent per-stripe compression with `zstd`, `lz4`, or `none`.
 - Built-in Prometheus exporter at `/metrics`.
-- Persistent metadata with copy-on-write JSON commits, triple metadata copies
-  (`meta.json`, `meta.primary.json`, and `meta.secondary.json`), hash-checked
-  transaction journal snapshots, automatic journal replay, double-write
-  mismatch detection, and named metadata snapshots.
-- Bounded raw/loop group commit for rootfs workloads: configurable time and
-  transaction limits, data-before-journal ordering, immediate `fsync`/`O_SYNC`
-  durability, periodic FUSE commits, and crash-safe deferred extent reclamation.
+- Disk-resident authenticated metadata with certified copy-on-write roots,
+  segmented allocation, stable object ownership and shared snapshots.
+- Bounded deferred metadata worksets, grouped writes and creates,
+  data-before-certificate ordering, explicit durability barriers and
+  crash-safe extent reclamation.
 - RAM + persistent L2 block cache.
 - Health scoring from SMART-like counters plus an `autopilot` planner with
   persistent risk memory, confirmation/cooldown gates, incremental scrub,
@@ -256,16 +253,12 @@ rest; new writes are encrypted immediately after encryption is enabled.
 `set-io-mode` persists the data-plane policy in volume metadata, and
 `--direct-io` also asks FUSE clients to use direct I/O handles.
 
-`verify-journal` validates the transaction hash chain, metadata snapshot hashes,
-and all metadata copies. Opening a volume also performs recovery: ArgosFS picks
-the newest valid metadata copy, replays a newer journal snapshot when needed,
-and rewrites inconsistent metadata copies.
-
-For crash testing, set `ARGOSFS_CRASH_POINT` to one of
-`before-journal`, `after-journal`, `after-primary-metadata`,
-`after-secondary-metadata`, or `after-compatible-metadata`. Set
-`ARGOSFS_CRASH_ABORT=1` to abort the process instead of returning an injected
-I/O error.
+`verify-journal` audits the certified metadata graph and reports the
+last certified transaction. Recovery elects a quorum-certified root and
+validates its ownership and allocator state. Unknown formats are rejected;
+there is no automatic migration from an older metadata engine. See
+[certified metadata engine](docs/metadata-engine.md) and [testing](docs/testing.md)
+for durability and fault-injection details.
 
 ## Root Filesystem Use
 

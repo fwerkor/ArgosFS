@@ -1,10 +1,7 @@
-//! Canonical logical Block DAG and pool-wide object ownership.
+//! Canonical logical block DAG and pool-wide object ownership.
 //!
-//! This engine is isolated from the materializing volume adapter until the
-//! allocator, reader fences and namespace root set are integrated. It uses
-//! the final reserved object domains, but does not advertise final feature
-//! negotiation. ManagedObjectGraph integrates an experimental disk-resident
-//! data allocator without exposing it to the legacy volume adapter.
+//! The certified namespace, stable object records, and physical placement
+//! ledger are shared by all production storage backends.
 use super::typed::{
     canonical_binary, decode_record, encode_binary_payload, encode_binary_record, encode_record,
 };

@@ -1193,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn block_node_canonical_payload_matches_record_and_legacy_digest() {
+    fn block_node_canonical_payload_matches_record_and_reference_digest() {
         use sha2::{Digest, Sha256};
         let body = NodeBody::Leaf(vec![(
             BlockKey {

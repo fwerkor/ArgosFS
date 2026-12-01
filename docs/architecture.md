@@ -133,8 +133,8 @@ state, including physical member identity and failure diagnostics.
 
 ## Qualification
 
-See [Metadata architecture and development](metadata-development.md) for
-implementation details, historical context and remaining release gates.
+See [Certified metadata engine](metadata-engine.md) for
+implementation details and remaining release gates.
 Production qualification includes real mounted namespace workloads,
 snapshot recovery, replica faults, degraded topology, kernel writeback,
 ACLs and CapOS boot. Small local regressions do not establish the results of
