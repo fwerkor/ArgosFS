@@ -171,6 +171,13 @@ impl AllocationMap {
         self.reads.load(Ordering::Relaxed)
     }
 
+    /// Stable identity of the tracked address space. Allocator roots are
+    /// rebound on every commit, so callers that memoize page offsets compare
+    /// this instead; reclaim or compaction changes it.
+    pub(super) fn arena_identity(&self) -> (u64, u64, u64) {
+        (self.arena.offset, self.arena.length, self.pages)
+    }
+
     fn top(&self) -> usize {
         self.levels.len() - 1
     }
