@@ -308,9 +308,9 @@ PY
 import json
 import sys
 report = json.load(open(sys.argv[1]))
-if report.get("damaged_files", 0) < 1 or report.get("repaired_files", 0) < 1:
+if report["damaged"] < 1 or report["repaired"] < 1:
     raise SystemExit(f"corruption was not detected and repaired: {report}")
-if report.get("unrecoverable_files", 0) != 0:
+if report["failed"] != 0 or not report["complete"]:
     raise SystemExit(f"single-device corruption became unrecoverable: {report}")
 PY
     start_mount "$devs" rw

@@ -220,7 +220,7 @@ jobs:
           bin="$(cargo metadata --manifest-path ztest/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/argosfs-ztest"
           root="$RUNNER_TEMP/ztest"
           mkdir -p "$root"
-          if [ "$VARIANT" = 1 ]; then SEED=$(python3 -c 'import sys; print(int(sys.argv[1]) ^ 0x9e3779b97f4a7c15)' "$SEED"); fi
+          SEED=$(python3 -c 'import sys; print(int(sys.argv[1], 0) ^ (0x9e3779b97f4a7c15 if sys.argv[2] == "1" else 0))' "$SEED" "$VARIANT")
           if [ "$PROFILE" = encrypted ]; then
             # Key derivation is intentionally expensive; avoid multiplying it by
             # hundreds of directory entries and unrelated generic operations.

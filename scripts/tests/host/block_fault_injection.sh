@@ -16,7 +16,7 @@ fail_or_skip() {
   exit 0
 }
 
-for command in dmsetup losetup blockdev sudo; do
+for command in dmsetup losetup blockdev sudo flock; do
   command -v "$command" >/dev/null 2>&1 || fail_or_skip "$command is unavailable"
 done
 sudo modprobe loop 2>/dev/null || true
@@ -125,9 +125,10 @@ sudo "$argosfs" list-devices --backend raw --devices "$devs" >"$artifacts/logs/d
 python3 - "$artifacts/logs/devices-during-eio.json" <<'PY'
 import json
 import sys
-statuses = {key: value.get("status") for key, value in json.load(open(sys.argv[1])).items()}
-if "offline" not in statuses.values():
-    raise SystemExit(f"EIO device was not marked offline: {statuses}")
+report = json.load(open(sys.argv[1]))
+members, available = set(report["members"]), set(report["available"])
+if members - available != {"disk-0001"} or len(available) != 2:
+    raise SystemExit(f"incorrect member availability under EIO: {report}")
 PY
 if sudo "$argosfs" preflight-root --backend raw --devices "$devs" --mode rw >"$artifacts/logs/preflight-rw-eio.log" 2>&1; then
   echo "read-write root preflight unexpectedly accepted an EIO device" >&2
@@ -140,7 +141,10 @@ for worker in 0 1 2 3; do
   (
     for round in 0 1; do
       out="$artifacts/exports/eio-worker-$worker-round-$round"
-      sudo "$argosfs" export-tree --backend raw --devices "$devs" "$out"
+      # Independent CLI opens acquire exclusive physical member leases.
+      # Serialize those opens, while workers still verify exports in parallel.
+      # Mounted concurrent degraded reads are covered by fuse_block_fault.sh.
+      flock "$work/export.lock" sudo "$argosfs" export-tree --backend raw --devices "$devs" "$out"
       diff -qr "$work/src" "$out" >"$artifacts/logs/eio-worker-$worker-round-$round.diff"
     done
   ) >"$artifacts/logs/eio-worker-$worker.log" 2>&1 &
@@ -151,11 +155,11 @@ for pid in "${pids[@]}"; do
   wait "$pid" || worker_failure=1
 done
 if [ "$worker_failure" -ne 0 ]; then
-  echo "concurrent degraded reads failed under injected EIO" >&2
+  echo "repeated degraded exports failed under injected EIO" >&2
   exit 1
 fi
 
-sudo dmsetup suspend "$fault_name"
+sudo dmsetup suspend --noflush "$fault_name"
 sudo dmsetup reload "$fault_name" --table "0 $fault_sectors linear ${loops[$fault_index]} 0"
 sudo dmsetup resume "$fault_name"
 sudo blockdev --flushbufs "${mappers[$fault_index]}" || true
@@ -185,9 +189,9 @@ python3 - "$artifacts/logs/scrub-after-corruption.json" <<'PY'
 import json
 import sys
 report = json.load(open(sys.argv[1]))
-if report.get("damaged_files", 0) < 1 or report.get("repaired_files", 0) < 1:
+if report["damaged"] < 1 or report["repaired"] < 1:
     raise SystemExit(f"controlled corruption was not detected and repaired: {report}")
-if report.get("unrecoverable_files", 0) != 0:
+if report["failed"] != 0 or not report["complete"]:
     raise SystemExit(f"controlled single-device corruption became unrecoverable: {report}")
 PY
 
