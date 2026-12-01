@@ -225,7 +225,20 @@ for source in sorted(left.rglob("*")):
     if not target.is_file():
         raise SystemExit(f"missing file: {relative}")
     expected = hashlib.sha256(source.read_bytes()).digest()
-    actual = hashlib.sha256(target.read_bytes()).digest()
+    # Distinguish data/read errors from an unrelated FUSE FLUSH error at close.
+    try:
+        stream = target.open("rb")
+    except OSError as error:
+        raise SystemExit(f"open failed: {relative}: {error}") from error
+    try:
+        actual = hashlib.sha256(stream.read()).digest()
+    except OSError as error:
+        raise SystemExit(f"read failed: {relative}: {error}") from error
+    finally:
+        try:
+            stream.close()
+        except OSError as error:
+            raise SystemExit(f"close failed: {relative}: {error}") from error
     if expected != actual:
         raise SystemExit(f"content mismatch: {relative}")
 print("all mounted files verified")

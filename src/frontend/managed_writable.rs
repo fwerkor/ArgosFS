@@ -110,6 +110,30 @@ impl State {
             c.create_errors = c.create_errors.saturating_add(1);
         }
     }
+    fn flush_handle(&mut self, ino: INodeNo, fh: FileHandle) -> Result<()> {
+        let handle = self
+            .get(ino, fh, false)
+            .ok_or_else(|| ArgosError::Io(std::io::Error::from_raw_os_error(libc::EBADF)))?;
+        // FUSE FLUSH also runs on close of an O_RDONLY descriptor. It has
+        // no dirty writes to certify; requiring all replicas here makes a
+        // successful degraded read fail at close after an unrelated write.
+        if handle.flags & libc::O_ACCMODE == libc::O_RDONLY {
+            return Ok(());
+        }
+        // Close is not a durability boundary for deferred writes. Explicit
+        // fsync still drains them and reports durability failures.
+        if self.fs.deferred_metadata() {
+            if self.fs.configuration_fenced() {
+                return Err(ArgosError::IndeterminateCommit(
+                    "deferred metadata publication failed".into(),
+                ));
+            }
+            Ok(())
+        } else {
+            self.fs.finish_committed()
+        }
+    }
+
     fn sync_request(&mut self) -> Result<()> {
         let result = self.fs.sync();
         let mut c = self.counters.lock();
@@ -1060,24 +1084,7 @@ impl Filesystem for ManagedWritable {
         let state = self.state.clone();
         self.workers.submit(move || {
             let mut s = state.write();
-            if s.get(ino, fh, false).is_none() {
-                reply.error(Errno::EBADF);
-                return;
-            }
-            // Close is not a durability boundary. Synchronous handles and
-            // fsync explicitly drain; delayed failures fence all later calls.
-            let result = if s.fs.deferred_metadata() {
-                if s.fs.configuration_fenced() {
-                    Err(ArgosError::IndeterminateCommit(
-                        "deferred metadata publication failed".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            } else {
-                s.fs.finish_committed()
-            };
-            empty(reply, result);
+            empty(reply, s.flush_handle(ino, fh));
         });
     }
     fn fsyncdir(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {

@@ -378,6 +378,65 @@ mod tests {
     }
 
     #[test]
+    fn readonly_close_survives_partial_metadata_commit_and_member_eio() {
+        use crate::storage::raw::paged_metadata::tests::FaultBackend;
+        use crate::types::BackendKind;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("disk-{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(96 * 1024 * 1024)
+                    .unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let mut pool =
+            ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "flush-eio").unwrap();
+        let ino = pool
+            .fs
+            .create("live", 1, b"existing", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", ino, 0, b"original", &pool.layout)
+            .unwrap();
+        drop(pool);
+        let injected = Arc::new(std::sync::OnceLock::new());
+        let slot = injected.clone();
+        let pool =
+            ManagedPool::open_with_backend(BackendKind::LoopBlock, &paths, false, move |inner| {
+                let faults = Arc::new(FaultBackend::new(inner));
+                assert!(slot.set(faults.clone()).is_ok());
+                faults
+            })
+            .unwrap();
+        let layout = pool.layout.clone();
+        let mount = ManagedWritable::new_pool(pool, "live".into(), layout).unwrap();
+        let mut state = mount.state.write();
+        state.fs.set_deferred_metadata(false).unwrap();
+        let faults = injected.get().unwrap();
+        faults.set_errno_offline("disk-0002", true);
+        let failed = state
+            .fs
+            .create("live", 1, b"failed-write", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        let writer = state.handle(failed, libc::O_RDWR, false).unwrap();
+        let reader = state.handle(ino, libc::O_RDONLY, false).unwrap();
+        let layout = state.layout.clone();
+        assert!(state
+            .fs
+            .write_at("live", failed, 0, b"rejected", &layout)
+            .is_err());
+        assert!(state.flush_handle(INodeNo(failed), writer).is_err());
+        assert_eq!(state.fs.read_at("live", ino, 0, 8).unwrap(), b"original");
+        state.flush_handle(INodeNo(ino), reader).unwrap();
+        faults.set_errno_offline("disk-0002", false);
+        state.fs.sync().unwrap();
+        state.fs.audit().unwrap();
+    }
+
+    #[test]
     fn append_uses_kernel_offset_only_in_writeback_mode() {
         assert!(append_at_eof(false, libc::O_WRONLY | libc::O_APPEND));
         assert!(!append_at_eof(true, libc::O_WRONLY | libc::O_APPEND));

@@ -143,7 +143,7 @@ enum Phase {
     Certificate,
 }
 
-struct FaultBackend {
+pub(crate) struct FaultBackend {
     inner: Arc<dyn StorageBackend>,
     failures: Mutex<BTreeMap<String, Phase>>,
     offline: Mutex<BTreeSet<String>>,
@@ -155,7 +155,7 @@ struct FaultBackend {
 }
 
 impl FaultBackend {
-    fn new(inner: Arc<dyn StorageBackend>) -> Self {
+    pub(crate) fn new(inner: Arc<dyn StorageBackend>) -> Self {
         Self {
             inner,
             failures: Mutex::new(BTreeMap::new()),
@@ -165,6 +165,13 @@ impl FaultBackend {
             reads: Mutex::new(BTreeMap::new()),
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             flush_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    pub(crate) fn set_errno_offline(&self, disk: &str, offline: bool) {
+        if offline {
+            self.errno_offline.lock().insert(disk.into());
+        } else {
+            self.errno_offline.lock().remove(disk);
         }
     }
     fn check(&self, disk: &str) -> Result<()> {

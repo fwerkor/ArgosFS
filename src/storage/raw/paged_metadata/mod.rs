@@ -2044,4 +2044,4 @@ impl MetadataTree<TypedKey> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
