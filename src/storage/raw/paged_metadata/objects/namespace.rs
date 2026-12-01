@@ -860,16 +860,136 @@ impl Edit<'_> {
         Ok(())
     }
 
-    fn consume_inode_update(&mut self, view: &str, key: &NsKey) {
-        if let NsKey::Inode(id) = key {
-            let k = (view.to_owned(), *id);
-            if self.inode_changes.contains_key(&k) || self.tree.pending_inodes.contains_key(&k) {
-                self.inode_changes.insert(k, None);
+    /// CREATE's typed insertions and replacements are validated before the
+    /// request is accepted. No directory ranks are stored in the workset.
+    pub(super) fn stage_file_creates(
+        &mut self,
+        view: &str,
+        updates: BTreeMap<NsKey, NsValue>,
+    ) -> Result<()> {
+        if !self.tree.deferred() {
+            return self.ns_insert_batch(view, updates);
+        }
+        if !self.view(view)?.writable {
+            return Err(ArgosError::PermissionDenied(
+                "immutable namespace view".into(),
+            ));
+        }
+        for (key, value) in updates {
+            match (key, value) {
+                (NsKey::Inode(id), NsValue::Inode(inode)) if id == inode.id && inode.valid() => {
+                    self.inode_changes
+                        .insert((view.to_owned(), id), Some(*inode));
+                }
+                (NsKey::Entry(parent, name), NsValue::Entry(id))
+                    if name_valid(&name) && id != 0 =>
+                {
+                    if self
+                        .ns_get(view, &NsKey::Entry(parent, name.clone()))?
+                        .is_some()
+                    {
+                        return Err(ArgosError::AlreadyExists("directory entry".into()));
+                    }
+                    self.entry_changes
+                        .insert((view.to_owned(), parent, name), Some(id));
+                }
+                _ => return Err(corrupt("invalid typed file creation")),
             }
+        }
+        Ok(())
+    }
+
+    fn pending_dir_entries(&self, view: &str, parent: u64) -> BTreeMap<Vec<u8>, u64> {
+        let start = (view.to_owned(), parent, Vec::new());
+        let end = (view.to_owned(), parent, vec![255; 256]);
+        let mut out = self
+            .tree
+            .pending_entries
+            .range(start.clone()..end.clone())
+            .map(|((_, _, name), id)| (name.clone(), *id))
+            .collect::<BTreeMap<_, _>>();
+        for ((_, _, name), id) in self.entry_changes.range(start..end) {
+            if let Some(id) = id {
+                out.insert(name.clone(), *id);
+            } else {
+                out.remove(name);
+            }
+        }
+        out
+    }
+
+    /// Structural mutations retain their canonical implementation. First
+    /// consume visible typed additions in this same edit, not a separate
+    /// certified commit. All later operations see the new local root.
+    fn materialize_creates(&mut self, view: &str) -> Result<()> {
+        if self.tree.pending_entries.is_empty() && self.entry_changes.is_empty() {
+            return Ok(());
+        }
+        let mut updates = BTreeMap::new();
+        for ((v, parent, name), id) in &self.tree.pending_entries {
+            if v == view
+                && !self
+                    .entry_changes
+                    .contains_key(&(v.clone(), *parent, name.clone()))
+            {
+                updates.insert(NsKey::Entry(*parent, name.clone()), NsValue::Entry(*id));
+            }
+        }
+        for ((v, parent, name), id) in &self.entry_changes {
+            if v == view {
+                if let Some(id) = id {
+                    updates.insert(NsKey::Entry(*parent, name.clone()), NsValue::Entry(*id));
+                }
+            }
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        for ((v, id), inode) in &self.tree.pending_inodes {
+            if v == view && !self.inode_changes.contains_key(&(v.clone(), *id)) {
+                updates.insert(NsKey::Inode(*id), NsValue::Inode(Box::new(inode.clone())));
+            }
+        }
+        for ((v, id), inode) in &self.inode_changes {
+            if v == view {
+                if let Some(inode) = inode {
+                    updates.insert(NsKey::Inode(*id), NsValue::Inode(Box::new(inode.clone())));
+                }
+            }
+        }
+        self.ns_materialize_batch(view, updates)
+    }
+
+    fn consume_inode_update(&mut self, view: &str, key: &NsKey) {
+        match key {
+            NsKey::Inode(id) => {
+                let k = (view.to_owned(), *id);
+                if self.inode_changes.contains_key(&k) || self.tree.pending_inodes.contains_key(&k)
+                {
+                    self.inode_changes.insert(k, None);
+                }
+            }
+            NsKey::Entry(parent, name) => {
+                let k = (view.to_owned(), *parent, name.clone());
+                if self.entry_changes.contains_key(&k) || self.tree.pending_entries.contains_key(&k)
+                {
+                    self.entry_changes.insert(k, None);
+                }
+            }
+            _ => {}
         }
     }
 
     pub(super) fn ns_insert_batch(
+        &mut self,
+        view: &str,
+        updates: BTreeMap<NsKey, NsValue>,
+    ) -> Result<()> {
+        self.materialize_creates(view)?;
+        self.ns_materialize_batch(view, updates)
+    }
+
+    pub(super) fn ns_materialize_batch(
         &mut self,
         view: &str,
         updates: BTreeMap<NsKey, NsValue>,
@@ -909,6 +1029,7 @@ impl Edit<'_> {
         self.put_cached(view_key(view)?, record)
     }
     pub(super) fn ns_set(&mut self, view: &str, key: NsKey, value: Option<NsValue>) -> Result<()> {
+        self.materialize_creates(view)?;
         self.consume_inode_update(view, &key);
         let mut view_record = self.view(view)?;
         if !view_record.writable {
@@ -947,6 +1068,18 @@ impl Edit<'_> {
                 None => {
                     if let Some(inode) = self.tree.pending_inodes.get(&k) {
                         return Ok(Some(NsValue::Inode(Box::new(inode.clone()))));
+                    }
+                }
+            }
+        }
+        if let NsKey::Entry(parent, name) = key {
+            let k = (view.to_owned(), *parent, name.clone());
+            match self.entry_changes.get(&k) {
+                Some(Some(id)) => return Ok(Some(NsValue::Entry(*id))),
+                Some(None) => {}
+                None => {
+                    if let Some(id) = self.tree.pending_entries.get(&k) {
+                        return Ok(Some(NsValue::Entry(*id)));
                     }
                 }
             }
@@ -1061,7 +1194,38 @@ impl Edit<'_> {
             .ok_or_else(|| corrupt("missing namespace root"))?;
         let start = self.ns_rank(&root, &NsKey::Entry(parent, Vec::new()))?;
         let end = self.ns_rank(&root, &NsKey::Entry(parent, vec![255; 256]))?;
-        let Some(index) = start.checked_add(offset).filter(|index| *index < end) else {
+        if !(1..=1024).contains(&limit) {
+            return Err(invalid("directory page budget must be 1..1024"));
+        }
+        let pending = self.pending_dir_entries(view, parent);
+        let mut before = 0u64;
+        for (name, id) in &pending {
+            let rank = self
+                .ns_rank(&root, &NsKey::Entry(parent, name.clone()))?
+                .checked_sub(start)
+                .and_then(|n| n.checked_add(before))
+                .ok_or_else(|| corrupt("typed directory rank overflow"))?;
+            if offset == rank {
+                if limit == 1 {
+                    return Ok((
+                        vec![(name.clone(), *id)],
+                        offset + 1 < end - start + pending.len() as u64,
+                    ));
+                }
+                let (tail, more) = self.ns_page(view, parent, Some(name), limit - 1)?;
+                let mut page = vec![(name.clone(), *id)];
+                page.extend(tail);
+                return Ok((page, more));
+            }
+            if offset < rank {
+                break;
+            }
+            before += 1;
+        }
+        let Some(index) = start
+            .checked_add(offset - before)
+            .filter(|index| *index < end)
+        else {
             return Ok((Vec::new(), false));
         };
         let (key, _) = self
@@ -1073,15 +1237,15 @@ impl Edit<'_> {
         if dir != parent {
             return Err(corrupt("directory rank parent mismatch"));
         }
-        if !(1..=1024).contains(&limit) {
-            return Err(invalid("directory page budget must be 1..1024"));
-        }
         let value = match self.ns_get(view, &NsKey::Entry(dir, name.clone()))? {
             Some(NsValue::Entry(child)) => child,
             _ => return Err(corrupt("directory rank entry missing")),
         };
         if limit == 1 {
-            return Ok((vec![(name, value)], index + 1 < end));
+            return Ok((
+                vec![(name, value)],
+                offset + 1 < end - start + pending.len() as u64,
+            ));
         }
         let (tail, more) = self.ns_page(view, parent, Some(&name), limit - 1)?;
         let mut page = vec![(name, value)];
@@ -1124,6 +1288,32 @@ impl Edit<'_> {
     }
 
     pub(super) fn ns_page(
+        &self,
+        view: &str,
+        parent: u64,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<DirectoryPage> {
+        let (mut entries, base_more) = self.ns_base_page(view, parent, after, limit)?;
+        let pending = self.pending_dir_entries(view, parent);
+        if pending.is_empty() {
+            return Ok((entries, base_more));
+        }
+        entries.extend(
+            pending
+                .into_iter()
+                .filter(|(name, _)| after.is_none_or(|after| name.as_slice() > after)),
+        );
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(corrupt("duplicate pending directory entry"));
+        }
+        let more = base_more || entries.len() > limit;
+        entries.truncate(limit);
+        Ok((entries, more))
+    }
+
+    fn ns_base_page(
         &self,
         view: &str,
         parent: u64,

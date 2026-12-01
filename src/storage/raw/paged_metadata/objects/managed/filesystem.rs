@@ -1371,7 +1371,15 @@ impl ManagedFilesystem {
                 ns::NsValue::Inode(Box::new(directory)),
             );
         }
-        tx.ns_insert_batch(view, updates)?;
+        if tx.tree.deferred()
+            && !updates
+                .keys()
+                .any(|key| matches!(key, ns::NsKey::QuotaMember(..)))
+        {
+            tx.stage_file_creates(view, updates)?;
+        } else {
+            tx.ns_insert_batch(view, updates)?;
+        }
         let changes = tx.finish_foreground()?;
         self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(inodes)
@@ -2516,6 +2524,9 @@ impl ManagedFilesystem {
         // Collect the candidate set before mutating, so an inode is only
         // visited once and a relocation cannot shift the walk underneath it.
         let mut targets = Vec::new();
+        // The tier classifier traverses canonical inode records, not
+        // the foreground typed namespace workset.
+        self.flush_pending_metadata()?;
         let nodes = self.inner.namespace_nodes()?;
         let view = self
             .inner

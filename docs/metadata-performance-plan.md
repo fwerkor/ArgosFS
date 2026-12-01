@@ -701,3 +701,62 @@ Phase 21 was rebased onto bc13c3af, retaining the concurrent kernel-authorized
 set-id removal fix and FUSE qualification notes. The combined source passed
 strict Clippy; the Release benchmark predates these concurrent frontend
 changes and must not be described as a fresh qualification of the combined tip.
+
+### Phase 22: typed CREATE workset and visible directory rank
+
+The deferred inode workset is extended to ordinary regular-file CREATE
+without ancestor quota memberships. Newly allocated inode IDs, the typed
+new inode, parent attributes and the directory entry are staged atomically;
+no canonical namespace nodes are constructed on the CREATE hot path.
+Subsequent WRITE and SETATTR update the same typed inode. Point lookup
+consults the workset before the canonical root. Directory cursor pagination
+merges bounded sorted additions with canonical results. Ordinal pagination
+translates the visible offset using the canonical insertion ranks of the
+pending additions; pending entries and existing entries retain exact name
+ordering, including across leaf splits. Structural operations materialize
+the visible pending creations in the same private edit before ordinary
+canonical mutations. Quota-member changes and strict mode retain existing
+canonical semantics. The tier classifier drains the workset before its
+canonical namespace traversal.
+
+The workset's existing inode budget remains; new entries are independently
+bounded at 1024 records or estimated 512 KiB, with one bounded edit allowed
+to cross the threshold before draining. No durable schema, certification,
+payload verification or recovery changes. The pending entry map stores
+only additions; local None denotes consumption by the canonical edit,
+not a visible deletion. A successful certification drains both typed maps.
+The regression covers 100 interleaved existing and staged names across
+several pagination sizes, duplicate creation rejection, write/read,
+rename, unlink, snapshot isolation, sync, reopen and full audit.
+
+Same-host full workload (128 MiB sequential, 2048 small files), three
+alternating Release runs, explicit async, baseline 7e1f2211:
+
+| Metric | Baseline | Phase 22 |
+|---|---:|---:|
+| Sequential write (MiB/s) | 100.09 | 103.54 |
+| Sequential read (MiB/s) | 3030.46 | 2928.79 |
+| Small create (/s) | 292.22 | 439.10 |
+| Small stat (/s) | 5051.64 | 4648.65 |
+
+The three create pairs were 331.78 -> 403.18, 289.40 -> 439.10,
+292.22 -> 467.44. Median +50.3%, all three improved; all candidate
+runs also exceed the historical old-main full create median (378.28/s).
+That historical comparison is not a freshly interleaved old-main
+benchmark. Sequential write is modestly improved, read and immediate
+stat regress in these samples; cold/warm effects and variation still
+require qualification. Baseline and candidate release SHA-256 prefixes
+701fc4c9 and ab8696da were independently verified. 343 library tests
+passed (12 ignored), plus the new directory regression. Strict Clippy
+and real FUSE writeback and ordered ACL regressions passed. Keep the
+performance gate open for strict fallback, concurrent/real-device
+throughput, and broader fault/CapOS qualification.
+
+Next high-leverage work: block mapping typed deltas require exact
+point/range accounting and ownership of staged objects, including
+overwrite, truncate, clone, snapshot and failure paths. Do not defer
+references without reserving the staged object's lifetime. The data
+pipeline remains locked to the ordered writer; device I/O outside the
+lock requires versioned extent reservations and failure fencing, not
+merely extra encoder threads. Neither change is implemented in this
+phase. Reprofile the post-CREATE-workset hot path before choosing them.

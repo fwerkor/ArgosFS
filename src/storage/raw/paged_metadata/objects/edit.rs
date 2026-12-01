@@ -21,6 +21,7 @@ pub(super) struct Edit<'a> {
     discarded: BTreeSet<TypedKey>,
     verified: super::super::DecodedCache<TypedKey>,
     pub(super) inode_changes: super::super::InodeChanges,
+    pub(super) entry_changes: super::super::EntryChanges,
     object_counts: BTreeMap<u64, (u64, u64)>,
     block_ledgers: BTreeMap<TypedKey, LedgerEdit<NodeRef>>,
     pub(super) namespace_ledgers: BTreeMap<TypedKey, LedgerEdit<namespace::NsRef>>,
@@ -49,6 +50,7 @@ impl<'a> Edit<'a> {
             discarded: BTreeSet::new(),
             verified: Default::default(),
             inode_changes: Default::default(),
+            entry_changes: Default::default(),
             object_counts: BTreeMap::new(),
             block_ledgers: BTreeMap::new(),
             namespace_ledgers: BTreeMap::new(),
@@ -258,7 +260,11 @@ impl<'a> Edit<'a> {
     }
 
     pub(super) fn finish(mut self) -> Result<TypedChanges> {
-        if !self.inode_changes.is_empty() || !self.tree.pending_inodes.is_empty() {
+        if !self.inode_changes.is_empty()
+            || !self.tree.pending_inodes.is_empty()
+            || !self.entry_changes.is_empty()
+            || !self.tree.pending_entries.is_empty()
+        {
             return Err(corrupt("direct commit with unmaterialized inode workset"));
         }
         self.materialize_ledgers()?;
@@ -279,6 +285,7 @@ impl<'a> Edit<'a> {
             discarded: self.discarded,
             verified: self.verified,
             inodes: self.inode_changes,
+            entries: self.entry_changes,
             materialize_inodes: Some(super::materialize_inodes),
         })
     }

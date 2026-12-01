@@ -51,6 +51,8 @@ pub type TreeChanges<K> = BTreeMap<K, Option<Vec<u8>>>;
 /// Foreground graph edits can prove that a deleted node was allocated after
 /// the durable lifecycle cursor. Such keys exist only in the pending overlay.
 // The generic physical tree never interprets the typed inode workset.
+type EntryKey = (String, u64, Vec<u8>);
+type EntryChanges = BTreeMap<EntryKey, Option<u64>>;
 type InodeChanges = BTreeMap<(String, u64), Option<objects::NamespaceInode>>;
 type InodeMaterializer<K> = fn(&MetadataTree<K>) -> Result<ForegroundChanges<K>>;
 
@@ -59,6 +61,7 @@ struct ForegroundChanges<K: TreeKey> {
     discarded: BTreeSet<K>,
     verified: DecodedCache<K>,
     inodes: InodeChanges,
+    entries: EntryChanges,
     materialize_inodes: Option<InodeMaterializer<K>>,
 }
 
@@ -202,6 +205,10 @@ impl<K: Ord> DecodedCache<K> {
     }
 }
 
+fn entry_charge(key: &EntryKey) -> usize {
+    key.0.len().saturating_add(key.2.len()).saturating_add(128)
+}
+
 fn inode_charge(inode: &objects::NamespaceInode) -> usize {
     // Use the typed value's owned capacity accounting, never serialize solely
     // to determine a workset budget.
@@ -213,6 +220,8 @@ fn inode_charge(inode: &objects::NamespaceInode) -> usize {
 struct PendingUndo<K: TreeKey> {
     records: Vec<(K, Option<Option<Vec<u8>>>)>,
     inodes: Vec<((String, u64), Option<objects::NamespaceInode>)>,
+    entries: EntryChanges,
+    entry_bytes: usize,
     materialize_inodes: Option<InodeMaterializer<K>>,
     bytes: usize,
     inode_bytes: usize,
@@ -235,6 +244,8 @@ pub struct MetadataTree<K: TreeKey> {
     pending_ops: usize,
     pending_inodes: BTreeMap<(String, u64), objects::NamespaceInode>,
     pending_inode_bytes: usize,
+    pending_entries: BTreeMap<EntryKey, u64>,
+    pending_entry_bytes: usize,
     materialize_inodes: Option<InodeMaterializer<K>>,
     pending_payloads: Vec<payload::PendingPayload>,
     pending_payload_bytes: usize,
@@ -518,6 +529,8 @@ impl<K: TreeKey> MetadataTree<K> {
             pending_ops: 0,
             pending_inodes: BTreeMap::new(),
             pending_inode_bytes: 0,
+            pending_entries: BTreeMap::new(),
+            pending_entry_bytes: 0,
             materialize_inodes: None,
             pending_payloads: Vec::new(),
             pending_payload_bytes: 0,
@@ -558,6 +571,7 @@ impl<K: TreeKey> MetadataTree<K> {
         !self.pending.is_empty()
             || !self.pending_payloads.is_empty()
             || !self.pending_inodes.is_empty()
+            || !self.pending_entries.is_empty()
     }
     pub(crate) fn set_deferred(&mut self, enabled: bool) -> Result<()> {
         if !enabled {
@@ -588,6 +602,7 @@ impl<K: TreeKey> MetadataTree<K> {
             discarded: BTreeSet::new(),
             verified: DecodedCache::default(),
             inodes: BTreeMap::new(),
+            entries: BTreeMap::new(),
             materialize_inodes: None,
         })
     }
@@ -616,6 +631,20 @@ impl<K: TreeKey> MetadataTree<K> {
             .values()
             .filter_map(Option::as_ref)
             .fold(0usize, |sum, inode| sum.saturating_add(inode_charge(inode)));
+        let incoming_entry_bytes = edit
+            .entries
+            .iter()
+            .filter(|(_, value)| value.is_some())
+            .fold(0usize, |sum, (key, _)| {
+                sum.saturating_add(entry_charge(key))
+            });
+        let entries = self
+            .pending_entries
+            .len()
+            .saturating_add(edit.entries.len());
+        let entry_bytes = self
+            .pending_entry_bytes
+            .saturating_add(incoming_entry_bytes);
         let records = self.pending.len().saturating_add(edit.changes.len());
         let inodes = self.pending_inodes.len().saturating_add(edit.inodes.len());
         let bytes = self.pending_bytes.saturating_add(incoming_bytes);
@@ -628,8 +657,13 @@ impl<K: TreeKey> MetadataTree<K> {
         let pressure_pages = 64u64
             .saturating_add((records as u64).saturating_mul(4))
             .saturating_add((inodes as u64).saturating_mul(16))
+            .saturating_add((entries as u64).saturating_mul(16))
             .saturating_add(
-                (bytes.saturating_add(inode_bytes).div_ceil(PAGE_SIZE) as u64).saturating_mul(4),
+                (bytes
+                    .saturating_add(inode_bytes)
+                    .saturating_add(entry_bytes)
+                    .div_ceil(PAGE_SIZE) as u64)
+                    .saturating_mul(4),
             );
         let roomy = self
             .members
@@ -649,7 +683,9 @@ impl<K: TreeKey> MetadataTree<K> {
             || records >= 8192
             || payload_bytes >= 16 * 1024 * 1024
             || inode_bytes >= 2 * 1024 * 1024
-            || inodes >= 1024;
+            || inodes >= 1024
+            || entries >= 1024
+            || entry_bytes >= 512 * 1024;
         if !publish {
             return self.stage_foreground(edit, payloads);
         }
@@ -676,6 +712,12 @@ impl<K: TreeKey> MetadataTree<K> {
                 .keys()
                 .map(|key| (key.clone(), self.pending_inodes.get(key).cloned()))
                 .collect(),
+            entries: edit
+                .entries
+                .keys()
+                .map(|key| (key.clone(), self.pending_entries.get(key).copied()))
+                .collect(),
+            entry_bytes: self.pending_entry_bytes,
             materialize_inodes: self.materialize_inodes,
             bytes: self.pending_bytes,
             inode_bytes: self.pending_inode_bytes,
@@ -706,6 +748,14 @@ impl<K: TreeKey> MetadataTree<K> {
                 }
             }
         }
+        for (key, old) in undo.entries {
+            if let Some(id) = old {
+                self.pending_entries.insert(key, id);
+            } else {
+                self.pending_entries.remove(&key);
+            }
+        }
+        self.pending_entry_bytes = undo.entry_bytes;
         self.materialize_inodes = undo.materialize_inodes;
         self.pending_bytes = undo.bytes;
         self.pending_inode_bytes = undo.inode_bytes;
@@ -727,15 +777,20 @@ impl<K: TreeKey> MetadataTree<K> {
             discarded,
             verified,
             inodes,
+            entries,
             materialize_inodes,
         } = edit;
-        if changes.is_empty() && inodes.is_empty() && !payloads.is_empty() {
+        if changes.is_empty() && inodes.is_empty() && entries.is_empty() && !payloads.is_empty() {
             return Err(ArgosError::Invalid(
                 "deferred payload without metadata ownership edit".into(),
             ));
         }
         if !self.deferred {
-            if !payloads.is_empty() || !discarded.is_empty() || !inodes.is_empty() {
+            if !payloads.is_empty()
+                || !discarded.is_empty()
+                || !inodes.is_empty()
+                || !entries.is_empty()
+            {
                 return Err(ArgosError::Invalid(
                     "unexpected deferred payloads in strict mode".into(),
                 ));
@@ -800,6 +855,16 @@ impl<K: TreeKey> MetadataTree<K> {
                 self.pending_inodes.insert(key, inode);
             }
         }
+        for (key, value) in entries {
+            let charge = entry_charge(&key);
+            if self.pending_entries.remove(&key).is_some() {
+                self.pending_entry_bytes = self.pending_entry_bytes.saturating_sub(charge);
+            }
+            if let Some(id) = value {
+                self.pending_entry_bytes = self.pending_entry_bytes.saturating_add(charge);
+                self.pending_entries.insert(key, id);
+            }
+        }
         self.admit_verified(verified);
         for payload in payloads {
             self.pending_payload_bytes = self
@@ -833,7 +898,7 @@ impl<K: TreeKey> MetadataTree<K> {
             return Ok(());
         }
         let mut materialized_undo = None;
-        if !self.pending_inodes.is_empty() {
+        if !self.pending_inodes.is_empty() || !self.pending_entries.is_empty() {
             let result = self
                 .materialize_inodes
                 .ok_or_else(|| wire::corrupt("missing inode materializer"))
@@ -848,7 +913,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 self.decoded_cache.get_mut().clear();
                 return Err(error);
             }
-            if !self.pending_inodes.is_empty() {
+            if !self.pending_inodes.is_empty() || !self.pending_entries.is_empty() {
                 self.fenced = true;
                 return Err(wire::corrupt("inode workset was not drained"));
             }

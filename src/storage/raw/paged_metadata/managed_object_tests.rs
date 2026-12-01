@@ -2912,3 +2912,97 @@ fn managed_typed_inode_workset_merges_overwrites_and_respects_namespace_mutation
     assert_eq!(fs.read_at("snapshot", ino, 0, 11).unwrap(), b"certified");
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_typed_create_visible_rank_and_structural_mutation() {
+    use super::super::objects::{FileCreate, ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let dir = fs
+        .create("live", 1, b"dir", NamespaceKind::Directory, 0o755, 0, 0)
+        .unwrap();
+    let names: Vec<_> = (0..100).map(|n| format!("f{n:03}")).collect();
+    for i in (0..100).step_by(2) {
+        fs.create(
+            "live",
+            dir,
+            names[i].as_bytes(),
+            NamespaceKind::File,
+            0o600,
+            0,
+            0,
+        )
+        .unwrap();
+    }
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.set_deferred_metadata(true).unwrap();
+    let txid = fs.txid();
+    let requests: Vec<_> = (1..100)
+        .step_by(2)
+        .rev()
+        .map(|i| FileCreate {
+            parent: dir,
+            name: names[i].as_bytes(),
+            mode: 0o600,
+            umask: 0,
+            uid: 0,
+            gid: 0,
+        })
+        .collect();
+    let ids = fs.create_files("live", &requests).unwrap();
+    assert_eq!(fs.txid(), txid);
+    assert!(fs.create_files("live", &requests[..1]).is_err());
+    assert_eq!(fs.txid(), txid);
+    for size in [1, 3, 17, 100] {
+        let mut off = 0;
+        while off < 100 {
+            let (page, more) = fs.readdir_at("live", dir, off as u64, size).unwrap();
+            let end = (off + size).min(100);
+            assert_eq!(
+                page.iter()
+                    .map(|(name, _)| name.as_slice())
+                    .collect::<Vec<_>>(),
+                names[off..end]
+                    .iter()
+                    .map(|name| name.as_bytes())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(more, end < 100);
+            off = end;
+        }
+    }
+    let (page, more) = fs.readdir("live", dir, Some(b"f040"), 7).unwrap();
+    assert_eq!(page[0].0, b"f041");
+    assert_eq!(page[6].0, b"f047");
+    assert!(more);
+    assert!(fs.readdir_at("live", dir, 100, 4).unwrap().0.is_empty());
+    assert_eq!(fs.readdir("saved", dir, None, 100).unwrap().0.len(), 50);
+    let id = ids[0];
+    fs.write_at("live", id, 0, b"typed", &layout).unwrap();
+    assert_eq!(fs.read_at("live", id, 0, 5).unwrap(), b"typed");
+    fs.rename("live", dir, b"f099", dir, b"renamed").unwrap();
+    fs.unlink("live", dir, b"f001").unwrap();
+    assert_eq!(fs.lookup("live", dir, b"renamed").unwrap(), Some(id));
+    assert_eq!(fs.lookup("live", dir, b"f001").unwrap(), None);
+    assert_eq!(fs.readdir("live", dir, None, 100).unwrap().0.len(), 99);
+    fs.sync().unwrap();
+    fs.audit().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("live", id, 0, 5).unwrap(), b"typed");
+    assert_eq!(fs.readdir("live", dir, None, 100).unwrap().0.len(), 99);
+    assert_eq!(fs.readdir("saved", dir, None, 100).unwrap().0.len(), 50);
+    fs.audit().unwrap();
+}

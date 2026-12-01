@@ -1066,9 +1066,15 @@ fn materialize_inodes(tree: &TypedMetadata) -> Result<super::ForegroundChanges<T
             namespace::NsValue::Inode(Box::new(inode.clone())),
         );
     }
+    for ((view, parent, name), id) in &tree.pending_entries {
+        grouped.entry(view.clone()).or_default().insert(
+            namespace::NsKey::Entry(*parent, name.clone()),
+            namespace::NsValue::Entry(*id),
+        );
+    }
     let mut edit = edit::Edit::new(tree)?;
     for (view, updates) in grouped {
-        edit.ns_insert_batch(&view, updates)?;
+        edit.ns_materialize_batch(&view, updates)?;
     }
     edit.finish_foreground()
 }
