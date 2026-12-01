@@ -168,3 +168,48 @@ retains parallel codec work as an experimental opportunity only if a persistent
 worker pool can demonstrate a reproducible gain on longer workloads. The
 new encrypted multi-block snapshot/reopen regression is retained. No wire
 format change or integrity relaxation was introduced by the selected changes.
+
+### Phases 11–12: foreground request latency and immutable records (895d3ee6)
+
+Deferred mounts no longer wait a fixed 500 us for a group of creates or
+writes; already queued compatible requests are still merged. Strict mounts
+retain the rendezvous window. CREATE returns the attributes of the exact
+newly staged inode rather than rewalking the tree after publication. Read
+traversals share authenticated immutable namespace bodies and independently
+check the current ownership ledger. Mutations still copy and authenticate
+new bodies. In the native uncompressed, unencrypted 1+0 layout, source and
+shard hashes are identical: hash the source once, compare every byte of the
+prepared shard against it, and retain independent post-write disk readback.
+Healthy 1-data-shard reads reuse the verified shard hash only if the raw
+and shard digests and exact sizes agree. All other layouts and external
+encodings retain their full validation. No on-disk format changes.
+
+| Metric | Old main | Phase 8 async | Phase 11 async | Phase 12 async |
+|---|---:|---:|---:|---:|
+| Sequential write (MiB/s) | 97.45 | 67.20 | 67.24 | 84.66 |
+| Sequential read (MiB/s) | 2274.88 | 1898.81 | 1784.11 | 2502.92 |
+| Small create (/s) | 419.25 | 128.57 | 176.27 | 163.35 |
+| Small stat (/s) | 10481.03 | 13146.36 | 12919.70 | 14975.81 |
+
+Same-host quick three-run Release medians. Phase 12 auto strict fallback:
+74.06 / 2383.69 / 35.01 / 13006.21. Separate 256-file decomposition:
+empty-file create+close 0.362 s (~707/s), writing 3200 bytes to existing
+files with open/close 0.874 s (~293/s); daemon CPU 1.09 s total. Compare
+phase-7 instrumented 0.712 and 1.458 s. The remaining small-file gap is
+not empty inode creation alone. The quick read/stat results vary and the
+full workload still needs qualification. 327 tests passed, 11 ignored;
+strict Clippy and real FUSE writeback/crash and ordered ACL tests passed.
+
+### Phase 13: unpublished-node discard provenance (090c2a16)
+
+The logical edit distinguishes IDs reserved in this edit from IDs reserved in
+previous unpublished edits. Dropped local nodes need no base lookup. Dropped
+previous pending nodes carry explicit discard provenance; publication checks
+that they are live in the overlay and the corresponding change is a deletion.
+Only these proven never-certified records bypass durable absence lookups.
+Ordinary deletions retain the existing validation and certified retirement.
+No allocator or wire-format change.
+
+Quick same-host Release medians (3 explicit async runs): 78.19 / 2019.10 / 186.98 / 15938.95. Automatic strict fallback (3 runs): 69.51 / 2881.94 / 36.16 / 12709.85. Units are write/read MiB/s and create/stat files/s. The small-file and stat results improved over phase 12, but sequential write/read were lower in these short runs; retain the simpler proven discard path and verify with longer interleaved workloads. All 327 library tests passed (11 ignored), strict Clippy and real FUSE regressions passed.
+
+Performance gate remains open: focus on small-file write and close handling, longer interleaved comparisons, and full CapOS/topology qualification.
