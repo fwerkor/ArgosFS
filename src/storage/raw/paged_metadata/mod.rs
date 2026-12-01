@@ -208,6 +208,19 @@ fn inode_charge(inode: &objects::NamespaceInode) -> usize {
     inode.workset_charge()
 }
 
+// Undo only the foreground edit's touched entries, not the entire dirty
+// workset. Used when a batch publishes before the new operation is acknowledged.
+struct PendingUndo<K: TreeKey> {
+    records: Vec<(K, Option<Option<Vec<u8>>>)>,
+    inodes: Vec<((String, u64), Option<objects::NamespaceInode>)>,
+    materialize_inodes: Option<InodeMaterializer<K>>,
+    bytes: usize,
+    inode_bytes: usize,
+    ops: usize,
+    payload_len: usize,
+    payload_bytes: usize,
+}
+
 pub struct MetadataTree<K: TreeKey> {
     backend: Arc<dyn StorageBackend>,
     namespace: Hash,
@@ -588,18 +601,120 @@ impl<K: TreeKey> MetadataTree<K> {
         edit: ForegroundChanges<K>,
         payloads: Vec<payload::PendingPayload>,
     ) -> Result<()> {
-        self.stage_foreground(edit, payloads)?;
-        if self.deferred
-            && (self.pending_ops >= 32
-                || self.pending_bytes >= 2 * 1024 * 1024
-                || self.pending.len() >= 8192
-                || self.pending_payload_bytes >= 16 * 1024 * 1024
-                || self.pending_inode_bytes >= 2 * 1024 * 1024
-                || self.pending_inodes.len() >= 1024)
-        {
-            self.flush_pending()?;
+        if !self.deferred {
+            return self.stage_foreground(edit, payloads);
         }
-        Ok(())
+        // Upper counts deliberately include replaced entries. Near the backed
+        // allocator limit, shorten the dirty group and actually certify it
+        // before acknowledging this operation. This is a pressure signal,
+        // not an allocation estimate used to reject writes.
+        let incoming_bytes = edit.changes.iter().fold(0usize, |sum, (key, value)| {
+            sum.saturating_add(key.encoded_len() + value.as_ref().map_or(0, Vec::len) + 64)
+        });
+        let incoming_inode_bytes = edit
+            .inodes
+            .values()
+            .filter_map(Option::as_ref)
+            .fold(0usize, |sum, inode| sum.saturating_add(inode_charge(inode)));
+        let records = self.pending.len().saturating_add(edit.changes.len());
+        let inodes = self.pending_inodes.len().saturating_add(edit.inodes.len());
+        let bytes = self.pending_bytes.saturating_add(incoming_bytes);
+        let inode_bytes = self
+            .pending_inode_bytes
+            .saturating_add(incoming_inode_bytes);
+        let payload_bytes = payloads.iter().fold(self.pending_payload_bytes, |sum, p| {
+            sum.saturating_add(p.bytes.len())
+        });
+        let pressure_pages = 64u64
+            .saturating_add((records as u64).saturating_mul(4))
+            .saturating_add((inodes as u64).saturating_mul(16))
+            .saturating_add(
+                (bytes.saturating_add(inode_bytes).div_ceil(PAGE_SIZE) as u64).saturating_mul(4),
+            );
+        let roomy = self
+            .members
+            .iter()
+            .filter(|member| {
+                member
+                    .growth_free(&*self.backend, self.current)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|free| free >= pressure_pages)
+            })
+            .count()
+            >= self.quorum;
+        let publish = !roomy
+            || self.pending_ops >= 31
+            || bytes >= 2 * 1024 * 1024
+            || records >= 8192
+            || payload_bytes >= 16 * 1024 * 1024
+            || inode_bytes >= 2 * 1024 * 1024
+            || inodes >= 1024;
+        if !publish {
+            return self.stage_foreground(edit, payloads);
+        }
+        let undo = self.pending_undo(&edit);
+        self.stage_foreground(edit, payloads)?;
+        let result = self.flush_pending();
+        if matches!(result, Err(ArgosError::DiskFull { .. })) && !self.fenced {
+            // The newly submitted operation was not acknowledged. Keep the
+            // previously accepted overlay, including its staged payloads.
+            self.restore_pending(undo);
+        }
+        result
+    }
+
+    fn pending_undo(&self, edit: &ForegroundChanges<K>) -> PendingUndo<K> {
+        PendingUndo {
+            records: edit
+                .changes
+                .keys()
+                .map(|key| (key.clone(), self.pending.get(key).cloned()))
+                .collect(),
+            inodes: edit
+                .inodes
+                .keys()
+                .map(|key| (key.clone(), self.pending_inodes.get(key).cloned()))
+                .collect(),
+            materialize_inodes: self.materialize_inodes,
+            bytes: self.pending_bytes,
+            inode_bytes: self.pending_inode_bytes,
+            ops: self.pending_ops,
+            payload_len: self.pending_payloads.len(),
+            payload_bytes: self.pending_payload_bytes,
+        }
+    }
+
+    fn restore_pending(&mut self, undo: PendingUndo<K>) {
+        for (key, old) in undo.records {
+            match old {
+                Some(value) => {
+                    self.pending.insert(key, value);
+                }
+                None => {
+                    self.pending.remove(&key);
+                }
+            }
+        }
+        for (key, old) in undo.inodes {
+            match old {
+                Some(value) => {
+                    self.pending_inodes.insert(key, value);
+                }
+                None => {
+                    self.pending_inodes.remove(&key);
+                }
+            }
+        }
+        self.materialize_inodes = undo.materialize_inodes;
+        self.pending_bytes = undo.bytes;
+        self.pending_inode_bytes = undo.inode_bytes;
+        self.pending_ops = undo.ops;
+        self.pending_payloads.truncate(undo.payload_len);
+        self.pending_payload_bytes = undo.payload_bytes;
+        self.visible_revision = self.visible_revision.wrapping_add(1);
+        self.point_cache.get_mut().clear();
+        self.decoded_cache.get_mut().clear();
     }
 
     fn stage_foreground(
@@ -705,8 +820,9 @@ impl<K: TreeKey> MetadataTree<K> {
         }
     }
 
-    /// A failed deferred publication cannot be retried as an ordinary edit:
-    /// acknowledged writes may already depend on it. Fence and report EIO.
+    /// Only a known pre-publication capacity error is recoverable in place.
+    /// Retain acknowledged work on ENOSPC; ambiguous publication or payload
+    /// integrity errors still fence the handle.
     pub(crate) fn flush_pending(&mut self) -> Result<()> {
         if self.fenced {
             return Err(ArgosError::IndeterminateCommit(
@@ -716,12 +832,16 @@ impl<K: TreeKey> MetadataTree<K> {
         if !self.has_pending() {
             return Ok(());
         }
+        let mut materialized_undo = None;
         if !self.pending_inodes.is_empty() {
             let result = self
                 .materialize_inodes
                 .ok_or_else(|| wire::corrupt("missing inode materializer"))
                 .and_then(|materialize| materialize(self))
-                .and_then(|edit| self.stage_foreground(edit, Vec::new()));
+                .and_then(|edit| {
+                    materialized_undo = Some(self.pending_undo(&edit));
+                    self.stage_foreground(edit, Vec::new())
+                });
             if let Err(error) = result {
                 self.fenced = true;
                 self.point_cache.get_mut().clear();
@@ -735,17 +855,31 @@ impl<K: TreeKey> MetadataTree<K> {
         }
         let changes = std::mem::take(&mut self.pending);
         let payloads = std::mem::take(&mut self.pending_payloads);
-        self.pending_payload_bytes = 0;
-        self.pending_bytes = 0;
-        self.pending_ops = 0;
-        // All devices must persist and verify every newly written shard
-        // before the metadata body or certificate can be published.
-        // Every cached value is from the visible overlay or the unchanged
-        // durable base. A successful publication of exactly that overlay
-        // does not change those values. Restore only after certification.
+        let payload_bytes = std::mem::take(&mut self.pending_payload_bytes);
+        let pending_bytes = std::mem::take(&mut self.pending_bytes);
+        let pending_ops = std::mem::take(&mut self.pending_ops);
         let visible_cache = std::mem::take(self.decoded_cache.get_mut());
-        let result = payload::verify_pending(&*self.backend, &payloads)
-            .and_then(|()| self.commit(&changes).map(|_| ()));
+        // A payload verification error is never treated as a metadata-space
+        // condition. Only the commit planner can return recoverable DiskFull.
+        let verified = payload::verify_pending(&*self.backend, &payloads);
+        let result = match verified {
+            Ok(()) => match self.commit(&changes) {
+                Err(error @ ArgosError::DiskFull { .. }) if !self.fenced => {
+                    self.pending = changes;
+                    self.pending_payloads = payloads;
+                    self.pending_payload_bytes = payload_bytes;
+                    self.pending_bytes = pending_bytes;
+                    self.pending_ops = pending_ops;
+                    *self.decoded_cache.get_mut() = visible_cache;
+                    if let Some(undo) = materialized_undo {
+                        self.restore_pending(undo);
+                    }
+                    return Err(error);
+                }
+                other => other.map(|_| ()),
+            },
+            Err(error) => Err(error),
+        };
         if let Err(error) = result {
             self.fenced = true;
             self.point_cache.get_mut().clear();
@@ -812,11 +946,6 @@ impl<K: TreeKey> MetadataTree<K> {
             .0
             .checked_add(1)
             .ok_or_else(|| ArgosError::Invalid("metadata transaction ID exhausted".into()))?;
-        let eligible = self
-            .members
-            .iter()
-            .filter(|member| allowed.is_none_or(|ids| ids.contains(&member.arena.disk_id)))
-            .count();
         // A first publication and any transaction that deletes records may
         // consume the reclamation reserve: those are exactly the commits that
         // can repay it. An explicit caller decision can widen that.
@@ -825,7 +954,7 @@ impl<K: TreeKey> MetadataTree<K> {
         let mut failures = BTreeMap::new();
         let mut capacity_failures = 0usize;
         let mut capacity_error = None;
-        let jobs = self
+        let jobs: Vec<_> = self
             .members
             .iter()
             .enumerate()
@@ -836,6 +965,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 Some((index, member, member.root_slot(self.current)?))
             })
             .collect();
+        let eligible = jobs.len();
         let plans = member_phase(jobs, |(index, member, slot)| {
             (
                 index,
@@ -934,15 +1064,15 @@ impl<K: TreeKey> MetadataTree<K> {
     ) -> Result<CommitReport> {
         if plans.len() < self.quorum {
             self.record_member_failure("prepare", &failures);
-            // Every voting member ran out of arena pages. That is local
-            // capacity exhaustion, not a lost metadata quorum: report ENOSPC
-            // so the mount stays writable and callers can free space.
+            // All current voters either prepared or ran out of local pages.
+            // No root has been published; a current quorum blocked solely
+            // by capacity is not a loss of the certified base.
             if let Some((ec, ce)) = capacity {
-                if ec >= self.quorum && ce.is_some_and(|n| n == ec) {
+                if ec >= self.quorum && ce.is_some_and(|n| plans.len() + n == ec) {
                     if let Some(err) = capacity_error {
                         if !self.capacity_alerted {
                             eprintln!(
-                                "argosfs: paged metadata arena is full on every voting member; \
+                                "argosfs: paged metadata arena is full on too many current voters; \
                                  writes fail with ENOSPC until space is reclaimed or the \
                                  metadata reserve is enlarged"
                             );

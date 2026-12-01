@@ -997,6 +997,23 @@ stale members and first retained member failures. Recoverable ENOSPC retains
 the previous certified generation, and a subsequent successful commit clears
 the corresponding failure diagnostic.
 
+Capacity classification (follow-up to #400): preparation failures are counted
+against current root holders. When every current holder either prepares or
+reports local page exhaustion and a quorum cannot stage, return ENOSPC, not
+EROFS. The certified base remains unchanged; stale replicas remain separate
+from physical data-member availability. The reclamation budget is checked
+against staged allocations and the new authenticated free-page aggregate.
+Deferred foreground publication shortens batches under allocator pressure,
+using workset counts and bytes as an early-drain signal rather than a hard
+capacity limit. If actual preparation returns ENOSPC, retain the earlier
+accepted overlay and undo the unacknowledged triggering edit, including
+materialized inode updates. A background ENOSPC retains the pending overlay
+for retry/reclamation. Payload verification and ambiguous root/certificate
+failures still fence. The focused heterogeneous-arena, deferred rejection,
+and background capacity recovery regressions pass; full heterogeneous
+capacity stress and performance qualification remain release gates. #401's
+fixed mkfs arena override is unnecessary for the segmented format.
+
 The certified member envelope and physical device discovery no longer call
 the retired raw store. Host member addition, probing, removal and rebalance
 now use the same certified topology and allocation protocols as raw/loop pools.

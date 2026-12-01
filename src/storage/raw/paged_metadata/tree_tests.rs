@@ -934,3 +934,121 @@ fn binary_record_rejects_wrong_version_trailing_and_truncated_bytes() {
     assert!(decode_record::<(u128, Vec<u8>, Option<u64>)>(&malformed).is_err());
     assert!(decode_record::<(u128, Vec<u8>, Option<u64>)>(&record[..record.len() - 1]).is_err());
 }
+
+#[test]
+fn certified_partial_arena_exhaustion_is_enospc_and_recovers() {
+    use super::typed::Domain;
+    let (_dir, backend, mut arenas) = fixture(3, 1024);
+    for arena in &mut arenas[..2] {
+        arena.length = 128 * PAGE_SIZE as u64;
+    }
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    let key = |n| Domain::Inode.inode_prefix(n);
+    let value = vec![0x5a; 1500];
+    let mut n = 1;
+    loop {
+        let before = tree.txid();
+        match tree.commit(&TypedChanges::from([(key(n), Some(value.clone()))])) {
+            Ok(_) => n += 1,
+            Err(error) => {
+                assert!(matches!(error, ArgosError::DiskFull { .. }), "{error:?}");
+                assert_eq!(tree.txid(), before);
+                break;
+            }
+        }
+        assert!(n < 1000);
+    }
+    let health = tree.replica_health();
+    assert!(!health.fenced);
+    assert_eq!(health.current, 3);
+    assert_eq!(health.last_member_errors.len(), 2);
+    assert_eq!(tree.get(key(n)).unwrap(), None);
+    for old in 1..9 {
+        tree.commit(&TypedChanges::from([(key(old), None)]))
+            .unwrap();
+    }
+    tree.commit(&TypedChanges::from([(key(n), Some(value.clone()))]))
+        .unwrap();
+    assert_eq!(tree.replica_health().certified, 3);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    drop(tree);
+    let tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    assert_eq!(tree.get(key(n)).unwrap(), Some(value));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
+fn deferred_capacity_rejection_preserves_acknowledged_overlay() {
+    use super::typed::Domain;
+    let (_dir, backend, arenas) = fixture(3, 512);
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    let key = |n| Domain::Inode.inode_prefix(n);
+    tree.commit(&TypedChanges::from([(key(1), Some(vec![1]))]))
+        .unwrap();
+    tree.set_deferred(true).unwrap();
+    let generation = tree.txid();
+    tree.commit_foreground(TypedChanges::from([(key(2), Some(vec![2]))]))
+        .unwrap();
+    assert_eq!(tree.txid(), generation);
+    let error = tree
+        .commit_foreground(TypedChanges::from([
+            (key(2), Some(vec![99])),
+            (key(3), Some(vec![0x55; 3 * 1024 * 1024])),
+        ]))
+        .unwrap_err();
+    assert!(matches!(error, ArgosError::DiskFull { .. }), "{error:?}");
+    assert!(!tree.replica_health().fenced);
+    assert_eq!(tree.txid(), generation);
+    assert_eq!(tree.get(key(2)).unwrap(), Some(vec![2]));
+    assert_eq!(tree.get(key(3)).unwrap(), None);
+    tree.flush_pending().unwrap();
+    assert_eq!(tree.txid(), generation + 1);
+    tree.commit_foreground(TypedChanges::from([(key(4), Some(vec![4]))]))
+        .unwrap();
+    tree.flush_pending().unwrap();
+    drop(tree);
+    let tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    assert_eq!(tree.get(key(2)).unwrap(), Some(vec![2]));
+    assert_eq!(tree.get(key(3)).unwrap(), None);
+    assert_eq!(tree.get(key(4)).unwrap(), Some(vec![4]));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
+fn deferred_background_enospc_retains_pending_work() {
+    use super::typed::Domain;
+    let (_dir, backend, arenas) = fixture(3, 256);
+    let mut tree = TypedMetadata::format(backend, POOL, arenas).unwrap();
+    let key = |n| Domain::Inode.inode_prefix(n);
+    tree.commit(&TypedChanges::from([(key(1), Some(vec![1]))]))
+        .unwrap();
+    tree.set_deferred(true).unwrap();
+    // Simulate a batch that exceeds the pressure estimate. A known prepare
+    // failure must preserve the visible workset rather than fence/discard it.
+    tree.stage_foreground(
+        ForegroundChanges {
+            changes: TypedChanges::from([
+                (key(2), Some(vec![2])),
+                (key(3), Some(vec![7; 2 * 1024 * 1024])),
+            ]),
+            discarded: BTreeSet::new(),
+            verified: DecodedCache::default(),
+            inodes: BTreeMap::new(),
+            materialize_inodes: None,
+        },
+        Vec::new(),
+    )
+    .unwrap();
+    let error = tree.flush_pending().unwrap_err();
+    assert!(matches!(error, ArgosError::DiskFull { .. }), "{error:?}");
+    assert!(!tree.replica_health().fenced);
+    assert!(tree.has_pending());
+    assert_eq!(tree.get(key(2)).unwrap(), Some(vec![2]));
+    assert_eq!(tree.get(key(3)).unwrap().unwrap().len(), 2 * 1024 * 1024);
+    tree.commit_foreground(TypedChanges::from([(key(3), None)]))
+        .unwrap();
+    tree.flush_pending().unwrap();
+    assert_eq!(tree.get_durable(key(2)).unwrap(), Some(vec![2]));
+    assert_eq!(tree.get_durable(key(3)).unwrap(), None);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}

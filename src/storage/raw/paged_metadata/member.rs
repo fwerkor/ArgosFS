@@ -1178,17 +1178,25 @@ impl<K: TreeKey> Member<K> {
         // transaction that replaces the retained root may still proceed when
         // it releases at least as many pages as it stages: that is exactly the
         // commit that repays a preceding deletion.
-        let (reserve, remaining) = self.reclaim_budget(backend, keep)?;
-        if remaining < RECLAIM_FLOOR_PAGES
-            || (!allow_reserve
-                && remaining < reserve
-                && self.releasing_by_replacing(1 - keep, keep) <= prepared.pages.len() as u64)
-        {
-            return Err(ArgosError::DiskFull {
-                disk_id: self.arena.disk_id.clone(),
-                required: PAGE_SIZE as u64,
-                available: remaining.saturating_mul(PAGE_SIZE as u64),
-            });
+        let (reserve, free) = self.reclaim_budget(backend, keep)?;
+        let staged_free = free.saturating_sub(prepared.pages.len() as u64);
+        if staged_free < reserve {
+            // The new authenticated allocator aggregate includes the pages
+            // released by replacing the older root. No extra graph walk is
+            // needed on the production path, even at the space boundary.
+            let remaining = match (&self.allocation, &prepared.allocation) {
+                (Some(map), Some(allocation)) => map.backed_free(backend, allocation.root())?,
+                _ => staged_free.saturating_add(self.releasing_by_replacing(1 - keep, keep)),
+            };
+            if remaining < RECLAIM_FLOOR_PAGES
+                || (!allow_reserve && remaining < reserve && remaining < free)
+            {
+                return Err(ArgosError::DiskFull {
+                    disk_id: self.arena.disk_id.clone(),
+                    required: PAGE_SIZE as u64,
+                    available: remaining.saturating_mul(PAGE_SIZE as u64),
+                });
+            }
         }
         Ok(prepared)
     }
