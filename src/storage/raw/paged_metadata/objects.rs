@@ -1055,3 +1055,20 @@ impl ObjectGraph {
         audit::run(&self.tree)
     }
 }
+
+/// Freeze the final typed inode changes into one sorted COW update per view.
+/// The existing block/object overlay remains the transaction's base.
+fn materialize_inodes(tree: &TypedMetadata) -> Result<super::ForegroundChanges<TypedKey>> {
+    let mut grouped = BTreeMap::<String, BTreeMap<namespace::NsKey, namespace::NsValue>>::new();
+    for ((view, id), inode) in &tree.pending_inodes {
+        grouped.entry(view.clone()).or_default().insert(
+            namespace::NsKey::Inode(*id),
+            namespace::NsValue::Inode(Box::new(inode.clone())),
+        );
+    }
+    let mut edit = edit::Edit::new(tree)?;
+    for (view, updates) in grouped {
+        edit.ns_insert_batch(&view, updates)?;
+    }
+    edit.finish_foreground()
+}

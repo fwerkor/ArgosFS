@@ -625,3 +625,74 @@ run. The set-id change and the minor lint fix were checked separately
 with the updated local debug build. Full post-change GitHub CI and
 CapOS QEMU remain release gates. The native transport is frozen; do
 not add further speculative transport optimizations.
+
+### Phase 21: typed inode workset, delayed logical COW materialization
+
+The previous deferred implementation still constructed canonical namespace
+nodes on each WRITE/SETATTR. The new bounded typed workset retains the final
+existing regular-file inode for each (view, inode) until the transaction is
+frozen. Read-after-write resolves the visible typed value first. Attribute
+updates and compound writes share the workset; strict mode retains immediate
+canonical publication and batched namespace updates. Directory creation,
+deletion, mapping/ownership changes, quota accounting and recovery continue
+to use the existing canonical edit machinery.
+
+Existing-key replacement does not change namespace ordering or rank.
+Canonical namespace mutations consume any superseded workset value in the
+same atomic foreground edit. At every drain (fsync, explicit flush, pressure,
+periodic worker, snapshot or topology barrier), group the final inode
+replacements by view and build the authenticated namespace tree once. Only
+then flush/verify payloads and publish the certified physical COW transaction.
+Materialization failure fences the writer, just like data verification or
+certificate failure. A direct commit rejects undrained inode work. The
+workset is bounded by 1024 entries and an estimated 2 MiB of typed storage
+plus one bounded foreground edit; existing pending record/payload budgets
+and 32-edit threshold remain. No schema or durability policy change.
+
+The focused root/cursor regression verifies nine successive timestamp
+edits leave the canonical root and allocation cursor unchanged, produce
+no encoded record changes, and expose the latest inode. Draining creates
+one new leaf and its old-root retirement record. A second regression covers
+write/SETATTR, snapshot visibility, rename, unlink, sync, reopen and audit.
+The existing deferred corruption/fencing and namespace recovery tests pass.
+
+Latest native FUSE baseline cc69f171, identical full workload (128 MiB
+sequential and 2048 files), three alternating Release runs, explicit async:
+
+| Metric | Baseline | Typed workset |
+|---|---:|---:|
+| Sequential write (MiB/s) | 97.30 | 107.32 |
+| Sequential read (MiB/s) | 3175.95 | 3479.63 |
+| Small create (/s) | 262.44 | 350.29 |
+| Small stat (/s) | 4460.27 | 4895.39 |
+
+Small-file rates per pair: 262.44 -> 377.78, 258.30 -> 350.29,
+263.22 -> 287.60. Median +33.5%; all three pairs improved, but the third
+pair indicates substantial variance. Historical old-main full median
+378.28/s is a reference, not a new interleaved old-main comparison.
+An initial comparison was invalid because two worktrees sharing Cargo's
+target directory reused the same release binary. It is excluded; the
+accepted baseline and candidate have distinct verified SHA-256 digests
+(c2bbd7d3 and 9ec4807a prefixes). Real FUSE writeback/crash and ordered ACL
+regressions passed on the verified candidate. 341 library tests passed,
+12 ignored, plus two focused regressions. Strict Clippy passed.
+
+Remaining architecture work (do not treat this phase as completion):
+* Generalize delayed materialization to directory and block-mapping edits
+  only with exact read-your-writes range/rank/ownership semantics. Measure
+  whether creation and mapping materialization still dominate after this
+  inode workset; avoid a second canonical namespace representation.
+* Separate immutable payload preparation and device I/O from the frontend
+  global State writer lock. Use bounded, versioned reservations with
+  per-inode ordering and topology/key-epoch revalidation; a single ordered
+  publisher must establish ownership and certify only completed verified
+  reservations. Unpublished failed jobs must never expose or reuse extents.
+  This is not implemented by spawning threads under the existing lock.
+* Add object-scoped cache invalidation; distinguish namespace and mapping
+  generations. Keep cold reads authenticated, including repair/reopen.
+* Independently measure write/readback bytes, CPU, and device barrier time
+  on real disks and multiple members. Mandatory readback remains enabled;
+  no durability or safety reduction is authorized by these benchmarks.
+* Repeat matched old-main/candidate long workloads, concurrency, strict
+  fallback, fault injection, CapOS and multi-member qualification before
+  merging PR383.

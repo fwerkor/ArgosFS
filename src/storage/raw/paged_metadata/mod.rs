@@ -50,10 +50,16 @@ pub type TreeChanges<K> = BTreeMap<K, Option<Vec<u8>>>;
 
 /// Foreground graph edits can prove that a deleted node was allocated after
 /// the durable lifecycle cursor. Such keys exist only in the pending overlay.
-struct ForegroundChanges<K> {
+// The generic physical tree never interprets the typed inode workset.
+type InodeChanges = BTreeMap<(String, u64), Option<objects::NamespaceInode>>;
+type InodeMaterializer<K> = fn(&MetadataTree<K>) -> Result<ForegroundChanges<K>>;
+
+struct ForegroundChanges<K: TreeKey> {
     changes: TreeChanges<K>,
     discarded: BTreeSet<K>,
     verified: DecodedCache<K>,
+    inodes: InodeChanges,
+    materialize_inodes: Option<InodeMaterializer<K>>,
 }
 
 #[cfg(test)]
@@ -196,6 +202,12 @@ impl<K: Ord> DecodedCache<K> {
     }
 }
 
+fn inode_charge(inode: &objects::NamespaceInode) -> usize {
+    // Use the typed value's owned capacity accounting, never serialize solely
+    // to determine a workset budget.
+    inode.workset_charge()
+}
+
 pub struct MetadataTree<K: TreeKey> {
     backend: Arc<dyn StorageBackend>,
     namespace: Hash,
@@ -208,6 +220,9 @@ pub struct MetadataTree<K: TreeKey> {
     pending: TreeChanges<K>,
     pending_bytes: usize,
     pending_ops: usize,
+    pending_inodes: BTreeMap<(String, u64), objects::NamespaceInode>,
+    pending_inode_bytes: usize,
+    materialize_inodes: Option<InodeMaterializer<K>>,
     pending_payloads: Vec<payload::PendingPayload>,
     pending_payload_bytes: usize,
     deferred: bool,
@@ -488,6 +503,9 @@ impl<K: TreeKey> MetadataTree<K> {
             pending: BTreeMap::new(),
             pending_bytes: 0,
             pending_ops: 0,
+            pending_inodes: BTreeMap::new(),
+            pending_inode_bytes: 0,
+            materialize_inodes: None,
             pending_payloads: Vec::new(),
             pending_payload_bytes: 0,
             deferred: false,
@@ -524,7 +542,9 @@ impl<K: TreeKey> MetadataTree<K> {
         self.visible_revision
     }
     pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty() || !self.pending_payloads.is_empty()
+        !self.pending.is_empty()
+            || !self.pending_payloads.is_empty()
+            || !self.pending_inodes.is_empty()
     }
     pub(crate) fn set_deferred(&mut self, enabled: bool) -> Result<()> {
         if !enabled {
@@ -554,6 +574,8 @@ impl<K: TreeKey> MetadataTree<K> {
             changes,
             discarded: BTreeSet::new(),
             verified: DecodedCache::default(),
+            inodes: BTreeMap::new(),
+            materialize_inodes: None,
         })
     }
 
@@ -566,18 +588,39 @@ impl<K: TreeKey> MetadataTree<K> {
         edit: ForegroundChanges<K>,
         payloads: Vec<payload::PendingPayload>,
     ) -> Result<()> {
+        self.stage_foreground(edit, payloads)?;
+        if self.deferred
+            && (self.pending_ops >= 32
+                || self.pending_bytes >= 2 * 1024 * 1024
+                || self.pending.len() >= 8192
+                || self.pending_payload_bytes >= 16 * 1024 * 1024
+                || self.pending_inode_bytes >= 2 * 1024 * 1024
+                || self.pending_inodes.len() >= 1024)
+        {
+            self.flush_pending()?;
+        }
+        Ok(())
+    }
+
+    fn stage_foreground(
+        &mut self,
+        edit: ForegroundChanges<K>,
+        payloads: Vec<payload::PendingPayload>,
+    ) -> Result<()> {
         let ForegroundChanges {
             changes,
             discarded,
             verified,
+            inodes,
+            materialize_inodes,
         } = edit;
-        if changes.is_empty() && !payloads.is_empty() {
+        if changes.is_empty() && inodes.is_empty() && !payloads.is_empty() {
             return Err(ArgosError::Invalid(
                 "deferred payload without metadata ownership edit".into(),
             ));
         }
         if !self.deferred {
-            if !payloads.is_empty() || !discarded.is_empty() {
+            if !payloads.is_empty() || !discarded.is_empty() || !inodes.is_empty() {
                 return Err(ArgosError::Invalid(
                     "unexpected deferred payloads in strict mode".into(),
                 ));
@@ -627,6 +670,21 @@ impl<K: TreeKey> MetadataTree<K> {
             self.pending_bytes = self.pending_bytes.saturating_add(charge(&value));
             self.pending.insert(key, value);
         }
+        if let Some(materializer) = materialize_inodes {
+            self.materialize_inodes = Some(materializer);
+        }
+        for (key, value) in inodes {
+            if let Some(old) = self.pending_inodes.remove(&key) {
+                self.pending_inode_bytes =
+                    self.pending_inode_bytes.saturating_sub(inode_charge(&old));
+            }
+            if let Some(inode) = value {
+                self.pending_inode_bytes = self
+                    .pending_inode_bytes
+                    .saturating_add(inode_charge(&inode));
+                self.pending_inodes.insert(key, inode);
+            }
+        }
         self.admit_verified(verified);
         for payload in payloads {
             self.pending_payload_bytes = self
@@ -636,13 +694,6 @@ impl<K: TreeKey> MetadataTree<K> {
         }
         self.pending_ops += 1;
         self.visible_revision = self.visible_revision.wrapping_add(1);
-        if self.pending_ops >= 32
-            || self.pending_bytes >= 2 * 1024 * 1024
-            || self.pending.len() >= 8192
-            || self.pending_payload_bytes >= 16 * 1024 * 1024
-        {
-            self.flush_pending()?;
-        }
         Ok(())
     }
     fn admit_verified(&mut self, verified: DecodedCache<K>) {
@@ -662,8 +713,25 @@ impl<K: TreeKey> MetadataTree<K> {
                 "metadata writer must reopen".into(),
             ));
         }
-        if self.pending.is_empty() && self.pending_payloads.is_empty() {
+        if !self.has_pending() {
             return Ok(());
+        }
+        if !self.pending_inodes.is_empty() {
+            let result = self
+                .materialize_inodes
+                .ok_or_else(|| wire::corrupt("missing inode materializer"))
+                .and_then(|materialize| materialize(self))
+                .and_then(|edit| self.stage_foreground(edit, Vec::new()));
+            if let Err(error) = result {
+                self.fenced = true;
+                self.point_cache.get_mut().clear();
+                self.decoded_cache.get_mut().clear();
+                return Err(error);
+            }
+            if !self.pending_inodes.is_empty() {
+                self.fenced = true;
+                return Err(wire::corrupt("inode workset was not drained"));
+            }
         }
         let changes = std::mem::take(&mut self.pending);
         let payloads = std::mem::take(&mut self.pending_payloads);

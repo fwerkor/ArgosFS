@@ -2848,3 +2848,67 @@ fn managed_private_block_reuse_and_read_hints_follow_exact_view() {
     }
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_typed_inode_workset_merges_overwrites_and_respects_namespace_mutations() {
+    use super::super::objects::{InodeUpdate, ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", ino, 0, b"certified", &layout).unwrap();
+    fs.fork_view("live", "snapshot", false).unwrap();
+    fs.set_deferred_metadata(true).unwrap();
+    let before = fs.txid();
+    for time in 1..5 {
+        fs.write_at("live", ino, 0, b"unpublished", &layout)
+            .unwrap();
+        fs.update_inode(
+            "live",
+            ino,
+            InodeUpdate {
+                mode: None,
+                owner: None,
+                atime: None,
+                mtime: Some(time),
+                size: None,
+            },
+            &layout,
+        )
+        .unwrap();
+        let node = fs.stat("live", ino).unwrap();
+        assert_eq!(node.size, 11);
+        assert_eq!(node.mtime_ns, time);
+        assert_eq!(fs.read_at("live", ino, 0, 11).unwrap(), b"unpublished");
+        assert_eq!(fs.read_at("snapshot", ino, 0, 11).unwrap(), b"certified");
+        assert_eq!(fs.txid(), before);
+    }
+    fs.rename("live", 1, b"file", 1, b"renamed").unwrap();
+    assert_eq!(fs.lookup("live", 1, b"renamed").unwrap(), Some(ino));
+    assert_eq!(fs.stat("live", ino).unwrap().mtime_ns, 4);
+    fs.sync().unwrap();
+    fs.audit().unwrap();
+    fs.write_at("live", ino, 0, b"discard", &layout).unwrap();
+    fs.unlink("live", 1, b"renamed").unwrap();
+    assert_eq!(fs.lookup("live", 1, b"renamed").unwrap(), None);
+    fs.sync().unwrap();
+    fs.audit().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.lookup("live", 1, b"renamed").unwrap(), None);
+    assert_eq!(fs.read_at("snapshot", ino, 0, 11).unwrap(), b"certified");
+    fs.audit().unwrap();
+}

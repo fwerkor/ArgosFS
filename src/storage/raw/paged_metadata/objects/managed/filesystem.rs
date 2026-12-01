@@ -2054,7 +2054,7 @@ impl ManagedFilesystem {
         let mut tx = self.edit()?;
         let mut staged = Vec::new();
         let mut mappings = BTreeMap::new();
-        let mut inodes = BTreeMap::new();
+        let mut inodes = Vec::new();
         let mut total_payload = 0usize;
         for &(ino, offset, data) in writes {
             let mut node = ns::inode(&tx, view, ino)?;
@@ -2119,10 +2119,27 @@ impl ManagedFilesystem {
             node.ctime_ns = node.mtime_ns;
             node.mode &= !0o6000;
             node.xattrs.remove(ns::SECURITY_CAPABILITY);
-            inodes.insert(ns::NsKey::Inode(ino), ns::NsValue::Inode(Box::new(node)));
+            inodes.push(node);
         }
         tx.replace_mappings_batch(view, mappings)?;
-        tx.ns_insert_batch(view, inodes)?;
+        if tx.tree.deferred() {
+            for inode in inodes {
+                tx.stage_file_inode(view, inode)?;
+            }
+        } else {
+            tx.ns_insert_batch(
+                view,
+                inodes
+                    .into_iter()
+                    .map(|inode| {
+                        (
+                            ns::NsKey::Inode(inode.id),
+                            ns::NsValue::Inode(Box::new(inode)),
+                        )
+                    })
+                    .collect(),
+            )?;
+        }
         let changes = tx.finish_foreground()?;
         self.inner.commit_foreground_payloads(
             changes,
@@ -2351,7 +2368,11 @@ impl ManagedFilesystem {
             }
         }
         ns::quota::resize(&mut tx, view, ino, old_size, size)?;
-        ns::set_inode(&mut tx, view, inode.clone())?;
+        if changed {
+            ns::set_inode(&mut tx, view, inode.clone())?;
+        } else {
+            tx.stage_file_inode(view, inode.clone())?;
+        }
         let changes = tx.finish_foreground()?;
         self.inner.graph.tree.commit_foreground_edit(changes)?;
         if changed {

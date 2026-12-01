@@ -20,6 +20,7 @@ pub(super) struct Edit<'a> {
     edit_first_id: u64,
     discarded: BTreeSet<TypedKey>,
     verified: super::super::DecodedCache<TypedKey>,
+    pub(super) inode_changes: super::super::InodeChanges,
     object_counts: BTreeMap<u64, (u64, u64)>,
     block_ledgers: BTreeMap<TypedKey, LedgerEdit<NodeRef>>,
     pub(super) namespace_ledgers: BTreeMap<TypedKey, LedgerEdit<namespace::NsRef>>,
@@ -47,6 +48,7 @@ impl<'a> Edit<'a> {
             edit_first_id: state.next_id,
             discarded: BTreeSet::new(),
             verified: Default::default(),
+            inode_changes: Default::default(),
             object_counts: BTreeMap::new(),
             block_ledgers: BTreeMap::new(),
             namespace_ledgers: BTreeMap::new(),
@@ -256,6 +258,9 @@ impl<'a> Edit<'a> {
     }
 
     pub(super) fn finish(mut self) -> Result<TypedChanges> {
+        if !self.inode_changes.is_empty() || !self.tree.pending_inodes.is_empty() {
+            return Err(corrupt("direct commit with unmaterialized inode workset"));
+        }
         self.materialize_ledgers()?;
         let state = self.state;
         if state != self.original_state {
@@ -273,6 +278,8 @@ impl<'a> Edit<'a> {
             changes: self.changes,
             discarded: self.discarded,
             verified: self.verified,
+            inodes: self.inode_changes,
+            materialize_inodes: Some(super::materialize_inodes),
         })
     }
     // Newly validated nodes and typed ledgers carry their exact canonical

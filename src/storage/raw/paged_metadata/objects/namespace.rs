@@ -83,6 +83,48 @@ pub(super) fn now_ns() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 impl NamespaceInode {
+    pub(in crate::storage::raw::paged_metadata) fn workset_charge(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>() + 256;
+        bytes = bytes.saturating_add(self.symlink.as_ref().map_or(0, Vec::capacity));
+        for (name, value) in &self.xattrs {
+            bytes = bytes
+                .saturating_add(name.capacity())
+                .saturating_add(value.capacity())
+                .saturating_add(128);
+        }
+        for acl in [&self.posix_acl_access, &self.posix_acl_default]
+            .into_iter()
+            .flatten()
+        {
+            bytes = bytes.saturating_add(
+                acl.entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::types::PosixAclEntry>()),
+            );
+        }
+        if let Some(acl) = &self.nfs4_acl {
+            bytes = bytes.saturating_add(
+                acl.entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::types::Nfs4Ace>()),
+            );
+            for ace in &acl.entries {
+                bytes = bytes.saturating_add(ace.principal.capacity());
+                for items in [&ace.flags, &ace.permissions] {
+                    bytes = bytes.saturating_add(
+                        items
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<String>()),
+                    );
+                    for item in items {
+                        bytes = bytes.saturating_add(item.capacity());
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
     pub fn nlink(&self) -> u64 {
         if self.links == 0 {
             return 0;
@@ -794,6 +836,39 @@ impl Edit<'_> {
         // No previous descriptor for that ID has been certified.
         Ok((roots, consume))
     }
+    /// Stage replacement of an existing regular inode. No key is added or
+    /// removed: directory rank and traversal remain canonical. Point reads
+    /// consult this workset before the persistent namespace tree.
+    pub(super) fn stage_file_inode(&mut self, view: &str, inode: NamespaceInode) -> Result<()> {
+        if !self.tree.deferred() || inode.kind != NamespaceKind::File {
+            return set_inode(self, view, inode);
+        }
+        if !inode.valid() {
+            return Err(corrupt("invalid staged inode"));
+        }
+        if !self.view(view)?.writable {
+            return Err(ArgosError::PermissionDenied(
+                "immutable namespace view".into(),
+            ));
+        }
+        let key = NsKey::Inode(inode.id);
+        if !matches!(self.ns_get(view, &key)?, Some(NsValue::Inode(_))) {
+            return Err(corrupt("inode workset replacement of missing record"));
+        }
+        self.inode_changes
+            .insert((view.to_owned(), inode.id), Some(inode));
+        Ok(())
+    }
+
+    fn consume_inode_update(&mut self, view: &str, key: &NsKey) {
+        if let NsKey::Inode(id) = key {
+            let k = (view.to_owned(), *id);
+            if self.inode_changes.contains_key(&k) || self.tree.pending_inodes.contains_key(&k) {
+                self.inode_changes.insert(k, None);
+            }
+        }
+    }
+
     pub(super) fn ns_insert_batch(
         &mut self,
         view: &str,
@@ -812,6 +887,9 @@ impl Edit<'_> {
             .namespace
             .take()
             .ok_or_else(|| corrupt("missing namespace root"))?;
+        for key in updates.keys() {
+            self.consume_inode_update(view, key);
+        }
         let updates = updates.into_iter().collect::<Vec<_>>();
         let (mut roots, consumed) = self.ns_batch_update(&old, &updates, true)?;
         while roots.len() > 1 {
@@ -831,6 +909,7 @@ impl Edit<'_> {
         self.put_cached(view_key(view)?, record)
     }
     pub(super) fn ns_set(&mut self, view: &str, key: NsKey, value: Option<NsValue>) -> Result<()> {
+        self.consume_inode_update(view, &key);
         let mut view_record = self.view(view)?;
         if !view_record.writable {
             return Err(ArgosError::PermissionDenied(
@@ -860,6 +939,18 @@ impl Edit<'_> {
         self.put_cached(view_key(view)?, view_record)
     }
     pub(super) fn ns_get(&self, view: &str, key: &NsKey) -> Result<Option<NsValue>> {
+        if let NsKey::Inode(id) = key {
+            let k = (view.to_owned(), *id);
+            match self.inode_changes.get(&k) {
+                Some(Some(inode)) => return Ok(Some(NsValue::Inode(Box::new(inode.clone())))),
+                Some(None) => {}
+                None => {
+                    if let Some(inode) = self.tree.pending_inodes.get(&k) {
+                        return Ok(Some(NsValue::Inode(Box::new(inode.clone()))));
+                    }
+                }
+            }
+        }
         let Some(root) = self.view(view)?.namespace else {
             return Ok(None);
         };
@@ -1279,6 +1370,78 @@ pub(super) fn set_child(
 mod private_cow_tests {
     use super::*;
     use crate::storage::raw::paged_metadata::Arena;
+    #[test]
+    fn typed_inode_updates_do_not_construct_namespace_nodes_until_certification() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("typed-inode-workset.img");
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+        let backend = std::sync::Arc::new(
+            crate::backend::FileBlockBackend::open_loop(&[image], true).unwrap(),
+        );
+        let tree = TypedMetadata::format(
+            backend,
+            [20; 16],
+            vec![Arena {
+                disk_id: "disk-0000".into(),
+                offset: 0,
+                length: 16 * 1024 * 1024,
+            }],
+        )
+        .unwrap();
+        let mut graph =
+            ObjectGraph::initialize_with(tree, false, TypedChanges::new(), Some(65536)).unwrap();
+        let mut edit = Edit::new(&graph.tree).unwrap();
+        let mut file = inode(&edit, "live", 1).unwrap();
+        file.id = edit.id().unwrap();
+        file.kind = NamespaceKind::File;
+        file.mode = 0o600;
+        file.links = 1;
+        file.subdirs = 0;
+        let id = file.id;
+        set_inode(&mut edit, "live", file).unwrap();
+        set_child(&mut edit, "live", 1, b"typed", Some(id)).unwrap();
+        let changes = edit.finish().unwrap();
+        graph.tree.commit(&changes).unwrap();
+        graph.tree.set_deferred(true).unwrap();
+        let edit = Edit::new(&graph.tree).unwrap();
+        let old_root = edit.view("live").unwrap().namespace.unwrap();
+        let cursor = edit.state.next_id;
+        let txid = graph.tree.txid();
+        drop(edit);
+        for time in 1..10 {
+            let mut edit = Edit::new(&graph.tree).unwrap();
+            let mut file = inode(&edit, "live", id).unwrap();
+            file.mtime_ns = time;
+            edit.stage_file_inode("live", file).unwrap();
+            assert_eq!(edit.state.next_id, cursor);
+            assert_eq!(edit.view("live").unwrap().namespace.unwrap(), old_root);
+            let changes = edit.finish_foreground().unwrap();
+            assert!(changes.changes.is_empty());
+            graph.tree.commit_foreground_edit(changes).unwrap();
+            assert_eq!(graph.tree.pending_inodes.len(), 1);
+            assert_eq!(graph.tree.txid(), txid);
+            assert_eq!(
+                inode(&Edit::new(&graph.tree).unwrap(), "live", id)
+                    .unwrap()
+                    .mtime_ns,
+                time
+            );
+        }
+        graph.tree.flush_pending().unwrap();
+        assert!(graph.tree.pending_inodes.is_empty());
+        assert_eq!(graph.tree.pending_inode_bytes, 0);
+        assert_eq!(graph.tree.txid(), txid + 1);
+        let edit = Edit::new(&graph.tree).unwrap();
+        assert_ne!(edit.view("live").unwrap().namespace.unwrap(), old_root);
+        assert_eq!(inode(&edit, "live", id).unwrap().mtime_ns, 9);
+        assert_eq!(edit.state.next_id, cursor + 2); // new leaf and certified retirement record
+        drop(edit);
+        graph.audit().unwrap();
+    }
+
     #[test]
     fn exclusive_unpublished_namespace_id_is_reused_but_certified_id_is_not() {
         let dir = tempfile::tempdir().unwrap();
