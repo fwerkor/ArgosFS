@@ -1034,6 +1034,7 @@ fn deferred_background_enospc_retains_pending_work() {
             discarded: BTreeSet::new(),
             verified: DecodedCache::default(),
             inodes: BTreeMap::new(),
+            entries: BTreeMap::new(),
             materialize_inodes: None,
         },
         Vec::new(),
@@ -1051,4 +1052,43 @@ fn deferred_background_enospc_retains_pending_work() {
     assert_eq!(tree.get_durable(key(2)).unwrap(), Some(vec![2]));
     assert_eq!(tree.get_durable(key(3)).unwrap(), None);
     assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
+fn deferred_entry_workset_undo_restores_accepted_names() {
+    let (_dir, backend, arenas) = fixture(3, 512);
+    let mut tree = TypedMetadata::format(backend, POOL, arenas).unwrap();
+    tree.set_deferred(true).unwrap();
+    let old = ("live".to_owned(), 1, b"accepted".to_vec());
+    let new = ("live".to_owned(), 1, b"rejected".to_vec());
+    let other = ("live".to_owned(), 1, b"retained".to_vec());
+    let initial = ForegroundChanges {
+        changes: TypedChanges::new(),
+        discarded: BTreeSet::new(),
+        verified: DecodedCache::default(),
+        inodes: BTreeMap::new(),
+        entries: BTreeMap::from([(old.clone(), Some(2)), (other.clone(), Some(3))]),
+        materialize_inodes: None,
+    };
+    tree.stage_foreground(initial, Vec::new()).unwrap();
+    let bytes = tree.pending_entry_bytes;
+    let ops = tree.pending_ops;
+    let update = ForegroundChanges {
+        changes: TypedChanges::new(),
+        discarded: BTreeSet::new(),
+        verified: DecodedCache::default(),
+        inodes: BTreeMap::new(),
+        entries: BTreeMap::from([(old.clone(), None), (new.clone(), Some(4))]),
+        materialize_inodes: None,
+    };
+    let undo = tree.pending_undo(&update);
+    tree.stage_foreground(update, Vec::new()).unwrap();
+    assert!(!tree.pending_entries.contains_key(&old));
+    assert_eq!(tree.pending_entries.get(&new), Some(&4));
+    tree.restore_pending(undo);
+    assert_eq!(tree.pending_entries.get(&old), Some(&2));
+    assert_eq!(tree.pending_entries.get(&other), Some(&3));
+    assert!(!tree.pending_entries.contains_key(&new));
+    assert_eq!(tree.pending_entry_bytes, bytes);
+    assert_eq!(tree.pending_ops, ops);
 }

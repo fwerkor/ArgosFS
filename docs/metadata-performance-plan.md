@@ -760,3 +760,13 @@ pipeline remains locked to the ordered writer; device I/O outside the
 lock requires versioned extent reservations and failure fencing, not
 merely extra encoder threads. Neither change is implemented in this
 phase. Reprofile the post-CREATE-workset hot path before choosing them.
+
+Phase 22 was rebased onto 1df1c86d, which includes concurrent recoverable
+metadata ENOSPC handling and segmented capacity changes. Pending directory
+entries are included in conservative pressure estimates and both the
+foreground and materialization undo records; a known pre-publication
+capacity rejection restores the accepted names and their byte accounting.
+The combined source passes 349 library tests (12 ignored) and strict
+Clippy, including the added typed entry undo test. The performance figures
+and real FUSE tests above precede the concurrent capacity changes; a fresh
+combined-tip Release comparison remains necessary.
