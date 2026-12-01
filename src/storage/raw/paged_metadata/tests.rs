@@ -599,3 +599,61 @@ fn arena_exhaustion_is_capacity_not_a_lost_quorum() {
     }
     tree.commit(&BTreeMap::from([(key, Some(value))])).unwrap();
 }
+
+/// When only a minority of members still has arena space, the commit cannot
+/// reach quorum. That is still local capacity exhaustion and must report
+/// ENOSPC rather than a lost metadata quorum (which fences the mount). The
+/// full members must remain reclaimable once records are deleted.
+#[test]
+fn partial_capacity_exhaustion_is_capacity_not_quorum_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = [64u64, 64, 4096];
+    let paths = pages
+        .iter()
+        .enumerate()
+        .map(|(index, pages)| {
+            let path = dir.path().join(format!("{index}.img"));
+            File::create(&path)
+                .unwrap()
+                .set_len(pages * PAGE_SIZE as u64)
+                .unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+    let arenas = pages
+        .iter()
+        .enumerate()
+        .map(|(index, pages)| Arena {
+            disk_id: format!("disk-{index:04}"),
+            offset: 0,
+            length: pages * PAGE_SIZE as u64,
+        })
+        .collect::<Vec<_>>();
+    let backend = Arc::new(FileBlockBackend::open_loop(&paths, true).unwrap());
+    let mut tree = PagedMetadata::format(backend, POOL, arenas).unwrap();
+    let value = vec![0x5a; 1_500];
+    let mut key = 0;
+    let err = loop {
+        match tree.commit(&BTreeMap::from([(key, Some(value.clone()))])) {
+            Ok(_) => key += 1,
+            Err(err) => break err,
+        }
+        assert!(key < 10_000, "arena unexpectedly large");
+    };
+    assert!(matches!(err, ArgosError::DiskFull { .. }), "{err:?}");
+    assert_eq!(err.errno(), libc::ENOSPC);
+    // Deleting records must always be possible and eventually make room for
+    // ordinary writes again, without reopening or repairing the pool.
+    let mut reclaimed = 0;
+    while tree
+        .commit(&BTreeMap::from([(key, Some(value.clone()))]))
+        .is_err()
+    {
+        assert!(
+            reclaimed < key,
+            "deleted records never released arena pages"
+        );
+        tree.commit(&BTreeMap::from([(reclaimed, None)])).unwrap();
+        reclaimed += 1;
+    }
+}

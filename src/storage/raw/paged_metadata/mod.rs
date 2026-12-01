@@ -45,6 +45,15 @@ pub struct CommitReport {
     pub root_hash: [u8; 32],
     pub members: BTreeMap<String, CommitIo>,
     pub failures: BTreeMap<String, String>,
+    /// Members that failed this commit because their local arena ran out of
+    /// pages. A full arena is a capacity condition, not a device failure, so
+    /// callers must not quarantine these members or count their data shards
+    /// as unavailable.
+    pub capacity_failures: BTreeSet<String>,
+    /// Members whose write or flush failed with a fatal device error. Only
+    /// these members make their data shards unavailable; a stale member that
+    /// merely lacked the current root is not counted.
+    pub fatal_failures: BTreeSet<String>,
 }
 
 /// A single-writer handle. The caller must hold exclusive access to every
@@ -333,7 +342,8 @@ impl PagedMetadata {
             .count();
         let allow_reserve = self.current.1 == [0; 32] || changes.values().any(Option::is_none);
         let mut failures = BTreeMap::new();
-        let mut capacity_failures = 0usize;
+        let mut capacity_failures = BTreeSet::new();
+        let mut fatal_failures = BTreeSet::new();
         let mut capacity_error = None;
         let plans: Vec<(usize, Prepared)> = std::thread::scope(|scope| {
             let jobs = self
@@ -360,12 +370,15 @@ impl PagedMetadata {
                     match plan {
                         Ok(plan) => Some((index, plan)),
                         Err(err) => {
-                            failures
-                                .insert(self.members[index].arena.disk_id.clone(), err.to_string());
+                            let disk = self.members[index].arena.disk_id.clone();
+                            let message = err.to_string();
                             if matches!(err, ArgosError::DiskFull { .. }) {
-                                capacity_failures += 1;
+                                capacity_failures.insert(disk.clone());
                                 capacity_error.get_or_insert(err);
+                            } else if err.is_fatal_device_error() {
+                                fatal_failures.insert(disk.clone());
                             }
+                            failures.insert(disk, message);
                             None
                         }
                     }
@@ -373,14 +386,20 @@ impl PagedMetadata {
                 .collect()
         });
         if plans.len() < self.quorum {
-            // Every voting member ran out of arena pages. That is local
-            // capacity exhaustion, not a lost metadata quorum: report ENOSPC
-            // so the mount stays writable and callers can free space.
-            if eligible >= self.quorum && capacity_failures == eligible {
+            // A quorum could not be staged because member arenas are full.
+            // That is local capacity exhaustion, not a lost metadata quorum:
+            // report ENOSPC so the mount stays writable and callers can free
+            // space. Every eligible voter must either have staged a plan or
+            // failed with DiskFull; a stale or failing member still means the
+            // commit could not establish a quorum.
+            if eligible >= self.quorum
+                && !capacity_failures.is_empty()
+                && plans.len() + capacity_failures.len() == eligible
+            {
                 if let Some(err) = capacity_error {
                     if !self.capacity_alerted {
                         eprintln!(
-                            "argosfs: paged metadata arena is full on every voting member; \
+                            "argosfs: paged metadata arena is full on too many voting members; \
                              writes fail with ENOSPC until space is reclaimed or the \
                              metadata reserve is enlarged"
                         );
@@ -420,8 +439,13 @@ impl PagedMetadata {
                     match result {
                         Ok(()) => Some((index, plan)),
                         Err(err) => {
-                            failures
-                                .insert(self.members[index].arena.disk_id.clone(), err.to_string());
+                            let disk = self.members[index].arena.disk_id.clone();
+                            if matches!(err, ArgosError::DiskFull { .. }) {
+                                capacity_failures.insert(disk.clone());
+                            } else if err.is_fatal_device_error() {
+                                fatal_failures.insert(disk.clone());
+                            }
+                            failures.insert(disk, err.to_string());
                             None
                         }
                     }
@@ -463,6 +487,9 @@ impl PagedMetadata {
                     committed.insert(disk, io);
                 }
                 Err(err) => {
+                    if err.is_fatal_device_error() {
+                        fatal_failures.insert(disk.clone());
+                    }
                     failures.insert(disk, err.to_string());
                     ambiguous.insert(index);
                 }
@@ -512,6 +539,9 @@ impl PagedMetadata {
                     io.pages_read += 1;
                 }
                 Err(err) => {
+                    if err.is_fatal_device_error() {
+                        fatal_failures.insert(disk.clone());
+                    }
                     failures.insert(disk, err.to_string());
                 }
             }
@@ -530,6 +560,8 @@ impl PagedMetadata {
             root_hash: identity.1,
             members: committed,
             failures,
+            capacity_failures,
+            fatal_failures,
         })
     }
 
