@@ -9,6 +9,7 @@ import hashlib
 import os
 from pathlib import Path
 import random
+import re
 import select
 import subprocess
 import sys
@@ -66,6 +67,38 @@ def unmount(mount, lazy=False):
     if mounted(mount):
         subprocess.run(["fusermount3", "-uz" if lazy else "-u", mount],
                        check=True, timeout=30)
+
+
+def audit_recovered_volume(binary, volume, mount, work, cycle, recovered):
+    # An interrupted quorum publication can leave a healthy physical member
+    # behind the selected certified root. Offline fsck intentionally reports
+    # that replica as stale rather than silently repairing it. Exercise the
+    # ordinary writable reopen + fsync recovery path, then require a clean
+    # exhaustive offline audit and an unchanged recovered payload.
+    try:
+        run(binary, "fsck", volume)
+    except subprocess.CalledProcessError as exc:
+        diagnostic = exc.stderr.decode(errors="replace").strip()
+        if not re.fullmatch(
+            r"Error: corrupted metadata: member-local physical allocator audit failed on disk-[0-9]+: "
+            r"corrupted metadata: (member has no current certified root|"
+            r"certified allocator/alternate root pairing needs recovery)",
+            diagnostic,
+        ):
+            raise
+        print(f"cycle={cycle} recovering interrupted replica publication: {diagnostic}", flush=True)
+        server = start(binary, mount, ["mount", volume, mount, "--foreground",
+                                      "-o", "no_kernel_writeback"],
+                       work / f"recovery-{cycle}.log")
+        try:
+            with (mount / "record").open("rb") as stream:
+                assert stream.read() == recovered
+                os.fsync(stream.fileno())
+        finally:
+            unmount(mount)
+            assert server.wait(timeout=30) == 0
+        run(binary, "fsck", volume)
+        assert run(binary, "cat", volume, "/record") == recovered
 
 
 def qualify(binary, work, cycles, seed):
@@ -131,7 +164,7 @@ def qualify(binary, work, cycles, seed):
         matches = [value for value in allowed if recovered == payload(value)]
         assert len(matches) == 1, (cycle, acknowledged, attempted, hashlib.sha256(recovered).hexdigest())
         generation = matches[0]
-        run(binary, "fsck", volume)
+        audit_recovered_volume(binary, volume, mount, work, cycle, recovered)
         print(f"cycle={cycle} acknowledged={acknowledged} attempted={attempted} recovered={generation}", flush=True)
     # A pre-crash historical view is still readable after all recovery cycles.
     images = ",".join(str(p) for p in sorted((volume / ".argosfs/host").glob("disk-*.img")))

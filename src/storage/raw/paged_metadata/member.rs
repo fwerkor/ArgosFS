@@ -1496,7 +1496,9 @@ impl<K: TreeKey> Member<K> {
             actual.resize((end - start) * PAGE_SIZE, 0);
             backend.read_at(&self.arena.disk_id, offset, &mut actual)?;
             if actual
-                .chunks_exact(PAGE_SIZE)
+                .as_chunks::<PAGE_SIZE>()
+                .0
+                .iter()
                 .zip(&writes[start..end])
                 .any(|(got, (_, expected))| got != *expected)
             {

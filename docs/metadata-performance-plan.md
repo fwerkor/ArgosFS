@@ -589,3 +589,39 @@ transport comparisons, not a main-branch or physical-device benchmark.
 No new kernel buffer-pool or passthrough mechanisms are planned absent
 evidence from profiling. The full PR CI and complete CapOS qualification
 remain separate release gates.
+
+### FUSE closeout
+
+The completed CI at cc69f171 passed Rust tests on both architectures,
+mounted FUSE compatibility, mounted permissions, and both CapOS target
+compiles. The pjdfstest subset (176 files, 8,381 assertions) exposed six
+failures confined to chmod/12.t: Linux without HANDLE_KILLPRIV sends
+SETATTR to remove set-id bits before a nonowner write. The POSIX
+kernel-permissions path now allows only write-authorized removal of
+existing set-id bits from a regular file, with no other attribute changes;
+ordered ACL authorization and explicit chmod remain unchanged. The
+mounted regression checks all three set-id combinations in buffered and
+writeback modes and verifies unauthorized chmod is rejected. Local
+writeback, ordered ACL, protocol tests and strict Clippy passed. The
+newer CI Clippy as_chunks diagnostic was also fixed.
+
+Extended process-crash testing reproduced the earlier offline fsck
+failure on the *classic* transport: the selected quorum had a valid
+payload but disk-0002 had no current certified root. This is the
+interrupted replica-publication case already covered by the certified
+engine's repair semantics, not evidence of a torn acknowledged payload.
+Offline fsck deliberately reports stale replicas. The mounted crash
+oracle now recognizes only the two explicit member-local interrupted
+publication diagnostics, exercises ordinary writable reopen and fsync,
+and requires a subsequent exhaustive fsck and identical payload.
+Unexpected audit errors still fail; no automatic repair is added to
+read-only fsck and the historical-view and scrub assertions remain.
+
+The isolated Linux 7.0 KVM guest completed 144 crash cycles (three
+seeds, 24 cycles per seed per transport) using the cc69f171 Release
+binary and the strengthened oracle, including actual stale replica
+recoveries. Both classic and required ring modes completed every
+run. The set-id change and the minor lint fix were checked separately
+with the updated local debug build. Full post-change GitHub CI and
+CapOS QEMU remain release gates. The native transport is frozen; do
+not add further speculative transport optimizations.
