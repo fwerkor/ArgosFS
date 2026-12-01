@@ -9,7 +9,10 @@ use std::{
     },
     path::PathBuf,
     process::Command,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -280,9 +283,59 @@ fn channels(original: &Arc<File>, count: usize) -> Vec<Arc<File>> {
     result
 }
 
-fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> io::Result<()> {
+// Only the optional ring transport needs a stoppable classic reader. The
+// default blocking read path is unchanged.
+fn receive_ring_legacy(fd: &File, buf: &mut [u8], stop: &AtomicBool) -> io::Result<usize> {
+    while !stop.load(Ordering::Acquire) {
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if rc == 0 {
+            continue;
+        }
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        match receive(fd, buf) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            result => return result,
+        }
+    }
+    Ok(0)
+}
+
+fn run<FS: Filesystem>(
+    fs: FS,
+    fd: Arc<File>,
+    config: &Config,
+    path: &Path,
+    mut ring: Option<super::uring::Transport>,
+) -> io::Result<()> {
     let owner = unsafe { libc::geteuid() };
-    let readers = config.n_threads.unwrap_or(1).clamp(1, 64);
+    let ring_enabled = ring.is_some();
+    let readers = if ring_enabled {
+        1
+    } else {
+        config.n_threads.unwrap_or(1).clamp(1, 64)
+    };
+    let stop = AtomicBool::new(false);
+    if ring_enabled {
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            let e = io::Error::last_os_error();
+            let _ = detach(path, &fd, true);
+            return Err(e);
+        }
+    }
     let fs = parking_lot::RwLock::new(Some(fs));
     let channels = channels(&fd, readers);
     // Enable experimental transport mechanisms only for measured workloads.
@@ -291,6 +344,28 @@ fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> i
     let result = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(readers);
         let fs = &fs;
+        let stop = &stop;
+        if let Some(mut transport) = ring.take() {
+            let fd = &fd;
+            let builder = thread::Builder::new().name("argosfs-fuse-ring".into());
+            match builder.spawn_scoped(scope, move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    transport.run(fs, fd, config, owner, stop)
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("FUSE ring reactor panicked")));
+                stop.store(true, Ordering::Release);
+                if result.is_err() {
+                    let _ = detach(path, fd, true);
+                }
+                result
+            }) {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    let _ = detach(path, fd, true);
+                    return Err(e);
+                }
+            }
+        }
         for (n, channel) in channels.iter().enumerate() {
             let mount_fd = &fd;
             let fd = channel;
@@ -298,9 +373,14 @@ fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> i
             let builder = thread::Builder::new().name(format!("argosfs-fuse-{n}"));
             match builder.spawn_scoped(scope, move || {
                 let mut buf = pool.map_or_else(|| vec![0; wire::BUFFER_SIZE], |pool| pool.take());
+                let target = super::reply::ReplyTarget::Device(fd.clone());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
-                        let n = receive(fd, &mut buf)?;
+                        let n = if ring_enabled {
+                            receive_ring_legacy(fd, &mut buf, stop)?
+                        } else {
+                            receive(fd, &mut buf)?
+                        };
                         if n == 0 {
                             return Ok(());
                         }
@@ -318,7 +398,8 @@ fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> i
                         let Some(fs) = guard.as_ref() else {
                             continue;
                         };
-                        if let Err(e) = wire::dispatch(fs, fd, &mut buf, n, pool, config.acl, owner)
+                        if let Err(e) =
+                            wire::dispatch(fs, &target, &mut buf, n, pool, config.acl, owner)
                         {
                             // ENOENT is a kernel-cancelled reply, not a dead mount.
                             if e.raw_os_error() == Some(libc::ENOENT) {
@@ -329,6 +410,9 @@ fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> i
                     }
                 }))
                 .unwrap_or_else(|_| Err(io::Error::other("FUSE reader panicked")));
+                if ring_enabled {
+                    stop.store(true, Ordering::Release);
+                }
                 if result.is_err() {
                     let _ = detach(path, mount_fd, true);
                 }
@@ -336,6 +420,7 @@ fn run<FS: Filesystem>(fs: FS, fd: Arc<File>, config: &Config, path: &Path) -> i
             }) {
                 Ok(h) => handles.push(h),
                 Err(e) => {
+                    stop.store(true, Ordering::Release);
                     let _ = detach(path, mount_fd, true);
                     return Err(e);
                 }
@@ -364,9 +449,16 @@ fn prepare(
     fs: &mut impl Filesystem,
     path: &Path,
     config: &Config,
-) -> io::Result<(PathBuf, Arc<File>)> {
+) -> io::Result<(PathBuf, Arc<File>, Option<super::uring::Transport>)> {
     let path = path.canonicalize()?;
     let fd = Arc::new(attach(&path, config)?);
+    let mut ring = match super::uring::Transport::preflight() {
+        Ok(ring) => ring,
+        Err(e) => {
+            let _ = detach(&path, &fd, true);
+            return Err(e);
+        }
+    };
     let result = (|| {
         let mut buf = vec![0; wire::BUFFER_SIZE];
         loop {
@@ -377,7 +469,20 @@ fn prepare(
                     "FUSE closed before INIT",
                 ));
             }
-            if wire::init(fs, &fd, &buf[..n])? {
+            if let Some(negotiated) = wire::init(fs, &fd, &buf[..n], ring.is_some())? {
+                if !negotiated {
+                    if super::uring::Transport::required() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "kernel did not negotiate FUSE io_uring",
+                        ));
+                    }
+                    if ring.take().is_some() {
+                        eprintln!(
+                            "argosfs: kernel did not negotiate FUSE io_uring; using read/writev"
+                        );
+                    }
+                }
                 return Ok(());
             }
         }
@@ -386,15 +491,15 @@ fn prepare(
         let _ = detach(&path, &fd, true);
         return Err(e);
     }
-    Ok((path, fd))
+    Ok((path, fd, ring))
 }
 pub fn mount<FS: Filesystem>(
     mut fs: FS,
     path: impl AsRef<Path>,
     config: &Config,
 ) -> io::Result<()> {
-    let (path, fd) = prepare(&mut fs, path.as_ref(), config)?;
-    run(fs, fd, config, &path)
+    let (path, fd, ring) = prepare(&mut fs, path.as_ref(), config)?;
+    run(fs, fd, config, &path, ring)
 }
 pub struct BackgroundSession {
     path: PathBuf,
@@ -429,13 +534,13 @@ pub fn spawn_mount<FS: Filesystem>(
     path: impl AsRef<Path>,
     config: &Config,
 ) -> io::Result<BackgroundSession> {
-    let (path, fd) = prepare(&mut fs, path.as_ref(), config)?;
+    let (path, fd, ring) = prepare(&mut fs, path.as_ref(), config)?;
     let cfg = config.clone();
     let mountpoint = path.clone();
     let thread_fd = fd.clone();
     let thread = match thread::Builder::new()
         .name("argosfs-fuse-session".into())
-        .spawn(move || run(fs, thread_fd, &cfg, &mountpoint))
+        .spawn(move || run(fs, thread_fd, &cfg, &mountpoint, ring))
     {
         Ok(t) => t,
         Err(e) => {

@@ -95,23 +95,40 @@ pub(super) fn send_status(fd: &File, unique: u64, status: i32, data: &[u8]) -> i
         return Err(e);
     }
 }
+/// Both transports use the same reply guard and filesystem operations.
+#[derive(Clone)]
+pub(super) enum ReplyTarget {
+    Device(Arc<File>),
+    Ring(Arc<super::uring::ReplyChannel>),
+}
+impl ReplyTarget {
+    pub(super) fn send(&self, unique: u64, error: i32, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Device(fd) => send(fd, unique, error, bytes),
+            Self::Ring(channel) => channel.complete(unique, error, bytes),
+        }
+    }
+}
 pub(super) struct Reply {
-    fd: Arc<File>,
+    target: ReplyTarget,
     unique: u64,
     answered: bool,
 }
 impl Reply {
-    pub(super) fn new(fd: Arc<File>, unique: u64) -> Self {
+    pub(super) fn new(target: ReplyTarget, unique: u64) -> Self {
         Self {
-            fd,
+            target,
             unique,
             answered: false,
         }
     }
     fn finish(mut self, error: i32, bytes: &[u8]) {
         self.answered = true;
-        if let Err(e) = send(&self.fd, self.unique, error, bytes) {
-            if !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) {
+        if let Err(e) = self.target.send(self.unique, error, bytes) {
+            if !matches!(
+                e.raw_os_error(),
+                Some(libc::ENOENT | libc::ENODEV | libc::ENOTCONN)
+            ) {
                 eprintln!("argosfs: FUSE reply {}: {e}", self.unique);
             }
         }
@@ -120,7 +137,7 @@ impl Reply {
 impl Drop for Reply {
     fn drop(&mut self) {
         if !self.answered {
-            let _ = send(&self.fd, self.unique, libc::EIO, &[]);
+            let _ = self.target.send(self.unique, libc::EIO, &[]);
         }
     }
 }

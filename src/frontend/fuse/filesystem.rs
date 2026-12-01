@@ -10,6 +10,12 @@ pub trait Filesystem: Send + Sync + 'static {
         reply.error(Errno::ENOSYS);
     }
     fn forget(&self, _: &Request, ino: INodeNo, nlookup: u64) {}
+    fn batch_forget(&self, req: &Request, entries: &[(INodeNo, u64)]) {
+        for &(ino, count) in entries {
+            self.forget(req, ino, count);
+        }
+    }
+
     fn getattr(&self, req: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         reply.error(Errno::ENOSYS);
     }

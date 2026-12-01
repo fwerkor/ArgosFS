@@ -20,6 +20,11 @@ on:
         required: false
         type: boolean
         default: false
+      full_native_fuse_uring:
+        description: Require actual FUSE-over-io_uring on a capable hosted runner
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -441,6 +446,25 @@ jobs:
       - name: Production mount crash recovery
         if: matrix.suite == 'mounted-fuse'
         run: sudo python3 scripts/qualification/mounted_crash_recovery.py --binary target/release/argosfs --cycles 12
+
+      - name: Require native FUSE io_uring transport (manual qualification)
+        if: matrix.suite == 'mounted-fuse' && inputs.full_native_fuse_uring
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -f /sys/module/fuse/parameters/enable_uring
+          previous=$(cat /sys/module/fuse/parameters/enable_uring)
+          trap 'printf "%s\n" "$previous" | sudo tee /sys/module/fuse/parameters/enable_uring >/dev/null' EXIT
+          printf 'Y\n' | sudo tee /sys/module/fuse/parameters/enable_uring >/dev/null
+          binary=$(cargo test --release --locked --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' | tail -n 1)
+          test -x "$binary"
+          for test in managed_namespace_readonly_fuse_snapshot_mount managed_namespace_writable_fuse_open_unlink_and_reopen mounted_configuration_preserves_open_handles_and_history native_fuse_precise_cache_invalidation; do
+            "$binary" --list | grep -E "::${test}: test$"
+            sudo env ARGOSFS_FUSE_URING=required timeout 180 "$binary" "$test" --ignored --nocapture
+          done
+          sudo env ARGOSFS_FUSE_URING=required timeout 180 python3 tests/fuse_kernel_writeback.py --binary target/release/argosfs
+          sudo env ARGOSFS_FUSE_URING=required timeout 180 python3 tests/fuse_ordered_acl.py --binary target/release/argosfs
+          sudo env ARGOSFS_FUSE_URING=required timeout 300 python3 scripts/qualification/mounted_crash_recovery.py --binary target/release/argosfs --cycles 12
 
       - name: Mounted namespace rsync regression (issue 390)
         if: matrix.suite == 'mounted-fuse'

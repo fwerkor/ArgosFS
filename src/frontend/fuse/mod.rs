@@ -13,6 +13,7 @@ mod notify;
 pub use notify::Notifier;
 mod reply;
 mod session;
+mod uring;
 mod wire;
 pub use filesystem::Filesystem;
 pub use reply::*;

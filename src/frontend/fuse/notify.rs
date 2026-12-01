@@ -76,6 +76,7 @@ mod tests {
     struct CacheFixture {
         size: Arc<AtomicU64>,
         misses: Arc<AtomicU64>,
+        byte: Arc<AtomicU64>,
     }
     impl CacheFixture {
         fn attr(&self, ino: INodeNo) -> FileAttr {
@@ -108,6 +109,26 @@ mod tests {
     }
     const TTL: Duration = Duration::from_secs(120);
     impl Filesystem for CacheFixture {
+        fn open(&self, _: &Request, _: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+            reply.opened(FileHandle(1), FopenFlags::FOPEN_KEEP_CACHE);
+        }
+        fn read(
+            &self,
+            _: &Request,
+            _: INodeNo,
+            _: FileHandle,
+            offset: u64,
+            size: u32,
+            _: OpenFlags,
+            _: Option<LockOwner>,
+            reply: ReplyData,
+        ) {
+            let available = self.size.load(Ordering::SeqCst).saturating_sub(offset);
+            reply.data(&vec![
+                self.byte.load(Ordering::SeqCst) as u8;
+                available.min(u64::from(size)) as usize
+            ]);
+        }
         fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
             reply.attr(&TTL, &self.attr(ino));
         }
@@ -129,10 +150,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let size = Arc::new(AtomicU64::new(10));
         let misses = Arc::new(AtomicU64::new(0));
+        let byte = Arc::new(AtomicU64::new(0x41));
         let session = spawn_mount(
             CacheFixture {
                 size: size.clone(),
                 misses: misses.clone(),
+                byte: byte.clone(),
             },
             dir.path(),
             &Config::default(),
@@ -146,6 +169,27 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 10);
         notifier.invalidate_attributes(INodeNo(3)).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 20);
+
+        // Verify actual data-page invalidation, not just wire encoding or
+        // an attribute update. Keep the same open descriptor throughout.
+        {
+            use std::os::unix::fs::FileExt;
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+            size.store((2 * page) as u64, Ordering::SeqCst);
+            notifier.invalidate_attributes(INodeNo(3)).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let mut buf = vec![0; 2 * page];
+            file.read_exact_at(&mut buf, 0).unwrap();
+            assert!(buf.iter().all(|&b| b == 0x41));
+            byte.store(0x42, Ordering::SeqCst);
+            file.read_exact_at(&mut buf, 0).unwrap();
+            assert!(buf.iter().all(|&b| b == 0x41));
+            notifier
+                .invalidate_inode(INodeNo(3), page as i64, page as i64)
+                .unwrap();
+            file.read_exact_at(&mut buf, 0).unwrap();
+            assert!(buf[page..].iter().all(|&b| b == 0x42));
+        }
         size.store(0, Ordering::SeqCst);
         notifier
             .invalidate_entry(INodeNo(2), OsStr::new("item"))

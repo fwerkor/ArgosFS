@@ -1,5 +1,5 @@
 use super::{
-    reply::{send, Encode, Reply},
+    reply::{send, Encode, Reply, ReplyTarget},
     *,
 };
 use std::{fs::File, os::unix::ffi::OsStrExt, sync::Arc, time::UNIX_EPOCH};
@@ -7,7 +7,7 @@ use std::{fs::File, os::unix::ffi::OsStrExt, sync::Arc, time::UNIX_EPOCH};
 pub(super) const MAX_WRITE: usize = 1024 * 1024;
 pub(super) const BUFFER_SIZE: usize = MAX_WRITE + 4096;
 const HEADER: usize = 40;
-// Linux include/uapi/linux/fuse.h, ABI 7.23 through 7.40.
+// Linux include/uapi/linux/fuse.h, ABI 7.23 through 7.42 (optional extended capabilities).
 const LOOKUP: u32 = 1;
 const GETATTR: u32 = 3;
 const SETATTR: u32 = 4;
@@ -110,7 +110,12 @@ fn parse(bytes: &[u8]) -> io::Result<(Header, Bytes<'_>)> {
 }
 /// INIT is processed before spawning request readers. We accept modern Linux
 /// layouts (7.23+), and advertise only capabilities whose semantics we implement.
-pub(super) fn init(fs: &mut impl Filesystem, fd: &Arc<File>, bytes: &[u8]) -> io::Result<bool> {
+pub(super) fn init(
+    fs: &mut impl Filesystem,
+    fd: &Arc<File>,
+    bytes: &[u8],
+    ring_ready: bool,
+) -> io::Result<Option<bool>> {
     let (h, b) = parse(bytes)?;
     if h.opcode != INIT {
         return Err(bad());
@@ -120,9 +125,9 @@ pub(super) fn init(fs: &mut impl Filesystem, fd: &Arc<File>, bytes: &[u8]) -> io
     if major > 7 {
         let mut out = Vec::new();
         out.u32(7);
-        out.u32(40);
+        out.u32(42);
         send(fd, h.unique, 0, &out)?;
-        return Ok(false);
+        return Ok(None);
     }
     if major != 7 || minor < 23 {
         send(fd, h.unique, libc::EPROTO, &[])?;
@@ -131,7 +136,7 @@ pub(super) fn init(fs: &mut impl Filesystem, fd: &Arc<File>, bytes: &[u8]) -> io
             "Linux FUSE ABI 7.23 or newer required",
         ));
     }
-    let minor = minor.min(40);
+    let minor = minor.min(42);
     let readahead = b.u32(8)?;
     let mut supported = u64::from(b.u32(12)?);
     if supported & INIT_EXT != 0 {
@@ -141,6 +146,8 @@ pub(super) fn init(fs: &mut impl Filesystem, fd: &Arc<File>, bytes: &[u8]) -> io
     // INIT_EXT. Do not negotiate remote locks, atomic truncation, extended
     // xattr inputs, security extensions or passthrough.
     let enabled = supported & ((1 << 0) | (1 << 5) | (1 << 12) | (1 << 18) | MAX_PAGES | INIT_EXT);
+    let ring_enabled = ring_ready && minor >= 42 && supported & (1 << 41) != 0;
+    let enabled = enabled | if ring_enabled { 1 << 41 } else { 0 };
     let mut cfg = KernelConfig {
         notifier: Notifier::new(fd),
         supported,
@@ -173,7 +180,24 @@ pub(super) fn init(fs: &mut impl Filesystem, fd: &Arc<File>, bytes: &[u8]) -> io
     out.u32((cfg.enabled >> 32) as u32);
     out.resize(64, 0);
     send(fd, h.unique, 0, &out)?;
-    Ok(true)
+    Ok(Some(ring_enabled))
+}
+/// Fixed first argument in the ring ABI (name/data payload follows).
+/// Unknown and no-reply operations are not decoded through the ring.
+pub(super) fn ring_prefix(opcode: u32) -> Option<usize> {
+    Some(match opcode {
+        LOOKUP | READLINK | SYMLINK | UNLINK | RMDIR | STATFS | REMOVEXATTR | DESTROY => 0,
+        MKNOD | CREATE | RENAME2 | GETATTR => 16,
+        MKDIR | RENAME | LINK | OPEN | OPENDIR | ACCESS | SETXATTR | GETXATTR | LISTXATTR
+        | SYNCFS => 8,
+        SETATTR => 88,
+        READ | WRITE | READDIR | READDIRPLUS => 40,
+        RELEASE | RELEASEDIR | FLUSH | LSEEK => 24,
+        FSYNC | FSYNCDIR => 16,
+        FALLOCATE => 32,
+        COPY_FILE_RANGE => 56,
+        _ => return None,
+    })
 }
 pub(super) fn destroy_request(bytes: &[u8]) -> io::Result<Option<u64>> {
     if Bytes(bytes).u32(4)? != DESTROY {
@@ -189,7 +213,7 @@ fn permitted(h: &Header, acl: SessionACL, owner: u32) -> bool {
 }
 pub(super) fn dispatch(
     fs: &impl Filesystem,
-    fd: &Arc<File>,
+    target: &ReplyTarget,
     buffer: &mut Vec<u8>,
     length: usize,
     pool: Option<&Arc<super::buffer::BufferPool>>,
@@ -199,7 +223,7 @@ pub(super) fn dispatch(
     let (h, b) = parse(buffer.get(..length).ok_or_else(bad)?)?;
     if h.opcode == WRITE {
         if !permitted(&h, acl, owner) {
-            return send(fd, h.unique, libc::EACCES, &[]);
+            return target.send(h.unique, libc::EACCES, &[]);
         }
         let args = (|| -> io::Result<_> {
             let flags = b.u32(20)?;
@@ -224,7 +248,7 @@ pub(super) fn dispatch(
         })();
         let (fh, offset, size, flags, open_flags, lock) = match args {
             Ok(args) => args,
-            Err(_) => return send(fd, h.unique, libc::EINVAL, &[]),
+            Err(_) => return target.send(h.unique, libc::EINVAL, &[]),
         };
         let data = WritePayload::receive(buffer, HEADER + 40..HEADER + 40 + size, pool);
         fs.write(
@@ -236,7 +260,7 @@ pub(super) fn dispatch(
             flags,
             open_flags,
             lock,
-            ReplyWrite::new(Reply::new(fd.clone(), h.unique)),
+            ReplyWrite::new(Reply::new(target.clone(), h.unique)),
         );
         return Ok(());
     }
@@ -252,22 +276,30 @@ pub(super) fn dispatch(
         if count.checked_mul(16) != Some(list.0.len()) {
             return Err(bad());
         }
-        for i in 0..count {
-            fs.forget(&h.req, INodeNo(list.u64(i * 16)?), list.u64(i * 16 + 8)?);
+        // Bound the amount of orphan reaping in one engine write-lock
+        // acquisition, but do not enqueue one job per lookup reference.
+        let mut batch = [(INodeNo(0), 0); 128];
+        for chunk in list.0.chunks(128 * 16) {
+            let n = chunk.len() / 16;
+            let bytes = Bytes(chunk);
+            for (i, item) in batch[..n].iter_mut().enumerate() {
+                *item = (INodeNo(bytes.u64(i * 16)?), bytes.u64(i * 16 + 8)?);
+            }
+            fs.batch_forget(&h.req, &batch[..n]);
         }
         return Ok(());
     }
     if h.opcode == INTERRUPT {
-        return send(fd, h.unique, libc::ENOSYS, &[]);
+        return target.send(h.unique, libc::ENOSYS, &[]);
     }
     if !permitted(&h, acl, owner) {
-        return send(fd, h.unique, libc::EACCES, &[]);
+        return target.send(h.unique, libc::EACCES, &[]);
     }
     // Validate the complete payload before transferring the reply to a
     // callback. On malformed requests, respond exactly once with EINVAL.
     let r = &h.req;
     let ino = h.ino;
-    let reply = || Reply::new(fd.clone(), h.unique);
+    let reply = || Reply::new(target.clone(), h.unique);
     let fh = || b.u64(0).map(FileHandle);
     let name = |o| b.name(o).map(|(n, _)| n);
     let result = (|| -> io::Result<()> {
@@ -498,13 +530,13 @@ pub(super) fn dispatch(
                 ReplyWrite::new(reply()),
             ),
             SYNCFS => fs.syncfs(r, ino, ReplyEmpty::new(reply())),
-            _ => send(fd, h.unique, libc::ENOSYS, &[])?,
+            _ => target.send(h.unique, libc::ENOSYS, &[])?,
         }
         Ok(())
     })();
     if let Err(e) = result {
         if e.raw_os_error() == Some(libc::EINVAL) {
-            send(fd, h.unique, libc::EINVAL, &[])?;
+            target.send(h.unique, libc::EINVAL, &[])?;
         } else {
             return Err(e);
         }
@@ -524,7 +556,15 @@ mod tests {
         acl: SessionACL,
         owner: u32,
     ) -> io::Result<()> {
-        super::dispatch(fs, fd, &mut bytes.to_vec(), bytes.len(), None, acl, owner)
+        super::dispatch(
+            fs,
+            &ReplyTarget::Device(fd.clone()),
+            &mut bytes.to_vec(),
+            bytes.len(),
+            None,
+            acl,
+            owner,
+        )
     }
     fn channel() -> (Arc<File>, UnixDatagram) {
         let (a, b) = UnixDatagram::pair().unwrap();
@@ -642,13 +682,44 @@ mod tests {
             b.u32(n);
         }
         b.resize(64, 0);
-        assert!(init(&mut fs, &fd, &frame(INIT, 0, 0, &b)).unwrap());
+        assert_eq!(
+            init(&mut fs, &fd, &frame(INIT, 0, 0, &b), false).unwrap(),
+            Some(false)
+        );
         let data = response(&sock);
         assert_eq!(data.len(), 80);
         let b = Bytes(&data[16..]);
         assert_eq!(b.u32(12).unwrap(), flags as u32);
         assert_eq!(b.u32(32).unwrap(), (flags >> 32) as u32);
         assert_eq!(b.u32(20).unwrap(), MAX_WRITE as u32);
+    }
+    #[test]
+    fn ring_negotiation_requires_preflight_and_supported_minor() {
+        for (minor, requested, expected) in
+            [(40, true, false), (42, false, false), (42, true, true)]
+        {
+            let (fd, sock) = channel();
+            let mut fs = Mock {
+                forgotten: Default::default(),
+            };
+            let flags = INIT_EXT
+                | MAX_PAGES
+                | InitFlags::FUSE_POSIX_ACL.0
+                | InitFlags::FUSE_HAS_SYNCFS.0
+                | (1 << 41);
+            let mut b = Vec::new();
+            for n in [7, minor, 1024 * 1024, flags as u32, (flags >> 32) as u32] {
+                b.u32(n);
+            }
+            b.resize(64, 0);
+            assert_eq!(
+                init(&mut fs, &fd, &frame(INIT, 0, 0, &b), requested).unwrap(),
+                Some(expected)
+            );
+            let data = response(&sock);
+            let high = Bytes(&data[16..]).u32(32).unwrap();
+            assert_eq!(high & (1 << 9) != 0, expected);
+        }
     }
     #[test]
     fn lookup_reply_abi_and_session_access() {

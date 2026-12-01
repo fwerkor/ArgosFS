@@ -613,21 +613,27 @@ impl Filesystem for ManagedWritable {
             }
         });
     }
-    fn forget(&self, _: &Request, ino: INodeNo, nlookup: u64) {
+    fn forget(&self, req: &Request, ino: INodeNo, nlookup: u64) {
+        self.batch_forget(req, &[(ino, nlookup)]);
+    }
+    fn batch_forget(&self, _: &Request, entries: &[(INodeNo, u64)]) {
         let state = self.state.clone();
+        let entries = entries.to_vec();
         self.workers.submit(move || {
             let mut s = state.write();
-            {
-                let lookups = s.lookups.get_mut();
-                if let Some(n) = lookups.get_mut(&ino.0) {
-                    *n = n.saturating_sub(nlookup);
-                    if *n == 0 {
-                        lookups.remove(&ino.0);
+            for (ino, nlookup) in entries {
+                {
+                    let lookups = s.lookups.get_mut();
+                    if let Some(n) = lookups.get_mut(&ino.0) {
+                        *n = n.saturating_sub(nlookup);
+                        if *n == 0 {
+                            lookups.remove(&ino.0);
+                        }
                     }
                 }
-            }
-            if let Err(e) = s.reap(ino.0) {
-                eprintln!("metadata orphan reap: {e}");
+                if let Err(e) = s.reap(ino.0) {
+                    eprintln!("metadata orphan reap: {e}");
+                }
             }
         });
     }
