@@ -53,6 +53,7 @@ pub type TreeChanges<K> = BTreeMap<K, Option<Vec<u8>>>;
 struct ForegroundChanges<K> {
     changes: TreeChanges<K>,
     discarded: BTreeSet<K>,
+    verified: DecodedCache<K>,
 }
 
 #[cfg(test)]
@@ -142,7 +143,48 @@ struct DecodedCache<K> {
     entries: BTreeMap<K, DecodedValue>,
     bytes: usize,
 }
+impl<K> Default for DecodedCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+}
 impl<K: Ord> DecodedCache<K> {
+    fn insert(&mut self, key: K, entry: DecodedValue) {
+        const BUDGET: usize = 16 * 1024 * 1024;
+        if entry.0 > BUDGET {
+            return;
+        }
+        self.remove(&key);
+        if self.bytes > BUDGET - entry.0 {
+            self.clear();
+        }
+        self.bytes += entry.0;
+        self.entries.insert(key, entry);
+    }
+
+    fn remember<T: Clone + Send + Sync + 'static>(&mut self, key: K, bytes: &[u8], value: T) {
+        let expanded = bytes
+            .get(8..12)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .unwrap_or(bytes.len());
+        let charge = expanded.saturating_mul(4).saturating_add(256);
+        self.insert(key, (charge, Box::new(value)));
+    }
+
+    fn get<T: Clone + Send + Sync + 'static>(&self, key: &K) -> Result<Option<T>> {
+        self.entries
+            .get(key)
+            .map(|(_, entry)| {
+                entry
+                    .downcast_ref::<T>()
+                    .cloned()
+                    .ok_or_else(|| wire::corrupt("decoded metadata cache type mismatch"))
+            })
+            .transpose()
+    }
     fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
@@ -511,6 +553,7 @@ impl<K: TreeKey> MetadataTree<K> {
         self.commit_foreground_edit(ForegroundChanges {
             changes,
             discarded: BTreeSet::new(),
+            verified: DecodedCache::default(),
         })
     }
 
@@ -523,7 +566,11 @@ impl<K: TreeKey> MetadataTree<K> {
         edit: ForegroundChanges<K>,
         payloads: Vec<payload::PendingPayload>,
     ) -> Result<()> {
-        let ForegroundChanges { changes, discarded } = edit;
+        let ForegroundChanges {
+            changes,
+            discarded,
+            verified,
+        } = edit;
         if changes.is_empty() && !payloads.is_empty() {
             return Err(ArgosError::Invalid(
                 "deferred payload without metadata ownership edit".into(),
@@ -536,6 +583,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 ));
             }
             self.commit(&changes)?;
+            self.admit_verified(verified);
             return Ok(());
         }
         if self.fenced {
@@ -579,6 +627,7 @@ impl<K: TreeKey> MetadataTree<K> {
             self.pending_bytes = self.pending_bytes.saturating_add(charge(&value));
             self.pending.insert(key, value);
         }
+        self.admit_verified(verified);
         for payload in payloads {
             self.pending_payload_bytes = self
                 .pending_payload_bytes
@@ -596,6 +645,15 @@ impl<K: TreeKey> MetadataTree<K> {
         }
         Ok(())
     }
+    fn admit_verified(&mut self, verified: DecodedCache<K>) {
+        if self.runtime_cache && !self.fenced {
+            let cache = self.decoded_cache.get_mut();
+            for (key, entry) in verified.entries {
+                cache.insert(key, entry);
+            }
+        }
+    }
+
     /// A failed deferred publication cannot be retried as an ordinary edit:
     /// acknowledged writes may already depend on it. Fence and report EIO.
     pub(crate) fn flush_pending(&mut self) -> Result<()> {
@@ -614,6 +672,10 @@ impl<K: TreeKey> MetadataTree<K> {
         self.pending_ops = 0;
         // All devices must persist and verify every newly written shard
         // before the metadata body or certificate can be published.
+        // Every cached value is from the visible overlay or the unchanged
+        // durable base. A successful publication of exactly that overlay
+        // does not change those values. Restore only after certification.
+        let visible_cache = std::mem::take(self.decoded_cache.get_mut());
         let result = payload::verify_pending(&*self.backend, &payloads)
             .and_then(|()| self.commit(&changes).map(|_| ()));
         if let Err(error) = result {
@@ -622,6 +684,7 @@ impl<K: TreeKey> MetadataTree<K> {
             self.decoded_cache.get_mut().clear();
             return Err(error);
         }
+        *self.decoded_cache.get_mut() = visible_cache;
         Ok(())
     }
 
@@ -1127,21 +1190,17 @@ impl<K: TreeKey> MetadataTree<K> {
         Ok(report)
     }
 
-    /// Cache decoded authenticated immutable node records, not authorization
-    /// results or reference counts. Bound the charge using the expanded
-    /// envelope length and invalidate by key before any visible replacement.
+    /// Cache decoded authenticated records, never authorization results.
+    /// Mutable ledgers are keyed and invalidated on each visible replacement.
+    /// Bound the charge using the expanded envelope length.
     pub(super) fn cached_verified<T: Clone + Send + Sync + 'static>(
         &self,
         key: K,
         decode: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
         if self.runtime_cache && !self.fenced {
-            let cache = self.decoded_cache.lock();
-            if let Some((_, entry)) = cache.entries.get(&key) {
-                return entry
-                    .downcast_ref::<T>()
-                    .cloned()
-                    .ok_or_else(|| wire::corrupt("decoded metadata cache type mismatch"));
+            if let Some(value) = self.decoded_cache.lock().get(&key)? {
+                return Ok(value);
             }
         }
         let bytes = self
@@ -1149,21 +1208,9 @@ impl<K: TreeKey> MetadataTree<K> {
             .ok_or_else(|| wire::corrupt("missing decoded metadata record"))?;
         let value = decode(&bytes)?;
         if self.runtime_cache && !self.fenced {
-            let expanded = bytes
-                .get(8..12)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-                .unwrap_or(bytes.len());
-            let charge = expanded.saturating_mul(4).saturating_add(256);
-            const BUDGET: usize = 16 * 1024 * 1024;
-            if charge <= BUDGET {
-                let mut cache = self.decoded_cache.lock();
-                if cache.bytes > BUDGET - charge {
-                    cache.clear();
-                }
-                cache.remove(&key);
-                cache.bytes += charge;
-                cache.entries.insert(key, (charge, Box::new(value.clone())));
-            }
+            self.decoded_cache
+                .lock()
+                .remember(key, &bytes, value.clone());
         }
         Ok(value)
     }

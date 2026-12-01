@@ -21,7 +21,13 @@ pub(super) fn canonical_binary(value: &impl Serialize) -> Result<Vec<u8>> {
 }
 
 pub(super) fn encode_binary_record(value: &impl Serialize) -> Result<Vec<u8>> {
-    let payload = canonical_binary(value)?;
+    encode_binary_payload(canonical_binary(value)?)
+}
+
+pub(super) fn encode_binary_payload(payload: Vec<u8>) -> Result<Vec<u8>> {
+    if payload.len() > MAX_RECORD {
+        return Err(ArgosError::FileTooLarge("certified metadata record".into()));
+    }
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());

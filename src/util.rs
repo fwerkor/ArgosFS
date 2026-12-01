@@ -53,6 +53,30 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     }
 }
 
+/// Hash a sequence without allocating a concatenated buffer. The same
+/// SHA-256 implementation is used for metadata domains and payloads.
+pub(crate) fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        for part in parts {
+            ctx.update(part);
+        }
+        ctx.finish()
+            .as_ref()
+            .try_into()
+            .expect("fixed SHA-256 output")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut ctx = Sha256::new();
+        for part in parts {
+            ctx.update(part);
+        }
+        ctx.finalize().into()
+    }
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(sha256(data))
 }
