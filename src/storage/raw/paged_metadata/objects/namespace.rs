@@ -540,14 +540,29 @@ impl Edit<'_> {
         Ok(())
     }
     fn ns_create(&mut self, body: NsBody) -> Result<NsRef> {
-        self.ns_create_transferring(body, &[])
+        self.ns_create_transferring(body, &[], None)
     }
 
     /// A transferred edge is the exact same authenticated pointer from an
     /// exclusive, never-certified parent that this edit consumes. The
     /// caller must discard that parent; the child count is unchanged.
-    fn ns_create_transferring(&mut self, body: NsBody, transferred: &[bool]) -> Result<NsRef> {
-        let id = self.id()?;
+    fn ns_create_transferring(
+        &mut self,
+        body: NsBody,
+        transferred: &[bool],
+        reuse: Option<u64>,
+    ) -> Result<NsRef> {
+        let id = if let Some(id) = reuse {
+            if !self.is_new_id(id) {
+                return Err(corrupt("cannot replace certified namespace node"));
+            }
+            // The old incoming edge has been consumed by the caller.
+            // Replace its descriptor/count atomically in this private edit.
+            self.namespace_ledgers.remove(&node_ref_key(id));
+            id
+        } else {
+            self.id()?
+        };
         let bytes = canonical_binary(&body)?;
         let ptr = body.descriptor_from_canonical(id, &bytes)?;
         if let NsBody::Branch(children) = &body {
@@ -670,18 +685,34 @@ impl Edit<'_> {
         let consume = may_consume && self.is_new_id(root.id) && node.refs == 1;
         let roots = match node.body {
             NsBody::Leaf(entries) => {
-                let mut merged = entries.into_iter().collect::<BTreeMap<_, _>>();
-                for (key, value) in updates {
-                    if matches!(key, NsKey::Entry(..)) && merged.contains_key(key) {
-                        return Err(ArgosError::AlreadyExists("directory entry".into()));
+                // Both inputs are sorted; move retained records once.
+                // A BTreeMap reconstruction and chunk cloning are redundant.
+                let mut old = entries.into_iter().peekable();
+                let mut new = updates.iter().peekable();
+                let mut merged = Vec::with_capacity(old.len() + new.len());
+                while let (Some((left, _)), Some((right, _))) = (old.peek(), new.peek()) {
+                    match left.cmp(right) {
+                        std::cmp::Ordering::Less => merged.push(old.next().unwrap()),
+                        std::cmp::Ordering::Greater => merged.push(new.next().unwrap().clone()),
+                        std::cmp::Ordering::Equal => {
+                            if matches!(right, NsKey::Entry(..)) {
+                                return Err(ArgosError::AlreadyExists("directory entry".into()));
+                            }
+                            old.next();
+                            merged.push(new.next().unwrap().clone());
+                        }
                     }
-                    merged.insert(key.clone(), value.clone());
                 }
-                let merged = merged.into_iter().collect::<Vec<_>>();
-                merged
-                    .chunks(NS_FANOUT)
-                    .map(|part| self.ns_create(NsBody::Leaf(part.to_vec())))
-                    .collect::<Result<Vec<_>>>()?
+                merged.extend(old);
+                merged.extend(new.cloned());
+                let mut merged = merged.into_iter();
+                let mut roots = Vec::new();
+                while merged.len() != 0 {
+                    let part = merged.by_ref().take(NS_FANOUT).collect();
+                    let reuse = (consume && roots.is_empty()).then_some(root.id);
+                    roots.push(self.ns_create_transferring(NsBody::Leaf(part), &[], reuse)?);
+                }
+                roots
             }
             NsBody::Branch(children) => {
                 let mut output = Vec::new();
@@ -709,13 +740,16 @@ impl Edit<'_> {
                     remaining = &remaining[n..];
                 }
                 let mut roots = Vec::new();
-                for part in output.chunks(NS_FANOUT) {
-                    let body = NsBody::Branch(part.iter().map(|(ptr, _)| ptr.clone()).collect());
-                    let mask = part
-                        .iter()
-                        .map(|(_, transfer)| *transfer)
-                        .collect::<Vec<_>>();
-                    roots.push(self.ns_create_transferring(body, &mask)?);
+                let mut output = output.into_iter();
+                while output.len() != 0 {
+                    let (children, mask): (Vec<_>, Vec<_>) =
+                        output.by_ref().take(NS_FANOUT).unzip();
+                    let reuse = (consume && roots.is_empty()).then_some(root.id);
+                    roots.push(self.ns_create_transferring(
+                        NsBody::Branch(children),
+                        &mask,
+                        reuse,
+                    )?);
                 }
                 // New edges are established first, so releasing a replaced
                 // child cannot prematurely free any retained descendants.
@@ -725,12 +759,9 @@ impl Edit<'_> {
                 roots
             }
         };
-        if consume {
-            // All old outgoing edges were transferred, released, or
-            // consumed recursively. Do not traverse and release them again.
-            self.discard_new(node_key(root.id), root.id)?;
-            self.discard_new(node_ref_key(root.id), root.id)?;
-        }
+        // A consumed node's ID now belongs to the first replacement;
+        // all incoming/outgoing edges are updated in this private edit.
+        // No previous descriptor for that ID has been certified.
         Ok((roots, consume))
     }
     pub(super) fn ns_insert_batch(
@@ -1191,4 +1222,79 @@ pub(super) fn set_child(
         NsKey::Entry(parent, name.to_vec()),
         id.map(NsValue::Entry),
     )
+}
+
+#[cfg(test)]
+mod private_cow_tests {
+    use super::*;
+    use crate::storage::raw::paged_metadata::Arena;
+    #[test]
+    fn exclusive_unpublished_namespace_id_is_reused_but_certified_id_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("namespace-reuse.img");
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+        let backend = std::sync::Arc::new(
+            crate::backend::FileBlockBackend::open_loop(&[image], true).unwrap(),
+        );
+        let tree = TypedMetadata::format(
+            backend,
+            [19; 16],
+            vec![Arena {
+                disk_id: "disk-0000".into(),
+                offset: 0,
+                length: 16 * 1024 * 1024,
+            }],
+        )
+        .unwrap();
+        let mut graph =
+            ObjectGraph::initialize_with(tree, false, TypedChanges::new(), Some(65536)).unwrap();
+        graph.tree.set_deferred(true).unwrap();
+        let certified = Edit::new(&graph.tree)
+            .unwrap()
+            .view("live")
+            .unwrap()
+            .namespace
+            .unwrap();
+        let txid = graph.tree.txid();
+        let mut first = None;
+        for time in 1..9 {
+            let mut edit = Edit::new(&graph.tree).unwrap();
+            let mut root = inode(&edit, "live", 1).unwrap();
+            root.mtime_ns = time;
+            set_inode(&mut edit, "live", root).unwrap();
+            let next = edit.view("live").unwrap().namespace.unwrap();
+            assert_ne!(next.id, certified.id);
+            if let Some((id, cursor)) = first {
+                assert_eq!(next.id, id);
+                assert_eq!(edit.state.next_id, cursor);
+            } else {
+                first = Some((next.id, edit.state.next_id));
+            }
+            assert_eq!(inode(&edit, "live", 1).unwrap().mtime_ns, time);
+            let changes = edit.finish_foreground().unwrap();
+            graph.tree.commit_foreground_edit(changes).unwrap();
+            assert_eq!(graph.tree.txid(), txid);
+        }
+        graph.tree.flush_pending().unwrap();
+        assert_eq!(graph.tree.txid(), txid + 1);
+        let mut edit = Edit::new(&graph.tree).unwrap();
+        let mut root = inode(&edit, "live", 1).unwrap();
+        root.mtime_ns = 99;
+        set_inode(&mut edit, "live", root).unwrap();
+        assert_ne!(
+            edit.view("live").unwrap().namespace.unwrap().id,
+            first.unwrap().0
+        );
+        // The last edit was never committed; the published attribute remains.
+        drop(edit);
+        assert_eq!(
+            inode(&Edit::new(&graph.tree).unwrap(), "live", 1)
+                .unwrap()
+                .mtime_ns,
+            8
+        );
+    }
 }

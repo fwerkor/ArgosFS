@@ -323,3 +323,82 @@ concurrent native Linux FUSE transport merge (ebd2da3d). The engine changes
 were rebased on that merge and pushed; the combined branch requires fresh
 end-to-end Release qualification. Do not attribute these timings to the
 new native transport.
+
+### Phase 17–18: profile scaled workloads and reuse private COW nodes
+
+Re-established the full-workload baseline at 5ccf8063 with native Linux
+FUSE: 95.03 MiB/s sequential write, 3333.82 MiB/s read, 193.99 create/s,
+4544.48 stat/s (three runs). Real FUSE writeback passed.
+
+Temporary scoped timing probes in a separate worktree measured eight
+successive groups of 256 create/write/close operations on a single
+directory, followed by cold and warm lookup/stat. No probe is included
+in the production source. Initial full metrics scrapes were identified
+as a confound (they may traverse the namespace); repeated with the
+lightweight /commit-metrics endpoint. The clean profiling run recorded
+6145 foreground edits, 211 certified publications, 177186 namespace
+body accesses (including the subsequent stat phases). Create rates for
+successive groups were 299, 259, 240, 225, 222, 219, 205, 202 files/s.
+Cold stat after expiry: 2982/s; immediate warm stat: 51082/s. This is
+not a direct cold/warm comparison against old main.
+
+| Instrumented scope | Calls | Cumulative seconds |
+|---|---:|---:|
+| write_many | 2048 | 2.1422 |
+| foreground_overlay | 6145 | 1.9477 |
+| create_inode | 2048 | 1.8940 |
+| flush_pending | 214 | 1.5054 |
+| namespace_tree (batch updates) | 4096 | 1.4948 |
+| certificate_total | 211 | 0.8500 |
+| physical COW prepare | 211 | 0.6295 |
+| stat | 16392 | 0.4744 |
+| physical allocator | 211 | 0.1182 |
+| reclamation | 11 | 0.1212 |
+| metadata headroom | 6156 | 0.0122 |
+
+Scopes are nested and must not be summed as disjoint costs. At this
+scale, maintenance and allocator checks do not dominate; simply
+increasing the certification batch cannot close the gap. The extra
+foreground edits beyond create and write still need exact request-level
+attribution. Prioritize repeated logical namespace COW work, then
+profile the attribute/update and frontend paths separately.
+
+Phase 17 transfers exact unchanged child edges from a consumed,
+exclusive, unpublished parent, rather than incrementing and releasing
+the same references. Ownership changes for replaced children still use
+the checked ledger. This alone reached 235.57 create/s, 4967.46 stat/s
+and 92.83/3086.93 MiB/s write/read on the three-run full workload.
+
+Phase 18 additionally reuses the identifier of the consumed private
+node for its first replacement, including splits. Eligibility requires
+the ID to be beyond the certified lifecycle cursor, a unique incoming
+reference, and an incoming edge that the caller consumes. Shared or
+certified nodes retain ordinary COW. The replacement body and descriptor
+are staged together, with new incoming ownership established in the
+same atomic edit. Old certified roots, snapshot references, and disk
+readback remain unchanged. Sorted leaf merges move existing records
+rather than rebuild a BTreeMap and clone every split chunk. This changes
+neither the schema nor the certification format.
+
+128 MiB / 2048 files, three alternating same-host Release baseline and
+phase-18 runs, explicit async:
+
+| Metric | Phase 17 baseline | Phase 18 |
+|---|---:|---:|
+| Sequential write (MiB/s) | 97.44 | 103.38 |
+| Sequential read (MiB/s) | 3159.47 | 3828.01 |
+| Small create (/s) | 200.41 | 252.19 |
+| Small stat (/s) | 4504.11 | 4438.57 |
+
+Creation improved 25.8% over the matched native-FUSE baseline; read
+improved in these short samples but varies, and stat remains essentially
+flat. The new full workload still trails the previous old-main medians
+(136.51 MiB/s write, 378.28 create/s, 6299.18 stat/s). No claim of full
+performance recovery. Full library suite passed (335 passed, 11 ignored);
+additional regression verifies a private node ID is reused with no
+lifecycle cursor growth until certification, and that the next edit
+allocates a new ID. Strict Clippy and real FUSE writeback/crash and ACL
+regressions passed. Next investigate the third foreground edit per small
+file and cold directory lookup/attribute amplification; transfer private
+ownership in the block-mapping path only after measuring it. CapOS and
+broader qualification remain open.
