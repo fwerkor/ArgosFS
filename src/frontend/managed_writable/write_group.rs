@@ -13,7 +13,7 @@ struct Job {
     ino: INodeNo,
     fh: FileHandle,
     offset: u64,
-    data: WritePayload,
+    data: Vec<u8>,
     reply: Box<dyn FnOnce(Outcome) + Send>,
 }
 pub(super) struct Queue {
@@ -36,7 +36,7 @@ impl Queue {
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
-        data: WritePayload,
+        data: Vec<u8>,
         reply: impl FnOnce(Outcome) + Send + 'static,
     ) {
         if data.len() > 1024 * 1024 {
@@ -351,14 +351,14 @@ mod tests {
                 ino: INodeNo(ino),
                 fh,
                 offset: 4093,
-                data: vec![0x31; 513].into(),
+                data: vec![0x31; 513],
                 reply: Box::new(move |r| send.send(r).unwrap()),
             },
             Job {
                 ino: INodeNo(ino),
                 fh,
                 offset: 4606,
-                data: vec![0x72; 4097].into(),
+                data: vec![0x72; 4097],
                 reply: Box::new(move |r| send2.send(r).unwrap()),
             },
         ];

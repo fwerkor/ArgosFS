@@ -6,8 +6,6 @@ use std::{
     path::Path,
     time::{Duration, SystemTime},
 };
-mod buffer;
-pub use buffer::WritePayload;
 mod filesystem;
 mod notify;
 pub use notify::Notifier;

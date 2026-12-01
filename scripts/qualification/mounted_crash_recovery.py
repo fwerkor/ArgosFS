@@ -33,8 +33,15 @@ def worker(mount, first):
 
 
 def run(binary, *args):
-    return subprocess.run([binary, *map(str, args)], check=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120).stdout
+    result = subprocess.run([binary, *map(str, args)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    if result.returncode:
+        print(f"failed command: {args!r}, exit={result.returncode}",
+              file=sys.stderr, flush=True)
+        print(result.stdout.decode(errors="replace"), file=sys.stderr, flush=True)
+        print(result.stderr.decode(errors="replace"), file=sys.stderr, flush=True)
+        result.check_returncode()
+    return result.stdout
 
 
 def mounted(path):

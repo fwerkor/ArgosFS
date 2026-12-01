@@ -416,8 +416,7 @@ impl Transport {
                 }
                 let guard = fs.read();
                 if let Some(fs) = guard.as_ref() {
-                    let n = frame.len();
-                    wire::dispatch(fs, &target, &mut frame, n, None, config.acl, owner)?;
+                    wire::dispatch(fs, &target, &frame, config.acl, owner)?;
                 } else {
                     target.send(unique, libc::EIO, &[])?;
                 }

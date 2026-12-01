@@ -113,8 +113,10 @@ request slots and combines reply submission with fetching the next request.
 The classic device channel remains available for lifecycle and notification
 messages. Enable it for qualification with `ARGOSFS_FUSE_URING=required`;
 `ARGOSFS_FUSE_URING=1` permits pre-negotiation fallback on unsupported
-kernels. It is not the default until real-kernel qualification and measured
-benefit are established. The initial ring implementation uses ordinary
+kernels. Real Linux 7.0 KVM qualification establishes functional operation. The
+classic transport remains the default: ring mode improves small creates
+but reduces direct-read throughput in the measured workload. See the
+performance plan for results and the outstanding crash-test observation. The initial ring implementation uses ordinary
 payload buffers, not kernel-to-userspace zero-copy.
 
 

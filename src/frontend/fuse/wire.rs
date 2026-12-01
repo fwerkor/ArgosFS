@@ -214,13 +214,11 @@ fn permitted(h: &Header, acl: SessionACL, owner: u32) -> bool {
 pub(super) fn dispatch(
     fs: &impl Filesystem,
     target: &ReplyTarget,
-    buffer: &mut Vec<u8>,
-    length: usize,
-    pool: Option<&Arc<super::buffer::BufferPool>>,
+    buffer: &[u8],
     acl: SessionACL,
     owner: u32,
 ) -> io::Result<()> {
-    let (h, b) = parse(buffer.get(..length).ok_or_else(bad)?)?;
+    let (h, b) = parse(buffer)?;
     if h.opcode == WRITE {
         if !permitted(&h, acl, owner) {
             return target.send(h.unique, libc::EACCES, &[]);
@@ -250,7 +248,7 @@ pub(super) fn dispatch(
             Ok(args) => args,
             Err(_) => return target.send(h.unique, libc::EINVAL, &[]),
         };
-        let data = WritePayload::receive(buffer, HEADER + 40..HEADER + 40 + size, pool);
+        let data = b.at(40, size)?.to_vec();
         fs.write(
             &h.req,
             h.ino,
@@ -556,15 +554,7 @@ mod tests {
         acl: SessionACL,
         owner: u32,
     ) -> io::Result<()> {
-        super::dispatch(
-            fs,
-            &ReplyTarget::Device(fd.clone()),
-            &mut bytes.to_vec(),
-            bytes.len(),
-            None,
-            acl,
-            owner,
-        )
+        super::dispatch(fs, &ReplyTarget::Device(fd.clone()), bytes, acl, owner)
     }
     fn channel() -> (Arc<File>, UnixDatagram) {
         let (a, b) = UnixDatagram::pair().unwrap();
@@ -642,7 +632,7 @@ mod tests {
             ino: INodeNo,
             fh: FileHandle,
             off: u64,
-            data: WritePayload,
+            data: Vec<u8>,
             _: WriteFlags,
             _: OpenFlags,
             lock: Option<LockOwner>,

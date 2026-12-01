@@ -545,3 +545,47 @@ full_native_fuse_uring input, which requires a capable hosted runner and
 fails rather than counting classic fallback as a successful ring test.
 This implementation does not negotiate newer kernel buffer pools or
 kernel-to-userspace zero-copy. No ring throughput improvement is claimed.
+
+
+### Final native FUSE transport qualification (Linux 7.0 KVM)
+
+Removed the experimental cloned device descriptors and userspace receive-buffer
+pool, including their configuration switches and tests, after the prior A/B
+showed no stable gain. The classic reader reuses one receive buffer per
+thread and passes a compact owned WRITE payload directly to the transaction
+queue. This removes 199 net source lines without reducing default behavior.
+
+A dedicated KVM guest with four vCPUs, 4 GiB RAM and Ubuntu Linux
+7.0.0-44-generic (CONFIG_FUSE_IO_URING=y) enabled the module parameter only
+inside the guest; the shared host remained unchanged. Required mode registered
+eight slots and actually served ring requests. Release fixtures passed
+precise attribute/dentry/page invalidation, readonly snapshot, open/unlink
+and reopen, and dynamic topology with grouped creates/writes. Real Release
+CLI writeback and ordered ACL tests passed. The first 12-cycle crash
+recovery run passed. A subsequent run failed offline fsck at cycle 1
+after a valid recovered payload; the prior test suppressed command stderr,
+so the root cause cannot be attributed to either transport. Two additional
+12-cycle runs per transport (48 cycles total) all passed, including the
+snapshot oracle and final scrub. The failure remains a qualification
+observation, not a confirmed fix. The crash test now prints command output
+on failure without relaxing assertions.
+
+Two same-binary A/B sessions in the guest, four workers, compression off,
+explicit async/direct_io, 384 MiB writes plus fsync, 512 small creates
+with one-byte payload, 384 MiB readback verified, three interleaved runs per
+transport in each session. Median results:
+
+| Session | Transport | Write MiB/s | Small creates/s | Read MiB/s |
+|---|---|---:|---:|---:|
+| 1 | read/writev | 146.60 | 392.82 | 707.52 |
+| 1 | io_uring | 155.29 | 859.43 | 533.84 |
+| 2 | read/writev | 153.31 | 447.94 | 694.39 |
+| 2 | io_uring | 152.35 | 878.09 | 556.05 |
+
+The small-file benefit is repeatable (1.96–2.19x); sequential write
+differences are small and variable, and direct reads regress by 20–25%.
+Keep io_uring opt-in, not the production default. These are isolated guest
+transport comparisons, not a main-branch or physical-device benchmark.
+No new kernel buffer-pool or passthrough mechanisms are planned absent
+evidence from profiling. The full PR CI and complete CapOS qualification
+remain separate release gates.

@@ -1020,7 +1020,7 @@ impl Filesystem for ManagedWritable {
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
-        data: WritePayload,
+        data: Vec<u8>,
         _: WriteFlags,
         _: OpenFlags,
         _: Option<LockOwner>,

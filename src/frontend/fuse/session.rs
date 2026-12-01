@@ -249,40 +249,6 @@ fn receive(fd: &File, buf: &mut [u8]) -> io::Result<usize> {
         }
     }
 }
-// FUSE_DEV_IOC_CLONE = _IOR(229, 0, uint32_t), Linux x86-64/AArch64 UAPI.
-fn clone_channel(original: &File) -> io::Result<File> {
-    let fd = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/fuse")?;
-    let source = original.as_raw_fd() as u32;
-    if unsafe { libc::ioctl(fd.as_raw_fd(), 0x8004_e500u32 as _, &source) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(fd)
-}
-
-fn channels(original: &Arc<File>, count: usize) -> Vec<Arc<File>> {
-    let mut result = vec![original.clone()];
-    if count > 1 && std::env::var("ARGOSFS_FUSE_CLONE_FD").as_deref() == Ok("1") {
-        for _ in 1..count {
-            match clone_channel(original) {
-                Ok(fd) => result.push(Arc::new(fd)),
-                Err(e) => {
-                    eprintln!("argosfs: FUSE fd cloning unavailable ({e}); using shared channel");
-                    result.truncate(1);
-                    break;
-                }
-            }
-        }
-        if result.len() == count {
-            eprintln!("argosfs: {} independent FUSE channels", count);
-        }
-    }
-    result.resize_with(count, || original.clone());
-    result
-}
-
 // Only the optional ring transport needs a stoppable classic reader. The
 // default blocking read path is unchanged.
 fn receive_ring_legacy(fd: &File, buf: &mut [u8], stop: &AtomicBool) -> io::Result<usize> {
@@ -337,10 +303,6 @@ fn run<FS: Filesystem>(
         }
     }
     let fs = parking_lot::RwLock::new(Some(fs));
-    let channels = channels(&fd, readers);
-    // Enable experimental transport mechanisms only for measured workloads.
-    let pool = (std::env::var("ARGOSFS_FUSE_REUSE_WRITE_BUFFERS").as_deref() == Ok("1"))
-        .then(|| Arc::new(super::buffer::BufferPool::default()));
     let result = thread::scope(|scope| {
         let mut handles = Vec::with_capacity(readers);
         let fs = &fs;
@@ -366,13 +328,12 @@ fn run<FS: Filesystem>(
                 }
             }
         }
-        for (n, channel) in channels.iter().enumerate() {
+        for n in 0..readers {
             let mount_fd = &fd;
-            let fd = channel;
-            let pool = pool.as_ref();
+            let fd = &fd;
             let builder = thread::Builder::new().name(format!("argosfs-fuse-{n}"));
             match builder.spawn_scoped(scope, move || {
-                let mut buf = pool.map_or_else(|| vec![0; wire::BUFFER_SIZE], |pool| pool.take());
+                let mut buf = vec![0; wire::BUFFER_SIZE];
                 let target = super::reply::ReplyTarget::Device(fd.clone());
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     loop {
@@ -398,9 +359,7 @@ fn run<FS: Filesystem>(
                         let Some(fs) = guard.as_ref() else {
                             continue;
                         };
-                        if let Err(e) =
-                            wire::dispatch(fs, &target, &mut buf, n, pool, config.acl, owner)
-                        {
+                        if let Err(e) = wire::dispatch(fs, &target, &buf[..n], config.acl, owner) {
                             // ENOENT is a kernel-cancelled reply, not a dead mount.
                             if e.raw_os_error() == Some(libc::ENOENT) {
                                 continue;
