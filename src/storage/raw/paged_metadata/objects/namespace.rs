@@ -431,24 +431,31 @@ impl Edit<'_> {
         }
         Ok(ledger)
     }
-    fn ns_node(&self, ptr: &NsRef) -> Result<NsNode> {
+    fn ns_shared_node(&self, ptr: &NsRef) -> Result<(std::sync::Arc<NsNode>, u64)> {
         let key = node_key(ptr.id);
-        let (actual, mut node) = if self.has_local_change(&key) {
+        let (actual, node) = if self.has_local_change(&key) {
             let node: NsNode = self.require(key)?;
-            (node.body.descriptor(ptr.id)?, node)
+            (node.body.descriptor(ptr.id)?, std::sync::Arc::new(node))
         } else {
             self.tree.cached_verified(key, |bytes| {
                 let node: NsNode = decode_record(bytes)?;
-                Ok((node.body.descriptor(ptr.id)?, node))
+                Ok((node.body.descriptor(ptr.id)?, std::sync::Arc::new(node)))
             })?
         };
         let ledger = self.ns_ledger(ptr)?;
         if actual != *ptr {
             return Err(corrupt("namespace node identity mismatch"));
         }
-        node.refs = ledger.refs;
+        Ok((node, ledger.refs))
+    }
+
+    fn ns_node(&self, ptr: &NsRef) -> Result<NsNode> {
+        let (node, refs) = self.ns_shared_node(ptr)?;
+        let mut node = (*node).clone();
+        node.refs = refs;
         Ok(node)
     }
+
     pub(super) fn ns_add_ref(&mut self, ptr: &NsRef) -> Result<()> {
         let mut ledger = self.ns_ledger(ptr)?;
         ledger.refs = ledger
@@ -716,11 +723,11 @@ impl Edit<'_> {
     pub(super) fn ns_get(&self, view: &str, key: &NsKey) -> Result<Option<NsValue>> {
         let mut next = self.view(view)?.namespace;
         while let Some(ptr) = next {
-            let node = self.ns_node(&ptr)?;
-            if node.refs == 0 {
+            let (node, refs) = self.ns_shared_node(&ptr)?;
+            if refs == 0 {
                 return Err(corrupt("unowned namespace node"));
             }
-            match node.body {
+            match &node.body {
                 NsBody::Leaf(entries) => {
                     return Ok(entries
                         .binary_search_by(|(k, _)| k.cmp(key))
@@ -729,8 +736,9 @@ impl Edit<'_> {
                 }
                 NsBody::Branch(children) => {
                     next = children
-                        .into_iter()
+                        .iter()
                         .find(|child| child.min <= *key && *key <= child.max)
+                        .cloned()
                 }
             }
         }
@@ -745,11 +753,11 @@ impl Edit<'_> {
         if *key > root.max {
             return Ok(root.records);
         }
-        let node = self.ns_node(root)?;
-        if node.refs == 0 {
+        let (node, refs) = self.ns_shared_node(root)?;
+        if refs == 0 {
             return Err(corrupt("unowned ranked namespace node"));
         }
-        match node.body {
+        match &node.body {
             NsBody::Leaf(entries) => Ok(entries.partition_point(|(k, _)| k < key) as u64),
             NsBody::Branch(children) => {
                 let mut count = 0u64;
@@ -760,7 +768,7 @@ impl Edit<'_> {
                             .ok_or_else(|| corrupt("namespace rank overflow"))?;
                     } else {
                         return count
-                            .checked_add(self.ns_rank(&child, key)?)
+                            .checked_add(self.ns_rank(child, key)?)
                             .ok_or_else(|| corrupt("namespace rank overflow"));
                     }
                 }
@@ -772,16 +780,16 @@ impl Edit<'_> {
         if index >= root.records {
             return Ok(None);
         }
-        let node = self.ns_node(root)?;
-        if node.refs == 0 {
+        let (node, refs) = self.ns_shared_node(root)?;
+        if refs == 0 {
             return Err(corrupt("unowned ranked namespace node"));
         }
-        match node.body {
+        match &node.body {
             NsBody::Leaf(entries) => Ok(entries.get(index as usize).cloned()),
             NsBody::Branch(children) => {
                 for child in children {
                     if index < child.records {
-                        return self.ns_select(&child, index);
+                        return self.ns_select(child, index);
                     }
                     index -= child.records;
                 }
@@ -840,19 +848,19 @@ impl Edit<'_> {
             if ptr.max < NsKey::Orphan(0) || ptr.min > NsKey::Orphan(u64::MAX) {
                 continue;
             }
-            let node = self.ns_node(&ptr)?;
-            if node.refs == 0 {
+            let (node, refs) = self.ns_shared_node(&ptr)?;
+            if refs == 0 {
                 return Err(corrupt("unowned orphan index node"));
             }
-            match node.body {
-                NsBody::Branch(children) => pending.extend(children.into_iter().rev()),
+            match &node.body {
+                NsBody::Branch(children) => pending.extend(children.iter().rev().cloned()),
                 NsBody::Leaf(entries) => {
                     for (key, value) in entries {
                         if let NsKey::Orphan(id) = key {
-                            if value != NsValue::Orphan {
+                            if *value != NsValue::Orphan {
                                 return Err(corrupt("invalid orphan marker"));
                             }
-                            out.push(id);
+                            out.push(*id);
                             if out.len() == limit {
                                 return Ok(out);
                             }
@@ -885,15 +893,15 @@ impl Edit<'_> {
             if ptr.max <= lower || ptr.min >= upper {
                 continue;
             }
-            let node = self.ns_node(&ptr)?;
-            if node.refs == 0 {
+            let (node, refs) = self.ns_shared_node(&ptr)?;
+            if refs == 0 {
                 return Err(corrupt("unowned namespace node"));
             }
-            match node.body {
-                NsBody::Branch(children) => pending.extend(children.into_iter().rev()),
+            match &node.body {
+                NsBody::Branch(children) => pending.extend(children.iter().rev().cloned()),
                 NsBody::Leaf(entries) => {
                     for (key, value) in entries {
-                        if key <= lower || key >= upper {
+                        if key <= &lower || key >= &upper {
                             continue;
                         }
                         let (NsKey::Entry(_, name), NsValue::Entry(child)) = (key, value) else {
@@ -902,7 +910,7 @@ impl Edit<'_> {
                         if result.len() == limit {
                             return Ok((result, true));
                         }
-                        result.push((name, child));
+                        result.push((name.clone(), *child));
                     }
                 }
             }

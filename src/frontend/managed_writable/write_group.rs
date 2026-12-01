@@ -83,16 +83,28 @@ fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
         let mut group = vec![first];
         let mut bytes = group[0].data.len();
         let mut inodes = BTreeSet::from([group[0].ino.0]);
+        // Deferred publication already amortizes certification across calls.
+        // Only strict mounts need a deliberate rendezvous interval.
+        let deferred = state.read().fs.deferred_metadata();
         let deadline = std::time::Instant::now() + Duration::from_micros(500);
         while group.len() < MAX_GROUP {
             let job = match backlog.pop_front() {
                 Some(job) => job,
-                None => match receiver
-                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                {
-                    Ok(job) => job,
-                    Err(_) => break,
-                },
+                None => {
+                    let received = if deferred {
+                        receiver.try_recv().ok()
+                    } else {
+                        receiver
+                            .recv_timeout(
+                                deadline.saturating_duration_since(std::time::Instant::now()),
+                            )
+                            .ok()
+                    };
+                    let Some(job) = received else {
+                        break;
+                    };
+                    job
+                }
             };
             if bytes + job.data.len() > MAX_BYTES || !compatible(&group, &inodes, &job) {
                 backlog.push_front(job);

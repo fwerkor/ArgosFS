@@ -1265,6 +1265,17 @@ impl ManagedFilesystem {
     /// Create independent regular files in one authenticated namespace
     /// update, preserving each request's own permissions and quota roots.
     pub fn create_files(&mut self, view: &str, requests: &[FileCreate<'_>]) -> Result<Vec<u64>> {
+        self.create_file_inodes(view, requests)
+            .map(|nodes| nodes.into_iter().map(|n| n.id).collect())
+    }
+
+    /// Return the exact newly committed inode attributes, without another
+    /// tree traversal. New empty files have no object mappings.
+    pub(crate) fn create_file_inodes(
+        &mut self,
+        view: &str,
+        requests: &[FileCreate<'_>],
+    ) -> Result<Vec<NamespaceInode>> {
         if requests.is_empty() || requests.len() > 128 {
             return Err(invalid("empty file batch must contain 1..128 names"));
         }
@@ -1272,7 +1283,7 @@ impl ManagedFilesystem {
         let mut parents = BTreeMap::new();
         let now = ns::now_ns();
         let mut updates = BTreeMap::new();
-        let mut ids = Vec::with_capacity(requests.len());
+        let mut inodes = Vec::with_capacity(requests.len());
         for &FileCreate {
             parent,
             name,
@@ -1306,7 +1317,6 @@ impl ManagedFilesystem {
                 return Err(ArgosError::AlreadyExists("directory entry".into()));
             }
             let id = tx.id()?;
-            ids.push(id);
             let inode = NamespaceInode {
                 id,
                 kind: NamespaceKind::File,
@@ -1335,6 +1345,7 @@ impl ManagedFilesystem {
                 boot_critical: false,
                 storage_class: crate::types::StorageTier::Warm,
             };
+            inodes.push(inode.clone());
             updates.insert(ns::NsKey::Inode(id), ns::NsValue::Inode(Box::new(inode)));
             updates.insert(entry, ns::NsValue::Entry(id));
             for &root in quotas.iter() {
@@ -1357,7 +1368,7 @@ impl ManagedFilesystem {
         tx.ns_insert_batch(view, updates)?;
         let changes = tx.finish()?;
         self.inner.graph.tree.commit_foreground(changes)?;
-        Ok(ids)
+        Ok(inodes)
     }
     #[allow(clippy::too_many_arguments)]
     fn stage_create_node(

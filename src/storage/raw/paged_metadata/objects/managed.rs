@@ -613,6 +613,7 @@ impl ManagedObjectGraph {
         tx: &mut edit::Edit<'_>,
         mut encoding: FileBlock,
         payloads: &[Vec<u8>],
+        native_source: Option<&[u8]>,
     ) -> Result<FileBlock> {
         if encoding.shards.is_empty()
             || encoding.shards.len() > MAX_SHARDS
@@ -621,6 +622,21 @@ impl ManagedObjectGraph {
         {
             return Err(invalid("unsupported managed encoding geometry"));
         }
+        // Only our own native encoder may supply its original source.
+        // For the identity layout, raw and shard hashes cover the same
+        // bytes, and exact comparison proves the generated payload matches.
+        // All external, compressed, encrypted and parity layouts retain
+        // independent per-shard hashing.
+        let identity_source = native_source.filter(|source| {
+            encoding.layout_id == "managed-rs-v1:1:0"
+                && encoding.stripe_id == "managed-rs-v1"
+                && !encoding.encrypted
+                && encoding.codec == crate::types::Compression::None
+                && encoding.shards.len() == 1
+                && encoding.raw_size == source.len()
+                && encoding.compressed_size == source.len()
+                && encoding.shards[0].sha256 == encoding.raw_sha256
+        });
         encoding.raw_offset = 0;
         let mut total = 0usize;
         for (shard, payload) in encoding.shards.iter_mut().zip(payloads) {
@@ -631,7 +647,10 @@ impl ManagedObjectGraph {
             if payload.is_empty()
                 || shard.location.is_some()
                 || shard.size != payload.len()
-                || shard.sha256 != crate::util::sha256_hex(payload)
+                || match identity_source {
+                    Some(source) => payload.as_slice() != source,
+                    None => shard.sha256 != crate::util::sha256_hex(payload),
+                }
             {
                 return Err(invalid("managed shard template or checksum mismatch"));
             }
@@ -841,7 +860,7 @@ impl ManagedObjectGraph {
         payloads: &[Vec<u8>],
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
     ) -> Result<Object> {
-        let encoding = Self::prepare_encoding(regions, tx, encoding, payloads)?;
+        let encoding = Self::prepare_encoding(regions, tx, encoding, payloads, None)?;
         verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
         Self::record_verified_placement(tx, id, encoding)
     }
@@ -903,7 +922,7 @@ impl ManagedObjectGraph {
                 "object placement revision changed".into(),
             ));
         }
-        let encoding = Self::prepare_encoding(&self.regions, &mut tx, encoding, payloads)?;
+        let encoding = Self::prepare_encoding(&self.regions, &mut tx, encoding, payloads, None)?;
         verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
         if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
             return Err(invalid("relocation changes object bytes"));

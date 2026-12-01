@@ -307,16 +307,16 @@ impl ManagedObjectGraph {
         let id = tx.id()?;
         let (encoding, payloads) = self.encode_object(id, data, layout)?;
         self.ensure_layout_available(&encoding)?;
-        // prepare_encoding authenticates every exact payload buffer and
+        // prepare_encoding verifies every exact payload buffer and
         // allocates its extent. The native encoder already has all shards;
         // invoking the recovery decoder would rehash them and copy them all.
-        let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads)?;
+        let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads, Some(data))?;
         self.verify_native_source(id, &encoding, &payloads, data)?;
         let object = Self::record_verified_placement(tx, id, encoding)?;
         Ok((object, payloads))
     }
     /// Verify the native encoding against the exact caller bytes after
-    /// prepare_encoding has authenticated every shard. This is strictly a
+    /// prepare_encoding has verified every shard. This is strictly a
     /// private construction path; external encodings and degraded reads
     /// continue to use the full recovery verifier.
     fn verify_native_source(
@@ -336,9 +336,9 @@ impl ManagedObjectGraph {
             return Err(corrupt("plaintext object in encrypted graph"));
         }
         if k == 1 && m == 0 && epoch.is_none() && encoding.codec == Compression::None {
-            // The independent shard hash check in prepare_encoding covers
-            // the raw digest as well. Equality with the source is stronger
-            // than rehashing the same source and payload a third time.
+            // The native encoder hashed the source, and prepare_encoding
+            // checked byte equality. The disk readback independently checks
+            // the persisted payload before certification.
             if payloads[0] != source
                 || encoding.compressed_size != source.len()
                 || encoding.shards[0].sha256 != encoding.raw_sha256
@@ -410,6 +410,20 @@ impl ManagedObjectGraph {
             let cipher = epoch
                 .map(|epoch| self.cipher(object.id, epoch))
                 .transpose()?;
+            if k == 1 && encoding.codec == Compression::None && epoch.is_none() {
+                let data = shards
+                    .swap_remove(0)
+                    .ok_or_else(|| corrupt("missing verified data shard"))?;
+                if encoding.shards[0].sha256 != encoding.raw_sha256
+                    || data.len() != encoding.raw_size
+                    || data.len() != encoding.compressed_size
+                {
+                    return Err(ArgosError::Checksum(
+                        "identity payload digest or size mismatch".into(),
+                    ));
+                }
+                return Ok(Some(data));
+            }
             shards.truncate(k);
             return decode_data(
                 encoding,

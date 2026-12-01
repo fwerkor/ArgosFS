@@ -91,13 +91,20 @@ fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
             },
         };
         let mut group = vec![first];
+        // Deferred publication already amortizes certification across calls.
+        // Only strict mounts need a deliberate rendezvous interval.
+        let deferred = state.read().fs.deferred_metadata();
         let deadline = std::time::Instant::now() + Duration::from_micros(500);
         while group.len() < MAX_GROUP {
-            let job = match receiver
-                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            {
-                Ok(job) => job,
-                Err(_) => break,
+            let received = if deferred {
+                receiver.try_recv().ok()
+            } else {
+                receiver
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .ok()
+            };
+            let Some(job) = received else {
+                break;
             };
             if group
                 .iter()
@@ -111,9 +118,9 @@ fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
         execute(&mut state.write(), group);
     }
 }
-fn finish(state: &mut State, job: Job, id: u64) {
+fn finish(state: &mut State, job: Job, n: NamespaceInode) {
     let result = (|| {
-        let n = state.stat(id)?;
+        let id = n.id;
         job.who.check(&n, open_mask(job.flags))?;
         let h = state.handle(id, job.flags, false)?;
         state.lookup_ref(id);
@@ -123,16 +130,20 @@ fn finish(state: &mut State, job: Job, id: u64) {
 }
 fn individual(state: &mut State, job: Job) {
     let spec = job.spec;
-    let result = state.fs.create_with_umask(
-        &state.view,
-        spec.parent,
-        &job.name,
-        NamespaceKind::File,
-        spec.mode,
-        spec.umask,
-        spec.uid,
-        spec.gid,
-    );
+    let result = state
+        .fs
+        .create_file_inodes(
+            &state.view,
+            &[crate::storage::raw::paged_metadata::objects::FileCreate {
+                parent: spec.parent,
+                name: &job.name,
+                mode: spec.mode,
+                umask: spec.umask,
+                uid: spec.uid,
+                gid: spec.gid,
+            }],
+        )
+        .map(|mut nodes| nodes.pop().expect("one created inode"));
     state.record_create(result.is_ok(), 1);
     match result {
         Ok(id) => {
@@ -191,7 +202,7 @@ fn execute(state: &mut State, mut group: Vec<Job>) {
         )
         .collect::<Vec<_>>();
     let before = state.fs.txid();
-    let result = state.fs.create_files(&state.view, &requests);
+    let result = state.fs.create_file_inodes(&state.view, &requests);
     state.record_create(result.is_ok(), group.len());
     match result {
         Ok(ids) => {
