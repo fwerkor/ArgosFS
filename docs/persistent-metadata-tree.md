@@ -10,6 +10,7 @@ their on-disk format. Broader real-device qualification is still needed.
 ```sh
 argosfs mkfs --backend loop --images a.img,b.img,c.img \
   --image-size 512MiB --k 2 --m 1
+argosfs mkfs --backend raw --devices /dev/... --k 4 --m 4 --arena-size 6GiB
 argosfs upgrade-paged-metadata --pool-config pool.json --offline-confirmed
 ```
 
@@ -137,13 +138,17 @@ events. Retention is bounded to 512 events and 256 KiB; details exceeding
 Fresh pools use the original metadata region as a page arena, sized at
 `clamp(capacity / 12, 64 MiB, 4 GiB)` per member because a record page is
 needed for each inode, directory entry, extended attribute and block mapping.
-The arena keeps a small reclamation reserve. A transaction that deletes
-records may use that reserve. An insertion may use it only when replacing the
-older root releases at least as many pages as the insertion stages, which is
-the commit that repays a preceding deletion; so a full arena always remains
-shrinkable without an unmount. If every voting member still runs out of pages,
-the commit fails with `ENOSPC` (`DiskFull`) and the mount stays writable
-instead of being write-fenced. Conversion of an existing pool stages a new
+`mkfs --arena-size SIZE` overrides that default for a **new** paged pool; a
+large namespace should reserve about 6 KiB of arena per inode plus headroom
+(for example 4 GiB for 500k inodes, 6 GiB for comfortable margin). The arena
+keeps a small reclamation reserve. A transaction that deletes records may use
+that reserve. An insertion may use it only when replacing the older root
+releases at least as many pages as the insertion stages, which is the commit
+that repays a preceding deletion; so a full arena always remains shrinkable
+without an unmount. If every voting member still runs out of pages, the commit
+fails with `ENOSPC` (`DiskFull`) and the mount stays writable instead of being
+write-fenced. A member added to an existing paged pool reserves the same arena
+size as the current pool. Conversion of an existing pool stages a new
 arena in the never-allocated tail of each member's data region; both legacy
 checkpoint slots and journal remain untouched. The initial full
 membership/geometry manifest is stored in the previously unused allocator

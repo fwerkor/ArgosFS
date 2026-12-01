@@ -312,6 +312,12 @@ impl PagedMetadata {
     pub fn root_hash(&self) -> [u8; 32] {
         self.current.1
     }
+    /// Per-member metadata arena size currently in use. A member added to an
+    /// existing pool must reserve the same region so it does not become the
+    /// smallest replica and cap the namespace.
+    pub fn arena_bytes(&self) -> Option<u64> {
+        self.members.iter().map(|member| member.arena.length).max()
+    }
 
     /// Page reads/writes count the engine's operations, excluding recovery
     /// scans and device flushes. No full namespace traversal is performed.

@@ -18,6 +18,7 @@ use checkpoint::write_recovered_metadata_copies_quorum;
 pub use device::inspect_device;
 pub use device::scan_paths;
 pub use device::superblock_for_device;
+pub use device::superblock_for_device_with_arena;
 pub use device::superblock_for_device_with_layout;
 pub use journal_io::reset_journals_after_checkpoint;
 

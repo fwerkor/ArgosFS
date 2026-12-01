@@ -34,6 +34,9 @@ Paged pools store one authenticated COW page record per inode, directory
 entry, extended attribute and block mapping, so their default reserve is
 `clamp(capacity / 12, 64 MiB, 4 GiB)`; a 32 GiB member reserves about 2.7 GiB. This
 capacity-based allocation applies only when formatting a **new** pool.
+`mkfs --arena-size SIZE` overrides it for a new paged pool; reserve roughly
+6 KiB per inode plus headroom (4 GiB for 500k inodes, 6 GiB for margin).
+A member added later inherits the current pool's arena size.
 Existing devices retain the region descriptors stored in their superblocks;
 mounting with a newer binary does not resize or move their metadata, journal,
 or data regions. Existing pools with full metadata need an offline backup and

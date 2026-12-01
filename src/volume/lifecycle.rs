@@ -220,6 +220,19 @@ impl ArgosFs {
         pool_name: &str,
         force: bool,
     ) -> Result<Self> {
+        Self::create_loop_paged_with_arena(images, config, image_size, pool_name, force, None)
+    }
+
+    /// Create a new loop pool with an explicit per-member paged metadata arena.
+    /// `metadata_bytes` defaults to the format's capacity-derived region size.
+    pub fn create_loop_paged_with_arena(
+        images: &[PathBuf],
+        config: VolumeConfig,
+        image_size: u64,
+        pool_name: &str,
+        force: bool,
+        metadata_bytes: Option<u64>,
+    ) -> Result<Self> {
         if force {
             remove_stale_pool_cache(BackendKind::LoopBlock, images);
         }
@@ -231,6 +244,7 @@ impl ArgosFs {
             pool_name,
             force,
             true,
+            metadata_bytes,
         )
     }
 
@@ -240,6 +254,18 @@ impl ArgosFs {
         config: VolumeConfig,
         pool_name: &str,
         force: bool,
+    ) -> Result<Self> {
+        Self::create_raw_paged_with_arena(devices, config, pool_name, force, None)
+    }
+
+    /// Create a new raw pool with an explicit per-member paged metadata arena.
+    /// `metadata_bytes` defaults to the format's capacity-derived region size.
+    pub fn create_raw_paged_with_arena(
+        devices: &[PathBuf],
+        config: VolumeConfig,
+        pool_name: &str,
+        force: bool,
+        metadata_bytes: Option<u64>,
     ) -> Result<Self> {
         if force {
             remove_stale_pool_cache(BackendKind::RawBlock, devices);
@@ -251,6 +277,7 @@ impl ArgosFs {
             pool_name,
             force,
             true,
+            metadata_bytes,
         )
     }
 
@@ -295,7 +322,7 @@ impl ArgosFs {
         pool_name: &str,
         force: bool,
     ) -> Result<Self> {
-        Self::create_block_backend_format(kind, paths, config, pool_name, force, false)
+        Self::create_block_backend_format(kind, paths, config, pool_name, force, false, None)
     }
 
     fn create_block_backend_format(
@@ -305,7 +332,13 @@ impl ArgosFs {
         pool_name: &str,
         force: bool,
         paged: bool,
+        metadata_bytes: Option<u64>,
     ) -> Result<Self> {
+        if !paged && metadata_bytes.is_some() {
+            return Err(ArgosError::Invalid(
+                "--arena-size is only supported by paged metadata".to_string(),
+            ));
+        }
         if config.k == 0 {
             return Err(ArgosError::Invalid("k must be positive".to_string()));
         }
@@ -336,7 +369,7 @@ impl ArgosFs {
         let mut allocators = BTreeMap::new();
         for (index, info) in backend_file.list_devices()?.into_iter().enumerate() {
             let id = format!("disk-{index:04}");
-            let mut sb = raw_store::superblock_for_device_with_layout(
+            let mut sb = raw_store::superblock_for_device_with_arena(
                 pool_uuid,
                 index,
                 &id,
@@ -346,6 +379,7 @@ impl ArgosFs {
                 info.capacity,
                 pool_name,
                 paged,
+                metadata_bytes,
             )?;
             if paged {
                 sb.required_feature_flags |= raw_format::REQUIRED_FEATURE_PAGED_METADATA

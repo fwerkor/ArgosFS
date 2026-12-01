@@ -215,6 +215,11 @@ impl ImageStore {
         self.tree.root_hash()
     }
 
+    /// Per-member paged metadata arena size in use, if a member is attached.
+    pub fn arena_bytes(&self) -> Option<u64> {
+        self.tree.arena_bytes()
+    }
+
     pub(crate) fn confirm_all(&mut self, count: usize) -> Result<()> {
         self.tree.confirm_all(count)
     }

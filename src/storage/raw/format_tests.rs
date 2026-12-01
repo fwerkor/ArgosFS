@@ -522,3 +522,91 @@ fn paged_layout_reserves_metadata_for_record_pages() {
     .unwrap();
     assert_eq!(huge.metadata.length, 4 * 1024 * 1024 * 1024);
 }
+
+#[test]
+fn explicit_paged_arena_size_overrides_the_capacity_default() {
+    let capacity = 32 * 1024 * 1024 * 1024u64;
+    let explicit = 6 * 1024 * 1024 * 1024u64;
+    let sb = RawSuperblock::new_with_layout_and_metadata(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "disk-0000".to_string(),
+        0,
+        4,
+        4,
+        262_144,
+        capacity,
+        "pool".to_string(),
+        true,
+        Some(explicit),
+    )
+    .unwrap();
+    assert_eq!(sb.metadata.length, explicit);
+    assert_eq!(sb.data.offset, sb.allocator.offset + sb.allocator.length);
+    // The encoded superblock must decode with the same custom geometry.
+    assert_eq!(RawSuperblock::decode(&sb.encode()).unwrap(), sb);
+    assert!(sb.data.length > 20 * 1024 * 1024 * 1024);
+
+    // Small (<128 MiB) layouts also honor an explicit region by moving the
+    // allocator and data regions after it; the default stays byte-identical.
+    let small_default = RawSuperblock::new_with_layout(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "disk-0000".to_string(),
+        0,
+        2,
+        1,
+        262_144,
+        64 * 1024 * 1024,
+        "small".to_string(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(small_default.metadata.length, METADATA_REGION_SIZE);
+    assert_eq!(small_default.data.offset, DATA_REGION_OFFSET);
+    let small_explicit = RawSuperblock::new_with_layout_and_metadata(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "disk-0000".to_string(),
+        0,
+        2,
+        1,
+        262_144,
+        64 * 1024 * 1024,
+        "small".to_string(),
+        true,
+        Some(2 * 1024 * 1024),
+    )
+    .unwrap();
+    assert_eq!(small_explicit.metadata.length, 2 * 1024 * 1024);
+    assert_eq!(small_explicit.metadata.offset, METADATA_REGION_OFFSET);
+    assert_eq!(small_explicit.data.offset, 10 * 1024 * 1024);
+    assert_eq!(
+        RawSuperblock::decode(&small_explicit.encode()).unwrap(),
+        small_explicit
+    );
+}
+
+#[test]
+fn explicit_paged_arena_size_rejects_invalid_geometry() {
+    let build = |capacity: u64, bytes: u64| {
+        RawSuperblock::new_with_layout_and_metadata(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "disk-0000".to_string(),
+            0,
+            1,
+            1,
+            262_144,
+            capacity,
+            "pool".to_string(),
+            true,
+            Some(bytes),
+        )
+    };
+    assert!(build(64 * 1024 * 1024, 4097).is_err());
+    assert!(build(64 * 1024 * 1024, 4096).is_err());
+    assert!(build(64 * 1024 * 1024, 64 * 1024).is_ok());
+    // The reserve must still leave a usable data region.
+    assert!(build(64 * 1024 * 1024, 64 * 1024 * 1024).is_err());
+}

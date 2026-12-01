@@ -121,6 +121,24 @@ pub fn superblock_for_device_with_layout(
     label: &str,
     paged: bool,
 ) -> Result<RawSuperblock> {
+    superblock_for_device_with_arena(
+        pool_uuid, disk_index, disk_id, k, m, chunk_size, capacity, label, paged, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn superblock_for_device_with_arena(
+    pool_uuid: Uuid,
+    disk_index: usize,
+    disk_id: &str,
+    k: usize,
+    m: usize,
+    chunk_size: usize,
+    capacity: u64,
+    label: &str,
+    paged: bool,
+    metadata_bytes: Option<u64>,
+) -> Result<RawSuperblock> {
     let disk_index = u32::try_from(disk_index)
         .map_err(|_| ArgosError::Invalid("raw disk index exceeds u32".to_string()))?;
     let k = u32::try_from(k)
@@ -129,7 +147,7 @@ pub fn superblock_for_device_with_layout(
         .map_err(|_| ArgosError::Invalid("raw parity shard count exceeds u32".to_string()))?;
     let chunk_size = u64::try_from(chunk_size)
         .map_err(|_| ArgosError::Invalid("raw chunk size exceeds u64".to_string()))?;
-    RawSuperblock::new_with_layout(
+    RawSuperblock::new_with_layout_and_metadata(
         pool_uuid,
         Uuid::new_v4(),
         disk_id.to_string(),
@@ -140,6 +158,7 @@ pub fn superblock_for_device_with_layout(
         capacity,
         label.to_string(),
         paged,
+        metadata_bytes,
     )
 }
 

@@ -641,3 +641,36 @@ fn mkfs_metadata_format_flags_are_explicit_and_conflicting() {
     ]);
     assert!(matches!(result, Err(e) if e.kind() == ErrorKind::ArgumentConflict));
 }
+
+#[test]
+fn mkfs_arena_size_parses_and_conflicts_with_legacy_metadata() {
+    let parsed = Cli::try_parse_from([
+        "argosfs",
+        "mkfs",
+        "--images",
+        "disk.img",
+        "--k",
+        "1",
+        "--m",
+        "0",
+        "--arena-size",
+        "6GiB",
+    ])
+    .unwrap();
+    match parsed.command {
+        Command::Mkfs { arena_size, .. } => {
+            assert_eq!(arena_size, Some(6 * 1024 * 1024 * 1024));
+        }
+        _ => panic!("expected mkfs"),
+    }
+    let conflict = Cli::try_parse_from([
+        "argosfs",
+        "mkfs",
+        "--images",
+        "disk.img",
+        "--arena-size",
+        "4GiB",
+        "--legacy-metadata",
+    ]);
+    assert!(matches!(conflict, Err(e) if e.kind() == ErrorKind::ArgumentConflict));
+}
