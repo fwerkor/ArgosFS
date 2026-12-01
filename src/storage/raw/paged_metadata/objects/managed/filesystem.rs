@@ -332,7 +332,8 @@ impl ManagedFilesystem {
         self.leased
     }
     fn edit(&self) -> Result<edit::Edit<'_>> {
-        edit::Edit::new(&self.inner.graph.tree)
+        Ok(edit::Edit::new(&self.inner.graph.tree)?
+            .with_read_hints(&self.inner.graph.namespace_hints))
     }
     /// Physical capacity (not logical capacity under a selected RS layout).
     /// O(number of members) authenticated counter reads; no inode scan.
@@ -2268,7 +2269,22 @@ impl ManagedFilesystem {
         update: InodeUpdate,
         layout: &ObjectLayout,
     ) -> Result<()> {
-        let mut inode = self.stat(view, ino)?;
+        let inode = self.stat(view, ino)?;
+        self.update_inode_from_stat(view, inode, update, layout)
+            .map(|_| ())
+    }
+
+    /// The mounted frontend holds its exclusive state guard from the
+    /// authenticated stat through this call. Reuse that exact inode instead
+    /// of repeating the namespace and block-tree lookup before mutation.
+    pub(crate) fn update_inode_from_stat(
+        &mut self,
+        view: &str,
+        mut inode: NamespaceInode,
+        update: InodeUpdate,
+        layout: &ObjectLayout,
+    ) -> Result<NamespaceInode> {
+        let ino = inode.id;
         let old_size = inode.size;
         let size = update.size.unwrap_or(inode.size);
         if update.size.is_some() && inode.kind != NamespaceKind::File {
@@ -2282,7 +2298,7 @@ impl ManagedFilesystem {
             && update.atime.is_none()
             && update.mtime.is_none()
         {
-            return Ok(());
+            return Ok(inode);
         }
         inode.size = size;
         if changed {
@@ -2324,7 +2340,7 @@ impl ManagedFilesystem {
                             ns::quota::resize(tx, view, ino, old_size, size)?;
                             ns::set_inode(tx, view, inode)
                         })?;
-                    return Ok(());
+                    return self.stat(view, ino);
                 }
             }
         }
@@ -2335,10 +2351,14 @@ impl ManagedFilesystem {
             }
         }
         ns::quota::resize(&mut tx, view, ino, old_size, size)?;
-        ns::set_inode(&mut tx, view, inode)?;
+        ns::set_inode(&mut tx, view, inode.clone())?;
         let changes = tx.finish_foreground()?;
         self.inner.graph.tree.commit_foreground_edit(changes)?;
-        Ok(())
+        if changed {
+            self.stat(view, ino)
+        } else {
+            Ok(inode)
+        }
     }
 
     pub fn read_at(&self, view: &str, ino: u64, offset: u64, length: usize) -> Result<Vec<u8>> {

@@ -254,6 +254,36 @@ pub(super) struct NsRef {
     records: u64,
 }
 
+/// Four locality hints (one per key class), bound to an exact visible
+/// authenticated root. These are navigation hints, not authorization or
+/// inode caches. The destination leaf is still verified on every hit.
+#[derive(Default)]
+pub(super) struct ReadHints {
+    root: Option<(u64, NsRef)>,
+    leaves: [Option<NsRef>; 4],
+}
+
+impl ReadHints {
+    fn select(&mut self, revision: u64, root: &NsRef) {
+        if !self
+            .root
+            .as_ref()
+            .is_some_and(|(r, p)| *r == revision && p == root)
+        {
+            self.root = Some((revision, root.clone()));
+            self.leaves = Default::default();
+        }
+    }
+    fn slot(key: &NsKey) -> usize {
+        match key {
+            NsKey::Inode(_) => 0,
+            NsKey::Entry(..) => 1,
+            NsKey::Orphan(_) => 2,
+            NsKey::QuotaMember(..) => 3,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum NsBody {
     Leaf(Vec<(NsKey, NsValue)>),
@@ -830,7 +860,22 @@ impl Edit<'_> {
         self.put_cached(view_key(view)?, view_record)
     }
     pub(super) fn ns_get(&self, view: &str, key: &NsKey) -> Result<Option<NsValue>> {
-        let mut next = self.view(view)?.namespace;
+        let Some(root) = self.view(view)?.namespace else {
+            return Ok(None);
+        };
+        let hints = self.read_hints();
+        let revision = self.tree.visible_revision();
+        let slot = ReadHints::slot(key);
+        let mut next = Some(root.clone());
+        if let Some(hints) = hints {
+            let mut hints = hints.lock();
+            hints.select(revision, &root);
+            if let Some(leaf) = &hints.leaves[slot] {
+                if leaf.min <= *key && *key <= leaf.max {
+                    next = Some(leaf.clone());
+                }
+            }
+        }
         while let Some(ptr) = next {
             let (node, refs) = self.ns_shared_node(&ptr)?;
             if refs == 0 {
@@ -838,16 +883,22 @@ impl Edit<'_> {
             }
             match &node.body {
                 NsBody::Leaf(entries) => {
+                    if let Some(hints) = hints {
+                        let mut hints = hints.lock();
+                        hints.select(revision, &root);
+                        hints.leaves[slot] = Some(ptr);
+                    }
                     return Ok(entries
                         .binary_search_by(|(k, _)| k.cmp(key))
                         .ok()
-                        .map(|i| entries[i].1.clone()))
+                        .map(|i| entries[i].1.clone()));
                 }
                 NsBody::Branch(children) => {
+                    let index = children.partition_point(|child| child.max < *key);
                     next = children
-                        .iter()
-                        .find(|child| child.min <= *key && *key <= child.max)
-                        .cloned()
+                        .get(index)
+                        .filter(|child| child.min <= *key)
+                        .cloned();
                 }
             }
         }

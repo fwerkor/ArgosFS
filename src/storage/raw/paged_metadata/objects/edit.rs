@@ -12,6 +12,7 @@ pub(super) struct LedgerEdit<P> {
 /// physical COW plan. IDs and reference deltas are therefore replica-neutral.
 pub(super) struct Edit<'a> {
     pub(super) tree: &'a TypedMetadata,
+    read_hints: Option<&'a parking_lot::Mutex<namespace::ReadHints>>,
     changes: TypedChanges,
     pub(super) state: Lifecycle,
     original_state: Lifecycle,
@@ -39,6 +40,7 @@ impl<'a> Edit<'a> {
         };
         Ok(Self {
             tree,
+            read_hints: None,
             changes: TypedChanges::new(),
             original_state: state,
             first_id,
@@ -51,6 +53,27 @@ impl<'a> Edit<'a> {
             state,
         })
     }
+    pub(super) fn with_read_hints(
+        mut self,
+        hints: &'a parking_lot::Mutex<namespace::ReadHints>,
+    ) -> Self {
+        self.read_hints = Some(hints);
+        self
+    }
+
+    pub(super) fn read_hints(&self) -> Option<&parking_lot::Mutex<namespace::ReadHints>> {
+        // Never admit an uncommitted private edit into a shared path cache.
+        if self.tree.runtime_cache
+            && !self.tree.fenced
+            && self.changes.is_empty()
+            && self.namespace_ledgers.is_empty()
+        {
+            self.read_hints
+        } else {
+            None
+        }
+    }
+
     pub(super) fn get<T: DeserializeOwned>(&self, key: TypedKey) -> Result<Option<T>> {
         match self.changes.get(&key) {
             Some(value) => value.as_deref().map(decode_record).transpose(),
@@ -353,18 +376,48 @@ impl<'a> Edit<'a> {
         Ok(())
     }
     fn create_node(&mut self, body: NodeBody) -> Result<NodeRef> {
-        let id = self.id()?;
+        self.create_node_transferring(body, &[], None)
+    }
+
+    /// Reuse edges and, optionally, the ID of an exclusive unpublished
+    /// node. Only update_mappings_batch may transfer an existing edge.
+    fn create_node_transferring(
+        &mut self,
+        body: NodeBody,
+        transferred: &[bool],
+        reuse: Option<u64>,
+    ) -> Result<NodeRef> {
+        let id = if let Some(id) = reuse {
+            if !self.is_new_id(id) {
+                return Err(corrupt("cannot replace certified block node"));
+            }
+            self.block_ledgers.remove(&id_key(NODE_REF, id));
+            id
+        } else {
+            self.id()?
+        };
         let bytes = canonical_binary(&body)?;
         let ptr = body.descriptor_from_canonical(id, &bytes)?;
+        let len = match &body {
+            NodeBody::Leaf(entries) => entries.len(),
+            NodeBody::Branch(children) => children.len(),
+        };
+        if !transferred.is_empty() && transferred.len() != len {
+            return Err(corrupt("block transfer mask mismatch"));
+        }
         match &body {
             NodeBody::Leaf(entries) => {
-                for (_, mapping) in entries {
-                    self.add_object_ref(*mapping)?;
+                for (i, (_, mapping)) in entries.iter().enumerate() {
+                    if !transferred.get(i).copied().unwrap_or(false) {
+                        self.add_object_ref(*mapping)?;
+                    }
                 }
             }
             NodeBody::Branch(children) => {
-                for child in children {
-                    self.add_node_ref(*child)?;
+                for (i, child) in children.iter().enumerate() {
+                    if !transferred.get(i).copied().unwrap_or(false) {
+                        self.add_node_ref(*child)?;
+                    }
                 }
             }
         }
@@ -583,26 +636,60 @@ impl<'a> Edit<'a> {
         &mut self,
         root: NodeRef,
         updates: &[(BlockKey, Mapping)],
-    ) -> Result<Vec<NodeRef>> {
+        may_consume: bool,
+    ) -> Result<(Vec<NodeRef>, bool)> {
         if updates.is_empty() {
-            return Ok(vec![root]);
+            return Ok((vec![root], false));
         }
         let node = self.node(root)?;
         if node.refs == 0 {
             return Err(corrupt("unowned logical block root"));
         }
-        match node.body {
+        let consume = may_consume && self.is_new_id(root.id) && node.refs == 1;
+        let roots = match node.body {
             NodeBody::Leaf(entries) => {
-                let mut merged = entries.into_iter().collect::<BTreeMap<_, _>>();
-                merged.extend(updates.iter().copied());
-                let merged = merged.into_iter().collect::<Vec<_>>();
-                merged
-                    .chunks(FANOUT)
-                    .map(|part| self.create_node(NodeBody::Leaf(part.to_vec())))
-                    .collect()
+                let mut old = entries.into_iter().peekable();
+                let mut new = updates.iter().copied().peekable();
+                let mut output = Vec::with_capacity(old.len() + new.len());
+                let mut released = Vec::new();
+                while let (Some((left, _)), Some((right, _))) = (old.peek(), new.peek()) {
+                    match left.cmp(right) {
+                        std::cmp::Ordering::Less => output.push((old.next().unwrap(), consume)),
+                        std::cmp::Ordering::Greater => output.push((new.next().unwrap(), false)),
+                        std::cmp::Ordering::Equal => {
+                            let previous = old.next().unwrap();
+                            let replacement = new.next().unwrap();
+                            let same = consume && previous == replacement;
+                            if consume && !same {
+                                released.push(previous.1);
+                            }
+                            output.push((replacement, same));
+                        }
+                    }
+                }
+                output.extend(old.map(|entry| (entry, consume)));
+                output.extend(new.map(|entry| (entry, false)));
+                let mut roots = Vec::new();
+                let mut output = output.into_iter();
+                while output.len() != 0 {
+                    let (entries, mask): (Vec<_>, Vec<_>) = output.by_ref().take(FANOUT).unzip();
+                    let reuse = (consume && roots.is_empty()).then_some(root.id);
+                    roots.push(self.create_node_transferring(
+                        NodeBody::Leaf(entries),
+                        &mask,
+                        reuse,
+                    )?);
+                }
+                // Establish replacement ownership before releasing old
+                // mappings. Retire extents via the normal delayed lifecycle.
+                for mapping in released {
+                    self.release_object_ref(mapping)?;
+                }
+                roots
             }
             NodeBody::Branch(children) => {
                 let mut output = Vec::new();
+                let mut released = Vec::new();
                 let mut remaining = updates;
                 let count = children.len();
                 for (i, child) in children.into_iter().enumerate() {
@@ -611,15 +698,36 @@ impl<'a> Edit<'a> {
                     } else {
                         remaining.partition_point(|(key, _)| *key <= child.max)
                     };
-                    output.extend(self.update_mappings_batch(child, &remaining[..n])?);
+                    if n == 0 {
+                        output.push((child, consume));
+                    } else {
+                        let (next, consumed) =
+                            self.update_mappings_batch(child, &remaining[..n], consume)?;
+                        if consume && !consumed {
+                            released.push(child);
+                        }
+                        output.extend(next.into_iter().map(|ptr| (ptr, false)));
+                    }
                     remaining = &remaining[n..];
                 }
-                output
-                    .chunks(FANOUT)
-                    .map(|part| self.create_node(NodeBody::Branch(part.to_vec())))
-                    .collect()
+                let mut roots = Vec::new();
+                let mut output = output.into_iter();
+                while output.len() != 0 {
+                    let (children, mask): (Vec<_>, Vec<_>) = output.by_ref().take(FANOUT).unzip();
+                    let reuse = (consume && roots.is_empty()).then_some(root.id);
+                    roots.push(self.create_node_transferring(
+                        NodeBody::Branch(children),
+                        &mask,
+                        reuse,
+                    )?);
+                }
+                for child in released {
+                    self.release_node(child)?;
+                }
+                roots
             }
-        }
+        };
+        Ok((roots, consume))
     }
 
     pub(super) fn replace_mappings_batch(
@@ -637,12 +745,15 @@ impl<'a> Edit<'a> {
             ));
         }
         let updates = updates.into_iter().collect::<Vec<_>>();
-        let mut roots = match view.root {
-            Some(root) => self.update_mappings_batch(root, &updates)?,
-            None => updates
-                .chunks(FANOUT)
-                .map(|part| self.create_node(NodeBody::Leaf(part.to_vec())))
-                .collect::<Result<Vec<_>>>()?,
+        let (mut roots, consumed) = match view.root {
+            Some(root) => self.update_mappings_batch(root, &updates, true)?,
+            None => (
+                updates
+                    .chunks(FANOUT)
+                    .map(|part| self.create_node(NodeBody::Leaf(part.to_vec())))
+                    .collect::<Result<Vec<_>>>()?,
+                false,
+            ),
         };
         while roots.len() > 1 {
             roots = roots
@@ -654,8 +765,10 @@ impl<'a> Edit<'a> {
             .pop()
             .ok_or_else(|| corrupt("missing batch block root"))?;
         self.add_node_ref(root)?;
-        if let Some(old) = view.root {
-            self.retire_node(old)?;
+        if !consumed {
+            if let Some(old) = view.root {
+                self.retire_node(old)?;
+            }
         }
         view.root = Some(root);
         self.put_cached(view_key(name)?, view)
@@ -796,25 +909,29 @@ impl<'a> Edit<'a> {
             }
             NodeBody::Leaf(entries) => {
                 for (_, mapping) in entries {
-                    let key = id_key(OBJECT_REF, mapping.object);
-                    let count = self.object_ref_count(mapping.object)?;
-                    let next = count
-                        .checked_sub(1)
-                        .ok_or_else(|| corrupt("object refcount underflow"))?;
-                    if next == 0 {
-                        let object: Object = self.require(id_key(OBJECT, mapping.object))?;
-                        if object.id != mapping.object || object.length != mapping.length {
-                            return Err(corrupt("retired object identity mismatch"));
-                        }
-                        self.retire_placement(object.id, object.placement)?;
-                        self.remove(id_key(OBJECT, object.id));
-                        self.object_counts.remove(&mapping.object);
-                        self.remove(key);
-                    } else {
-                        self.change_object_count(mapping.object, count, next);
-                    }
+                    self.release_object_ref(mapping)?;
                 }
             }
+        }
+        Ok(())
+    }
+    fn release_object_ref(&mut self, mapping: Mapping) -> Result<()> {
+        let key = id_key(OBJECT_REF, mapping.object);
+        let count = self.object_ref_count(mapping.object)?;
+        let next = count
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("object refcount underflow"))?;
+        if next == 0 {
+            let object: Object = self.require(id_key(OBJECT, mapping.object))?;
+            if object.id != mapping.object || object.length != mapping.length {
+                return Err(corrupt("retired object identity mismatch"));
+            }
+            self.retire_placement(object.id, object.placement)?;
+            self.remove(id_key(OBJECT, object.id));
+            self.object_counts.remove(&mapping.object);
+            self.remove(key);
+        } else {
+            self.change_object_count(mapping.object, count, next);
         }
         Ok(())
     }
