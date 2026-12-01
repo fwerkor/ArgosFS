@@ -417,12 +417,10 @@ impl ManagedObjectGraph {
 
     pub fn set_write_verification(&mut self, verification: WriteVerification) {
         self.write_verification = verification;
-        self.graph
-            .tree
-            .set_drain_verify_every(match verification {
-                WriteVerification::Full => 1,
-                WriteVerification::Sampled(every) => every.max(1) as usize,
-            });
+        self.graph.tree.set_drain_verify_every(match verification {
+            WriteVerification::Full => 1,
+            WriteVerification::Sampled(every) => every.max(1) as usize,
+        });
     }
 
     pub fn write_verification(&self) -> WriteVerification {

@@ -59,9 +59,7 @@ enum VerifyWriteOption {
 }
 
 impl VerifyWriteOption {
-    fn resolve(
-        self,
-    ) -> crate::storage::raw::paged_metadata::objects::WriteVerification {
+    fn resolve(self) -> crate::storage::raw::paged_metadata::objects::WriteVerification {
         use crate::storage::raw::paged_metadata::objects::WriteVerification;
         match self {
             Self::Full => WriteVerification::Full,
