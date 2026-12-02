@@ -918,6 +918,11 @@ impl ManagedFilesystem {
     pub fn sync(&mut self) -> Result<()> {
         self.flush_pending_metadata()?;
         self.finish_committed()?;
+        // Deferred payload writes are deliberately left unflushed until a
+        // barrier, and the commit above flushes only the metadata arena. This
+        // is therefore the one flush that guarantees the payload bytes of the
+        // generation the commit just certified; it cannot be skipped or folded
+        // into an earlier stage without making fsync weaker than it claims.
         self.inner.graph.tree.backend.flush_all()
     }
     /// The on-disk mount policy affects writable FUSE mounts, not explicit

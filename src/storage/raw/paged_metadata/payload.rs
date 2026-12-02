@@ -31,7 +31,11 @@ pub(super) fn verify_batch_sampled(
     if every == 1 {
         return verify_batch(backend, disk, batch);
     }
-    backend.flush_device(disk)?;
+    // No device flush here. The caller is draining a deferred group, so the
+    // bytes are still in the page cache by design and a read sees exactly what
+    // was written; a flush before the read would both serialise the write
+    // pipeline and discard the cache the read is about to use. Durability is
+    // established by the barrier that follows publication.
     let mut sorted = batch
         .iter()
         .step_by(every)

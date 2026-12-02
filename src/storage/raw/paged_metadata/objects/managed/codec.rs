@@ -349,17 +349,24 @@ impl EncodePool {
                 .send(work)
                 .map_err(|_| ArgosError::Message("encode worker unavailable".into()))?;
         }
-        // Spin briefly, then sleep. A worker that died would otherwise stall
-        // this loop forever, so the wait is bounded and the graph is fenced by
-        // reporting an error rather than by looping.
+        // The submitter encodes too. Waiting would put this thread to sleep on
+        // a futex for exactly as long as the batch takes, which showed up as the
+        // largest single item in a write; joining the work removes that wait and
+        // gives the batch one more core on the same batch data.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut spins = 0u32;
-        while completed.load(std::sync::atomic::Ordering::Acquire) < total {
-            if spins < 1000 {
-                std::hint::spin_loop();
-                spins += 1;
-                continue;
+        loop {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if index >= total {
+                break;
             }
+            let (slot, id, ptr, len) = work_jobs[index];
+            // SAFETY: `blocks[index]` is live for this call and only read.
+            let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let encoded = graph.preencode(id, data, layout);
+            results.lock().expect("encode results")[slot] = Some(encoded);
+            completed.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        while completed.load(std::sync::atomic::Ordering::Acquire) < total {
             if std::time::Instant::now() > deadline {
                 return Err(ArgosError::Message(
                     "payload encode workers did not complete".into(),
