@@ -16,6 +16,13 @@ pub(in crate::storage::raw::paged_metadata::objects) fn valid_namespace_block_si
 
 const MAX_DEPTH: usize = 1024;
 
+/// Budget for one compound write transaction. The write queue may collect up
+/// to 128 requests and 32 MiB into a group, so the compound path has to accept
+/// at least that much or every large group fails once as an aggregate and then
+/// retries per request, losing the grouping it was formed for.
+const MAX_COMPOUND_WRITES: usize = 128;
+const MAX_COMPOUND_WRITE_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InodeUpdate {
     pub mode: Option<u32>,
@@ -2048,11 +2055,12 @@ impl ManagedFilesystem {
         if writes.is_empty() {
             return Ok(());
         }
-        if writes.len() > 16
+        if writes.len() > MAX_COMPOUND_WRITES
             || writes
                 .iter()
-                .any(|(_, _, data)| data.len() > 4 * 1024 * 1024)
-            || writes.iter().map(|(_, _, data)| data.len()).sum::<usize>() > 4 * 1024 * 1024
+                .any(|(_, _, data)| data.len() > MAX_COMPOUND_WRITE_BYTES)
+            || writes.iter().map(|(_, _, data)| data.len()).sum::<usize>()
+                > MAX_COMPOUND_WRITE_BYTES
             || writes
                 .iter()
                 .map(|(ino, _, _)| ino)
@@ -2136,36 +2144,56 @@ impl ManagedFilesystem {
             node.xattrs.remove(ns::SECURITY_CAPABILITY);
             inodes.push(node);
         }
-        // Pass 1: encode every planned block concurrently. An encrypted pool
-        // binds the object ID into the nonce and associated data, and IDs are
-        // only assigned inside the ordered pass, so those pools keep the
-        // single-pass encoder.
+        // Pass 1: encode every planned block concurrently. Each block keeps the
+        // layout `preferred_layout` chose for its own inode, so tier placement
+        // and per-inode device subsets still decide where a block lands. Blocks
+        // are only batched together when their layouts agree, because the batch
+        // shares one layout; a mixed batch is split into runs of equal layout.
+        //
+        // An encrypted pool binds the object ID into the nonce and associated
+        // data, and IDs are only assigned inside the ordered pass, so those
+        // pools keep the single-pass encoder.
         let encrypted_pool = self.inner.active_key_epoch().ok().flatten().is_some();
         // A single block gains nothing from a batch and a 2.5 KiB write is one
         // block, so short writes stay on the direct encoder and pay no thread
         // or allocation overhead.
-        let encoded = if plan.len() < 2 || encrypted_pool {
-            None
-        } else {
-            let blocks = plan
-                .iter()
-                .map(|(_, bytes, _)| bytes.as_ref())
-                .collect::<Vec<_>>();
-            let layout = plan[0].2.clone();
-            Some(
-                self.inner
-                    .preencode_batch(&blocks, &layout, tx.id()?.saturating_add(1))?,
-            )
-        };
-        // Pass 2: allocate extents and record ownership in planned order.
-        for (index, (key, bytes, _)) in plan.into_iter().enumerate() {
-            let (object, payloads) = match &encoded {
-                Some(encoded) => {
-                    let (encoding, payloads) = encoded[index].clone();
-                    self.inner
-                        .stage_preencoded_record(&mut tx, &bytes, encoding, payloads)?
+        let batchable = plan.len() >= 2 && !encrypted_pool;
+        let mut encoded: Vec<Option<(FileBlock, Vec<Vec<u8>>)>> =
+            (0..plan.len()).map(|_| None).collect();
+        if batchable {
+            let mut start = 0usize;
+            while start < plan.len() {
+                let mut end = start + 1;
+                while end < plan.len() && plan[end].2 == plan[start].2 {
+                    end += 1;
                 }
-                None => self.inner.stage_native_record(&mut tx, &bytes, layout)?,
+                if end - start >= 2 {
+                    let blocks = plan[start..end]
+                        .iter()
+                        .map(|(_, bytes, _)| bytes.as_ref())
+                        .collect::<Vec<_>>();
+                    let encoded_run = self.inner.preencode_batch(
+                        &blocks,
+                        &plan[start].2,
+                        tx.id()?.saturating_add(1),
+                        false,
+                    )?;
+                    for (offset, value) in encoded_run.into_iter().enumerate() {
+                        encoded[start + offset] = Some(value);
+                    }
+                }
+                start = end;
+            }
+        }
+        // Pass 2: allocate extents and record ownership in planned order.
+        for (index, (key, bytes, placement)) in plan.into_iter().enumerate() {
+            let (object, payloads) = match encoded[index].take() {
+                Some((encoding, payloads)) => self
+                    .inner
+                    .stage_preencoded_record(&mut tx, &bytes, encoding, payloads)?,
+                None => self
+                    .inner
+                    .stage_native_record(&mut tx, &bytes, &placement)?,
             };
             mappings.insert(
                 key,
