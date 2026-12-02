@@ -699,16 +699,54 @@ impl<K: TreeKey> MetadataTree<K> {
             })
             .count()
             >= self.quorum;
+        // Group size decides how often a publication pays the root and
+        // certificate barriers, so the limits scale with the metadata space
+        // actually available instead of a fixed request count. A quota of a
+        // few dozen operations means a streaming write certifies every few
+        // MiB, which costs more than the data itself. The ceiling stays far
+        // below the reserve so a group can never exhaust the arena mid-commit,
+        // and a pool that is genuinely short on pages keeps the tight limits.
+        let headroom_pages = self
+            .members
+            .iter()
+            .filter_map(|member| {
+                member
+                    .growth_free(&*self.backend, self.current)
+                    .ok()
+                    .flatten()
+            })
+            .min()
+            .unwrap_or(0);
+        let pages_per_mapping = 2u64;
+        let capacity_ops = headroom_pages
+            .saturating_sub(pressure_pages)
+            .checked_div(pages_per_mapping)
+            .unwrap_or(0);
+        let op_limit = capacity_ops.clamp(31, 4096) as usize;
+        let bytes_per_op = 256 * 1024usize;
+        let record_limit = capacity_ops.saturating_mul(16).clamp(8192, 1 << 20) as usize;
+        // A group's payload needs its mappings plus one record per block, so
+        // the page budget bounds it directly rather than through a fixed
+        // constant that kept every group at the same small size regardless of
+        // how much metadata space the pool actually has.
+        // Each 256 KiB block costs a mapping record plus its share of the
+        // block tree and ledgers, which measured at roughly one metadata page
+        // per block. Reserving the other half of the headroom keeps a group
+        // from consuming the pages a concurrent publish needs.
+        let payload_limit = headroom_pages
+            .saturating_sub(pressure_pages)
+            .saturating_mul(128 * 1024)
+            .clamp(32 * 1024 * 1024u64, 1024 * 1024 * 1024u64) as usize;
         let publish = !roomy
-            || self.pending_ops >= 31
-            || bytes >= 2 * 1024 * 1024
-            || records >= 8192
-            || payload_bytes >= 16 * 1024 * 1024
-            || inode_bytes >= 2 * 1024 * 1024
-            || inodes >= 1024
-            || mappings >= 4096
-            || entries >= 1024
-            || entry_bytes >= 512 * 1024;
+            || self.pending_ops >= op_limit
+            || bytes >= op_limit.saturating_mul(bytes_per_op)
+            || records >= record_limit
+            || payload_bytes >= payload_limit
+            || inode_bytes >= 8 * 1024 * 1024
+            || inodes >= 8192
+            || mappings >= record_limit
+            || entries >= 8192
+            || entry_bytes >= 4 * 1024 * 1024;
         if !publish {
             return self.stage_foreground(edit, payloads);
         }

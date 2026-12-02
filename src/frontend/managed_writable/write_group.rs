@@ -6,11 +6,17 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     thread::{self, JoinHandle},
 };
-const MAX_GROUP: usize = 16;
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+// One group shares one allocation and publication pass, so it should cover a
+// useful slice of a streaming write rather than a few FUSE requests. The byte
+// ceiling keeps a single group bounded for a memory-constrained device.
+const MAX_GROUP: usize = 128;
+const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Group at least this much before waiting for more requests. Only a writer
 /// already streaming large blocks benefits from sharing an allocation pass.
-const RENDEZVOUS_MIN_BYTES: usize = 256 * 1024;
+const RENDEZVOUS_MIN_BYTES: usize = 1024 * 1024;
+/// Gap tolerated between two requests in one group. Bounds the latency a
+/// single small write can inherit from a neighbouring heavier stream.
+const GROUP_WINDOW: Duration = Duration::from_micros(500);
 type Outcome = std::result::Result<usize, Errno>;
 struct Job {
     ino: INodeNo,
@@ -86,7 +92,12 @@ fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
         let mut group = vec![first];
         let mut bytes = group[0].data.len();
         let mut inodes = BTreeSet::from([group[0].ino.0]);
-        let deadline = std::time::Instant::now() + Duration::from_micros(500);
+        // A group that keeps receiving work keeps its window. A fixed deadline
+        // from the first request caps every group at whatever the queue held in
+        // half a millisecond, which for a sequential writer is a few blocks no
+        // matter how fast it is. The window is the gap tolerance between two
+        // arrivals, and MAX_GROUP/MAX_BYTES bound the group itself.
+        let mut deadline = std::time::Instant::now() + GROUP_WINDOW;
         while group.len() < MAX_GROUP {
             let job = match backlog.pop_front() {
                 Some(job) => job,
@@ -122,6 +133,7 @@ fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
             inodes.insert(job.ino.0);
             bytes += job.data.len();
             group.push(job);
+            deadline = std::time::Instant::now() + GROUP_WINDOW;
         }
         execute(&mut state.write(), group);
     }
