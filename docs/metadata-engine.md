@@ -68,6 +68,28 @@ Recoverable capacity rejection restores the accepted overlay; ambiguous
 I/O or certification failure fences the writer. A crash can lose changes
 not covered by a successful durability barrier.
 
+### Parallel payload encoding
+
+Per-block integrity hashing dominated a sequential write. The engine digests
+payloads, metadata records, page identities and root certificates with BLAKE3,
+which runs at multiple GiB/s per core here against roughly 300 MiB/s for the
+SHA-256 it replaced on the same host; the digest width is still 32 bytes, so
+page trailers, record envelopes and key material keep their layout. SHA-256 and
+its assembly dependency are gone from the dependency graph.
+
+Encoding a block is pure with respect to the graph, so independent blocks are
+encoded on a persistent worker pool and only extent allocation stays ordered.
+The pool is created once rather than per batch, because a scoped thread per
+group cost a stack reservation and a wakeup for every few blocks. The write
+queue also gives the next request a short rendezvous window once a group is
+large enough to benefit, so one writer's back-to-back writes share one
+allocation pass instead of paying a transaction per FUSE request.
+
+An encrypted pool binds the object ID into the AEAD nonce and associated data,
+and IDs are assigned inside the ordered pass, so encrypted writes keep the
+single-pass encoder rather than re-encrypting a second time. The on-disk
+format, digests and verification levels are unchanged.
+
 ### Payload readback policy
 
 Every staged shard is hashed when it is encoded and that digest is part of the

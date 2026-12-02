@@ -8,6 +8,9 @@ use std::{
 };
 const MAX_GROUP: usize = 16;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Group at least this much before waiting for more requests. Only a writer
+/// already streaming large blocks benefits from sharing an allocation pass.
+const RENDEZVOUS_MIN_BYTES: usize = 256 * 1024;
 type Outcome = std::result::Result<usize, Errno>;
 struct Job {
     ino: INodeNo,
@@ -83,22 +86,28 @@ fn run(state: Arc<RwLock<State>>, receiver: Receiver<Job>) {
         let mut group = vec![first];
         let mut bytes = group[0].data.len();
         let mut inodes = BTreeSet::from([group[0].ino.0]);
-        // Deferred publication already amortizes certification across calls.
-        // Only strict mounts need a deliberate rendezvous interval.
-        let deferred = state.read().fs.deferred_metadata();
         let deadline = std::time::Instant::now() + Duration::from_micros(500);
         while group.len() < MAX_GROUP {
             let job = match backlog.pop_front() {
                 Some(job) => job,
                 None => {
-                    let received = if deferred {
-                        receiver.try_recv().ok()
-                    } else {
+                    // Wait for the next request only while the current group
+                    // is worth growing. Streaming writers issue large blocks
+                    // back to back, and `try_recv` misses the next one often
+                    // enough to leave every group at a handful of blocks,
+                    // which multiplies the per-group allocation and hashing
+                    // passes. Small writes gain nothing from waiting, so a
+                    // create followed by a short write does not pay a
+                    // rendezvous delay for a group it cannot use.
+                    let worth_waiting = bytes >= RENDEZVOUS_MIN_BYTES;
+                    let received = if worth_waiting {
                         receiver
                             .recv_timeout(
                                 deadline.saturating_duration_since(std::time::Instant::now()),
                             )
                             .ok()
+                    } else {
+                        receiver.try_recv().ok()
                     };
                     let Some(job) = received else {
                         break;
