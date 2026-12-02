@@ -10,6 +10,7 @@ use std::sync::Arc;
 mod autopilot;
 pub(crate) mod control;
 mod create_group;
+mod smart;
 mod write_group;
 use crate::frontend::fuse::*;
 use crate::storage::raw::paged_metadata::objects::{

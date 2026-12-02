@@ -395,3 +395,38 @@ fn statvfs_and_linux_device_number_helpers_are_checked() {
     assert_eq!(linux_major(dev), 259);
     assert_eq!(linux_minor(dev), 7);
 }
+
+#[test]
+fn background_smart_command_skips_standby_and_accepts_health_failure() {
+    use std::process::{Command, Stdio};
+    let run = |script: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]).stdout(Stdio::piped());
+        poll_smart_command(cmd, || false).unwrap()
+    };
+    assert!(run("printf '%s' '{\"smart_status\":{\"passed\":true}}'; exit 3").is_none());
+    assert!(run("printf '%s' '{}'; exit 5").is_none());
+    assert!(run("printf '%s' '{}'; exit 0").is_none());
+    let output = run("printf '%s' '{\"smart_status\":{\"passed\":false}}'; exit 8").unwrap();
+    let health = parse_smart_health(
+        &HealthCounters::default(),
+        &serde_json::from_slice(&output).unwrap(),
+        100.0,
+    );
+    assert!(health.smart_status_failed);
+    assert_eq!(health.last_smart_refresh_at, 100.0);
+}
+
+#[test]
+fn background_smart_command_cancels_without_waiting_for_device() {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "exec sleep 30"]).stdout(Stdio::piped());
+    let start = std::time::Instant::now();
+    let result = poll_smart_command(cmd, || {
+        start.elapsed() >= std::time::Duration::from_millis(100)
+    })
+    .unwrap();
+    assert!(result.is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}

@@ -27,12 +27,17 @@ pub(super) fn load_policy() -> Result<AutopilotPolicy> {
 pub(super) struct Worker {
     stop: Option<mpsc::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
+    smart: Option<super::smart::Worker>,
 }
 impl Worker {
     pub(super) fn start(
         state: Arc<RwLock<State>>,
         policy: AutopilotPolicy,
     ) -> std::io::Result<Self> {
+        let smart = policy
+            .smart_refresh_interval_seconds
+            .map(|seconds| super::smart::Worker::start(state.clone(), Duration::from_secs(seconds)))
+            .transpose()?;
         let (stop, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("argosfs-autopilot".into())
@@ -57,10 +62,14 @@ impl Worker {
         Ok(Self {
             stop: Some(stop),
             worker: Some(worker),
+            smart,
         })
     }
     pub(super) fn shutdown(&mut self) {
         self.stop.take();
+        if let Some(mut smart) = self.smart.take() {
+            smart.shutdown();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

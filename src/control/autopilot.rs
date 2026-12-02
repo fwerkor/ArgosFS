@@ -38,6 +38,9 @@ pub struct AutopilotPolicy {
     /// Background whole-file deduplication; no foreground write index.
     #[serde(default)]
     pub deduplicate: bool,
+    /// Background SMART polling. Null disables it; omission uses the default.
+    #[serde(default = "default_smart_refresh_interval")]
+    pub smart_refresh_interval_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -74,6 +77,10 @@ pub struct ScrubSchedulePolicy {
     pub max_damaged_per_page: Option<u64>,
 }
 
+fn default_smart_refresh_interval() -> Option<u64> {
+    Some(6 * 60 * 60)
+}
+
 impl Default for AutopilotPolicy {
     fn default() -> Self {
         Self {
@@ -86,6 +93,7 @@ impl Default for AutopilotPolicy {
             failure_handling: FailureHandlingPolicy::default(),
             scrub: ScrubSchedulePolicy::default(),
             deduplicate: false,
+            smart_refresh_interval_seconds: default_smart_refresh_interval(),
         }
     }
 }
@@ -270,6 +278,11 @@ impl AutopilotPolicy {
         if !(0.0..=100.0).contains(&self.failure_handling.risk_threshold) {
             return Err(ArgosError::Invalid(
                 "failure_handling.risk_threshold must be within 0..=100".to_string(),
+            ));
+        }
+        if self.smart_refresh_interval_seconds == Some(0) {
+            return Err(ArgosError::Invalid(
+                "smart_refresh_interval_seconds must be positive when set".into(),
             ));
         }
         if self.scrub.interval_seconds == Some(0) {

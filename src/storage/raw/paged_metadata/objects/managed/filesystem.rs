@@ -933,12 +933,24 @@ impl ManagedFilesystem {
         id: &str,
         record: MemberObservation,
     ) -> Result<()> {
-        if !self.inner.regions.contains_key(id) {
-            return Err(invalid("unknown observed member"));
+        self.set_member_observations(BTreeMap::from([(id.to_owned(), record)]))
+    }
+
+    pub(crate) fn set_member_observations(
+        &mut self,
+        updates: BTreeMap<String, MemberObservation>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
         }
-        record.validate()?;
         let mut records = self.member_observations()?;
-        records.insert(id.to_owned(), record);
+        for (id, record) in updates {
+            if !self.inner.regions.contains_key(&id) {
+                return Err(invalid("unknown observed member"));
+            }
+            record.validate()?;
+            records.insert(id, record);
+        }
         let mut tx = self.edit()?;
         tx.put(observations_key(), &records)?;
         let changes = tx.finish()?;

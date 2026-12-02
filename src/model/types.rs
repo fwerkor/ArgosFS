@@ -388,7 +388,7 @@ pub struct HealthCounters {
     pub recent_io_error_delta_at: f64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct DiskProbe {
     pub class: DiskClass,
     pub backing_device: Option<PathBuf>,

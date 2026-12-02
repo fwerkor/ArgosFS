@@ -94,8 +94,19 @@ field defaults (`scrub.interval_seconds: null` disables scheduled scrubs;
 Set `mode: "observe"` to disable the discretionary worker. Invalid policy
 files are reported and disable the worker rather than preventing root boot.
 
-The worker attempts bounded steps once per second while idle; health
-observations use existing member health records, not a new SMART subprocess.
+The worker attempts bounded steps once per second while idle. A separate
+SMART worker discovers physical backing devices and automatically refreshes
+their health at mount startup and every six hours thereafter. Set
+`smart_refresh_interval_seconds` to another positive interval or `null`
+to disable automatic SMART collection. Physical disks backing multiple
+members are queried once per sweep; unsupported devices, absent smartctl,
+and standby disks are skipped without treating their counters as fresh.
+Non-NVMe probes request standby/power-check skipping via smartctl; support
+for avoiding wakeups depends on the drive and transport. No data benchmark
+or SMART self-test is started. External probes run outside the transaction
+lock, and valid updates are published together in a metadata transaction.
+For CapOS early-root mounts, the SMART thread follows PID 1's new root
+after handoff, without changing the filesystem daemon's root.
 Safe, balanced and aggressive modes process up to 8, 32 and 64 objects in
 a step. Payload rate limits reduce those budgets conservatively; the
 foreground p99 pause option remains unavailable until certified-engine latency
@@ -124,8 +135,8 @@ reported SMART endurance (when available), and passive Linux block-device
 busy-time samples determine how quickly a single relocation credit accrues.
 The worker consumes at most one credit per step, does not accumulate bursts,
 and yields to foreground writes. Missing disk counters fall back to mount
-activity and available health/capacity observations. SMART values are the
-existing health observations, not fresh SMART probes. There is no default
+activity and available health/capacity observations. SMART values come from the most recently completed automatic or manual
+refresh; stale or unavailable wear readings are not used. There is no default
 daily byte ceiling or universal minimum file age. Operators can optionally
 set `background_io.max_migration_bytes_per_day` (estimated physical payload
 bytes per UTC day; omitted means unlimited) and existing read/write rate
