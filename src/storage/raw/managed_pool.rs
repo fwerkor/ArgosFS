@@ -169,6 +169,21 @@ pub struct ManagedPool {
     backend: FileBlockBackend,
     io: PoolIo,
 }
+/// Immutable identity of a mounted member at the start of an external probe.
+#[derive(Clone)]
+pub(crate) struct SmartTarget {
+    pub disk_id: String,
+    pub device_uuid: Uuid,
+    pub path: PathBuf,
+}
+
+pub(crate) struct SmartSample {
+    pub target: SmartTarget,
+    pub probe: crate::types::DiskProbe,
+    pub json: Option<Vec<u8>>,
+    pub collected_at: f64,
+}
+
 impl ManagedPool {
     /// Never overwrites a recognized pool or a nonzero protected region.
     /// Fresh format only: no force option or in-place migration.
@@ -527,6 +542,95 @@ impl ManagedPool {
                 Ok(crate::health::risk_report(&disk, &disk.path))
             })
             .collect()
+    }
+
+    pub(crate) fn smart_targets(&self) -> Result<Vec<SmartTarget>> {
+        let devices = self.member_devices()?;
+        Ok(self
+            .epoch
+            .members
+            .iter()
+            .filter_map(|sb| {
+                let dev = devices.iter().find(|dev| {
+                    dev.device_id == sb.disk_id && dev.status == crate::types::DiskStatus::Online
+                })?;
+                Some(SmartTarget {
+                    disk_id: sb.disk_id.clone(),
+                    device_uuid: sb.device_uuid,
+                    path: dev.path.clone(),
+                })
+            })
+            .collect())
+    }
+
+    /// Merge external probe results into the current observation, preserving
+    /// concurrent policy changes and rejecting a replaced member's sample.
+    /// One transaction per batch, not one sync per disk.
+    pub(crate) fn publish_smart_samples(&mut self, samples: Vec<SmartSample>) -> Result<()> {
+        let current = self.smart_targets()?;
+        let mut updates = BTreeMap::new();
+        for sample in samples {
+            let target = sample.target;
+            if !current.iter().any(|t| {
+                t.disk_id == target.disk_id
+                    && t.device_uuid == target.device_uuid
+                    && t.path == target.path
+            }) {
+                continue;
+            }
+            let mut observation = self.observation(&target.disk_id)?;
+            let mut probe = sample.probe;
+            if probe.backing_device.is_none() {
+                continue;
+            }
+            // Passive discovery must not erase earlier benchmark results.
+            if observation.probe.backing_device == probe.backing_device {
+                probe.measured_read_mib_s = observation.probe.measured_read_mib_s;
+                probe.measured_write_mib_s = observation.probe.measured_write_mib_s;
+                probe.measured_read_latency_ms = observation.probe.measured_read_latency_ms;
+                probe.measured_write_latency_ms = observation.probe.measured_write_latency_ms;
+                if probe.measured_read_mib_s != 0.0 || probe.measured_write_mib_s != 0.0 {
+                    probe.recommended_weight = observation.probe.recommended_weight;
+                    probe.recommended_tier = observation.probe.recommended_tier;
+                }
+                // Live free-space counters are separate from device discovery.
+                probe.available_bytes = observation.probe.available_bytes;
+            }
+            let changed = observation.probe != probe;
+            observation.probe = probe;
+            let refreshed = if let Some(json) = sample
+                .json
+                .filter(|_| sample.collected_at > observation.health.last_smart_refresh_at)
+            {
+                let value: serde_json::Value = serde_json::from_slice(&json)?;
+                let health = crate::health::parse_smart_health(
+                    &observation.health,
+                    &value,
+                    sample.collected_at,
+                );
+                if !health.smart_fields_observed.is_empty()
+                    || value
+                        .pointer("/smart_status/passed")
+                        .and_then(serde_json::Value::as_bool)
+                        .is_some()
+                {
+                    observation.health = health;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed || refreshed {
+                updates.insert(target.disk_id, observation);
+            }
+        }
+        if !updates.is_empty() {
+            self.ensure_metadata_headroom(512)?;
+            self.fs.set_member_observations(updates)?;
+        }
+        Ok(())
     }
 
     pub fn refresh_member_probe(&mut self, disk: &str) -> Result<crate::types::DiskProbe> {

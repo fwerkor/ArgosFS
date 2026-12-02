@@ -607,6 +607,9 @@ main() {
 	chmod 700 "$control_dir" || emergency "cannot protect root control directory"
 	control_socket="$control_dir/root.sock"
 	[ ! -e "$control_socket" ] || emergency "root control socket already exists"
+	# SMART tools and sysfs live in the real root after switch_root.
+	# Only the daemon's telemetry worker follows that root.
+	export ARGOSFS_SMART_FOLLOW_INIT_ROOT=1
 	mount_log="$run_dir/argosfs-mount.log"
 	rm -f "$mount_log"
 	if command -v setsid >/dev/null 2>&1; then

@@ -38,6 +38,9 @@ pub struct AutopilotPolicy {
     /// Background whole-file deduplication; no foreground write index.
     #[serde(default)]
     pub deduplicate: bool,
+    /// Background SMART polling. Null disables it; omission uses the default.
+    #[serde(default = "default_smart_refresh_interval")]
+    pub smart_refresh_interval_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -74,6 +77,10 @@ pub struct ScrubSchedulePolicy {
     pub max_damaged_per_page: Option<u64>,
 }
 
+fn default_smart_refresh_interval() -> Option<u64> {
+    Some(6 * 60 * 60)
+}
+
 impl Default for AutopilotPolicy {
     fn default() -> Self {
         Self {
@@ -86,6 +93,7 @@ impl Default for AutopilotPolicy {
             failure_handling: FailureHandlingPolicy::default(),
             scrub: ScrubSchedulePolicy::default(),
             deduplicate: false,
+            smart_refresh_interval_seconds: default_smart_refresh_interval(),
         }
     }
 }
@@ -96,6 +104,9 @@ pub struct BackgroundIoPolicy {
     pub max_read_mib_s: Option<f64>,
     #[serde(default)]
     pub max_write_mib_s: Option<f64>,
+    /// Optional discretionary migration ceiling, in estimated physical bytes per UTC day.
+    #[serde(default)]
+    pub max_migration_bytes_per_day: Option<u64>,
     #[serde(default = "default_foreground_latency_target_ms")]
     pub target_foreground_p99_ms: f64,
     #[serde(default)]
@@ -109,6 +120,7 @@ impl Default for BackgroundIoPolicy {
         Self {
             max_read_mib_s: None,
             max_write_mib_s: None,
+            max_migration_bytes_per_day: None,
             target_foreground_p99_ms: default_foreground_latency_target_ms(),
             pause_if_foreground_p99_ms: None,
             pause_if_loadavg_gt: None,
@@ -266,6 +278,11 @@ impl AutopilotPolicy {
         if !(0.0..=100.0).contains(&self.failure_handling.risk_threshold) {
             return Err(ArgosError::Invalid(
                 "failure_handling.risk_threshold must be within 0..=100".to_string(),
+            ));
+        }
+        if self.smart_refresh_interval_seconds == Some(0) {
+            return Err(ArgosError::Invalid(
+                "smart_refresh_interval_seconds must be positive when set".into(),
             ));
         }
         if self.scrub.interval_seconds == Some(0) {

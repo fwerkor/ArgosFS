@@ -192,6 +192,63 @@ pub(in crate::storage::raw::paged_metadata::objects) fn observations_key() -> Ty
     key(LIFECYCLE, b"member-observations")
 }
 
+/// Volatile, bounded candidate index for a mounted dedup sweep. It is
+/// deliberately not maintained by foreground transactions.
+#[derive(Default)]
+pub(crate) struct OnlineDedup {
+    after: u64,
+    candidates: BTreeMap<(u64, crate::types::StorageTier, bool, String), u64>,
+    pair: Option<(u64, u64, u64, u64)>, // source, destination, size, next offset
+}
+
+/// Use policy-relative inactivity rather than a universal minimum age.
+/// A cold demotion must also respect the last metadata change; promotion
+/// can happen immediately when the configured policy calls for it.
+fn online_tier_target(
+    node: &NamespaceInode,
+    policy: &crate::control::autopilot::TierPolicy,
+    now: u64,
+) -> crate::types::StorageTier {
+    use crate::types::StorageTier;
+    let target = policy.classify(
+        false,
+        node.size,
+        node.boot_critical,
+        now,
+        node.atime_ns,
+        node.mtime_ns,
+    );
+    if !node.boot_critical
+        && target == StorageTier::Cold
+        && node.storage_class != StorageTier::Cold
+        && policy.policies.cold_after_seconds.is_some_and(|seconds| {
+            now.saturating_sub(node.ctime_ns) < seconds.saturating_mul(1_000_000_000)
+        })
+    {
+        return node.storage_class;
+    }
+    // Admission hysteresis uses the configured size threshold as its scale.
+    // Existing hot files keep their place up to the specified upper bound.
+    if !node.boot_critical
+        && target == StorageTier::Hot
+        && node.storage_class != StorageTier::Hot
+        && policy
+            .policies
+            .hot_max_bytes
+            .is_some_and(|max| node.size > max - max / 10)
+    {
+        node.storage_class
+    } else {
+        target
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OnlineTier {
+    after: u64,
+    current: Option<(u64, u64, u64, bool, crate::types::StorageTier)>, // inode, ctime, offset, skipped, target
+}
+
 pub struct ManagedFilesystem {
     inner: ManagedObjectGraph,
     leased: bool,
@@ -406,11 +463,21 @@ impl ManagedFilesystem {
     pub fn start_scrub(&mut self, repair: Option<ObjectLayout>) -> Result<ScrubProgress> {
         self.inner.start_scrub(repair)
     }
+    pub(crate) fn start_scrub_original(&mut self) -> Result<ScrubProgress> {
+        self.inner.start_scrub_original()
+    }
     pub fn scrub_progress(&self) -> Result<Option<ScrubProgress>> {
         self.inner.scrub_progress()
     }
     pub fn scrub_step(&mut self, budget: usize) -> Result<(ScrubProgress, ScrubPage)> {
         self.inner.scrub_step(budget)
+    }
+    pub(crate) fn scrub_step_with_limit(
+        &mut self,
+        budget: usize,
+        max_damaged: Option<u64>,
+    ) -> Result<(ScrubProgress, ScrubPage)> {
+        self.inner.scrub_step_with_limit(budget, max_damaged)
     }
     pub fn scrub_page(
         &mut self,
@@ -873,12 +940,24 @@ impl ManagedFilesystem {
         id: &str,
         record: MemberObservation,
     ) -> Result<()> {
-        if !self.inner.regions.contains_key(id) {
-            return Err(invalid("unknown observed member"));
+        self.set_member_observations(BTreeMap::from([(id.to_owned(), record)]))
+    }
+
+    pub(crate) fn set_member_observations(
+        &mut self,
+        updates: BTreeMap<String, MemberObservation>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
         }
-        record.validate()?;
         let mut records = self.member_observations()?;
-        records.insert(id.to_owned(), record);
+        for (id, record) in updates {
+            if !self.inner.regions.contains_key(&id) {
+                return Err(invalid("unknown observed member"));
+            }
+            record.validate()?;
+            records.insert(id, record);
+        }
         let mut tx = self.edit()?;
         tx.put(observations_key(), &records)?;
         let changes = tx.finish()?;
@@ -2631,6 +2710,268 @@ impl ManagedFilesystem {
     pub fn tier_usage(&self) -> Result<BTreeMap<crate::types::StorageTier, audit::TierUsage>> {
         Ok(self.inner.audit()?.tiers)
     }
+    /// One bounded online dedup step. Candidates use size and the first
+    /// mapped object's digest; subsequent blocks are independently compared
+    /// under the mount lock, so concurrent changes cannot cause false matches.
+    /// Returns (finished, logical bytes shared).
+    pub(crate) fn online_dedup_step(
+        &mut self,
+        sweep: &mut OnlineDedup,
+        budget: usize,
+    ) -> Result<(bool, u64)> {
+        if let Some((src, dst, size, mut offset)) = sweep.pair.take() {
+            let tx = self.edit()?;
+            let (Some(NsValue::Inode(a)), Some(NsValue::Inode(b))) = (
+                tx.ns_get("live", &NsKey::Inode(src))?,
+                tx.ns_get("live", &NsKey::Inode(dst))?,
+            ) else {
+                return Ok((false, 0));
+            };
+            if a.size != size
+                || b.size != size
+                || a.links == 0
+                || b.links == 0
+                || a.storage_class != b.storage_class
+                || a.boot_critical != b.boot_critical
+            {
+                return Ok((false, 0));
+            }
+            drop(tx);
+            let mut updates = BTreeMap::new();
+            let mut bytes = 0u64;
+            let mut verified = BTreeSet::new();
+            for _ in 0..budget {
+                let Some(next) = self.inner.graph.seek_mapping("live", src, offset, false)? else {
+                    offset = size;
+                    break;
+                };
+                if next >= size {
+                    offset = size;
+                    break;
+                }
+                offset = next.saturating_add(self.block_size);
+                let source = BlockKey {
+                    inode: src,
+                    offset: next,
+                };
+                let target = BlockKey {
+                    inode: dst,
+                    offset: next,
+                };
+                if let Some(mapping) = self.match_dedup_block(source, target, &mut verified)? {
+                    bytes = bytes.saturating_add(mapping.length);
+                    updates.insert(target, mapping);
+                }
+            }
+            if !updates.is_empty() {
+                self.publish_shared_mappings(updates)?;
+            }
+            if offset < size {
+                sweep.pair = Some((src, dst, size, offset));
+            }
+            return Ok((false, bytes));
+        }
+        let page = self.edit()?.ns_inode_page("live", sweep.after, 64)?;
+        if page.is_empty() {
+            return Ok((true, 0));
+        }
+        for node in page {
+            sweep.after = node.id;
+            if node.kind != NamespaceKind::File || node.links == 0 || node.size == 0 {
+                continue;
+            }
+            let Some(offset) = self.inner.graph.seek_mapping("live", node.id, 0, false)? else {
+                continue;
+            };
+            let object = self
+                .inner
+                .graph
+                .resolve(
+                    "live",
+                    BlockKey {
+                        inode: node.id,
+                        offset,
+                    },
+                )?
+                .ok_or_else(|| corrupt("missing online dedup candidate"))?;
+            let key = (
+                node.size,
+                node.storage_class,
+                node.boot_critical,
+                format!("{offset}:{}:{}", object.length, object.digest),
+            );
+            if let Some(&source) = sweep.candidates.get(&key) {
+                if source != node.id {
+                    // A deleted or changed representative is harmless; use
+                    // the current inode as representative on the next sweep.
+                    let existing = self.edit()?.ns_get("live", &NsKey::Inode(source))?;
+                    if matches!(existing, Some(NsValue::Inode(ref n)) if n.links != 0 && n.size == node.size)
+                    {
+                        sweep.pair = Some((source, node.id, node.size, 0));
+                        return Ok((false, 0));
+                    }
+                    sweep.candidates.insert(key, node.id);
+                }
+            } else if sweep.candidates.len() < 65_536 {
+                sweep.candidates.insert(key, node.id);
+            }
+        }
+        Ok((false, 0))
+    }
+
+    /// Bounded discretionary tier migration. Only stable files whose
+    /// physical placement actually changes are considered. Shared objects
+    /// are left in place rather than spending space to split them.
+    pub(crate) fn online_tier_step(
+        &mut self,
+        sweep: &mut OnlineTier,
+        policy: &crate::control::autopilot::TierPolicy,
+        base: &ObjectLayout,
+        now: u64,
+    ) -> Result<(bool, u64)> {
+        let observations = self.member_observations()?;
+        if !observations.values().any(|o| o.tier.is_some()) {
+            return Ok((true, 0));
+        }
+        let (node, mut offset, mut skipped) = if let Some((id, ctime, offset, skipped, target)) =
+            sweep.current.take()
+        {
+            let Some(NsValue::Inode(node)) = self.edit()?.ns_get("live", &NsKey::Inode(id))? else {
+                return Ok((false, 0));
+            };
+            if node.ctime_ns != ctime
+                || node.links == 0
+                || online_tier_target(&node, policy, now) != target
+            {
+                return Ok((false, 0));
+            }
+            (*node, offset, skipped)
+        } else {
+            let page = self.edit()?.ns_inode_page("live", sweep.after, 64)?;
+            if page.is_empty() {
+                return Ok((true, 0));
+            }
+            let mut candidate = None;
+            for node in page {
+                sweep.after = node.id;
+                if node.kind == NamespaceKind::File
+                    && node.links != 0
+                    && online_tier_target(&node, policy, now) != node.storage_class
+                {
+                    candidate = Some(node);
+                    break;
+                }
+            }
+            let Some(node) = candidate else {
+                return Ok((false, 0));
+            };
+            (node, 0, false)
+        };
+        let to = online_tier_target(&node, policy, now);
+        if to == node.storage_class {
+            return Ok((false, 0));
+        }
+        // A missing destination tier offers no placement benefit.
+        if !base.devices.iter().any(|id| {
+            observations
+                .get(id)
+                .and_then(|o| o.tier)
+                .unwrap_or_default()
+                == to
+        }) {
+            return Ok((false, 0));
+        }
+        let Some(template) = policy.tier_layout(to, base) else {
+            return Ok((false, 0));
+        };
+        let next = preferred_layout(&template, &observations, to, node.id);
+        let desired = next.devices.iter().collect::<BTreeSet<_>>();
+        let mut moved = 0;
+        // One physical rewrite at most; skip at most 16 matching blocks.
+        for _ in 0..16 {
+            let Some(at) = self
+                .inner
+                .graph
+                .seek_mapping("live", node.id, offset, false)?
+            else {
+                if !skipped {
+                    self.inner.set_storage_class(node.id, to)?;
+                }
+                return Ok((false, moved));
+            };
+            offset = at.saturating_add(self.block_size);
+            let object = self
+                .inner
+                .graph
+                .resolve(
+                    "live",
+                    BlockKey {
+                        inode: node.id,
+                        offset: at,
+                    },
+                )?
+                .ok_or_else(|| corrupt("missing tier candidate"))?;
+            let encoding = &object.placement.encoding;
+            let disks = encoding
+                .shards
+                .iter()
+                .map(|s| &s.disk_id)
+                .collect::<BTreeSet<_>>();
+            if disks == desired
+                && codec::geometry(encoding)? == (next.data_shards, next.parity_shards)
+            {
+                // A label-only rewrite has no placement benefit.
+                if encoding.storage_class != to {
+                    skipped = true;
+                }
+                continue;
+            }
+            // An actual increase in target-tier placement is required, not
+            // merely a different hash-selected set of disks or a new label.
+            let member_tier = |id: &str| {
+                observations
+                    .get(id)
+                    .and_then(|o| o.tier)
+                    .unwrap_or_default()
+            };
+            let old_preferred = disks.iter().filter(|id| member_tier(id) == to).count();
+            let new_preferred = desired.iter().filter(|id| member_tier(id) == to).count();
+            let (_, old_parity) = codec::geometry(encoding)?;
+            if new_preferred * disks.len() <= old_preferred * desired.len()
+                || next.parity_shards < old_parity
+            {
+                skipped = true;
+                continue;
+            }
+            // Do not fill a destination to perform optional maintenance.
+            // Use conservative per-shard allocation, including alignment.
+            let shard_bytes = object
+                .length
+                .saturating_add(16)
+                .div_ceil(next.data_shards as u64);
+            if self.capacity_usage()?.iter().any(|usage| {
+                if !desired.iter().any(|id| **id == usage.disk_id) {
+                    return false;
+                }
+                let align = self.inner.regions[&usage.disk_id].block_size;
+                let cost = shard_bytes.div_ceil(align).saturating_mul(align);
+                usage.free <= cost
+            }) {
+                skipped = true;
+                continue;
+            }
+            if required::<u64>(&self.inner.graph.tree, id_key(OBJECT_REF, object.id))? > 1 {
+                skipped = true;
+                continue;
+            }
+            self.inner.reencode_object(object.id, &next)?;
+            moved = object.length;
+            break;
+        }
+        sweep.current = Some((node.id, node.ctime_ns, offset, skipped, to));
+        Ok((false, moved))
+    }
+
     /// Discover whole-file duplicates using the existing authenticated raw
     /// SHA-256 digests. Sparse holes are represented by absent mappings.
     /// The scan is maintenance-only; foreground writes maintain no index.
@@ -2735,64 +3076,12 @@ impl ManagedFilesystem {
                 inode: dst,
                 offset: next,
             };
-            let source_mapping = self
-                .inner
-                .graph
-                .lookup("live", source)?
-                .ok_or_else(|| corrupt("missing dedup source"))?;
-            let Some(target_mapping) = self.inner.graph.lookup("live", target)? else {
+            let Some(mapping) = self.match_dedup_block(source, target, verified)? else {
                 continue;
             };
-            if source_mapping == target_mapping || source_mapping.length != target_mapping.length {
-                continue;
-            }
-            let a: Object = required(
-                &self.inner.graph.tree,
-                id_key(OBJECT, source_mapping.object),
-            )?;
-            let b: Object = required(
-                &self.inner.graph.tree,
-                id_key(OBJECT, target_mapping.object),
-            )?;
-            if a.length != b.length || a.digest != b.digest {
-                continue;
-            }
-            let ae = &a.placement.encoding;
-            let be = &b.placement.encoding;
-            // Never change a file's existing redundancy, encryption epoch,
-            // or tier placement as a side effect of deduplication.
-            if ae.storage_class != be.storage_class
-                || ae.layout_id != be.layout_id
-                || encoding_epoch(ae)? != encoding_epoch(be)?
-                || ae
-                    .shards
-                    .iter()
-                    .map(|s| &s.disk_id)
-                    .collect::<BTreeSet<_>>()
-                    != be
-                        .shards
-                        .iter()
-                        .map(|s| &s.disk_id)
-                        .collect::<BTreeSet<_>>()
-            {
-                continue;
-            }
-            // Only matching candidates require I/O. Verify the retained
-            // object before discarding an independently stored copy.
-            if verified.insert(a.id) {
-                self.inner
-                    .read_plain("live", source)?
-                    .ok_or_else(|| corrupt("missing retained dedup payload"))?;
-            }
-            updates.insert(
-                target,
-                Mapping {
-                    object: a.id,
-                    length: a.length,
-                },
-            );
+            updates.insert(target, mapping);
             total += 1;
-            bytes = bytes.saturating_add(a.length);
+            bytes = bytes.saturating_add(mapping.length);
             if updates.len() == 256 {
                 self.publish_shared_mappings(std::mem::take(&mut updates))?;
             }
@@ -2801,6 +3090,67 @@ impl ManagedFilesystem {
             self.publish_shared_mappings(updates)?;
         }
         Ok((total, bytes))
+    }
+
+    fn match_dedup_block(
+        &self,
+        source: BlockKey,
+        target: BlockKey,
+        verified: &mut BTreeSet<u64>,
+    ) -> Result<Option<Mapping>> {
+        let source_mapping = self
+            .inner
+            .graph
+            .lookup("live", source)?
+            .ok_or_else(|| corrupt("missing dedup source"))?;
+        let Some(target_mapping) = self.inner.graph.lookup("live", target)? else {
+            return Ok(None);
+        };
+        if source_mapping == target_mapping || source_mapping.length != target_mapping.length {
+            return Ok(None);
+        }
+        let a: Object = required(
+            &self.inner.graph.tree,
+            id_key(OBJECT, source_mapping.object),
+        )?;
+        let b: Object = required(
+            &self.inner.graph.tree,
+            id_key(OBJECT, target_mapping.object),
+        )?;
+        if a.length != b.length || a.digest != b.digest {
+            return Ok(None);
+        }
+        let ae = &a.placement.encoding;
+        let be = &b.placement.encoding;
+        // Never change a file's existing redundancy, encryption epoch,
+        // or tier placement as a side effect of deduplication.
+        if ae.storage_class != be.storage_class
+            || ae.layout_id != be.layout_id
+            || encoding_epoch(ae)? != encoding_epoch(be)?
+            || ae
+                .shards
+                .iter()
+                .map(|s| &s.disk_id)
+                .collect::<BTreeSet<_>>()
+                != be
+                    .shards
+                    .iter()
+                    .map(|s| &s.disk_id)
+                    .collect::<BTreeSet<_>>()
+        {
+            return Ok(None);
+        }
+        // Only matching candidates require I/O. Verify the retained
+        // object before discarding an independently stored copy.
+        if verified.insert(a.id) {
+            self.inner
+                .read_plain("live", source)?
+                .ok_or_else(|| corrupt("missing retained dedup payload"))?;
+        }
+        Ok(Some(Mapping {
+            object: a.id,
+            length: a.length,
+        }))
     }
 
     fn publish_shared_mappings(&mut self, updates: BTreeMap<BlockKey, Mapping>) -> Result<()> {
@@ -2989,4 +3339,56 @@ pub struct TierMigrationReport {
     pub scanned: u64,
     pub migrated: u64,
     pub skipped: u64,
+}
+
+#[cfg(test)]
+mod online_tier_tests {
+    use super::*;
+    use crate::control::autopilot::{PlacementPolicy, TierPolicy};
+    use crate::types::StorageTier;
+
+    #[test]
+    fn tier_hysteresis_and_cold_migration_timestamp_do_not_bounce() {
+        let mut node: NamespaceInode = serde_json::from_value(serde_json::json!({
+            "id": 2, "kind": "File", "mode": 384, "uid": 0, "gid": 0,
+            "size": 95, "links": 1, "parent": 1, "subdirs": 0,
+            "atime_ns": 0, "mtime_ns": 0, "ctime_ns": 0, "symlink": null,
+            "xattrs": {}, "rdev": 0, "quota_limit": null, "quota_used": 0,
+            "posix_acl_access": null, "posix_acl_default": null,
+            "boot_critical": false, "storage_class": "warm"
+        }))
+        .unwrap();
+        let policy = TierPolicy {
+            policies: PlacementPolicy {
+                hot_max_bytes: Some(100),
+                cold_after_seconds: Some(10),
+                ..Default::default()
+            },
+            paths: Default::default(),
+        };
+        assert_eq!(online_tier_target(&node, &policy, 1), StorageTier::Warm);
+        node.size = 90;
+        assert_eq!(online_tier_target(&node, &policy, 1), StorageTier::Hot);
+        node.storage_class = StorageTier::Hot;
+        node.size = 95;
+        assert_eq!(online_tier_target(&node, &policy, 1), StorageTier::Hot);
+        node.size = 101;
+        assert_eq!(online_tier_target(&node, &policy, 1), StorageTier::Warm);
+        let now = 20_000_000_000;
+        node.ctime_ns = now - 1;
+        assert_eq!(online_tier_target(&node, &policy, now), StorageTier::Hot);
+        node.ctime_ns = 0;
+        assert_eq!(online_tier_target(&node, &policy, now), StorageTier::Cold);
+        node.storage_class = StorageTier::Cold;
+        node.ctime_ns = now;
+        assert_eq!(
+            online_tier_target(&node, &policy, now + 1),
+            StorageTier::Cold
+        );
+        node.mtime_ns = now;
+        assert_eq!(
+            online_tier_target(&node, &policy, now + 1),
+            StorageTier::Warm
+        );
+    }
 }

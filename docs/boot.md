@@ -46,21 +46,15 @@ The CapOS integration additionally supports device autoscan, kernel command-line
 selection, recovery modes, emergency shells, and runtime mount preparation. See
 `docs/capos-rootfs.md` and `integrations/capos/`.
 
-## Host-backend autopilot example
+## Autopilot
 
-`autopilot` currently operates on a host-backend volume directory. It is not the
-root-pool selector used by `mount-root`:
+Writable live-pool FUSE mounts, including `mount-root` on CapOS, run
+Autopilot inside the mount daemon. No separate service or device reopen is
+required. Read-only and non-live view mounts do not run discretionary
+maintenance. The worker stops before the final unmount sync.
 
-```ini
-[Unit]
-Description=ArgosFS host-volume autopilot
-After=local-fs.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/sbin/argosfs autopilot /var/lib/argosfs/dev-volume --interval 60
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-```
+For an **unmounted** pool, run an explicit maintenance pass with
+`argosfs autopilot ROOT --once` or continuously with
+`argosfs autopilot ROOT --interval 60`. The generic systemd unit is an
+offline-volume example; do not enable it for a pool owned by a mount.
+See [Self-driving model](self-driving-model.md) for online policy and limits.

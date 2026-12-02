@@ -40,12 +40,19 @@ pub struct ScrubProgress {
     pub converting: bool,
     pub failed: u64,
     pub complete: bool,
+    /// Automatic maintenance stopped after exceeding a damage threshold.
+    /// Explicit scrub steps may resume the sweep.
+    #[serde(default)]
+    pub halted: bool,
     /// Wall-clock completion time, in nanoseconds since the epoch. The
     /// periodic scrub schedule compares this against its interval; a sweep
     /// that never completed carries `None`.
     #[serde(default)]
     pub completed_at_ns: Option<u64>,
     pub repair_layout: Option<ObjectLayout>,
+    /// Scheduled scrubs repair damage without changing the original geometry.
+    #[serde(default)]
+    pub repair_original: bool,
     pub last_error: Option<(u64, String)>,
 }
 pub(in crate::storage::raw::paged_metadata::objects) fn scrub_key() -> TypedKey {
@@ -66,6 +73,7 @@ impl ScrubProgress {
                 .rekey_epoch
                 .is_some_and(|epoch| epoch == 0 || self.repair_layout.is_none())
             || self.rekey_epoch.is_none() && self.rekeyed != 0
+            || self.repair_original && self.repair_layout.is_some()
             || self
                 .last_error
                 .as_ref()
@@ -129,7 +137,7 @@ impl ManagedObjectGraph {
         budget: usize,
         repair_layout: Option<&ObjectLayout>,
     ) -> Result<ScrubPage> {
-        self.scrub_page_until(after, budget, repair_layout, None, None)
+        self.scrub_page_until(after, budget, repair_layout, None, None, false)
     }
     fn scrub_page_until(
         &mut self,
@@ -138,6 +146,7 @@ impl ManagedObjectGraph {
         repair_layout: Option<&ObjectLayout>,
         end: Option<u64>,
         rekey_epoch: Option<u64>,
+        repair_original: bool,
     ) -> Result<ScrubPage> {
         let (mut objects, mut more) = self.objects_page(after, budget)?;
         if let Some(end) = end {
@@ -162,9 +171,24 @@ impl ManagedObjectGraph {
             }
             match self.decode_object_mode(object.id, encoding, shards, rekey_epoch.is_some()) {
                 Ok(data) => {
-                    if let Some(layout) = repair_layout.filter(|_| damaged || rekey) {
+                    let repair = if let Some(layout) = repair_layout.filter(|_| damaged || rekey) {
                         let mut layout = layout.clone();
-                        layout.tier = object.placement.encoding.storage_class;
+                        layout.tier = encoding.storage_class;
+                        Some(layout)
+                    } else if repair_original && damaged {
+                        let (data_shards, parity_shards) = codec::geometry(encoding)?;
+                        Some(ObjectLayout {
+                            data_shards,
+                            parity_shards,
+                            devices: encoding.shards.iter().map(|s| s.disk_id.clone()).collect(),
+                            compression: encoding.codec,
+                            compression_level: 3,
+                            tier: encoding.storage_class,
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(layout) = repair {
                         let result = self.reencode_data(&object, &data, &layout);
                         match result {
                             Ok(()) => {
@@ -220,20 +244,24 @@ impl ManagedObjectGraph {
             .active_key_epoch()?
             .ok_or_else(|| invalid("rekey requires an encrypted graph"))?;
         self.require_rekey_keys(epoch)?;
-        self.start_sweep_mode(Some(layout), Some(epoch), converting)
+        self.start_sweep_mode(Some(layout), Some(epoch), converting, false)
     }
     fn start_sweep(
         &mut self,
         repair_layout: Option<ObjectLayout>,
         rekey_epoch: Option<u64>,
     ) -> Result<ScrubProgress> {
-        self.start_sweep_mode(repair_layout, rekey_epoch, false)
+        self.start_sweep_mode(repair_layout, rekey_epoch, false, false)
+    }
+    pub(super) fn start_scrub_original(&mut self) -> Result<ScrubProgress> {
+        self.start_sweep_mode(None, None, false, true)
     }
     fn start_sweep_mode(
         &mut self,
         repair_layout: Option<ObjectLayout>,
         rekey_epoch: Option<u64>,
         converting: bool,
+        repair_original: bool,
     ) -> Result<ScrubProgress> {
         if self.scrub_progress()?.is_some_and(|p| !p.complete) {
             return Err(ArgosError::Conflict("scrub already active".into()));
@@ -262,8 +290,10 @@ impl ManagedObjectGraph {
             converting: converting && rekey_epoch.is_some(),
             failed: 0,
             complete: false,
+            halted: false,
             completed_at_ns: None,
             repair_layout,
+            repair_original,
             last_error: None,
         };
         tx.put(scrub_key(), &progress)?;
@@ -272,6 +302,14 @@ impl ManagedObjectGraph {
         Ok(progress)
     }
     pub fn scrub_step(&mut self, budget: usize) -> Result<(ScrubProgress, ScrubPage)> {
+        self.scrub_step_with_limit(budget, None)
+    }
+
+    pub(super) fn scrub_step_with_limit(
+        &mut self,
+        budget: usize,
+        max_damaged: Option<u64>,
+    ) -> Result<(ScrubProgress, ScrubPage)> {
         let mut progress = self
             .scrub_progress()?
             .ok_or_else(|| ArgosError::NotFound("active scrub".into()))?;
@@ -287,6 +325,7 @@ impl ManagedObjectGraph {
             progress.repair_layout.as_ref(),
             Some(progress.end_id),
             progress.rekey_epoch,
+            progress.repair_original,
         )?;
         progress.after = page.next.or(progress.after);
         progress.scanned = progress
@@ -310,6 +349,7 @@ impl ManagedObjectGraph {
             .checked_add(page.failures.len() as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
         progress.complete = !page.more;
+        progress.halted = max_damaged.is_some_and(|max| page.damaged as u64 > max);
         if progress.complete && progress.completed_at_ns.is_none() {
             progress.completed_at_ns = Some(
                 std::time::SystemTime::now()

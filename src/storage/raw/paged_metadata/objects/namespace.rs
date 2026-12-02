@@ -1282,6 +1282,43 @@ impl Edit<'_> {
         Ok(())
     }
 
+    /// A bounded page of inode records, excluding directory-entry and
+    /// snapshot trees. Count non-files too so a directory-heavy namespace
+    /// cannot turn one background step into an unbounded traversal.
+    pub(super) fn ns_inode_page(
+        &self,
+        view: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<NamespaceInode>> {
+        let lower = NsKey::Inode(after);
+        let upper = NsKey::Inode(u64::MAX);
+        let mut pending = self.view(view)?.namespace.into_iter().collect::<Vec<_>>();
+        let mut result = Vec::new();
+        while let Some(ptr) = pending.pop() {
+            if ptr.max <= lower || ptr.min > upper {
+                continue;
+            }
+            let node = self.ns_shared_body(&ptr)?;
+            match &node.body {
+                NsBody::Branch(children) => pending.extend(children.iter().rev().cloned()),
+                NsBody::Leaf(entries) => {
+                    for (key, value) in entries {
+                        if key > &lower && key <= &upper {
+                            if let NsValue::Inode(inode) = value {
+                                result.push((**inode).clone());
+                                if result.len() == limit {
+                                    return Ok(result);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) fn ns_orphans(&self, view: &str, limit: usize) -> Result<Vec<u64>> {
         if !(1..=128).contains(&limit) {
             return Err(invalid("orphan page budget must be 1..128"));

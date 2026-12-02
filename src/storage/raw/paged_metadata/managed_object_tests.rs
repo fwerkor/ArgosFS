@@ -1674,11 +1674,16 @@ fn managed_scrub_cursor_resumes_and_excludes_new_objects() {
     };
     backend.write_at(&bad.disk_id, bad.offset, b"X").unwrap();
     backend.flush_device(&bad.disk_id).unwrap();
-    fs.start_scrub(Some(layout.clone())).unwrap();
+    let healthy = objects[0].placement.clone();
+    fs.start_scrub_original().unwrap();
     assert!(fs.start_scrub(None).is_err());
     let (progress, page) = fs.scrub_step(1).unwrap();
     assert_eq!(progress.after, Some(first));
     assert_eq!(page.scanned, 1);
+    assert_eq!(
+        fs.file_object("live", id, 0).unwrap().unwrap().placement,
+        healthy
+    );
     assert!(!progress.complete);
     fs.write_at("live", id, 131072, b"new object", &layout)
         .unwrap();
@@ -1689,6 +1694,27 @@ fn managed_scrub_cursor_resumes_and_excludes_new_objects() {
     let (progress, page) = fs.scrub_step(1).unwrap();
     assert_eq!(progress.after, Some(second));
     assert_eq!(page.repaired, 1);
+    let repaired = fs.file_object("live", id, 65536).unwrap().unwrap();
+    assert_eq!(
+        repaired.placement.encoding.layout_id,
+        objects[1].placement.encoding.layout_id
+    );
+    assert_eq!(
+        repaired
+            .placement
+            .encoding
+            .shards
+            .iter()
+            .map(|s| &s.disk_id)
+            .collect::<Vec<_>>(),
+        objects[1]
+            .placement
+            .encoding
+            .shards
+            .iter()
+            .map(|s| &s.disk_id)
+            .collect::<Vec<_>>()
+    );
     // If a new object made the page's "more" bit true, the next page
     // completes the finite sweep without processing that new object.
     let progress = if progress.complete {
@@ -1708,6 +1734,60 @@ fn managed_scrub_cursor_resumes_and_excludes_new_objects() {
     assert!(progress.complete);
     assert_eq!(progress.scanned, 3);
     assert_eq!(progress.damaged, 0);
+}
+
+#[test]
+fn managed_scrub_damage_limit_persists_and_manual_step_resumes() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    for (i, data) in [b"first", b"other", b"third"].into_iter().enumerate() {
+        fs.write_at("live", ino, i as u64 * 65536, data, &layout)
+            .unwrap();
+    }
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    for object in &objects[..2] {
+        let Some(ShardLocation::RawExtent(bad)) = &object.placement.encoding.shards[0].location
+        else {
+            panic!("missing extent");
+        };
+        backend.write_at(&bad.disk_id, bad.offset, b"X").unwrap();
+        backend.flush_device(&bad.disk_id).unwrap();
+    }
+    fs.start_scrub_original().unwrap();
+    let (progress, page) = fs.scrub_step_with_limit(1, Some(0)).unwrap();
+    assert_eq!(page.damaged, 1);
+    assert_eq!(page.repaired, 1);
+    assert!(progress.halted);
+    assert!(!progress.complete);
+    fs.sync().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.scrub_progress().unwrap(), Some(progress.clone()));
+    // Explicit operator step resumes the persisted cursor.
+    let (resumed, page) = fs.scrub_step(1).unwrap();
+    assert!(!resumed.halted);
+    assert_eq!(resumed.scanned, 2);
+    assert_eq!(page.repaired, 1);
+    assert!(fs.scrub_step(16).unwrap().0.complete);
+    assert_eq!(fs.read_at("live", ino, 65536, 5).unwrap(), b"other");
+    fs.audit().unwrap();
 }
 
 #[test]
@@ -3529,5 +3609,60 @@ fn managed_file_clone_tier_migration_preserves_other_owner() {
     assert_eq!(second.placement.encoding.storage_class, StorageTier::Warm);
     assert_eq!(fs.read_at("live", a, 0, 4).unwrap(), b"same");
     assert_eq!(fs.read_at("live", b, 0, 4).unwrap(), b"same");
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_online_dedup_resumes_in_small_steps_after_foreground_change() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout, OnlineDedup};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 256);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend, POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let a = fs
+        .create("live", 1, b"a", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let b = fs
+        .create("live", 1, b"b", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let block = fs.block_size();
+    let data = vec![7; (3 * block) as usize];
+    for ino in [a, b] {
+        fs.write_at("live", ino, 0, &data, &layout).unwrap();
+    }
+    fs.sync().unwrap();
+    let mut scan = OnlineDedup::default();
+    assert_eq!(fs.online_dedup_step(&mut scan, 1).unwrap(), (false, 0));
+    assert_eq!(fs.online_dedup_step(&mut scan, 1).unwrap(), (false, block));
+    fs.write_at("live", b, block, b"new", &layout).unwrap();
+    fs.sync().unwrap();
+    let mut shared = 0;
+    for _ in 0..10 {
+        let (done, bytes) = fs.online_dedup_step(&mut scan, 1).unwrap();
+        assert!(bytes <= block);
+        shared += bytes;
+        if done {
+            break;
+        }
+    }
+    assert_eq!(shared, block);
+    for at in [0, 2 * block] {
+        assert_eq!(
+            fs.file_object("live", a, at).unwrap().unwrap().id,
+            fs.file_object("live", b, at).unwrap().unwrap().id
+        );
+    }
+    assert_eq!(fs.read_at("live", b, block, 3).unwrap(), b"new");
+    assert_eq!(fs.read_at("live", a, block, 3).unwrap(), vec![7; 3]);
     fs.audit().unwrap();
 }
