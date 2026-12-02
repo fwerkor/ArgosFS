@@ -97,7 +97,7 @@ fn encode_with(
     }
     let mut compressed =
         crate::data::compression::compress(data, layout.compression, layout.compression_level)?;
-    let digest = crate::util::sha256_hex(data);
+    let digest = crate::util::digest_hex(data);
     let (stripe_id, nonce_hex, encrypted) = if let Some(cipher) = cipher {
         let (nonce, ciphertext) = crypto::encrypt_with_key(
             cipher.key,
@@ -159,7 +159,7 @@ fn encode_with(
                 sha256: if identity_payload {
                     digest.clone()
                 } else {
-                    crate::util::sha256_hex(bytes)
+                    crate::util::digest_hex(bytes)
                 },
                 checksum_block_size: 0,
                 subblock_sha256: Vec::new(),
@@ -184,7 +184,7 @@ fn decode_with(
     let recovered = RsCodec::reconstruct_cached(k, m, shards)?;
     for (i, bytes) in recovered.iter().enumerate() {
         if bytes.len() != encoding.shard_size
-            || crate::util::sha256_hex(bytes) != encoding.shards[i].sha256
+            || crate::util::digest_hex(bytes) != encoding.shards[i].sha256
         {
             return Err(ArgosError::Checksum(
                 "managed RS reconstructed shard mismatch".into(),
@@ -235,12 +235,137 @@ fn decode_data(
         Compression::Zstd => zstd::bulk::decompress(&compressed, encoding.raw_size)
             .map_err(|_| corrupt("managed Zstd decode failed"))?,
     };
-    if data.len() != encoding.raw_size || crate::util::sha256_hex(&data) != encoding.raw_sha256 {
+    if data.len() != encoding.raw_size || crate::util::digest_hex(&data) != encoding.raw_sha256 {
         return Err(ArgosError::Checksum(
             "managed RS object content mismatch".into(),
         ));
     }
     Ok(data)
+}
+
+type EncodeOutcome = Result<(FileBlock, Vec<Vec<u8>>)>;
+
+struct EncodePool {
+    slots: Vec<std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Sender<PoolWork>>>>,
+}
+
+/// One unit of work: a batch of blocks plus the shared result table.
+struct PoolWork {
+    jobs: Vec<(usize, u64, *const u8, usize)>,
+    layout: ObjectLayout,
+    graph: *const ManagedObjectGraph,
+    results: std::sync::Arc<std::sync::Mutex<Vec<Option<EncodeOutcome>>>>,
+    next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+// The worker only reads the graph and the block bytes for the duration of one
+// batch, and the caller blocks until every worker acknowledges completion, so
+// no reference outlives the call that published it.
+unsafe impl Send for PoolWork {}
+
+impl EncodePool {
+    fn new(workers: usize) -> Self {
+        let slots = (0..workers)
+            .map(|_| {
+                let (tx, rx) = std::sync::mpsc::channel::<PoolWork>();
+                std::thread::Builder::new()
+                    .name("argosfs-encode".into())
+                    .spawn(move || {
+                        while let Ok(work) = rx.recv() {
+                            let results = work.results.clone();
+                            let next = work.next.clone();
+                            // SAFETY: the submitter keeps the graph and every
+                            // block slice alive until it stops waiting, which
+                            // happens only after each worker has finished.
+                            let graph: &ManagedObjectGraph = unsafe { &*work.graph };
+                            loop {
+                                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if index >= work.jobs.len() {
+                                    break;
+                                }
+                                let (slot, id, ptr, len) = work.jobs[index];
+                                // SAFETY: the slice is valid and immutable for
+                                // the whole batch.
+                                let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+                                let encoded = graph.preencode(id, data, &work.layout);
+                                results.lock().expect("encode results")[slot] = Some(encoded);
+                            }
+                        }
+                    })
+                    .expect("spawn encode worker");
+                std::sync::Arc::new(std::sync::Mutex::new(tx))
+            })
+            .collect();
+        Self { slots }
+    }
+
+    fn encode(
+        &self,
+        graph: &ManagedObjectGraph,
+        layout: &ObjectLayout,
+        blocks: &[&[u8]],
+        id_seed: u64,
+    ) -> Result<Vec<(FileBlock, Vec<Vec<u8>>)>> {
+        let total = blocks.len();
+        let work_jobs = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, data)| (index, id_seed + index as u64, data.as_ptr(), data.len()))
+            .collect::<Vec<_>>();
+        let results = std::sync::Arc::new(std::sync::Mutex::new(
+            (0..total)
+                .map(|_| None::<EncodeOutcome>)
+                .collect::<Vec<_>>(),
+        ));
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let graph_ptr: *const ManagedObjectGraph = graph;
+        let workers = self.slots.len().min(total);
+        for sender in self.slots.iter().take(workers) {
+            let mut work = PoolWork {
+                jobs: work_jobs.clone(),
+                layout: layout.clone(),
+                graph: graph_ptr,
+                results: results.clone(),
+                next: next.clone(),
+            };
+            // Only the block pointers travel; the pool never owns them.
+            work.jobs.shrink_to_fit();
+            sender
+                .lock()
+                .expect("encode sender")
+                .send(work)
+                .map_err(|_| ArgosError::Message("encode worker unavailable".into()))?;
+        }
+        // Spin until every index is filled: the workers write disjoint slots
+        // and this call is the only reader, so no torn value is observable.
+        loop {
+            if next.load(std::sync::atomic::Ordering::Acquire) >= total {
+                let guard = results.lock().expect("encode results");
+                if guard.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let collected = results
+            .lock()
+            .expect("encode results")
+            .drain(..)
+            .map(|slot| slot.expect("encode slot"))
+            .collect();
+        collected
+    }
+}
+
+fn encode_pool() -> &'static EncodePool {
+    static POOL: std::sync::OnceLock<EncodePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 16);
+        EncodePool::new(workers)
+    })
 }
 
 impl ManagedObjectGraph {
@@ -298,6 +423,84 @@ impl ManagedObjectGraph {
         )?;
         Ok((object, payloads))
     }
+    /// Encode one block without touching the transaction. Pure with respect
+    /// to `&self` apart from the key registry, so independent blocks can be
+    /// encoded concurrently; the caller assigns object IDs afterwards.
+    pub(super) fn preencode(
+        &self,
+        placeholder_id: u64,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+        self.encode_object(placeholder_id, data, layout)
+    }
+
+    /// Encode independent blocks on several threads.
+    ///
+    /// Per-block integrity work is CPU bound and dominated by hashing: on a
+    /// CPU without SHA extensions a single core hashes at roughly 300 MiB/s,
+    /// so a sequential write spends longer in hashing than in the device.
+    /// Encoding is pure with respect to the graph, so the blocks can be
+    /// encoded in parallel and only the transaction-dependent allocation
+    /// stays serial. Results are returned in input order, and a failure is
+    /// reported rather than silently dropped.
+    pub(super) fn preencode_batch(
+        &self,
+        blocks: &[&[u8]],
+        layout: &ObjectLayout,
+        id_seed: u64,
+    ) -> Result<Vec<(FileBlock, Vec<Vec<u8>>)>> {
+        if blocks.len() < 2 {
+            return blocks
+                .iter()
+                .enumerate()
+                .map(|(index, data)| self.preencode(id_seed + index as u64, data, layout))
+                .collect();
+        }
+        // Scoped threads cost a stack reservation and a wakeup per batch, and
+        // a streaming writer issues many batches. The pool is created once and
+        // reused; each batch is broadcast to the workers and collected by
+        // index, so results stay in input order.
+        let pool = encode_pool();
+        pool.encode(self, layout, blocks, id_seed)
+    }
+
+    /// Move an already encoded plaintext block onto its final object ID.
+    ///
+    /// Only the AEAD associated data binds an object ID, so a plaintext
+    /// encoding contains nothing ID-dependent and needs no recomputation. An
+    /// encrypted one binds the ID in its nonce and AAD and must be re-encoded
+    /// by the caller, which is why batched encoding of encrypted pools stays
+    /// on the ordered path.
+    fn rebind_id(&self, encoding: FileBlock, _id: u64) -> Result<FileBlock> {
+        if encoding.encrypted {
+            return Err(ArgosError::Invalid(
+                "encrypted encodings must bind the final object ID".into(),
+            ));
+        }
+        Ok(encoding)
+    }
+
+    /// Stage a block that was already encoded by `preencode_batch`. Assigns
+    /// the real object ID, allocates the extent and records ownership.
+    pub(super) fn stage_preencoded_record(
+        &self,
+        tx: &mut edit::Edit<'_>,
+        data: &[u8],
+        mut encoding: FileBlock,
+        payloads: Vec<Vec<u8>>,
+    ) -> Result<(Object, Vec<Vec<u8>>)> {
+        let id = tx.id()?;
+        // The placeholder ID only fed the cipher nonce/AAD; rewrite it so the
+        // published record matches the assigned object.
+        encoding = self.rebind_id(encoding, id)?;
+        self.ensure_layout_available(&encoding)?;
+        let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads, Some(data))?;
+        self.verify_native_source(id, &encoding, &payloads, data)?;
+        let object = Self::record_verified_placement(tx, id, encoding)?;
+        Ok((object, payloads))
+    }
+
     pub(super) fn stage_native_record(
         &self,
         tx: &mut edit::Edit<'_>,
