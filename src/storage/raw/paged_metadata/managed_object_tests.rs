@@ -1737,6 +1737,60 @@ fn managed_scrub_cursor_resumes_and_excludes_new_objects() {
 }
 
 #[test]
+fn managed_scrub_damage_limit_persists_and_manual_step_resumes() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    for (i, data) in [b"first", b"other", b"third"].into_iter().enumerate() {
+        fs.write_at("live", ino, i as u64 * 65536, data, &layout)
+            .unwrap();
+    }
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    for object in &objects[..2] {
+        let Some(ShardLocation::RawExtent(bad)) = &object.placement.encoding.shards[0].location
+        else {
+            panic!("missing extent");
+        };
+        backend.write_at(&bad.disk_id, bad.offset, b"X").unwrap();
+        backend.flush_device(&bad.disk_id).unwrap();
+    }
+    fs.start_scrub_original().unwrap();
+    let (progress, page) = fs.scrub_step_with_limit(1, Some(0)).unwrap();
+    assert_eq!(page.damaged, 1);
+    assert_eq!(page.repaired, 1);
+    assert!(progress.halted);
+    assert!(!progress.complete);
+    fs.sync().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.scrub_progress().unwrap(), Some(progress.clone()));
+    // Explicit operator step resumes the persisted cursor.
+    let (resumed, page) = fs.scrub_step(1).unwrap();
+    assert!(!resumed.halted);
+    assert_eq!(resumed.scanned, 2);
+    assert_eq!(page.repaired, 1);
+    assert!(fs.scrub_step(16).unwrap().0.complete);
+    assert_eq!(fs.read_at("live", ino, 65536, 5).unwrap(), b"other");
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_member_evacuation_persists_exclusion_and_moves_historical_data() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(3, 128);

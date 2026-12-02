@@ -472,6 +472,13 @@ impl ManagedFilesystem {
     pub fn scrub_step(&mut self, budget: usize) -> Result<(ScrubProgress, ScrubPage)> {
         self.inner.scrub_step(budget)
     }
+    pub(crate) fn scrub_step_with_limit(
+        &mut self,
+        budget: usize,
+        max_damaged: Option<u64>,
+    ) -> Result<(ScrubProgress, ScrubPage)> {
+        self.inner.scrub_step_with_limit(budget, max_damaged)
+    }
     pub fn scrub_page(
         &mut self,
         after: Option<u64>,

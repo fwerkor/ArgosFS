@@ -84,8 +84,13 @@ interval, a scrub every 30 days after completion, and background deduplication.
 The first scrub and dedup sweep become eligible after the first observation.
 Healthy scrubbed payloads are not rewritten; recoverable damage is repaired
 using the object's existing device placement and redundancy. Scrub checkpoints
-are persisted in the existing progress record. Explicit repair or rekey
-requests keep their configured policy.
+are persisted in the existing progress record. If a completed page exceeds
+`scrub.max_damaged_per_page`, the same progress transaction records
+`halted: true`. Neither online nor offline Autopilot resumes that sweep,
+including after remount. After investigating the damage, explicitly run
+`argosfs managed scrub-step` on the unmounted pool to resume an incomplete
+sweep, or start a new scrub if the halted sweep completed. Explicit repair
+or rekey requests keep their configured policy.
 
 Set `ARGOSFS_AUTOPILOT_POLICY` to an external JSON policy path, or use
 `/etc/argosfs/autopilot-policy.json`. An explicit policy keeps its existing
@@ -108,8 +113,15 @@ lock, and valid updates are published together in a metadata transaction.
 For CapOS early-root mounts, the SMART thread follows PID 1's new root
 after handoff, without changing the filesystem daemon's root.
 Safe, balanced and aggressive modes process up to 8, 32 and 64 objects in
-a step. Payload rate limits reduce those budgets conservatively; the
-foreground p99 pause option remains unavailable until certified-engine latency
+a step. All online tasks share read/write byte credits accumulated over
+elapsed time, capped at a bounded batch. Positive rates below one object's
+cost accumulate until an operation can proceed; zero disables the
+corresponding payload traffic. Repair and relocation reserve both the
+source read and full verification readback as well as replacement writes.
+These are conservative payload estimates, not a hard limit on metadata I/O
+or instantaneous device throughput. Automatic evacuation installs its
+allocation layout in the mount immediately and retains it on remount until
+the persistent evacuation exclusion is removed. The foreground p99 pause option remains unavailable until certified-engine latency
 telemetry is implemented, and is treated as a pause. Mandatory reclamation
 and foreground publication retain their separate durability paths.
 

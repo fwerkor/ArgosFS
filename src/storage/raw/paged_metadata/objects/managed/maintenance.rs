@@ -40,6 +40,10 @@ pub struct ScrubProgress {
     pub converting: bool,
     pub failed: u64,
     pub complete: bool,
+    /// Automatic maintenance stopped after exceeding a damage threshold.
+    /// Explicit scrub steps may resume the sweep.
+    #[serde(default)]
+    pub halted: bool,
     /// Wall-clock completion time, in nanoseconds since the epoch. The
     /// periodic scrub schedule compares this against its interval; a sweep
     /// that never completed carries `None`.
@@ -286,6 +290,7 @@ impl ManagedObjectGraph {
             converting: converting && rekey_epoch.is_some(),
             failed: 0,
             complete: false,
+            halted: false,
             completed_at_ns: None,
             repair_layout,
             repair_original,
@@ -297,6 +302,14 @@ impl ManagedObjectGraph {
         Ok(progress)
     }
     pub fn scrub_step(&mut self, budget: usize) -> Result<(ScrubProgress, ScrubPage)> {
+        self.scrub_step_with_limit(budget, None)
+    }
+
+    pub(super) fn scrub_step_with_limit(
+        &mut self,
+        budget: usize,
+        max_damaged: Option<u64>,
+    ) -> Result<(ScrubProgress, ScrubPage)> {
         let mut progress = self
             .scrub_progress()?
             .ok_or_else(|| ArgosError::NotFound("active scrub".into()))?;
@@ -336,6 +349,7 @@ impl ManagedObjectGraph {
             .checked_add(page.failures.len() as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
         progress.complete = !page.more;
+        progress.halted = max_damaged.is_some_and(|max| page.damaged as u64 > max);
         if progress.complete && progress.completed_at_ns.is_none() {
             progress.completed_at_ns = Some(
                 std::time::SystemTime::now()

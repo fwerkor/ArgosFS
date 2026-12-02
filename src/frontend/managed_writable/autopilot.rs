@@ -191,8 +191,57 @@ impl MigrationPace {
     }
 }
 
+/// Shared payload credits across all background tasks. Fractional credit
+/// accumulates at the configured rate and is capped at one bounded batch.
+struct IoCredits {
+    at: Instant,
+    read: f64,
+    write: f64,
+}
+impl IoCredits {
+    fn new(at: Instant) -> Self {
+        Self {
+            at,
+            read: 0.0,
+            write: 0.0,
+        }
+    }
+    fn accrue(
+        &mut self,
+        now: Instant,
+        policy: &crate::control::autopilot::BackgroundIoPolicy,
+        cap: f64,
+    ) {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        let update = |credit: f64, rate: Option<f64>| {
+            rate.map_or(cap, |rate| (credit + rate * 1048576.0 * elapsed).min(cap))
+        };
+        self.read = update(self.read, policy.max_read_mib_s);
+        self.write = update(self.write, policy.max_write_mib_s);
+    }
+    fn budget(&self, base: usize, cost: f64, writes: bool) -> usize {
+        // Rewriting reads old shards and then fully reads back new shards.
+        let read = (self.read / (cost * if writes { 2.0 } else { 1.0 })) as usize;
+        let write = if writes {
+            (self.write / cost) as usize
+        } else {
+            base
+        };
+        base.min(read).min(write)
+    }
+    fn charge(&mut self, count: usize, cost: f64, writes: bool) {
+        let bytes = count as f64 * cost;
+        self.read = (self.read - bytes * if writes { 2.0 } else { 1.0 }).max(0.0);
+        if writes {
+            self.write = (self.write - bytes).max(0.0);
+        }
+    }
+}
+
 struct Scheduler {
     policy: AutopilotPolicy,
+    io: IoCredits,
     next_observation: Instant,
     retry_after: Instant,
     next_dedup: Instant,
@@ -217,6 +266,7 @@ impl Scheduler {
         let now = Instant::now();
         Self {
             policy,
+            io: IoCredits::new(now),
             next_observation: now + OBSERVE_INTERVAL,
             retry_after: now,
             next_dedup: now + OBSERVE_INTERVAL,
@@ -262,33 +312,13 @@ impl Scheduler {
             || p.hot_max_bytes.is_some()
     }
 
-    /// Bound the estimated physical payload traffic per one-second tick.
-    /// Metadata I/O is not included in this coarse limit.
-    fn budget(&self, block: u64, members: usize, writes: bool) -> usize {
-        let base = match self.policy.mode {
+    fn batch_limit(&self) -> usize {
+        match self.policy.mode {
             AutopilotMode::Observe => 0,
             AutopilotMode::Safe => 8,
             AutopilotMode::Balanced => 32,
             AutopilotMode::Aggressive => 64,
-        };
-        let per_object = block
-            .saturating_add(4096)
-            .saturating_mul(members as u64)
-            .max(1);
-        let read = self
-            .policy
-            .background_io
-            .max_read_mib_s
-            .map_or(base, |rate| (rate * 1048576.0 / per_object as f64) as usize);
-        let write = if writes {
-            self.policy
-                .background_io
-                .max_write_mib_s
-                .map_or(base, |rate| (rate * 1048576.0 / per_object as f64) as usize)
-        } else {
-            base
-        };
-        base.min(read).min(write)
+        }
     }
 
     fn tick(&mut self, state: &mut State, now: Instant) -> Result<()> {
@@ -334,7 +364,7 @@ impl Scheduler {
             let evacuation = pool.fs.evacuation_progress()?;
             let scrub = pool.fs.scrub_progress()?;
             self.evacuation_active = evacuation.as_ref().is_some_and(|p| !p.complete);
-            self.scrub_active = scrub.as_ref().is_some_and(|p| !p.complete);
+            self.scrub_active = scrub.as_ref().is_some_and(|p| !p.complete && !p.halted);
             if !self.paused
                 && !self.evacuation_active
                 && evacuation.is_none()
@@ -351,7 +381,8 @@ impl Scheduler {
                 }) {
                     let layout = pool.evacuation_layout(&disk.id)?;
                     pool.ensure_metadata_headroom(512)?;
-                    pool.fs.start_evacuation(&disk.id, layout)?;
+                    pool.fs.start_evacuation(&disk.id, layout.clone())?;
+                    state.layout = layout;
                     self.evacuation_active = true;
                     self.last_evacuation_day = Some(day);
                 }
@@ -359,6 +390,7 @@ impl Scheduler {
             if !self.paused
                 && !self.evacuation_active
                 && !self.scrub_active
+                && scrub.as_ref().is_none_or(|p| !p.halted)
                 && self.healthy
                 && self.policy.scrub.interval_seconds.is_some_and(|seconds| {
                     scrub.as_ref().is_none_or(|p| {
@@ -367,12 +399,12 @@ impl Scheduler {
                         })
                     })
                 })
-                && self.budget(pool.fs.block_size(), pool.layout.devices.len(), false) != 0
+                && self.policy.background_io.max_read_mib_s != Some(0.0)
             {
                 pool.ensure_metadata_headroom(512)?;
                 // Healthy payloads are never rewritten. Repair recoverable
                 // damage only, preserving the object's original placement.
-                if self.budget(pool.fs.block_size(), pool.layout.devices.len(), true) != 0 {
+                if self.policy.background_io.max_write_mib_s != Some(0.0) {
                     pool.fs.start_scrub_original()?;
                 } else {
                     pool.fs.start_scrub(None)?;
@@ -383,14 +415,19 @@ impl Scheduler {
         if self.paused {
             return Ok(());
         }
-        let read_budget = self.budget(pool.fs.block_size(), pool.layout.devices.len(), false);
-        let write_budget = self.budget(pool.fs.block_size(), pool.layout.devices.len(), true);
-        let daily_cost = pool
+        let base = self.batch_limit();
+        let cost = pool
             .fs
             .block_size()
             .saturating_add(4096)
             .saturating_mul(pool.layout.devices.len() as u64)
-            .saturating_mul(2);
+            .max(1);
+        let daily_cost = cost.saturating_mul(2);
+        let cost = cost as f64;
+        self.io
+            .accrue(now, &self.policy.background_io, cost * 2.0 * base as f64);
+        let read_budget = self.io.budget(base, cost, false);
+        let write_budget = self.io.budget(base, cost, true);
         let tier_budget = self
             .policy
             .background_io
@@ -426,6 +463,7 @@ impl Scheduler {
         if self.evacuation_active {
             if write_budget != 0 {
                 pool.ensure_metadata_headroom(512)?;
+                self.io.charge(1, cost, true);
                 self.evacuation_active = !pool.fs.evacuation_step(1)?.complete;
             }
         } else if self.scrub_active && (self.round != 0 || !discretionary) {
@@ -433,23 +471,21 @@ impl Scheduler {
                 self.scrub_active = false;
                 return Ok(());
             };
-            let budget = if progress.repair_layout.is_some() || progress.repair_original {
-                write_budget
-            } else {
-                read_budget
-            };
+            if progress.halted || progress.complete {
+                self.scrub_active = false;
+                return Ok(());
+            }
+            let repairs = progress.repair_layout.is_some() || progress.repair_original;
+            let budget = if repairs { write_budget } else { read_budget };
             if budget != 0 {
                 pool.ensure_metadata_headroom(512)?;
-                let (progress, page) = pool.fs.scrub_step(budget)?;
-                self.scrub_active = !progress.complete;
-                if self
-                    .policy
-                    .scrub
-                    .max_damaged_per_page
-                    .is_some_and(|max| page.damaged as u64 > max)
-                {
-                    self.retry_after = now + OBSERVE_INTERVAL;
-                    eprintln!("argosfs autopilot: scrub damage threshold exceeded; backing off");
+                self.io.charge(budget, cost, repairs);
+                let (progress, page) = pool
+                    .fs
+                    .scrub_step_with_limit(budget, self.policy.scrub.max_damaged_per_page)?;
+                self.scrub_active = !progress.complete && !progress.halted;
+                if progress.halted {
+                    eprintln!("argosfs autopilot: scrub stopped after exceeding damage threshold; explicit scrub step required to resume");
                 }
                 if !page.failures.is_empty() {
                     eprintln!(
@@ -466,6 +502,7 @@ impl Scheduler {
                 && (self.alternate || self.tier.is_none() || !tier_ready)
             {
                 pool.ensure_metadata_headroom(512)?;
+                self.io.charge(read_budget, cost, false);
                 let (done, _) = pool
                     .fs
                     .online_dedup_step(self.dedup.as_mut().unwrap(), read_budget)?;
@@ -480,6 +517,7 @@ impl Scheduler {
                         paths: self.policy.paths.clone(),
                     };
                     pool.ensure_metadata_headroom(512)?;
+                    self.io.charge(1, cost, true);
                     let (done, bytes) =
                         pool.fs
                             .online_tier_step(tier, &policy, &pool.layout, unix_ns)?;
@@ -512,6 +550,164 @@ impl Scheduler {
 mod tests {
     use super::*;
     use crate::types::BackendKind;
+
+    #[test]
+    fn low_rate_scheduled_scrub_starts_with_repair_and_eventually_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member.img");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+        let pool =
+            ManagedPool::format(BackendKind::LoopBlock, &[path], 1, 0, "slow-scrub").unwrap();
+        let layout = pool.layout.clone();
+        let mount = ManagedWritable::new_inner(
+            MountedFilesystem::Pool(Box::new(pool)),
+            "live".into(),
+            layout,
+        )
+        .unwrap();
+        let mut policy = AutopilotPolicy::default();
+        policy.scrub.interval_seconds = Some(SCRUB_INTERVAL);
+        policy.background_io.max_read_mib_s = Some(0.01);
+        policy.background_io.max_write_mib_s = Some(0.01);
+        let mut scheduler = Scheduler::new(policy);
+        let now = Instant::now() + OBSERVE_INTERVAL;
+        scheduler.io = IoCredits::new(now);
+        let mut state = mount.state.write();
+        scheduler.tick(&mut state, now).unwrap();
+        let progress = state.fs.scrub_progress().unwrap().unwrap();
+        assert!(progress.repair_original);
+        assert!(!progress.complete);
+        for second in 1..60 {
+            scheduler
+                .tick(&mut state, now + Duration::from_secs(second))
+                .unwrap();
+            if state.fs.scrub_progress().unwrap().unwrap().complete {
+                break;
+            }
+        }
+        assert!(state.fs.scrub_progress().unwrap().unwrap().complete);
+    }
+
+    #[test]
+    fn fractional_payload_credits_account_for_repair_readback() {
+        use crate::control::autopilot::BackgroundIoPolicy;
+        let start = Instant::now();
+        let policy = BackgroundIoPolicy {
+            max_read_mib_s: Some(0.125),
+            max_write_mib_s: Some(0.125),
+            ..Default::default()
+        };
+        let mut io = IoCredits::new(start);
+        let cost = 256.0 * 1024.0;
+        let cap = cost * 16.0;
+        for second in 1..=3 {
+            io.accrue(start + Duration::from_secs(second), &policy, cap);
+            assert_eq!(io.budget(8, cost, true), 0);
+        }
+        io.accrue(start + Duration::from_secs(4), &policy, cap);
+        assert_eq!(io.budget(8, cost, true), 1);
+        assert_eq!(io.budget(8, cost, false), 2);
+        io.charge(1, cost, true);
+        assert_eq!(io.budget(8, cost, true), 0);
+        assert_eq!(io.budget(8, cost, false), 0);
+        assert_eq!(io.read, 0.0);
+        assert_eq!(io.write, cost);
+        io.accrue(start + Duration::from_secs(6), &policy, cap);
+        assert_eq!(io.budget(8, cost, false), 1);
+        io.charge(1, cost, false);
+        assert_eq!(io.budget(8, cost, true), 0);
+        let zero = BackgroundIoPolicy {
+            max_read_mib_s: Some(0.0),
+            max_write_mib_s: Some(0.0),
+            ..Default::default()
+        };
+        let mut io = IoCredits::new(start);
+        io.accrue(start + Duration::from_secs(10000), &zero, cap);
+        assert_eq!(io.budget(8, cost, false), 0);
+        assert_eq!(io.budget(8, cost, true), 0);
+    }
+
+    #[test]
+    fn automatic_evacuation_updates_foreground_layout_and_survives_remount() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(96 * 1024 * 1024)
+                    .unwrap();
+                path
+            })
+            .collect();
+        let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "evac").unwrap();
+        let layout = pool.layout.clone();
+        let disk = layout.devices[0].clone();
+        let ino = pool
+            .fs
+            .create("live", 1, b"before", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", ino, 0, b"before", &layout)
+            .unwrap();
+        pool.fs.sync().unwrap();
+        pool.set_member_health(&disk, |h| h.smart_status_failed = true)
+            .unwrap();
+        let mount = ManagedWritable::new_inner(
+            MountedFilesystem::Pool(Box::new(pool)),
+            "live".into(),
+            layout.clone(),
+        )
+        .unwrap();
+        let mut policy = AutopilotPolicy::default();
+        policy.failure_handling.evacuate_predicted_failure = true;
+        policy.failure_handling.risk_threshold = 1.0;
+        let mut scheduler = Scheduler::new(policy);
+        let mut state = mount.state.write();
+        let now = Instant::now() + OBSERVE_INTERVAL;
+        scheduler.tick(&mut state, now).unwrap();
+        assert!(!state.layout.devices.contains(&disk));
+        let current = state.layout.clone();
+        assert_eq!(current.parity_shards, layout.parity_shards);
+        state
+            .fs
+            .write_at("live", ino, 65536, b"during", &current)
+            .unwrap();
+        for i in 1..64 {
+            scheduler
+                .tick(&mut state, now + Duration::from_secs(i))
+                .unwrap();
+            if state.fs.evacuation_progress().unwrap().unwrap().complete {
+                break;
+            }
+        }
+        assert!(state.fs.evacuation_progress().unwrap().unwrap().complete);
+        state
+            .fs
+            .write_at("live", ino, 131072, b"after", &current)
+            .unwrap();
+        state.fs.sync().unwrap();
+        drop(state);
+        drop(mount);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        let remount = ManagedWritable::new_inner(
+            MountedFilesystem::Pool(Box::new(pool)),
+            "live".into(),
+            layout,
+        )
+        .unwrap();
+        let mut state = remount.state.write();
+        assert_eq!(state.layout, current);
+        state
+            .fs
+            .write_at("live", ino, 196608, b"reopened", &current)
+            .unwrap();
+        assert_eq!(state.fs.read_at("live", ino, 65536, 6).unwrap(), b"during");
+        state.fs.audit().unwrap();
+    }
 
     #[test]
     fn adaptive_migration_credit_follows_capacity_wear_and_disk_activity() {

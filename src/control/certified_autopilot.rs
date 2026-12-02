@@ -84,7 +84,8 @@ pub fn run(
                 .unwrap_or_default()
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
-            progress.complete
+            !progress.halted
+                && progress.complete
                 && progress.completed_at_ns.is_none_or(|done| {
                     now.saturating_sub(done) >= interval.saturating_mul(1_000_000_000)
                 })
@@ -93,7 +94,7 @@ pub fn run(
         "observe"
     } else if evacuation.as_ref().is_some_and(|p| !p.complete) {
         "resume-evacuation"
-    } else if scrub.as_ref().is_some_and(|p| !p.complete) {
+    } else if scrub.as_ref().is_some_and(|p| !p.complete && !p.halted) {
         "resume-scrub"
     } else if failing
         .as_ref()
@@ -120,7 +121,11 @@ pub fn run(
                 result = json!(pool.fs.evacuation_step(budget)?);
             }
             "resume-scrub" => {
-                result = json!(pool.fs.scrub_step(budget)?.0);
+                result = json!(
+                    pool.fs
+                        .scrub_step_with_limit(budget, policy.scrub.max_damaged_per_page)?
+                        .0
+                );
             }
             "start-scrub" => {
                 result = json!(pool.fs.start_scrub(Some(pool.layout.clone()))?);

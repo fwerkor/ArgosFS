@@ -463,6 +463,7 @@ impl ManagedWritable {
         // No old mount handles can survive exclusive acquisition.
         while fs.recover_orphans(&view, 128)? != 0 {}
         let strict_durability = fs.strict_durability()?;
+        let layout = fs.evacuation_progress()?.map_or(layout, |p| p.layout);
         let state = Arc::new(RwLock::new(State {
             fs,
             view,
