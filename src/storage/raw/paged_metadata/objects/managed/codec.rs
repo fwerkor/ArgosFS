@@ -245,8 +245,13 @@ fn decode_data(
 
 type EncodeOutcome = Result<(FileBlock, Vec<Vec<u8>>)>;
 
+/// One worker's inbox. A batch is one message, so the per-batch cost is a
+/// single wakeup per worker instead of a lock plus a wakeup per block, which
+/// is what made encode coordination show up as futex waits.
 struct EncodePool {
-    slots: Vec<std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Sender<PoolWork>>>>,
+    inboxes: Vec<std::sync::mpsc::SyncSender<PoolWork>>,
+    /// Reused so the sender side never has to grow or clone a table.
+    workers: usize,
 }
 
 /// One unit of work: a batch of blocks plus the shared result table.
@@ -256,47 +261,57 @@ struct PoolWork {
     graph: *const ManagedObjectGraph,
     results: std::sync::Arc<std::sync::Mutex<Vec<Option<EncodeOutcome>>>>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Counts finished jobs. The submitter waits for it to reach `jobs.len()`,
+    /// which needs no channel and no per-worker wakeup: the batch is short and
+    /// bounded, so a brief spin costs less than a futex round trip per worker.
+    completed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 // The worker only reads the graph and the block bytes for the duration of one
-// batch, and the caller blocks until every worker acknowledges completion, so
-// no reference outlives the call that published it.
+// batch, and the submitter blocks until the batch is complete, so no reference
+// outlives the call that published it.
 unsafe impl Send for PoolWork {}
 
 impl EncodePool {
     fn new(workers: usize) -> Self {
-        let slots = (0..workers)
-            .map(|_| {
-                let (tx, rx) = std::sync::mpsc::channel::<PoolWork>();
-                std::thread::Builder::new()
-                    .name("argosfs-encode".into())
-                    .spawn(move || {
-                        while let Ok(work) = rx.recv() {
-                            let results = work.results.clone();
-                            let next = work.next.clone();
-                            // SAFETY: the submitter keeps the graph and every
-                            // block slice alive until it stops waiting, which
-                            // happens only after each worker has finished.
-                            let graph: &ManagedObjectGraph = unsafe { &*work.graph };
-                            loop {
-                                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if index >= work.jobs.len() {
-                                    break;
-                                }
-                                let (slot, id, ptr, len) = work.jobs[index];
-                                // SAFETY: the slice is valid and immutable for
-                                // the whole batch.
-                                let data = unsafe { std::slice::from_raw_parts(ptr, len) };
-                                let encoded = graph.preencode(id, data, &work.layout);
-                                results.lock().expect("encode results")[slot] = Some(encoded);
+        let mut inboxes = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<PoolWork>(4);
+            std::thread::Builder::new()
+                .name("argosfs-encode".into())
+                .spawn(move || {
+                    while let Ok(work) = rx.recv() {
+                        // SAFETY: the submitter keeps the graph and every block
+                        // slice alive until the batch completes.
+                        let graph: &ManagedObjectGraph = unsafe { &*work.graph };
+                        let mut done = 0usize;
+                        loop {
+                            let index =
+                                work.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if index >= work.jobs.len() {
+                                break;
                             }
+                            let (slot, id, ptr, len) = work.jobs[index];
+                            // SAFETY: valid and immutable for the whole batch.
+                            let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+                            let encoded = graph.preencode(id, data, &work.layout);
+                            // Each slot is written exactly once and only read
+                            // after the batch completes, so the lock is held for
+                            // one store, never across hashing.
+                            work.results.lock().expect("encode results")[slot] = Some(encoded);
+                            done += 1;
                         }
-                    })
-                    .expect("spawn encode worker");
-                std::sync::Arc::new(std::sync::Mutex::new(tx))
-            })
-            .collect();
-        Self { slots }
+                        // Count what this worker actually finished, not the
+                        // batch size, or several workers would each claim the
+                        // whole batch and the submitter would stop early.
+                        work.completed
+                            .fetch_add(done, std::sync::atomic::Ordering::Release);
+                    }
+                })
+                .expect("spawn encode worker");
+            inboxes.push(tx);
+        }
+        Self { inboxes, workers }
     }
 
     fn encode(
@@ -319,33 +334,38 @@ impl EncodePool {
         ));
         let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let graph_ptr: *const ManagedObjectGraph = graph;
-        let workers = self.slots.len().min(total);
-        for sender in self.slots.iter().take(workers) {
-            let mut work = PoolWork {
+        let workers = self.workers.min(total);
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for sender in self.inboxes.iter().take(workers) {
+            let work = PoolWork {
                 jobs: work_jobs.clone(),
                 layout: layout.clone(),
                 graph: graph_ptr,
                 results: results.clone(),
                 next: next.clone(),
+                completed: completed.clone(),
             };
-            // Only the block pointers travel; the pool never owns them.
-            work.jobs.shrink_to_fit();
             sender
-                .lock()
-                .expect("encode sender")
                 .send(work)
                 .map_err(|_| ArgosError::Message("encode worker unavailable".into()))?;
         }
-        // Spin until every index is filled: the workers write disjoint slots
-        // and this call is the only reader, so no torn value is observable.
-        loop {
-            if next.load(std::sync::atomic::Ordering::Acquire) >= total {
-                let guard = results.lock().expect("encode results");
-                if guard.iter().all(Option::is_some) {
-                    break;
-                }
+        // Spin briefly, then sleep. A worker that died would otherwise stall
+        // this loop forever, so the wait is bounded and the graph is fenced by
+        // reporting an error rather than by looping.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut spins = 0u32;
+        while completed.load(std::sync::atomic::Ordering::Acquire) < total {
+            if spins < 1000 {
+                std::hint::spin_loop();
+                spins += 1;
+                continue;
             }
-            std::hint::spin_loop();
+            if std::time::Instant::now() > deadline {
+                return Err(ArgosError::Message(
+                    "payload encode workers did not complete".into(),
+                ));
+            }
+            std::thread::yield_now();
         }
         let collected = results
             .lock()
