@@ -45,9 +45,9 @@ def main():
                 if subprocess.run(["mountpoint", "-q", str(mount)]).returncode == 0:
                     log = log_path.read_text()
                     enabled = "kernel writeback enabled" in log
-                    if asynchronous and not ("deferred metadata enabled" in log or "explicit async mount" in log):
+                    if "deferred metadata enabled" not in log:
                         stop(server)
-                        raise RuntimeError("explicit async mount did not enable deferred submission: " + log)
+                        raise RuntimeError("deferred metadata was not enabled: " + log)
                     if enabled != writeback:
                         stop(server)
                         raise RuntimeError("unexpected kernel writeback negotiation")
@@ -237,23 +237,28 @@ else:
                 os.fsync(handle.fileno())
         finally:
             stop(server)
-        # Independently test syncfs on an auto mount (deferred when the
-        # kernel negotiates the barrier, otherwise synchronous fallback) and
-        # directory fsync on an explicitly asynchronous mount. A clean
-        # unmount or a second barrier would mask a missing durability boundary.
+        # Always exercise directory fsync on an ordinary and an explicit
+        # async mount. syncfs is a durability barrier only if negotiated.
+        # A clean unmount or a second barrier would mask a missing barrier.
         import ctypes
-        for asynchronous, name in [(False, "syncfs-durable"), (True, "fsyncdir-durable")]:
+        for asynchronous, syncfs, name in [
+            (False, False, "default-fsyncdir-durable"),
+            (True, False, "async-fsyncdir-durable"),
+            (False, True, "syncfs-durable"),
+        ]:
             server = start(False, asynchronous=asynchronous)
             try:
+                if syncfs and "filesystem-wide sync negotiated" not in (root / "mount.log").read_text():
+                    continue
                 durable = mount / name
                 durable.write_bytes(b"pool-wide durability")
                 fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
                 try:
-                    if asynchronous:
-                        os.fsync(fd)
-                    else:
+                    if syncfs:
                         libc = ctypes.CDLL(None, use_errno=True)
                         assert libc.syncfs(fd) == 0, ctypes.get_errno()
+                    else:
+                        os.fsync(fd)
                 finally:
                     os.close(fd)
                 server.kill()

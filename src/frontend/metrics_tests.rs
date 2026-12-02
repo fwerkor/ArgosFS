@@ -76,6 +76,8 @@ fn mount_counters_export_independent_success_and_failure_totals() {
         sync_requests: 5,
         sync_errors: 1,
         kernel_writeback: true,
+        deferred_metadata: true,
+        filesystem_wide_sync: false,
         ..Default::default()
     });
     for expected in [
@@ -85,6 +87,8 @@ fn mount_counters_export_independent_success_and_failure_totals() {
         "argosfs_sync_requests_total 5",
         "argosfs_sync_errors_total 1",
         "argosfs_kernel_writeback_enabled 1",
+        "argosfs_metadata_deferred_enabled 1",
+        "argosfs_filesystem_wide_sync_available 0",
     ] {
         assert!(text.contains(expected), "{expected}");
     }

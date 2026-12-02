@@ -32,9 +32,9 @@ for boot integration. Use the managed commands or the owner-only
 mounted control socket for topology, capacity and maintenance
 operations. Never open a second writer on a mounted pool.
 
-Automatic mounts use deferred certification only with negotiated
-filesystem-wide sync forwarding; strict and explicit async behavior
-are described in [metadata engine](metadata-engine.md).
+Writable mounts defer certification by default; durability boundaries,
+strict mode and the negotiated-sync caveat are described in
+[metadata engine](metadata-engine.md).
 A successful durability barrier covers both payloads and the
 certified metadata generation. Recoverable ENOSPC and an ambiguous
 publication failure are distinct; the latter fences further writes.

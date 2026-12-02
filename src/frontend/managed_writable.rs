@@ -274,7 +274,7 @@ pub struct ManagedWritable {
     writes: write_group::Queue,
     deferred_worker: Option<DeferredWorker>,
     strict_durability: bool,
-    explicit_async: bool,
+    verify_write: Option<crate::storage::raw::paged_metadata::objects::WriteVerification>,
     creates: create_group::Queue,
     /// State-locking requests run on workers; the receiver returns immediately
     /// after dispatch except when applying bounded-queue backpressure.
@@ -473,7 +473,7 @@ impl ManagedWritable {
             workers,
             deferred_worker: None,
             strict_durability,
-            explicit_async: false,
+            verify_write: None,
             cache_mode: CacheMode::Auto,
             kernel_posix_acl: true,
         })
@@ -531,16 +531,27 @@ impl Filesystem for ManagedWritable {
                 "kernel writeback is unavailable",
             ));
         }
-        // SYNCFS opcode support alone is insufficient. Ordinary FUSE mounts
-        // did not receive filesystem-wide sync requests until the privileged
-        // FUSE_HAS_SYNCFS capability was added. Never silently acknowledge
-        // volatile metadata if the kernel cannot deliver that barrier.
+        // Match the default bounded group-commit policy of raw/loop pools.
+        // SYNCFS negotiation reports a durability boundary, not a policy switch.
         let syncfs_supported =
             !cfg!(target_os = "macos") && cfg.add_capabilities(InitFlags::FUSE_HAS_SYNCFS).is_ok();
-        let defer = !self.strict_durability && (syncfs_supported || self.explicit_async);
+        let defer = !self.strict_durability;
+        use crate::storage::raw::paged_metadata::objects::WriteVerification;
+        let verification = if self.strict_durability {
+            WriteVerification::Full
+        } else {
+            self.verify_write.unwrap_or(WriteVerification::Sampled(16))
+        };
         let mut state = self.state.write();
         state.kernel_writeback = enabled;
-        state.counters.lock().kernel_writeback = enabled;
+        state.fs.set_write_verification(verification);
+        let counters = state.counters.clone();
+        {
+            let mut c = counters.lock();
+            c.kernel_writeback = enabled;
+            c.deferred_metadata = defer;
+            c.filesystem_wide_sync = syncfs_supported;
+        }
         state
             .fs
             .set_deferred_metadata(defer)
@@ -552,10 +563,14 @@ impl Filesystem for ManagedWritable {
             if syncfs_supported {
                 eprintln!("argosfs: deferred metadata enabled (filesystem-wide sync negotiated)");
             } else {
-                eprintln!("argosfs: explicit async mount: kernel cannot forward syncfs; use file/directory fsync or clean unmount for durability");
+                eprintln!(
+                    "argosfs: deferred metadata enabled (no filesystem-wide sync; \
+                     fsync, snapshot, control or clean unmount are the durability \
+                     boundaries)"
+                );
             }
-        } else if !self.strict_durability {
-            eprintln!("argosfs: synchronous metadata fallback: kernel cannot forward syncfs; -o async explicitly accepts this limitation");
+        } else {
+            eprintln!("argosfs: strict durability: every request certifies synchronously");
         }
         if enabled {
             eprintln!("argosfs: kernel writeback enabled");
@@ -1842,6 +1857,7 @@ pub fn mount_pool(
                 CacheMode::Buffered
             },
             kernel_posix_acl,
+            verify_write: Default::default(),
         },
     )
 }
@@ -1851,6 +1867,10 @@ pub(crate) struct MountServices<'a> {
     pub metrics: Option<&'a str>,
     pub cache_mode: CacheMode,
     pub kernel_posix_acl: bool,
+    /// How much of each fresh payload write is read back before the
+    /// referencing metadata is published. `-o verify_write=full` restores a
+    /// complete re-read for qualification runs.
+    pub verify_write: Option<crate::storage::raw::paged_metadata::objects::WriteVerification>,
 }
 
 pub(crate) fn mount_pool_with_config(
@@ -1863,16 +1883,13 @@ pub(crate) fn mount_pool_with_config(
     services: MountServices<'_>,
 ) -> Result<()> {
     let mut filesystem = ManagedWritable::new_pool(pool, view, layout)?;
+    filesystem.verify_write = services.verify_write;
     filesystem.cache_mode = services.cache_mode;
     filesystem.kernel_posix_acl = services.kernel_posix_acl;
     filesystem.strict_durability |= config
         .mount_options
         .iter()
         .any(|o| matches!(o, MountOption::Sync | MountOption::DirSync));
-    filesystem.explicit_async = config
-        .mount_options
-        .iter()
-        .any(|o| matches!(o, MountOption::Async));
     let MountServices {
         monitor_only,
         metrics,

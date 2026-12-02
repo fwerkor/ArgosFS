@@ -13,15 +13,54 @@ pub(super) struct PendingPayload {
     pub bytes: Vec<u8>,
 }
 
+/// Readback of freshly staged payload before the metadata that references it
+/// is published.
+///
+/// The caller decides how much to cover. Every staged shard was hashed when
+/// it was encoded and that digest is certified, so skipping an extent only
+/// defers detection to the next read or scrub; it does not weaken the format.
+/// Draining a deferred group repeats the whole dirty payload, which is a
+/// second full pass over data the caller just wrote, so the drain samples.
+pub(super) fn verify_batch_sampled(
+    backend: &dyn StorageBackend,
+    disk: &String,
+    batch: &[(u64, u64, &[u8])],
+    every: usize,
+) -> Result<()> {
+    let every = every.max(1);
+    if every == 1 {
+        return verify_batch(backend, disk, batch);
+    }
+    backend.flush_device(disk)?;
+    let mut sorted = batch
+        .iter()
+        .step_by(every)
+        .copied()
+        .collect::<Vec<(u64, u64, &[u8])>>();
+    sorted.sort_unstable_by_key(|(offset, _, _)| *offset);
+    read_back_sorted(backend, disk, &sorted)
+}
+
 pub(super) fn verify_batch(
     backend: &dyn StorageBackend,
     disk: &String,
     batch: &[(u64, u64, &[u8])],
 ) -> Result<()> {
     backend.flush_device(disk)?;
-    const MAX_READBACK: usize = 4 * 1024 * 1024;
     let mut sorted = batch.to_vec();
     sorted.sort_unstable_by_key(|(offset, _, _)| *offset);
+    read_back_sorted(backend, disk, &sorted)
+}
+
+/// Re-read already-flushed extents and compare them with the staged bytes.
+/// Adjacent extents are merged into one pread64 so a sequential write does not
+/// turn into one syscall per 64 KiB block.
+fn read_back_sorted(
+    backend: &dyn StorageBackend,
+    disk: &String,
+    sorted: &[(u64, u64, &[u8])],
+) -> Result<()> {
+    const MAX_READBACK: usize = 4 * 1024 * 1024;
     let mut start = 0;
     let mut actual = Vec::new();
     while start < sorted.len() {
@@ -62,9 +101,16 @@ pub(super) fn verify_batch(
     Ok(())
 }
 
+/// Verify the dirty payload of one deferred group.
+///
+/// `every` follows the same policy as the write path: the first extent on
+/// each device is always covered, so corruption affecting the sampled writes is
+/// detected before publication, while a sequential write
+/// does not pay a second full pass over everything it just wrote.
 pub(super) fn verify_pending(
     backend: &dyn StorageBackend,
     payloads: &[PendingPayload],
+    every: usize,
 ) -> Result<()> {
     let mut batches = BTreeMap::<&String, Vec<(u64, u64, &[u8])>>::new();
     for p in payloads {
@@ -75,14 +121,16 @@ pub(super) fn verify_pending(
     }
     if batches.len() <= 1 {
         for (disk, batch) in batches {
-            verify_batch(backend, disk, &batch)?;
+            verify_batch_sampled(backend, disk, &batch, every)?;
         }
         return Ok(());
     }
     std::thread::scope(|scope| {
         let jobs = batches
             .into_iter()
-            .map(|(disk, batch)| scope.spawn(move || verify_batch(backend, disk, &batch)))
+            .map(|(disk, batch)| {
+                scope.spawn(move || verify_batch_sampled(backend, disk, &batch, every))
+            })
             .collect::<Vec<_>>();
         let mut first = None;
         for job in jobs {

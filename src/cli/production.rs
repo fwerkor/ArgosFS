@@ -49,6 +49,25 @@ pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Re
     Ok(pool)
 }
 
+/// CLI spelling of the payload readback policy.
+#[derive(Clone, Copy)]
+enum VerifyWriteOption {
+    Default,
+    Sampled,
+    Full,
+}
+
+impl VerifyWriteOption {
+    fn resolve(self) -> Option<crate::storage::raw::paged_metadata::objects::WriteVerification> {
+        use crate::storage::raw::paged_metadata::objects::WriteVerification;
+        match self {
+            Self::Full => Some(WriteVerification::Full),
+            Self::Sampled => Some(WriteVerification::Sampled(16)),
+            Self::Default => None,
+        }
+    }
+}
+
 pub(super) fn mount_root(
     pool: ManagedPool,
     mode: RootMountMode,
@@ -88,6 +107,7 @@ pub(super) fn mount_root(
 
     use crate::frontend::managed_writable::CacheMode;
     let mut cache_mode = CacheMode::Auto;
+    let mut verify_write = VerifyWriteOption::Default;
     let kernel_posix_acl = !options
         .iter()
         .flat_map(|s| s.split(','))
@@ -139,6 +159,12 @@ pub(super) fn mount_root(
             "noexec" => config.mount_options.push(MountOption::NoExec),
             "noatime" => config.mount_options.push(MountOption::NoAtime),
             "atime" => config.mount_options.push(MountOption::Atime),
+            // Payload readback policy. Every staged shard is hashed and that
+            // digest is certified, so a later read still detects corruption;
+            // this only chooses how much of a fresh write is re-read before
+            // the metadata that references it is published.
+            "verify_write" => verify_write = VerifyWriteOption::Sampled,
+            "verify_write=full" => verify_write = VerifyWriteOption::Full,
             "sync" => config.mount_options.push(MountOption::Sync),
             "async" => config.mount_options.push(MountOption::Async),
             "dirsync" => config.mount_options.push(MountOption::DirSync),
@@ -179,6 +205,7 @@ pub(super) fn mount_root(
                 metrics,
                 cache_mode,
                 kernel_posix_acl,
+                verify_write: verify_write.resolve(),
             },
         )?;
     }
@@ -313,6 +340,22 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
     if parts.contains(&"..") {
         bail!("invalid destination path");
     }
+    // Bounded groups may publish before the final sync. On failure fence
+    // this exclusive handle instead of draining the uncommitted overlay.
+    // Reopening recovers the last certified generation.
+    pool.fs.set_deferred_metadata(true)?;
+    let result = import_tree_entries(pool, source, &parts).and_then(|_| {
+        pool.fs.set_deferred_metadata(false)?;
+        pool.fs.sync()?;
+        Ok(())
+    });
+    if result.is_err() {
+        pool.fs.fence_configuration();
+    }
+    result
+}
+
+fn import_tree_entries(pool: &mut ManagedPool, source: &Path, parts: &[&str]) -> Result<()> {
     let mut base = 1;
     for part in parts {
         base = match pool.fs.lookup("live", base, part.as_bytes())? {
@@ -334,11 +377,17 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
     let mut dirs = BTreeMap::from([(PathBuf::new(), base)]);
     let mut files = BTreeMap::<(u64, u64), u64>::new();
     let mut attributes = vec![(source.to_path_buf(), base)];
-    for entry in walkdir::WalkDir::new(source)
+    const MAINTENANCE_INTERVAL: usize = 32;
+    for (index, entry) in walkdir::WalkDir::new(source)
         .follow_links(false)
         .sort_by_file_name()
+        .into_iter()
+        .enumerate()
     {
         let entry = entry?;
+        if index != 0 && index % MAINTENANCE_INTERVAL == 0 {
+            pool.fs.maintenance_step()?;
+        }
         pool.ensure_metadata_headroom(512)?;
         let path = entry.path();
         if path == source {
@@ -398,19 +447,31 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
                 )?,
             };
             let mut file = fs::File::open(path)?;
-            let mut buf = vec![0; 64 * 1024];
+            // Group whole 64 KiB windows into one compound transaction per
+            // batch. Import holds the exclusive lease and the source file is
+            // immutable to us, so batching cannot reorder observable writes;
+            // it only stops paying a certified transaction per window.
+            const IMPORT_BATCH_BYTES: usize = 1024 * 1024;
+            let mut buf = vec![0; IMPORT_BATCH_BYTES];
             let mut offset = 0;
             loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
+                let mut filled = 0;
+                while filled < buf.len() {
+                    let n = file.read(&mut buf[filled..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                if filled == 0 {
                     break;
                 }
                 pool.ensure_metadata_headroom(512)?;
-                if buf[..n].iter().any(|&b| b != 0) {
+                if buf[..filled].iter().any(|&b| b != 0) {
                     pool.fs
-                        .write_at("live", id, offset, &buf[..n], &pool.layout)?;
+                        .write_at("live", id, offset, &buf[..filled], &pool.layout)?;
                 }
-                offset += n as u64;
+                offset += filled as u64;
             }
             pool.fs.truncate("live", id, offset, &pool.layout)?;
             if meta.nlink() > 1 {
@@ -418,17 +479,24 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
             }
             id
         } else if ft.is_symlink() {
-            if existing.is_some() {
-                bail!("import symlink conflicts with existing inode");
+            let target = fs::read_link(path)?;
+            match existing {
+                Some(id)
+                    if pool.fs.stat("live", id)?.kind == NamespaceKind::Symlink
+                        && pool.fs.readlink("live", id)? == target.as_os_str().as_bytes() =>
+                {
+                    id
+                }
+                Some(_) => bail!("import symlink conflicts with existing inode"),
+                None => pool.fs.symlink(
+                    "live",
+                    parent,
+                    name,
+                    target.as_os_str().as_bytes(),
+                    meta.uid(),
+                    meta.gid(),
+                )?,
             }
-            pool.fs.symlink(
-                "live",
-                parent,
-                name,
-                fs::read_link(path)?.as_os_str().as_bytes(),
-                meta.uid(),
-                meta.gid(),
-            )?
         } else if ft.is_char_device() || ft.is_block_device() || ft.is_fifo() || ft.is_socket() {
             if existing.is_some() {
                 bail!("import special file conflicts with existing inode");
@@ -447,14 +515,14 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
             bail!("unsupported source inode type");
         };
         import_attributes(pool, path, id)?;
-        pool.fs.maintenance_step()?;
     }
-    for (path, id) in attributes.into_iter().rev() {
+    for (index, (path, id)) in attributes.into_iter().rev().enumerate() {
+        if index != 0 && index % MAINTENANCE_INTERVAL == 0 {
+            pool.fs.maintenance_step()?;
+        }
         pool.ensure_metadata_headroom(512)?;
         import_attributes(pool, &path, id)?;
-        pool.fs.maintenance_step()?;
     }
-    pool.fs.sync()?;
     Ok(())
 }
 

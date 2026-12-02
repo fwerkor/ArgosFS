@@ -727,6 +727,15 @@ pub(super) struct Member<K: TreeKey> {
     free: FreePages,
     key: std::marker::PhantomData<K>,
     plan_cache: parking_lot::Mutex<Option<PlanCache<K>>>,
+    /// Highest page this handle has staged. Every plan restarts its next-fit
+    /// cursor at `RESERVED_PAGES`, so without a floor each transaction walks
+    /// the whole packed prefix of the allocator before reaching fresh space.
+    /// The value is only a search hint: `free_window` still verifies each
+    /// candidate against the authenticated allocator, so a stale or reused
+    /// floor can never hand out an allocated page. It is reset whenever the
+    /// certified base changes identity underneath it.
+    alloc_hint: std::sync::atomic::AtomicU64,
+    alloc_hint_base: parking_lot::Mutex<Option<(u64, u64, u64)>>,
 }
 
 impl<K: TreeKey> Member<K> {
@@ -810,6 +819,8 @@ impl<K: TreeKey> Member<K> {
             free: FreePages::default(),
             key: std::marker::PhantomData,
             plan_cache: parking_lot::Mutex::new(None),
+            alloc_hint: std::sync::atomic::AtomicU64::new(RESERVED_PAGES),
+            alloc_hint_base: parking_lot::Mutex::new(None),
         };
         if full {
             match member.scan_graph(backend) {
@@ -1132,12 +1143,41 @@ impl<K: TreeKey> Member<K> {
         let fallback_free = rebuilt
             .as_ref()
             .map(|(_, graph)| FreePages::from_graph(self.data.pages(), graph));
+        // Resume next-fit at the highest page this handle already staged.
+        // The allocator root changes on every commit, so the floor is keyed on
+        // the arena geometry instead: reclaim or compaction can retire the
+        // address space and reset the hint. It is only a search floor, never
+        // an authority -- every candidate still comes from the authenticated
+        // allocator, so a stale value cannot hand out an allocated page.
+        let geometry = fast.then(|| {
+            let arena = self
+                .allocation
+                .as_ref()
+                .map(|map| map.arena_identity())
+                .unwrap_or_default();
+            arena
+        });
+        let resume = match geometry {
+            Some(geometry) => {
+                let mut known = self.alloc_hint_base.lock();
+                let same = *known == Some(geometry);
+                *known = Some(geometry);
+                same
+            }
+            None => false,
+        };
+        let floor = if resume {
+            self.alloc_hint.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            RESERVED_PAGES
+        };
         let free = if fast {
             FreeCursor::Persistent {
                 map: self.allocation.as_ref().unwrap(),
                 root: self.allocator_root(keep),
-                next: RESERVED_PAGES,
+                next: floor,
                 buffer: VecDeque::new(),
+                wrapped: false,
             }
         } else {
             FreeCursor::Resident(Box::new(
@@ -1152,8 +1192,11 @@ impl<K: TreeKey> Member<K> {
             pages: BTreeMap::new(),
             decoded: BTreeMap::new(),
             reads: 0,
+            high_water: floor,
         };
         let tree = build(&mut plan)?;
+        self.alloc_hint
+            .fetch_max(plan.high_water, std::sync::atomic::Ordering::Relaxed);
         let mut prepared = Prepared {
             slot: 1 - keep,
             root: Root {
@@ -1828,6 +1871,9 @@ enum FreeCursor<'a> {
         root: AllocatorRoot,
         next: u64,
         buffer: VecDeque<u64>,
+        /// A monotonic next-fit only ever moves forward, so a wrapped search
+        /// must not restart indefinitely when the arena really is full.
+        wrapped: bool,
     },
 }
 
@@ -1839,6 +1885,8 @@ struct Plan<'a, K: TreeKey> {
     pages: BTreeMap<u64, Staged>,
     decoded: BTreeMap<u64, Node<K>>,
     reads: usize,
+    /// Highest page this plan staged; persisted back by the caller.
+    high_water: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1868,29 +1916,83 @@ impl<K: TreeKey> Plan<'_, K> {
         if let Some(page) = self.recycled.pop() {
             return Ok(page);
         }
-        let page = match &mut self.free {
-            FreeCursor::Resident(iter) => iter.next(),
+        if let FreeCursor::Resident(iter) = &mut self.free {
+            return iter.next().ok_or_else(|| self.disk_full());
+        }
+        if let FreeCursor::Persistent { buffer, .. } = &mut self.free {
+            if let Some(page) = buffer.pop_front() {
+                self.observe_high_water(page);
+                return Ok(page);
+            }
+        }
+        // Copies of the cursor state, so the staged set can be consulted
+        // without holding a mutable borrow of the cursor.
+        let (map, root, next, wrapped) = match &self.free {
             FreeCursor::Persistent {
                 map,
                 root,
                 next,
-                buffer,
-            } => {
-                if buffer.is_empty() {
-                    let pages = map.free_window(self.backend, *root, *next, 128)?;
-                    if let Some(last) = pages.last() {
-                        *next = *last + 1;
-                    }
-                    buffer.extend(pages);
-                }
-                buffer.pop_front()
-            }
+                wrapped,
+                ..
+            } => (*map, *root, *next, *wrapped),
+            FreeCursor::Resident(_) => return Err(self.disk_full()),
         };
-        page.ok_or_else(|| ArgosError::DiskFull {
+        let mut search = next;
+        let mut pages = map.free_window(self.backend, root, search, 128)?;
+        let mut did_wrap = false;
+        if pages.is_empty() && !wrapped && search > RESERVED_PAGES {
+            // Reuse below the waterline before declaring the arena full:
+            // freed pages can sit anywhere in the packed prefix and one
+            // forward sweep from `RESERVED_PAGES` reaches them. Pages this
+            // plan already staged are still unreferenced in the certified
+            // base, so they have to be filtered out or the plan would stage
+            // two nodes into one page.
+            search = RESERVED_PAGES;
+            did_wrap = true;
+            pages = map
+                .free_window(self.backend, root, search, 512)?
+                .into_iter()
+                .filter(|page| !self.pages.contains_key(page))
+                .take(128)
+                .collect();
+        }
+        if let Some(last) = pages.last() {
+            search = *last + 1;
+        }
+        let page = {
+            let FreeCursor::Persistent {
+                next,
+                wrapped: wrapped_flag,
+                buffer,
+                ..
+            } = &mut self.free
+            else {
+                return Err(self.disk_full());
+            };
+            *next = search;
+            *wrapped_flag |= did_wrap;
+            buffer.extend(pages);
+            buffer.pop_front()
+        };
+        let Some(page) = page else {
+            return Err(self.disk_full());
+        };
+        self.observe_high_water(page);
+        Ok(page)
+    }
+
+    fn observe_high_water(&mut self, page: u64) {
+        if page > self.high_water {
+            self.high_water = page;
+        }
+    }
+
+    fn disk_full(&self) -> ArgosError {
+        ArgosError::DiskFull {
             disk_id: self.member.arena.disk_id.clone(),
             required: PAGE_SIZE as u64,
             available: 0,
-        })
+        }
     }
 
     fn store(&mut self, node: Node<K>, replace: Option<Ptr>) -> Result<Ptr> {

@@ -24,7 +24,7 @@ pub(crate) use managed::MemberObservation;
 pub use managed::{
     ConversionReport, DataRegion, DataUsage, EvacuationProgress, FileCreate, InodeUpdate,
     ManagedFilesystem, ManagedObjectGraph, ObjectLayout, ReplacementReport, ScrubFailure,
-    ScrubPage, ScrubProgress,
+    ScrubPage, ScrubProgress, WriteVerification,
 };
 
 const VIEW: u16 = 17;

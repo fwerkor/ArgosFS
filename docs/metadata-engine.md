@@ -33,12 +33,23 @@ shared nodes cannot.
 
 ## Deferred transactions
 
-Automatic writable mounts defer metadata publication only if the kernel
-negotiates filesystem-wide sync forwarding (FUSE_HAS_SYNCFS). On older
-kernels automatic mode certifies synchronously; explicit async permits
-deferred mode, with file/directory fsync or clean unmount as durability
-boundaries. Strict durability at format time or synchronous mount/write
-options override deferral. Offline operations certify synchronously.
+Writable mounts defer metadata publication by default, which is the bounded
+group-commit model every mainstream local filesystem uses. An accepted
+operation is immediately visible and coherent; durability is bounded by the
+deferred worker, by `fsync`/`fdatasync`/`syncfs` where the kernel forwards it,
+and by snapshot, topology/control and clean-unmount barriers. Strict durability
+at format time (`--strict-durability`) or `-o sync`/`-o dirsync` certifies every
+request synchronously instead.
+
+Deferral does not depend on the kernel offering filesystem-wide sync.
+`FUSE_HAS_SYNCFS` is only reported in telemetry: kernels hand it out solely to
+servers holding `CAP_SYS_ADMIN` in the initial user namespace, so making the
+policy conditional on it silently turned every request into a full
+authenticated transaction (body, root and certificate barriers plus readback)
+inside containers and initramfs. Without that capability, a process `sync()`
+does not reach the daemon, so the bounds above rather than `sync()` are the
+contract. Offline operations normally certify synchronously; tree import uses
+bounded groups and a final sync.
 
 The bounded overlay exposes accepted changes before certification.
 Existing inode updates, ordinary file creates without ancestor quota
@@ -57,6 +68,20 @@ state; sync, snapshot, topology/control barriers and unmount drain it.
 Recoverable capacity rejection restores the accepted overlay; ambiguous
 I/O or certification failure fences the writer. A crash can lose changes
 not covered by a successful durability barrier.
+
+### Payload readback policy
+
+Every staged shard is hashed when it is encoded and that digest is part of the
+certified record, so a later read or scrub detects corruption regardless of
+what was re-read at write time. What remains is how much of a fresh write is
+read back through the page cache before the referencing metadata is published.
+Deferred mounts by default sample one extent in sixteen, including the first
+extent of each device in a batch. This is deterministic sampling, not a
+guarantee that every bad write is detected before publication.
+`-o verify_write=full` requests complete readback. Strict mounts always
+verify every extent; offline handles also default to full verification.
+Non-strict mounts can explicitly request sampling with `-o verify_write`.
+Offline relocation, repair and re-encoding verify every extent.
 
 ## Mounted root monitoring and CapOS handoff
 
