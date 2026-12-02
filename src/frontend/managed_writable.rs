@@ -7,6 +7,7 @@ use crate::error::{ArgosError, Result};
 use crate::storage::raw::managed_pool::ManagedPool;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+mod autopilot;
 pub(crate) mod control;
 mod create_group;
 mod write_group;
@@ -83,14 +84,20 @@ struct State {
     handles: BTreeMap<u64, Handle>,
     next: u64,
     ops: u64,
+    activity: u64,
     shutting_down: bool,
     kernel_writeback: bool,
     counters: Arc<parking_lot::Mutex<super::metrics::ManagedMountCounters>>,
 }
 impl State {
-    fn record_write(&self, success: bool, requests: usize) {
+    fn record_write(&mut self, success: bool, requests: usize) {
+        if success {
+            self.activity = self.activity.wrapping_add(1);
+        }
         let mut c = self.counters.lock();
         if success {
+            // A single counter per completed write group, no per-block work.
+            // Used by the background scheduler to yield to foreground I/O.
             c.write_transactions = c.write_transactions.saturating_add(1);
             if requests > 1 {
                 c.grouped_writes = c.grouped_writes.saturating_add(requests as u64);
@@ -229,6 +236,7 @@ impl State {
         }
     }
     fn maintenance(&mut self) {
+        self.activity = self.activity.wrapping_add(1);
         if self.fs.deferred_metadata() {
             return;
         }
@@ -273,6 +281,8 @@ pub struct ManagedWritable {
     statfs: Arc<parking_lot::Mutex<StatfsCache>>,
     writes: write_group::Queue,
     deferred_worker: Option<DeferredWorker>,
+    autopilot_worker: Option<autopilot::Worker>,
+    autopilot_policy: Option<crate::AutopilotPolicy>,
     strict_durability: bool,
     verify_write: Option<crate::storage::raw::paged_metadata::objects::WriteVerification>,
     creates: create_group::Queue,
@@ -426,7 +436,22 @@ impl ManagedWritable {
         Self::new_inner(MountedFilesystem::Standalone(Box::new(fs)), view, layout)
     }
     fn new_pool(pool: ManagedPool, view: String, layout: ObjectLayout) -> Result<Self> {
-        Self::new_inner(MountedFilesystem::Pool(Box::new(pool)), view, layout)
+        let policy = if view == "live" {
+            match autopilot::load_policy() {
+                Ok(policy) => Some(policy),
+                Err(e) => {
+                    // Invalid policy must not prevent the root filesystem
+                    // from booting. Disable discretionary maintenance.
+                    eprintln!("argosfs autopilot disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut fs = Self::new_inner(MountedFilesystem::Pool(Box::new(pool)), view, layout)?;
+        fs.autopilot_policy = policy;
+        Ok(fs)
     }
     fn new_inner(mut fs: MountedFilesystem, view: String, layout: ObjectLayout) -> Result<Self> {
         if !fs.has_exclusive_lease() || !fs.view_writable(&view)? {
@@ -447,6 +472,7 @@ impl ManagedWritable {
             handles: BTreeMap::new(),
             next: 1,
             ops: 0,
+            activity: 0,
             shutting_down: false,
             kernel_writeback: false,
             counters: Arc::new(parking_lot::Mutex::new(Default::default())),
@@ -472,6 +498,8 @@ impl ManagedWritable {
             creates,
             workers,
             deferred_worker: None,
+            autopilot_worker: None,
+            autopilot_policy: None,
             strict_durability,
             verify_write: None,
             cache_mode: CacheMode::Auto,
@@ -572,6 +600,14 @@ impl Filesystem for ManagedWritable {
         } else {
             eprintln!("argosfs: strict durability: every request certifies synchronously");
         }
+        if let Some(policy) = self.autopilot_policy.take() {
+            if !matches!(
+                policy.mode,
+                crate::control::autopilot::AutopilotMode::Observe
+            ) {
+                self.autopilot_worker = Some(autopilot::Worker::start(self.state.clone(), policy)?);
+            }
+        }
         if enabled {
             eprintln!("argosfs: kernel writeback enabled");
         }
@@ -591,6 +627,9 @@ impl Filesystem for ManagedWritable {
         Ok(())
     }
     fn destroy(&mut self) {
+        if let Some(mut worker) = self.autopilot_worker.take() {
+            worker.shutdown();
+        }
         self.writes.shutdown();
         self.creates.shutdown();
         self.workers.shutdown();

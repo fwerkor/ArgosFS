@@ -1,5 +1,5 @@
 [Unit]
-Description=ArgosFS Autopilot
+Description=ArgosFS offline-pool Autopilot (not for mounted pools)
 After=local-fs.target
 
 [Service]

@@ -20,12 +20,12 @@ mod file_block_wire;
 mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
-pub(crate) use managed::MemberObservation;
 pub use managed::{
     ConversionReport, DataRegion, DataUsage, EvacuationProgress, FileCreate, InodeUpdate,
     ManagedFilesystem, ManagedObjectGraph, ObjectLayout, ReplacementReport, ScrubFailure,
     ScrubPage, ScrubProgress, WriteVerification,
 };
+pub(crate) use managed::{MemberObservation, OnlineDedup, OnlineTier};
 
 const VIEW: u16 = 17;
 const OBJECT: u16 = 18;
