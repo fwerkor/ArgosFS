@@ -2,6 +2,11 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_aur:
+        description: Publish AUR source and binary packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -239,6 +244,7 @@ jobs:
           cargo publish --locked
 
   aur:
+    if: ${{ inputs.publish_aur }}
     name: Publish AUR source and binary packages
     needs: [prepare, github-release]
     runs-on: ubuntu-24.04

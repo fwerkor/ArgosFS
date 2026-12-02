@@ -5,7 +5,7 @@
 The workflow is Actions → **Release** → **Run workflow**, on **main**.
 The workflow automatically reads Cargo.toml's version and derives its vX.Y.Z tag. It
 intentionally does **not** change project versions: update Cargo.toml and
-Cargo.lock in a reviewed PR before shipping a new version.
+Cargo.lock (including the fuzz and ztest lockfiles) in a reviewed PR before shipping a new version. Enable **Publish AUR source and binary packages** only when the AUR account is ready.
 
 Each run enforces the following order:
 
@@ -18,7 +18,7 @@ Each run enforces the following order:
 4. Generate one git-archive source tarball, SHA256SUMS, and a GitHub Release
    named vX.Y.Z. The tag is created only after all checks and builds pass.
 5. Publish the crate using OIDC Trusted Publishing (or an initial bootstrap
-   token), and update the two AUR packages.
+   token), and update the two AUR packages only when explicitly enabled.
 
 The GitHub Release contains:
 - argosfs-X.Y.Z-source.tar.gz: tagged Git source including native codec source.
@@ -73,7 +73,7 @@ Release verification runs compatibility tests against the packaged source.
    repository secret **AUR_SSH_PRIVATE_KEY** with the corresponding private key.
    Prefer a dedicated unencrypted deploy key with no other account privileges.
 3. Verify that the SSH key is accepted by the AUR account. The first workflow
-   run creates two previously unclaimed AUR Git repositories with SSH pushes:
+   run with AUR publication enabled creates two previously unclaimed AUR Git repositories with SSH pushes:
    **argosfs** and **argosfs-bin**.
 
 The source package downloads the immutable release source archive, checks
@@ -81,8 +81,7 @@ its SHA-256, uses locked Cargo dependencies, and installs the actual binary.
 The binary package downloads the native Linux release tarballs with
 architecture-specific hashes; the two packages conflict so users choose one.
 The workflow generates .SRCINFO with makepkg in an Arch Linux container.
-Credential errors are hard failures; a green workflow never means an
-unpublished AUR package.
+When AUR publication is enabled, credential errors are hard failures. A skipped AUR job means no AUR package was published.
 
 AUR package release processing follows the GitHub Release. If a package name
 is no longer available or an account cannot push, fix the AUR account or name
