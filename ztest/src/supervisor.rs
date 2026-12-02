@@ -715,7 +715,7 @@ fn evidence_damaged_slots(
         let file = File::open(path)?;
         let mut bytes = vec![0; shard.size];
         if file.read_exact_at(&mut bytes, extent.offset).is_err()
-            || argosfs::util::sha256_hex(&bytes) != shard.sha256
+            || argosfs::util::digest_hex(&bytes) != shard.sha256
         {
             damaged.insert(shard.slot);
         }

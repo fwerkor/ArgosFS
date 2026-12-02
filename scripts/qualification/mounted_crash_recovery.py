@@ -30,6 +30,16 @@ def worker(mount, first):
             stream.flush()
             os.fsync(stream.fileno())
         candidate.replace(mount / "record")
+        # POSIX makes a rename durable only when its directory is synced: an
+        # fsync of the file covers the data, not the name. Without this the
+        # oracle would ask the filesystem to preserve a directory entry it was
+        # never told to persist, and losing it is legal. The mount's deferred
+        # publication honours this call as a durability barrier.
+        directory = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
         print(f"ack {generation}", flush=True)
 
 
