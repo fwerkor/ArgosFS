@@ -387,6 +387,9 @@ impl EncodePool {
 fn encode_pool() -> &'static EncodePool {
     static POOL: std::sync::OnceLock<EncodePool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
+        // Sixteen is enough to saturate the hash pipeline for the batch sizes
+        // the write queue forms, and it bounds the resident threads a mount
+        // keeps alive. Above this the extra workers only add idle threads.
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
