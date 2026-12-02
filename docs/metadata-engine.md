@@ -48,7 +48,8 @@ policy conditional on it silently turned every request into a full
 authenticated transaction (body, root and certificate barriers plus readback)
 inside containers and initramfs. Without that capability, a process `sync()`
 does not reach the daemon, so the bounds above rather than `sync()` are the
-contract. Offline operations still certify synchronously.
+contract. Offline operations normally certify synchronously; tree import uses
+bounded groups and a final sync.
 
 The bounded overlay exposes accepted changes before certification.
 Existing inode updates, ordinary file creates without ancestor quota
@@ -74,13 +75,13 @@ Every staged shard is hashed when it is encoded and that digest is part of the
 certified record, so a later read or scrub detects corruption regardless of
 what was re-read at write time. What remains is how much of a fresh write is
 read back through the page cache before the referencing metadata is published.
-The default samples one extent in sixteen and always covers the first extent
-of every device, so a device that silently discards writes is still caught
-before its metadata becomes durable while a sequential write avoids a second
-full pass over the data it just wrote. `-o verify_write=full` performs a
-complete readback for qualification runs, and offline relocation, repair and
-re-encoding always read back completely because their results are the evidence
-a degraded or replacement member depends on.
+Deferred mounts by default sample one extent in sixteen, including the first
+extent of each device in a batch. This is deterministic sampling, not a
+guarantee that every bad write is detected before publication.
+`-o verify_write=full` requests complete readback. Strict mounts always
+verify every extent; offline handles also default to full verification.
+Non-strict mounts can explicitly request sampling with `-o verify_write`.
+Offline relocation, repair and re-encoding verify every extent.
 
 ## Mounted root monitoring and CapOS handoff
 

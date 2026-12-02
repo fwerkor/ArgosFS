@@ -505,6 +505,40 @@ fn production_cli_formats_imports_exports_and_preflights_segmented_pool() {
         source.to_str().unwrap(),
         "/",
     ]);
+    // Retrying an import must adopt previously published symlinks and hardlinks.
+    run(&[
+        "import-tree",
+        "--images",
+        image,
+        source.to_str().unwrap(),
+        "/",
+    ]);
+    // A conflict after a staged create must not flush the failed batch.
+    let conflicting = dir.path().join("conflicting");
+    std::fs::create_dir(&conflicting).unwrap();
+    std::fs::write(conflicting.join("a-uncommitted"), b"").unwrap();
+    symlink("different", conflicting.join("symlink")).unwrap();
+    let failed = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+        .args([
+            "import-tree",
+            "--images",
+            image,
+            conflicting.to_str().unwrap(),
+            "/",
+        ])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("import symlink conflicts"));
+    {
+        let recovered =
+            ManagedPool::open(BackendKind::LoopBlock, &[PathBuf::from(image)], false).unwrap();
+        assert_eq!(
+            recovered.fs.lookup("live", 1, b"a-uncommitted").unwrap(),
+            None
+        );
+        recovered.fs.audit().unwrap();
+    }
     run(&["preflight-root", "--images", image, "--mode", "rw"]);
     run(&["inspect-pool", "--images", image]);
     run(&["verify-journal", "--images", image]);

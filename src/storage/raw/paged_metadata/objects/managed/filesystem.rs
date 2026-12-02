@@ -320,7 +320,7 @@ impl ManagedFilesystem {
         self.inner.graph.tree.replica_health()
     }
     /// Payload readback policy for this handle. The mount and offline
-    /// repairs may choose different levels; the default samples.
+    /// repairs may choose different levels; offline handles default to full readback.
     pub fn set_write_verification(
         &mut self,
         verification: crate::storage::raw::paged_metadata::objects::WriteVerification,

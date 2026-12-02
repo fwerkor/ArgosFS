@@ -55,19 +55,15 @@ enum VerifyWriteOption {
     Default,
     Sampled,
     Full,
-    None,
 }
 
 impl VerifyWriteOption {
-    fn resolve(self) -> crate::storage::raw::paged_metadata::objects::WriteVerification {
+    fn resolve(self) -> Option<crate::storage::raw::paged_metadata::objects::WriteVerification> {
         use crate::storage::raw::paged_metadata::objects::WriteVerification;
         match self {
-            Self::Full => WriteVerification::Full,
-            // `none` still keeps the per-shard digest in the certified record,
-            // so a later read detects corruption; it only skips the immediate
-            // re-read of a fresh write.
-            Self::None => WriteVerification::Sampled(u32::MAX),
-            Self::Default | Self::Sampled => WriteVerification::default(),
+            Self::Full => Some(WriteVerification::Full),
+            Self::Sampled => Some(WriteVerification::Sampled(16)),
+            Self::Default => None,
         }
     }
 }
@@ -169,7 +165,6 @@ pub(super) fn mount_root(
             // the metadata that references it is published.
             "verify_write" => verify_write = VerifyWriteOption::Sampled,
             "verify_write=full" => verify_write = VerifyWriteOption::Full,
-            "verify_write=none" => verify_write = VerifyWriteOption::None,
             "sync" => config.mount_options.push(MountOption::Sync),
             "async" => config.mount_options.push(MountOption::Async),
             "dirsync" => config.mount_options.push(MountOption::DirSync),
@@ -345,23 +340,19 @@ pub(super) fn import_tree(pool: &mut ManagedPool, source: &Path, dest: &str) -> 
     if parts.contains(&"..") {
         bail!("invalid destination path");
     }
-    // A tree import holds the exclusive pool lease and is restartable: an
-    // interrupted run leaves published directories and files behind and a
-    // rerun adopts them. Deferring publication therefore cannot lose
-    // acknowledged work in a way an operator could not recover, and it turns
-    // an per-block authenticated transaction (with its body, root and
-    // certificate barriers plus readback) into one bounded group per batch of
-    // source files. The final sync below is the durability boundary, and any
-    // failure drops the staged overlay instead of publishing it.
+    // Bounded groups may publish before the final sync. On failure fence
+    // this exclusive handle instead of draining the uncommitted overlay.
+    // Reopening recovers the last certified generation.
     pool.fs.set_deferred_metadata(true)?;
-    let staged = import_tree_entries(pool, source, &parts);
-    if let Err(error) = staged {
-        let _ = pool.fs.set_deferred_metadata(false);
-        return Err(error);
+    let result = import_tree_entries(pool, source, &parts).and_then(|_| {
+        pool.fs.set_deferred_metadata(false)?;
+        pool.fs.sync()?;
+        Ok(())
+    });
+    if result.is_err() {
+        pool.fs.fence_configuration();
     }
-    pool.fs.set_deferred_metadata(false)?;
-    pool.fs.sync()?;
-    Ok(())
+    result
 }
 
 fn import_tree_entries(pool: &mut ManagedPool, source: &Path, parts: &[&str]) -> Result<()> {
@@ -386,11 +377,17 @@ fn import_tree_entries(pool: &mut ManagedPool, source: &Path, parts: &[&str]) ->
     let mut dirs = BTreeMap::from([(PathBuf::new(), base)]);
     let mut files = BTreeMap::<(u64, u64), u64>::new();
     let mut attributes = vec![(source.to_path_buf(), base)];
-    for entry in walkdir::WalkDir::new(source)
+    const MAINTENANCE_INTERVAL: usize = 32;
+    for (index, entry) in walkdir::WalkDir::new(source)
         .follow_links(false)
         .sort_by_file_name()
+        .into_iter()
+        .enumerate()
     {
         let entry = entry?;
+        if index != 0 && index % MAINTENANCE_INTERVAL == 0 {
+            pool.fs.maintenance_step()?;
+        }
         pool.ensure_metadata_headroom(512)?;
         let path = entry.path();
         if path == source {
@@ -482,17 +479,24 @@ fn import_tree_entries(pool: &mut ManagedPool, source: &Path, parts: &[&str]) ->
             }
             id
         } else if ft.is_symlink() {
-            if existing.is_some() {
-                bail!("import symlink conflicts with existing inode");
+            let target = fs::read_link(path)?;
+            match existing {
+                Some(id)
+                    if pool.fs.stat("live", id)?.kind == NamespaceKind::Symlink
+                        && pool.fs.readlink("live", id)? == target.as_os_str().as_bytes() =>
+                {
+                    id
+                }
+                Some(_) => bail!("import symlink conflicts with existing inode"),
+                None => pool.fs.symlink(
+                    "live",
+                    parent,
+                    name,
+                    target.as_os_str().as_bytes(),
+                    meta.uid(),
+                    meta.gid(),
+                )?,
             }
-            pool.fs.symlink(
-                "live",
-                parent,
-                name,
-                fs::read_link(path)?.as_os_str().as_bytes(),
-                meta.uid(),
-                meta.gid(),
-            )?
         } else if ft.is_char_device() || ft.is_block_device() || ft.is_fifo() || ft.is_socket() {
             if existing.is_some() {
                 bail!("import special file conflicts with existing inode");
@@ -511,12 +515,13 @@ fn import_tree_entries(pool: &mut ManagedPool, source: &Path, parts: &[&str]) ->
             bail!("unsupported source inode type");
         };
         import_attributes(pool, path, id)?;
-        pool.fs.maintenance_step()?;
     }
-    for (path, id) in attributes.into_iter().rev() {
+    for (index, (path, id)) in attributes.into_iter().rev().enumerate() {
+        if index != 0 && index % MAINTENANCE_INTERVAL == 0 {
+            pool.fs.maintenance_step()?;
+        }
         pool.ensure_metadata_headroom(512)?;
         import_attributes(pool, &path, id)?;
-        pool.fs.maintenance_step()?;
     }
     Ok(())
 }

@@ -53,11 +53,12 @@ configuration file.
 
 `import-tree` preserves directories, regular files, symlinks, ownership,
 permissions, hardlinks, xattrs, and special nodes where the caller has the
-required privileges. It holds the exclusive pool lease and batches its
-namespace and payload work into deferred groups, so an interrupted import is
-resumed by simply running it again: already published entries are adopted and
-re-written files are truncated first. It is not a transaction across the whole
-tree, so a partial failure can leave a partially imported tree.
+required privileges. It holds the exclusive pool lease and batches namespace
+and payload work into bounded deferred groups. It is not a transaction across
+the whole tree: failure preserves previously certified groups, but does not
+intentionally publish the remaining overlay. Reopening recovers the certified
+state. Re-running adopts matching directories, hardlinks, regular files and
+symlinks; conflicting entries require manual resolution.
 
 ## Manual mount test
 

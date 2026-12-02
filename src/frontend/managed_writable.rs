@@ -274,6 +274,7 @@ pub struct ManagedWritable {
     writes: write_group::Queue,
     deferred_worker: Option<DeferredWorker>,
     strict_durability: bool,
+    verify_write: Option<crate::storage::raw::paged_metadata::objects::WriteVerification>,
     creates: create_group::Queue,
     /// State-locking requests run on workers; the receiver returns immediately
     /// after dispatch except when applying bounded-queue backpressure.
@@ -472,6 +473,7 @@ impl ManagedWritable {
             workers,
             deferred_worker: None,
             strict_durability,
+            verify_write: None,
             cache_mode: CacheMode::Auto,
             kernel_posix_acl: true,
         })
@@ -529,26 +531,20 @@ impl Filesystem for ManagedWritable {
                 "kernel writeback is unavailable",
             ));
         }
-        // Deferred publication is the normal writable policy, the way every
-        // mainstream local filesystem batches metadata: an acknowledged
-        // operation is immediately visible and coherent, while durability is
-        // bounded by the deferred worker and by fsync, snapshot, control and
-        // unmount barriers. Treating a missing filesystem-wide sync
-        // capability as "certify every request" instead turned each create
-        // into a full authenticated transaction (body, root and certificate
-        // barriers plus readback), which is a multiple of the work per
-        // request and is what the mounted benchmarks measured.
-        //
-        // Deferral is still refused for `-o sync`/`-o dirsync` and for pools
-        // formatted with `--strict-durability`. FUSE_HAS_SYNCFS is recorded
-        // only to report whether `sync()` itself reaches the daemon; without
-        // it, correctness rests on the bounded worker and the explicit
-        // barriers above, exactly as documented for performance.
+        // Match the default bounded group-commit policy of raw/loop pools.
+        // SYNCFS negotiation reports a durability boundary, not a policy switch.
         let syncfs_supported =
             !cfg!(target_os = "macos") && cfg.add_capabilities(InitFlags::FUSE_HAS_SYNCFS).is_ok();
         let defer = !self.strict_durability;
+        use crate::storage::raw::paged_metadata::objects::WriteVerification;
+        let verification = if self.strict_durability {
+            WriteVerification::Full
+        } else {
+            self.verify_write.unwrap_or(WriteVerification::Sampled(16))
+        };
         let mut state = self.state.write();
         state.kernel_writeback = enabled;
+        state.fs.set_write_verification(verification);
         let counters = state.counters.clone();
         {
             let mut c = counters.lock();
@@ -1874,7 +1870,7 @@ pub(crate) struct MountServices<'a> {
     /// How much of each fresh payload write is read back before the
     /// referencing metadata is published. `-o verify_write=full` restores a
     /// complete re-read for qualification runs.
-    pub verify_write: crate::storage::raw::paged_metadata::objects::WriteVerification,
+    pub verify_write: Option<crate::storage::raw::paged_metadata::objects::WriteVerification>,
 }
 
 pub(crate) fn mount_pool_with_config(
@@ -1887,11 +1883,7 @@ pub(crate) fn mount_pool_with_config(
     services: MountServices<'_>,
 ) -> Result<()> {
     let mut filesystem = ManagedWritable::new_pool(pool, view, layout)?;
-    filesystem
-        .state
-        .write()
-        .fs
-        .set_write_verification(services.verify_write);
+    filesystem.verify_write = services.verify_write;
     filesystem.cache_mode = services.cache_mode;
     filesystem.kernel_posix_acl = services.kernel_posix_acl;
     filesystem.strict_durability |= config

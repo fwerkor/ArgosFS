@@ -268,24 +268,16 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
 /// Every payload write is already hashed in memory and the shard digest is
 /// part of the certified record, so a later read still detects corruption.
 /// Re-reading every extent through the page cache costs a second full pass
-/// over the payload inside the durability barrier. Sampling keeps the
-/// detection probability across a workload while restoring write throughput,
-/// and an explicit full mode remains available for qualification runs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// over the payload inside the durability barrier. Sampling reduces immediate
+/// verification work at the cost of coverage; offline handles default to full
+/// verification.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WriteVerification {
     /// Read back one extent per this many, plus the first of every device.
     Sampled(u32),
     /// Read back every staged extent before publication.
+    #[default]
     Full,
-}
-
-impl Default for WriteVerification {
-    fn default() -> Self {
-        // 16 keeps a 1/16 chance per extent: a 128 MiB sequential write still
-        // performs roughly 8 verified extents, and any systematic device
-        // defect is caught by the first extent of each device regardless.
-        Self::Sampled(16)
-    }
 }
 
 pub struct ManagedObjectGraph {
