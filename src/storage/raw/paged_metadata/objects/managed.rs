@@ -519,33 +519,56 @@ impl ManagedObjectGraph {
         Ok(nodes)
     }
 
-    /// Object IDs currently mapped by one inode on the live view.
-    pub(super) fn inode_objects(&self, inode: u64) -> Result<Vec<u64>> {
+    /// Visit the canonical live mapping tree, optionally limited to one inode.
+    fn visit_live_mappings(
+        &self,
+        inode: Option<u64>,
+        mut visit: impl FnMut(BlockKey, Mapping) -> Result<()>,
+    ) -> Result<()> {
         let view: View = required(&self.graph.tree, view_key("live")?)?;
-        let Some(root) = view.root else {
-            return Ok(Vec::new());
-        };
-        let mut pending = vec![root];
-        let mut seen = BTreeSet::new();
-        let mut objects = BTreeSet::new();
+        let mut pending = view.root.into_iter().collect::<Vec<_>>();
         while let Some(ptr) = pending.pop() {
-            if inode < ptr.min.inode || inode > ptr.max.inode || !seen.insert(ptr.id) {
+            if inode.is_some_and(|id| id < ptr.min.inode || id > ptr.max.inode) {
                 continue;
             }
-            let node = verified_node(&self.graph.tree, ptr)?;
-            match node.body {
-                NodeBody::Branch(children) => pending.extend(children),
+            match verified_node(&self.graph.tree, ptr)?.body {
+                NodeBody::Branch(children) => pending.extend(children.into_iter().rev()),
                 NodeBody::Leaf(items) => {
-                    objects.extend(
-                        items
-                            .into_iter()
-                            .filter(|(k, _)| k.inode == inode)
-                            .map(|(_, m)| m.object),
-                    );
+                    for (key, mapping) in items {
+                        if inode.is_none_or(|id| key.inode == id) {
+                            visit(key, mapping)?;
+                        }
+                    }
                 }
             }
         }
-        Ok(objects.into_iter().collect())
+        Ok(())
+    }
+
+    pub(super) fn inode_mappings(&self, inode: u64) -> Result<BTreeMap<u64, Vec<BlockKey>>> {
+        let mut objects = BTreeMap::<_, Vec<_>>::new();
+        self.visit_live_mappings(Some(inode), |key, mapping| {
+            objects.entry(mapping.object).or_default().push(key);
+            Ok(())
+        })?;
+        Ok(objects)
+    }
+
+    /// Only cross-inode owners affect live placement policy. References
+    /// from snapshots and retired recovery roots are deliberately excluded.
+    pub(super) fn shared_live_objects(&self) -> Result<BTreeMap<u64, BTreeSet<u64>>> {
+        let mut first = std::collections::HashMap::new();
+        let mut shared = BTreeMap::<_, BTreeSet<_>>::new();
+        self.visit_live_mappings(None, |key, mapping| {
+            let original = *first.entry(mapping.object).or_insert(key.inode);
+            if original != key.inode {
+                let owners = shared.entry(mapping.object).or_default();
+                owners.insert(original);
+                owners.insert(key.inode);
+            }
+            Ok(())
+        })?;
+        Ok(shared)
     }
 
     /// Record a new storage tier for one live inode and its objects.

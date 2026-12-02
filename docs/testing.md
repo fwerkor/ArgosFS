@@ -137,8 +137,13 @@ metadata format stores times as floating-point seconds.
 The unmounted integration suite also covers sparse-file `SEEK_DATA`/`SEEK_HOLE`
 planning from ArgosFS block extents. Mounted FUSE `lseek` forwards those queries
 after flushing any dirty writeback extent for the inode.
-FUSE `copy_file_range` is wired through the same range read/write path and is
-covered by unmounted range-copy tests.
+FUSE `copy_file_range` shares aligned immutable file objects in bounded metadata
+transactions; incompatible layouts and partial boundary blocks use the normal
+read/write path. The engine and mounted tests verify shared object identities,
+sparse holes, independent writes, deferred commits, recovery, and full payload
+capacity. Linux FUSE does not currently expose the VFS remap hook used by
+`FICLONE` / `FICLONERANGE`; applications should use `copy_file_range` rather
+than requiring `cp --reflink=always`.
 `fallocate(mode=0)` extends regular files with zero-filled allocated ranges;
 advanced fallocate modes such as punch-hole and keep-size currently return
 `ENOTSUP`.

@@ -2018,6 +2018,125 @@ impl ManagedFilesystem {
             .map(|o| o.placement.encoding))
     }
 
+    /// Share aligned immutable file blocks in a single metadata transaction.
+    /// None asks the caller to use its ordinary byte-copy path for boundaries
+    /// or incompatible storage classes. No payload is read or written here.
+    pub fn clone_aligned_range(
+        &mut self,
+        view: &str,
+        source: (u64, u64),
+        destination: (u64, u64),
+        length: u64,
+        layout: &ObjectLayout,
+    ) -> Result<Option<usize>> {
+        let (src, from) = source;
+        let (dst, to) = destination;
+        let block = self.block_size;
+        if !from.is_multiple_of(block) || !to.is_multiple_of(block) {
+            return Ok(None);
+        }
+        let mut tx = self.edit()?;
+        let input = ns::inode(&tx, view, src)?;
+        let mut output = ns::inode(&tx, view, dst)?;
+        if input.kind != NamespaceKind::File || output.kind != NamespaceKind::File {
+            return Err(ArgosError::IsDirectory("clone range".into()));
+        }
+        if input.storage_class != output.storage_class
+            || input.boot_critical != output.boot_critical
+        {
+            return Ok(None);
+        }
+        // Limit metadata work per transaction, independently of payload size.
+        let mut count = length.min(input.size.saturating_sub(from)).min(block * 256);
+        if count == 0 {
+            return Ok(Some(0));
+        }
+        let end = to
+            .checked_add(count)
+            .ok_or_else(|| invalid("clone range overflow"))?;
+        if !count.is_multiple_of(block) && (from + count != input.size || end < output.size) {
+            count = count / block * block;
+            if count == 0 {
+                return Ok(None);
+            }
+        }
+        let end = to + count;
+        if src == dst && from < end && to < from + count {
+            return Err(invalid("overlapping clone range"));
+        }
+        let placement = preferred_layout(
+            layout,
+            &self.member_observations()?,
+            output.storage_class,
+            dst,
+        );
+        let active_epoch = self.active_key_epoch()?;
+        let locked = self.locked_key_epochs()?;
+        let devices = placement.devices.iter().collect::<BTreeSet<_>>();
+        let mut mappings = BTreeMap::new();
+        let mut holes = Vec::new();
+        for offset in (0..count).step_by(block as usize) {
+            let key = BlockKey {
+                inode: dst,
+                offset: to + offset,
+            };
+            match self.inner.graph.lookup(
+                view,
+                BlockKey {
+                    inode: src,
+                    offset: from + offset,
+                },
+            )? {
+                Some(mapping) => {
+                    // A short final source block must never expose bytes past
+                    // the cloned range, including on a subsequent extension.
+                    if mapping.length > count - offset {
+                        return Ok(None);
+                    }
+                    let object: Object =
+                        required(&self.inner.graph.tree, id_key(OBJECT, mapping.object))?;
+                    let encoding = &object.placement.encoding;
+                    let epoch = encoding_epoch(encoding)?;
+                    if encoding.storage_class != placement.tier
+                        || codec::geometry(encoding)?
+                            != (placement.data_shards, placement.parity_shards)
+                        || epoch != active_epoch
+                        || epoch.is_some_and(|epoch| locked.contains(&epoch))
+                        || encoding
+                            .shards
+                            .iter()
+                            .map(|shard| &shard.disk_id)
+                            .collect::<BTreeSet<_>>()
+                            != devices
+                    {
+                        return Ok(None);
+                    }
+                    mappings.insert(key, mapping);
+                }
+                None => {
+                    if self.inner.graph.lookup(view, key)?.is_some() {
+                        holes.push(key);
+                    }
+                }
+            }
+        }
+        ns::quota::resize(&mut tx, view, dst, output.size, output.size.max(end))?;
+        for key in holes {
+            tx.replace_mapping(view, key, None)?;
+        }
+        tx.replace_mappings_batch(view, mappings)?;
+        output.size = output.size.max(end);
+        output.mtime_ns = ns::now_ns();
+        output.ctime_ns = output.mtime_ns;
+        output.mode &= !0o6000;
+        output.xattrs.remove(ns::SECURITY_CAPABILITY);
+        ns::set_inode(&mut tx, view, output)?;
+        let changes = tx.finish_foreground()?;
+        self.inner
+            .commit_foreground_payloads(changes, std::iter::empty::<(FileBlock, Vec<Vec<u8>>)>())?;
+        Ok(Some(count as usize))
+    }
+
     pub fn write_at(
         &mut self,
         view: &str,
@@ -2512,6 +2631,217 @@ impl ManagedFilesystem {
     pub fn tier_usage(&self) -> Result<BTreeMap<crate::types::StorageTier, audit::TierUsage>> {
         Ok(self.inner.audit()?.tiers)
     }
+    /// Discover whole-file duplicates using the existing authenticated raw
+    /// SHA-256 digests. Sparse holes are represented by absent mappings.
+    /// The scan is maintenance-only; foreground writes maintain no index.
+    pub fn deduplicate_files(&mut self, max_blocks: usize) -> Result<u64> {
+        if max_blocks == 0 {
+            return Ok(0);
+        }
+        self.flush_pending_metadata()?;
+        let mut sizes = BTreeMap::<_, Vec<u64>>::new();
+        self.edit()?.ns_visit_files("live", |node| {
+            if node.size != 0 {
+                sizes
+                    .entry((node.size, node.storage_class, node.boot_critical))
+                    .or_default()
+                    .push(node.id);
+            }
+        })?;
+        let mut remaining = max_blocks;
+        let mut shared = 0u64;
+        let mut verified = BTreeSet::new();
+        // Descending size: prioritize larger potential savings.
+        for ((size, _, _), ids) in sizes.into_iter().rev() {
+            if ids.len() < 2 {
+                continue;
+            }
+            let mut candidates = BTreeMap::<[u8; 32], u64>::new();
+            for ino in ids {
+                let signature = self.dedup_signature(ino, size)?;
+                if let Some(&source) = candidates.get(&signature) {
+                    let (blocks, bytes) =
+                        self.dedup_pair(source, ino, size, remaining, &mut verified)?;
+                    remaining -= blocks;
+                    shared = shared.saturating_add(bytes);
+                    if remaining == 0 {
+                        return Ok(shared);
+                    }
+                } else {
+                    candidates.insert(signature, ino);
+                }
+            }
+        }
+        Ok(shared)
+    }
+
+    /// Only existing mapped objects are walked, including for large sparse
+    /// files. The logical digest is independent of physical placement.
+    fn dedup_signature(&self, ino: u64, size: u64) -> Result<[u8; 32]> {
+        let mut hash = blake3::Hasher::new();
+        self.inner.visit_live_mappings(Some(ino), |key, mapping| {
+            if key.offset >= size {
+                return Ok(());
+            }
+            // Candidate discovery walks each mapping leaf once. The object
+            // record is already authenticated; final sharing checks equality.
+            let object: Object = required(&self.inner.graph.tree, id_key(OBJECT, mapping.object))?;
+            hash.update(&key.offset.to_le_bytes());
+            hash.update(&mapping.length.to_le_bytes());
+            hash.update(object.digest.as_bytes());
+            let encoding = &object.placement.encoding;
+            hash.update(encoding.layout_id.as_bytes());
+            hash.update(&[encoding.storage_class as u8]);
+            hash.update(&encoding_epoch(encoding)?.unwrap_or(0).to_le_bytes());
+            let devices = encoding
+                .shards
+                .iter()
+                .map(|s| &s.disk_id)
+                .collect::<BTreeSet<_>>();
+            for disk in devices {
+                hash.update(&(disk.len() as u64).to_le_bytes());
+                hash.update(disk.as_bytes());
+            }
+            Ok(())
+        })?;
+        Ok(*hash.finalize().as_bytes())
+    }
+
+    fn dedup_pair(
+        &mut self,
+        src: u64,
+        dst: u64,
+        size: u64,
+        limit: usize,
+        verified: &mut BTreeSet<u64>,
+    ) -> Result<(usize, u64)> {
+        let mut offset = 0;
+        let mut bytes = 0u64;
+        let mut updates = BTreeMap::new();
+        let mut total = 0usize;
+        while total < limit {
+            let Some(next) = self.inner.graph.seek_mapping("live", src, offset, false)? else {
+                break;
+            };
+            if next >= size {
+                break;
+            }
+            offset = next.saturating_add(self.block_size);
+            let source = BlockKey {
+                inode: src,
+                offset: next,
+            };
+            let target = BlockKey {
+                inode: dst,
+                offset: next,
+            };
+            let source_mapping = self
+                .inner
+                .graph
+                .lookup("live", source)?
+                .ok_or_else(|| corrupt("missing dedup source"))?;
+            let Some(target_mapping) = self.inner.graph.lookup("live", target)? else {
+                continue;
+            };
+            if source_mapping == target_mapping || source_mapping.length != target_mapping.length {
+                continue;
+            }
+            let a: Object = required(
+                &self.inner.graph.tree,
+                id_key(OBJECT, source_mapping.object),
+            )?;
+            let b: Object = required(
+                &self.inner.graph.tree,
+                id_key(OBJECT, target_mapping.object),
+            )?;
+            if a.length != b.length || a.digest != b.digest {
+                continue;
+            }
+            let ae = &a.placement.encoding;
+            let be = &b.placement.encoding;
+            // Never change a file's existing redundancy, encryption epoch,
+            // or tier placement as a side effect of deduplication.
+            if ae.storage_class != be.storage_class
+                || ae.layout_id != be.layout_id
+                || encoding_epoch(ae)? != encoding_epoch(be)?
+                || ae
+                    .shards
+                    .iter()
+                    .map(|s| &s.disk_id)
+                    .collect::<BTreeSet<_>>()
+                    != be
+                        .shards
+                        .iter()
+                        .map(|s| &s.disk_id)
+                        .collect::<BTreeSet<_>>()
+            {
+                continue;
+            }
+            // Only matching candidates require I/O. Verify the retained
+            // object before discarding an independently stored copy.
+            if verified.insert(a.id) {
+                self.inner
+                    .read_plain("live", source)?
+                    .ok_or_else(|| corrupt("missing retained dedup payload"))?;
+            }
+            updates.insert(
+                target,
+                Mapping {
+                    object: a.id,
+                    length: a.length,
+                },
+            );
+            total += 1;
+            bytes = bytes.saturating_add(a.length);
+            if updates.len() == 256 {
+                self.publish_shared_mappings(std::mem::take(&mut updates))?;
+            }
+        }
+        if !updates.is_empty() {
+            self.publish_shared_mappings(updates)?;
+        }
+        Ok((total, bytes))
+    }
+
+    fn publish_shared_mappings(&mut self, updates: BTreeMap<BlockKey, Mapping>) -> Result<()> {
+        let mut tx = self.edit()?;
+        tx.replace_mappings_batch("live", updates)?;
+        // No inode metadata, quota, or payload change.
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+
+    /// A tier change with conflicting live owners must copy the affected
+    /// object, not relocate the original out from under another inode.
+    fn split_object_placement(&mut self, keys: &[BlockKey], layout: &ObjectLayout) -> Result<()> {
+        let data = self
+            .inner
+            .read_plain("live", keys[0])?
+            .ok_or_else(|| corrupt("missing shared object during migration"))?;
+        self.inner.ensure_data_barrier()?;
+        let mut tx = self.edit()?;
+        let (object, payloads) = self.inner.stage_native_record(&mut tx, &data, layout)?;
+        let mapping = Mapping {
+            object: object.id,
+            length: object.length,
+        };
+        tx.replace_mappings_batch(
+            "live",
+            keys.iter().take(256).map(|key| (*key, mapping)).collect(),
+        )?;
+        let changes = tx.finish_foreground()?;
+        self.inner.commit_foreground_payloads(
+            changes,
+            std::iter::once((object.placement.encoding, payloads)),
+        )?;
+        self.flush_pending_metadata()?;
+        for page in keys[256.min(keys.len())..].chunks(256) {
+            self.publish_shared_mappings(page.iter().map(|key| (*key, mapping)).collect())?;
+        }
+        Ok(())
+    }
+
     /// Apply a placement policy to the live namespace: count inodes by tier
     /// and, where it is safe, move a file to `target` by re-encoding each of
     /// its current objects. Returns the number of files whose tier changed.
@@ -2564,16 +2894,23 @@ impl ManagedFilesystem {
             }
             targets.push((inode.id, inode.storage_class, next));
         }
+        let mut plans = BTreeMap::new();
         for (id, from, to) in targets {
             let Some(template) = policy.tier_layout(to, base) else {
                 report.skipped = report.skipped.saturating_add(1);
                 continue;
             };
-            let next = preferred_layout(&template, &observations, to, id);
-            let objects = self.inner.inode_objects(id)?;
+            plans.insert(
+                id,
+                (from, to, preferred_layout(&template, &observations, to, id)),
+            );
+        }
+        let mut shared = None;
+        for (&id, &(from, to, ref next)) in &plans {
+            let objects = self.inner.inode_mappings(id)?;
             let mut failed = false;
             let mut changed = from != to;
-            for object in objects {
+            for (object, keys) in objects {
                 let current: Object = required(&self.inner.graph.tree, id_key(OBJECT, object))?;
                 let encoding = &current.placement.encoding;
                 let expected = (next.data_shards, next.parity_shards);
@@ -2591,13 +2928,46 @@ impl ManagedFilesystem {
                 if actual == expected && disks == desired && encoding.storage_class == to {
                     continue;
                 }
-                if let Err(err) = self.inner.reencode_object(object, &next) {
+                // The common unshared path does not scan other inodes.
+                // Build the live owner map once, only if a referenced object
+                // actually needs relocation.
+                let split = if required::<u64>(&self.inner.graph.tree, id_key(OBJECT_REF, object))?
+                    > 1
+                {
+                    if shared.is_none() {
+                        shared = Some(self.inner.shared_live_objects()?);
+                    }
+                    shared
+                        .as_ref()
+                        .and_then(|owners| owners.get(&object))
+                        .is_some_and(|owners| {
+                            owners.iter().any(|other| {
+                                *other != id
+                                    && plans.get(other).is_none_or(|(_, _, layout)| layout != next)
+                            })
+                        })
+                } else {
+                    false
+                };
+                let result = if split {
+                    self.split_object_placement(&keys, next)
+                } else {
+                    self.inner.reencode_object(object, next)
+                };
+                if let Err(err) = result {
                     if self.inner.fenced() {
                         return Err(err);
                     }
                     report.skipped = report.skipped.saturating_add(1);
                     failed = true;
                     break;
+                }
+                if split {
+                    if let Some(owners) =
+                        shared.as_mut().and_then(|objects| objects.get_mut(&object))
+                    {
+                        owners.remove(&id);
+                    }
                 }
                 changed = true;
             }

@@ -36,6 +36,7 @@ Example:
   "mode": "safe",
   "max_drains_per_day": 1,
   "allow_degraded_boot": true,
+  "deduplicate": false,
   "background_io": {
     "max_read_mib_s": 50.0,
     "max_write_mib_s": 30.0,
@@ -70,6 +71,25 @@ thresholds, and the adaptive budget model to lower or pause scrub, drain, and
 rebalance work. Each run records the chosen effective budget and pause reason in
 `planner.background_io.throttle_decisions`, and the same JSON is appended to
 `.argosfs/autopilot.jsonl`.
+
+## Background deduplication
+
+Set `"deduplicate": true` to enable whole-file deduplication in Autopilot.
+The maintenance pass groups regular files by size and storage class, compares
+their existing authenticated logical SHA-256 object digests, and verifies
+retained payloads before changing mappings. Sparse files with different mapped
+representations are not treated as identical candidates. Independently owned
+inodes, permissions, timestamps, quotas and snapshots remain unchanged.
+Incompatible redundancy, device placement or encryption epochs are not merged.
+
+The normal write path maintains no deduplication index. The candidate scan
+visits live inode metadata and mapped objects only for equal-size groups.
+Safe, balanced and aggressive modes limit mapping replacements to 256, 2048
+and 4096 blocks per run respectively. Scrub, evacuation and pause conditions
+take priority. Reported `deduplicated_logical_bytes` counts mappings shared,
+not immediately reclaimed physical bytes: historical roots may retain objects
+until ordinary reclamation. A conflicting tier migration splits a shared object
+only when its live owners require different placements.
 
 ## Explain Mode
 

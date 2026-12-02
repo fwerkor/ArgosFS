@@ -1253,6 +1253,35 @@ impl Edit<'_> {
         Ok((page, more))
     }
 
+    /// Visit only the live inode key range, without collecting directory
+    /// entries, historical namespace roots or the full inode records.
+    pub(super) fn ns_visit_files(
+        &self,
+        view: &str,
+        mut visit: impl FnMut(&NamespaceInode),
+    ) -> Result<()> {
+        let mut pending = self.view(view)?.namespace.into_iter().collect::<Vec<_>>();
+        while let Some(ptr) = pending.pop() {
+            if ptr.max < NsKey::Inode(0) || ptr.min > NsKey::Inode(u64::MAX) {
+                continue;
+            }
+            let (node, _) = self.ns_shared_node(&ptr)?;
+            match &node.body {
+                NsBody::Branch(children) => pending.extend(children.iter().rev().cloned()),
+                NsBody::Leaf(entries) => {
+                    for (key, value) in entries {
+                        if let (NsKey::Inode(_), NsValue::Inode(inode)) = (key, value) {
+                            if inode.kind == NamespaceKind::File && inode.links != 0 {
+                                visit(inode);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn ns_orphans(&self, view: &str, limit: usize) -> Result<Vec<u64>> {
         if !(1..=128).contains(&limit) {
             return Err(invalid("orphan page budget must be 1..128"));

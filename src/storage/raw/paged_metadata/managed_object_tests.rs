@@ -1411,6 +1411,30 @@ fn managed_namespace_writable_fuse_open_unlink_and_reopen() {
         std::fs::read(mountpoint.join("target")).unwrap(),
         b"sou\0\0\0\0\0\0\0\0\0"
     );
+    let clone_source = mountpoint.join("clone-source");
+    let clone_target = mountpoint.join("clone-target");
+    std::fs::write(&clone_source, &data).unwrap();
+    let source_fd = std::fs::File::open(&clone_source).unwrap();
+    let target_fd = std::fs::File::create(&clone_target).unwrap();
+    let mut copied = 0;
+    while copied < data.len() {
+        let n = unsafe {
+            libc::copy_file_range(
+                source_fd.as_raw_fd(),
+                std::ptr::null_mut(),
+                target_fd.as_raw_fd(),
+                std::ptr::null_mut(),
+                data.len() - copied,
+                0,
+            )
+        };
+        assert!(n > 0, "{}", std::io::Error::last_os_error());
+        copied += n as usize;
+    }
+    target_fd.sync_all().unwrap();
+    drop(source_fd);
+    drop(target_fd);
+    assert_eq!(std::fs::read(&clone_target).unwrap(), data);
     session.umount_and_join().unwrap();
     let mut fs = ManagedFilesystem::open_exclusive_loop(devices, POOL, arenas).unwrap();
     while fs.recover_orphans("live", 128).unwrap() != 0 {}
@@ -1419,6 +1443,14 @@ fn managed_namespace_writable_fuse_open_unlink_and_reopen() {
         fs.read_at("live", ino, 0, 12).unwrap(),
         b"sou\0\0\0\0\0\0\0\0\0"
     );
+    let source = fs.lookup("live", 1, b"clone-source").unwrap().unwrap();
+    let target = fs.lookup("live", 1, b"clone-target").unwrap().unwrap();
+    for offset in (0..data.len() as u64).step_by(fs.block_size() as usize) {
+        assert_eq!(
+            fs.file_object("live", source, offset).unwrap().unwrap().id,
+            fs.file_object("live", target, offset).unwrap().unwrap().id
+        );
+    }
     assert!(fs.pending_orphans("live", 128).unwrap().is_empty());
     fs.audit().unwrap();
 }
@@ -3237,5 +3269,265 @@ fn managed_payload_outage_does_not_mask_another_device_io_failure() {
     faults.failures.lock().clear();
     let fs = ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
     assert_eq!(fs.read_at("live", file, 0, 8).unwrap(), b"original");
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_file_clone_shares_sparse_objects_and_isolates_writes() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    for deferred in [false, true] {
+        let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+        let mut fs = ManagedFilesystem::initialize(
+            TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+            regions,
+        )
+        .unwrap();
+        fs.set_deferred_metadata(deferred).unwrap();
+        let layout = ObjectLayout {
+            data_shards: 1,
+            parity_shards: 0,
+            devices: vec!["disk-0000".into()],
+            compression: Compression::None,
+            compression_level: 0,
+            tier: StorageTier::Warm,
+        };
+        let src = fs
+            .create("live", 1, b"src", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        let dst = fs
+            .create("live", 1, b"dst", NamespaceKind::File, 0o6755, 0, 0)
+            .unwrap();
+        let block = fs.block_size();
+        let first = vec![0x55; block as usize];
+        fs.write_at("live", src, 0, &first, &layout).unwrap();
+        fs.write_at("live", src, 2 * block, b"tail", &layout)
+            .unwrap();
+        fs.write_at("live", dst, block, &first, &layout).unwrap();
+        assert_eq!(
+            fs.clone_aligned_range("live", (src, 0), (dst, 0), 3 * block, &layout)
+                .unwrap(),
+            Some((2 * block + 4) as usize)
+        );
+        for offset in [0, 2 * block] {
+            assert_eq!(
+                fs.file_object("live", src, offset).unwrap().unwrap().id,
+                fs.file_object("live", dst, offset).unwrap().unwrap().id
+            );
+        }
+        assert!(fs.file_object("live", dst, block).unwrap().is_none());
+        assert_eq!(fs.stat("live", dst).unwrap().size, 2 * block + 4);
+        assert_eq!(fs.read_at("live", dst, block, 8).unwrap(), vec![0; 8]);
+        assert_eq!(fs.read_at("live", dst, 2 * block, 8).unwrap(), b"tail");
+        fs.sync().unwrap();
+        fs.fork_view("live", "saved", false).unwrap();
+        fs.write_at("live", dst, 0, b"new", &layout).unwrap();
+        assert_eq!(fs.read_at("live", src, 0, 3).unwrap(), b"UUU");
+        assert_eq!(fs.read_at("live", dst, 0, 3).unwrap(), b"new");
+        assert_ne!(
+            fs.file_object("live", src, 0).unwrap().unwrap().id,
+            fs.file_object("live", dst, 0).unwrap().unwrap().id
+        );
+        fs.unlink("live", 1, b"src").unwrap();
+        fs.sync().unwrap();
+        fs.audit().unwrap();
+        drop(fs);
+        let fs =
+            ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+        assert_eq!(fs.read_at("live", dst, 2 * block, 4).unwrap(), b"tail");
+        assert_eq!(fs.read_at("saved", src, 0, 3).unwrap(), b"UUU");
+        fs.audit().unwrap();
+    }
+}
+
+#[test]
+fn managed_background_dedup_is_bounded_and_preserves_inode_metadata() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let a = fs
+        .create("live", 1, b"a", NamespaceKind::File, 0o600, 1, 2)
+        .unwrap();
+    let b = fs
+        .create("live", 1, b"b", NamespaceKind::File, 0o644, 3, 4)
+        .unwrap();
+    let c = fs
+        .create("live", 1, b"c", NamespaceKind::File, 0o600, 1, 2)
+        .unwrap();
+    let block = fs.block_size();
+    let data = vec![0x42; block as usize];
+    for ino in [a, b, c] {
+        fs.write_at("live", ino, 0, &data, &layout).unwrap();
+        fs.write_at(
+            "live",
+            ino,
+            2 * block,
+            if ino == c { b"diff" } else { b"same" },
+            &layout,
+        )
+        .unwrap();
+    }
+    fs.sync().unwrap();
+    fs.fork_view("live", "before-dedup", false).unwrap();
+    let free_before = fs.capacity_usage().unwrap()[0].free;
+    let old_duplicate = fs.file_object("live", b, 0).unwrap().unwrap().id;
+    let before = fs.stat("live", b).unwrap();
+    let id = |fs: &ManagedFilesystem, ino, offset| {
+        fs.file_object("live", ino, offset).unwrap().unwrap().id
+    };
+    assert_ne!(id(&fs, a, 0), id(&fs, b, 0));
+    assert_eq!(fs.deduplicate_files(1).unwrap(), block);
+    assert_eq!(id(&fs, a, 0), id(&fs, b, 0));
+    assert_ne!(id(&fs, a, 2 * block), id(&fs, b, 2 * block));
+    assert_eq!(fs.deduplicate_files(1).unwrap(), 4);
+    assert_eq!(id(&fs, a, 2 * block), id(&fs, b, 2 * block));
+    assert_ne!(id(&fs, a, 0), id(&fs, c, 0));
+    assert_eq!(fs.deduplicate_files(10).unwrap(), 0);
+    let after = fs.stat("live", b).unwrap();
+    assert_eq!(
+        (
+            before.mode,
+            before.uid,
+            before.gid,
+            before.mtime_ns,
+            before.ctime_ns,
+            before.size
+        ),
+        (
+            after.mode,
+            after.uid,
+            after.gid,
+            after.mtime_ns,
+            after.ctime_ns,
+            after.size
+        )
+    );
+    assert_eq!(
+        fs.file_object("before-dedup", b, 0).unwrap().unwrap().id,
+        old_duplicate
+    );
+    fs.delete_view("before-dedup").unwrap();
+    for _ in 0..64 {
+        fs.rotate().unwrap();
+        fs.collect_nodes(128).unwrap();
+        fs.collect_placements(32).unwrap();
+        let audit = fs.audit().unwrap();
+        if audit.retired_edges == 0 && audit.retired_placements == 0 {
+            break;
+        }
+    }
+    assert!(fs.capacity_usage().unwrap()[0].free >= free_before + block + BLOCK);
+    fs.audit().unwrap();
+    fs.write_at("live", a, 0, b"changed", &layout).unwrap();
+    assert_eq!(fs.read_at("live", b, 0, 7).unwrap(), b"BBBBBBB");
+    fs.sync().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("live", b, 2 * block, 4).unwrap(), b"same");
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_file_clone_full_payload_space_is_safe() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 16);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend, POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let a = fs
+        .create("live", 1, b"a", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let b = fs
+        .create("live", 1, b"b", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let block = fs.block_size();
+    fs.write_at("live", a, 0, &vec![1; block as usize], &layout)
+        .unwrap();
+    fs.sync().unwrap();
+    assert_eq!(fs.capacity_usage().unwrap()[0].free, 0);
+    assert_eq!(
+        fs.clone_aligned_range("live", (a, 0), (b, 0), block, &layout)
+            .unwrap(),
+        Some(block as usize)
+    );
+    fs.sync().unwrap();
+    assert_eq!(fs.capacity_usage().unwrap()[0].free, 0);
+    assert!(fs.write_at("live", b, 0, b"new", &layout).is_err());
+    assert_eq!(fs.read_at("live", a, 0, 3).unwrap(), vec![1; 3]);
+    assert_eq!(fs.read_at("live", b, 0, 3).unwrap(), vec![1; 3]);
+    fs.unlink("live", 1, b"a").unwrap();
+    fs.sync().unwrap();
+    assert_eq!(fs.read_at("live", b, 0, 3).unwrap(), vec![1; 3]);
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_file_clone_tier_migration_preserves_other_owner() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use crate::control::autopilot::{PlacementPolicy, TierPolicy};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend, POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let a = fs
+        .create("live", 1, b"a", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let b = fs
+        .create("live", 1, b"b", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", a, 0, b"same", &layout).unwrap();
+    fs.clone_aligned_range("live", (a, 0), (b, 0), 4, &layout)
+        .unwrap();
+    fs.write_at("live", b, fs.block_size(), b"tail", &layout)
+        .unwrap();
+    fs.sync().unwrap();
+    let old = fs.file_object("live", b, 0).unwrap().unwrap().id;
+    let policy = TierPolicy {
+        policies: PlacementPolicy {
+            hot_max_bytes: Some(4),
+            ..Default::default()
+        },
+        paths: Default::default(),
+    };
+    assert_eq!(fs.apply_tier_policy(&policy, &layout).unwrap().migrated, 1);
+    let first = fs.file_object("live", a, 0).unwrap().unwrap();
+    let second = fs.file_object("live", b, 0).unwrap().unwrap();
+    assert_ne!(first.id, old);
+    assert_eq!(second.id, old);
+    assert_eq!(first.placement.encoding.storage_class, StorageTier::Hot);
+    assert_eq!(second.placement.encoding.storage_class, StorageTier::Warm);
+    assert_eq!(fs.read_at("live", a, 0, 4).unwrap(), b"same");
+    assert_eq!(fs.read_at("live", b, 0, 4).unwrap(), b"same");
     fs.audit().unwrap();
 }

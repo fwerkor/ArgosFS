@@ -35,6 +35,9 @@ pub struct AutopilotPolicy {
     /// Periodic scrub cadence.
     #[serde(default)]
     pub scrub: ScrubSchedulePolicy,
+    /// Background whole-file deduplication; no foreground write index.
+    #[serde(default)]
+    pub deduplicate: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -82,6 +85,7 @@ impl Default for AutopilotPolicy {
             paths: PathPolicy::default(),
             failure_handling: FailureHandlingPolicy::default(),
             scrub: ScrubSchedulePolicy::default(),
+            deduplicate: false,
         }
     }
 }
