@@ -80,10 +80,25 @@ its assembly dependency are gone from the dependency graph.
 Encoding a block is pure with respect to the graph, so independent blocks are
 encoded on a persistent worker pool and only extent allocation stays ordered.
 The pool is created once rather than per batch, because a scoped thread per
-group cost a stack reservation and a wakeup for every few blocks. The write
-queue also gives the next request a short rendezvous window once a group is
-large enough to benefit, so one writer's back-to-back writes share one
-allocation pass instead of paying a transaction per FUSE request.
+group cost a stack reservation and a wakeup for every few blocks. The thread
+that submits a batch also encodes from the same cursor instead of waiting:
+waiting was a futex sleep lasting exactly as long as the batch, which measured
+as the largest single item in a write. Completion is a counted barrier, so the
+ordered pass cannot start on a slot that was never filled, and the wait is
+bounded so a failed worker fences the write instead of stalling it.
+
+The write queue gives the next request a short rendezvous window once a group
+already holds enough data to be worth growing, so one writer's back-to-back
+writes share one allocation pass instead of paying a transaction per FUSE
+request. The window is the tolerated gap between arrivals, not a cap from the
+first request, so a faster writer forms larger groups.
+
+A group's size also follows the metadata space the pool reports rather than a
+fixed request count or payload ceiling. Every publication pays the root and
+certificate barriers, so a fixed quota certified a streaming write every few
+MiB no matter how much room the pool had. The limits now stop a group at a
+slice of the available pages, which keeps a roomy pool committing rarely and a
+nearly exhausted one on the tight limits.
 
 An encrypted pool binds the object ID into the AEAD nonce and associated data,
 and IDs are assigned inside the ordered pass, so encrypted writes keep the
@@ -99,7 +114,10 @@ read back through the page cache before the referencing metadata is published.
 The default samples one extent in sixteen and always covers the first extent
 of every device, so a device that silently discards writes is still caught
 before its metadata becomes durable while a sequential write avoids a second
-full pass over the data it just wrote. `-o verify_write=full` performs a
+full pass over the data it just wrote. The sampled comparison reads the staged
+bytes back from the page cache without flushing first: those bytes are in the
+cache by design at that point, and flushing would both serialise the write
+pipeline and discard the cache the comparison is about to use. `-o verify_write=full` performs a
 complete readback for qualification runs, and offline relocation, repair and
 re-encoding always read back completely because their results are the evidence
 a degraded or replacement member depends on.
