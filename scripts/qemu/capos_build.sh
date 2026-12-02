@@ -338,9 +338,13 @@ SH
 	grep -q 'fuse3-utils' package/utils/argosfs/Makefile
 	grep -q 'ARGOSFS_CI_LOCAL_SOURCE' package/utils/argosfs/Makefile
 	grep -q 'define Image/mkfs/argosfs' include/image.mk
-	grep -q -- '--defer-journal-flush' include/image.mk
-	grep -q -- '--defer-metadata-commit' include/image.mk
-	grep -q -- '--defer-data-flush' include/image.mk
+	# The pinned CapOS recipe predates the current metadata engine. CI
+	# builds ArgosFS from this checkout, whose block pools defer by default.
+	# Remove the obsolete options from the root image recipe only.
+	sed -i '/^define Image\/mkfs\/argosfs$/,/^endef$/ {
+		/^[[:space:]]*--defer-\(journal-flush\|metadata-commit\|data-flush\)[[:space:]]/d
+		/^[[:space:]]*--deferred-commit-\(interval-ms\|max-transactions\)[[:space:]]/d
+	}' include/image.mk
 )
 
 write_capos_target_config() {
