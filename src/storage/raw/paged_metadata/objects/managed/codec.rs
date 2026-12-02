@@ -74,6 +74,14 @@ pub(super) fn geometry(encoding: &FileBlock) -> Result<(usize, usize)> {
 pub(super) fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, Vec<Vec<u8>>)> {
     encode_with(data, layout, None)
 }
+
+/// Encode one plaintext block. Free-standing so the worker pool needs no
+/// handle to the graph: a plaintext encoding does not depend on the object id,
+/// which is why batched encoding is restricted to plaintext pools. The
+/// placeholder id only feeds the record's field layout, never the bytes.
+fn encode_plaintext(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+    encode_with(data, layout, None)
+}
 fn encode_with(
     data: &[u8],
     layout: &ObjectLayout,
@@ -250,27 +258,27 @@ type EncodeOutcome = Result<(FileBlock, Vec<Vec<u8>>)>;
 /// is what made encode coordination show up as futex waits.
 struct EncodePool {
     inboxes: Vec<std::sync::mpsc::SyncSender<PoolWork>>,
-    /// Reused so the sender side never has to grow or clone a table.
     workers: usize,
 }
 
-/// One unit of work: a batch of blocks plus the shared result table.
+/// One unit of work: a batch of block bytes plus the shared result table.
+///
+/// The batch owns its input bytes and its layout, and carries no borrowed
+/// pointer. A worker that is still running therefore cannot observe freed
+/// memory regardless of how the submitter returns: dropping the last queued
+/// message or the last `Arc` only releases data the batch itself owns. The
+/// deadline and channel-error paths rely on exactly that, so this must stay
+/// owned even if it costs one copy per block.
 struct PoolWork {
-    jobs: Vec<(usize, u64, *const u8, usize)>,
+    /// Each job is (result slot, object id, owned block bytes).
+    jobs: Vec<(usize, u64, Vec<u8>)>,
     layout: ObjectLayout,
-    graph: *const ManagedObjectGraph,
     results: std::sync::Arc<std::sync::Mutex<Vec<Option<EncodeOutcome>>>>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// Counts finished jobs. The submitter waits for it to reach `jobs.len()`,
-    /// which needs no channel and no per-worker wakeup: the batch is short and
-    /// bounded, so a brief spin costs less than a futex round trip per worker.
+    /// Counts finished jobs, not workers. A worker that never dequeues its
+    /// batch contributes nothing and cannot satisfy the barrier.
     completed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
-
-// The worker only reads the graph and the block bytes for the duration of one
-// batch, and the submitter blocks until the batch is complete, so no reference
-// outlives the call that published it.
-unsafe impl Send for PoolWork {}
 
 impl EncodePool {
     fn new(workers: usize) -> Self {
@@ -281,9 +289,6 @@ impl EncodePool {
                 .name("argosfs-encode".into())
                 .spawn(move || {
                     while let Ok(work) = rx.recv() {
-                        // SAFETY: the submitter keeps the graph and every block
-                        // slice alive until the batch completes.
-                        let graph: &ManagedObjectGraph = unsafe { &*work.graph };
                         let mut done = 0usize;
                         loop {
                             let index =
@@ -291,14 +296,12 @@ impl EncodePool {
                             if index >= work.jobs.len() {
                                 break;
                             }
-                            let (slot, id, ptr, len) = work.jobs[index];
-                            // SAFETY: valid and immutable for the whole batch.
-                            let data = unsafe { std::slice::from_raw_parts(ptr, len) };
-                            let encoded = graph.preencode(id, data, &work.layout);
+                            let (slot, _id, data) = &work.jobs[index];
+                            let encoded = encode_plaintext(data, &work.layout);
                             // Each slot is written exactly once and only read
                             // after the batch completes, so the lock is held for
                             // one store, never across hashing.
-                            work.results.lock().expect("encode results")[slot] = Some(encoded);
+                            work.results.lock().expect("encode results")[*slot] = Some(encoded);
                             done += 1;
                         }
                         // Count what this worker actually finished, not the
@@ -316,16 +319,21 @@ impl EncodePool {
 
     fn encode(
         &self,
-        graph: &ManagedObjectGraph,
         layout: &ObjectLayout,
         blocks: &[&[u8]],
         id_seed: u64,
+        encrypted: bool,
     ) -> Result<Vec<(FileBlock, Vec<Vec<u8>>)>> {
         let total = blocks.len();
+        // The batch owns a copy of every block. Encoding already produces the
+        // payload copy it returns, so the extra copy here is bounded by the
+        // group size and it buys a hard guarantee: no worker can hold a
+        // pointer into caller memory after this function returns, on the
+        // deadline path or the channel-error path.
         let work_jobs = blocks
             .iter()
             .enumerate()
-            .map(|(index, data)| (index, id_seed + index as u64, data.as_ptr(), data.len()))
+            .map(|(index, data)| (index, id_seed + index as u64, data.to_vec()))
             .collect::<Vec<_>>();
         let results = std::sync::Arc::new(std::sync::Mutex::new(
             (0..total)
@@ -333,14 +341,13 @@ impl EncodePool {
                 .collect::<Vec<_>>(),
         ));
         let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let graph_ptr: *const ManagedObjectGraph = graph;
         let workers = self.workers.min(total);
+        let _ = encrypted;
         let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for sender in self.inboxes.iter().take(workers) {
             let work = PoolWork {
                 jobs: work_jobs.clone(),
                 layout: layout.clone(),
-                graph: graph_ptr,
                 results: results.clone(),
                 next: next.clone(),
                 completed: completed.clone(),
@@ -359,11 +366,9 @@ impl EncodePool {
             if index >= total {
                 break;
             }
-            let (slot, id, ptr, len) = work_jobs[index];
-            // SAFETY: `blocks[index]` is live for this call and only read.
-            let data = unsafe { std::slice::from_raw_parts(ptr, len) };
-            let encoded = graph.preencode(id, data, layout);
-            results.lock().expect("encode results")[slot] = Some(encoded);
+            let (slot, _id, data) = &work_jobs[index];
+            let encoded = encode_plaintext(data, layout);
+            results.lock().expect("encode results")[*slot] = Some(encoded);
             completed.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         while completed.load(std::sync::atomic::Ordering::Acquire) < total {
@@ -479,8 +484,9 @@ impl ManagedObjectGraph {
         blocks: &[&[u8]],
         layout: &ObjectLayout,
         id_seed: u64,
+        encrypted: bool,
     ) -> Result<Vec<(FileBlock, Vec<Vec<u8>>)>> {
-        if blocks.len() < 2 {
+        if blocks.len() < 2 || encrypted {
             return blocks
                 .iter()
                 .enumerate()
@@ -492,7 +498,7 @@ impl ManagedObjectGraph {
         // reused; each batch is broadcast to the workers and collected by
         // index, so results stay in input order.
         let pool = encode_pool();
-        pool.encode(self, layout, blocks, id_seed)
+        pool.encode(layout, blocks, id_seed, encrypted)
     }
 
     /// Move an already encoded plaintext block onto its final object ID.
