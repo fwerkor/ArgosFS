@@ -112,13 +112,26 @@ available. Subsequent online sweeps require foreground activity and at least
 block of a candidate changed between steps, without changing file contents.
 
 Discretionary tier migration is opt-in via placement policy and requires
-configured device tiers. It considers files stable for at least 24 hours,
-does not rewrite objects merely to change a tier label, and skips shared
-objects instead of duplicating them. At most one object is relocated per
-step; estimated physical payload writes are capped at 1 GiB per UTC day per
-mount daemon. The budget and dedup cursor are volatile and reset on remount.
-Explicit evacuation and repair are not charged against this discretionary
-tier budget. No periodic capacity-driven bulk rebalance is started by default.
+configured device tiers. Cold demotion uses the configured inactivity
+interval, while hot admission has a relative 10% size hysteresis band.
+Boot-critical policy bypasses that admission band. A candidate must improve
+the fraction of shards placed on its target tier, preserve existing parity
+count, and leave free capacity on destination members. Shared objects and
+label-only changes are skipped.
+
+Migration pacing is adaptive: remaining pool capacity fraction, current
+reported SMART endurance (when available), and passive Linux block-device
+busy-time samples determine how quickly a single relocation credit accrues.
+The worker consumes at most one credit per step, does not accumulate bursts,
+and yields to foreground writes. Missing disk counters fall back to mount
+activity and available health/capacity observations. SMART values are the
+existing health observations, not fresh SMART probes. There is no default
+daily byte ceiling or universal minimum file age. Operators can optionally
+set `background_io.max_migration_bytes_per_day` (estimated physical payload
+bytes per UTC day; omitted means unlimited) and existing read/write rate
+limits. The optional ceiling and scheduler cursors are volatile and reset
+on remount. Explicit evacuation and repair are exempt from that discretionary
+ceiling. No periodic capacity-driven bulk rebalance is started by default.
 
 ## Background deduplication
 

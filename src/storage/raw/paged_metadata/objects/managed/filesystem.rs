@@ -201,10 +201,52 @@ pub(crate) struct OnlineDedup {
     pair: Option<(u64, u64, u64, u64)>, // source, destination, size, next offset
 }
 
+/// Use policy-relative inactivity rather than a universal minimum age.
+/// A cold demotion must also respect the last metadata change; promotion
+/// can happen immediately when the configured policy calls for it.
+fn online_tier_target(
+    node: &NamespaceInode,
+    policy: &crate::control::autopilot::TierPolicy,
+    now: u64,
+) -> crate::types::StorageTier {
+    use crate::types::StorageTier;
+    let target = policy.classify(
+        false,
+        node.size,
+        node.boot_critical,
+        now,
+        node.atime_ns,
+        node.mtime_ns,
+    );
+    if !node.boot_critical
+        && target == StorageTier::Cold
+        && node.storage_class != StorageTier::Cold
+        && policy.policies.cold_after_seconds.is_some_and(|seconds| {
+            now.saturating_sub(node.ctime_ns) < seconds.saturating_mul(1_000_000_000)
+        })
+    {
+        return node.storage_class;
+    }
+    // Admission hysteresis uses the configured size threshold as its scale.
+    // Existing hot files keep their place up to the specified upper bound.
+    if !node.boot_critical
+        && target == StorageTier::Hot
+        && node.storage_class != StorageTier::Hot
+        && policy
+            .policies
+            .hot_max_bytes
+            .is_some_and(|max| node.size > max - max / 10)
+    {
+        node.storage_class
+    } else {
+        target
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct OnlineTier {
     after: u64,
-    current: Option<(u64, u64, u64, bool)>, // inode, ctime, offset, skipped
+    current: Option<(u64, u64, u64, bool, crate::types::StorageTier)>, // inode, ctime, offset, skipped, target
 }
 
 pub struct ManagedFilesystem {
@@ -2767,19 +2809,21 @@ impl ManagedFilesystem {
         policy: &crate::control::autopilot::TierPolicy,
         base: &ObjectLayout,
         now: u64,
-        min_age_ns: u64,
     ) -> Result<(bool, u64)> {
         let observations = self.member_observations()?;
         if !observations.values().any(|o| o.tier.is_some()) {
             return Ok((true, 0));
         }
-        let (node, mut offset, mut skipped) = if let Some((id, ctime, offset, skipped)) =
+        let (node, mut offset, mut skipped) = if let Some((id, ctime, offset, skipped, target)) =
             sweep.current.take()
         {
             let Some(NsValue::Inode(node)) = self.edit()?.ns_get("live", &NsKey::Inode(id))? else {
                 return Ok((false, 0));
             };
-            if node.ctime_ns != ctime || node.links == 0 {
+            if node.ctime_ns != ctime
+                || node.links == 0
+                || online_tier_target(&node, policy, now) != target
+            {
                 return Ok((false, 0));
             }
             (*node, offset, skipped)
@@ -2793,15 +2837,7 @@ impl ManagedFilesystem {
                 sweep.after = node.id;
                 if node.kind == NamespaceKind::File
                     && node.links != 0
-                    && now.saturating_sub(node.ctime_ns.max(node.mtime_ns)) >= min_age_ns
-                    && policy.classify(
-                        false,
-                        node.size,
-                        node.boot_critical,
-                        now,
-                        node.atime_ns,
-                        node.mtime_ns,
-                    ) != node.storage_class
+                    && online_tier_target(&node, policy, now) != node.storage_class
                 {
                     candidate = Some(node);
                     break;
@@ -2812,14 +2848,10 @@ impl ManagedFilesystem {
             };
             (node, 0, false)
         };
-        let to = policy.classify(
-            false,
-            node.size,
-            node.boot_critical,
-            now,
-            node.atime_ns,
-            node.mtime_ns,
-        );
+        let to = online_tier_target(&node, policy, now);
+        if to == node.storage_class {
+            return Ok((false, 0));
+        }
         // A missing destination tier offers no placement benefit.
         if !base.devices.iter().any(|id| {
             observations
@@ -2875,6 +2907,40 @@ impl ManagedFilesystem {
                 }
                 continue;
             }
+            // An actual increase in target-tier placement is required, not
+            // merely a different hash-selected set of disks or a new label.
+            let member_tier = |id: &str| {
+                observations
+                    .get(id)
+                    .and_then(|o| o.tier)
+                    .unwrap_or_default()
+            };
+            let old_preferred = disks.iter().filter(|id| member_tier(id) == to).count();
+            let new_preferred = desired.iter().filter(|id| member_tier(id) == to).count();
+            let (_, old_parity) = codec::geometry(encoding)?;
+            if new_preferred * disks.len() <= old_preferred * desired.len()
+                || next.parity_shards < old_parity
+            {
+                skipped = true;
+                continue;
+            }
+            // Do not fill a destination to perform optional maintenance.
+            // Use conservative per-shard allocation, including alignment.
+            let shard_bytes = object
+                .length
+                .saturating_add(16)
+                .div_ceil(next.data_shards as u64);
+            if self.capacity_usage()?.iter().any(|usage| {
+                if !desired.iter().any(|id| **id == usage.disk_id) {
+                    return false;
+                }
+                let align = self.inner.regions[&usage.disk_id].block_size;
+                let cost = shard_bytes.div_ceil(align).saturating_mul(align);
+                usage.free <= cost
+            }) {
+                skipped = true;
+                continue;
+            }
             if required::<u64>(&self.inner.graph.tree, id_key(OBJECT_REF, object.id))? > 1 {
                 skipped = true;
                 continue;
@@ -2883,7 +2949,7 @@ impl ManagedFilesystem {
             moved = object.length;
             break;
         }
-        sweep.current = Some((node.id, node.ctime_ns, offset, skipped));
+        sweep.current = Some((node.id, node.ctime_ns, offset, skipped, to));
         Ok((false, moved))
     }
 
@@ -3254,4 +3320,56 @@ pub struct TierMigrationReport {
     pub scanned: u64,
     pub migrated: u64,
     pub skipped: u64,
+}
+
+#[cfg(test)]
+mod online_tier_tests {
+    use super::*;
+    use crate::control::autopilot::{PlacementPolicy, TierPolicy};
+    use crate::types::StorageTier;
+
+    #[test]
+    fn tier_hysteresis_and_cold_migration_timestamp_do_not_bounce() {
+        let mut node: NamespaceInode = serde_json::from_value(serde_json::json!({
+            "id": 2, "kind": "File", "mode": 384, "uid": 0, "gid": 0,
+            "size": 95, "links": 1, "parent": 1, "subdirs": 0,
+            "atime_ns": 0, "mtime_ns": 0, "ctime_ns": 0, "symlink": null,
+            "xattrs": {}, "rdev": 0, "quota_limit": null, "quota_used": 0,
+            "posix_acl_access": null, "posix_acl_default": null,
+            "boot_critical": false, "storage_class": "warm"
+        }))
+        .unwrap();
+        let policy = TierPolicy {
+            policies: PlacementPolicy {
+                hot_max_bytes: Some(100),
+                cold_after_seconds: Some(10),
+                ..Default::default()
+            },
+            paths: Default::default(),
+        };
+        assert_eq!(online_tier_target(&node, &policy, 1), StorageTier::Warm);
+        node.size = 90;
+        assert_eq!(online_tier_target(&node, &policy, 1), StorageTier::Hot);
+        node.storage_class = StorageTier::Hot;
+        node.size = 95;
+        assert_eq!(online_tier_target(&node, &policy, 1), StorageTier::Hot);
+        node.size = 101;
+        assert_eq!(online_tier_target(&node, &policy, 1), StorageTier::Warm);
+        let now = 20_000_000_000;
+        node.ctime_ns = now - 1;
+        assert_eq!(online_tier_target(&node, &policy, now), StorageTier::Hot);
+        node.ctime_ns = 0;
+        assert_eq!(online_tier_target(&node, &policy, now), StorageTier::Cold);
+        node.storage_class = StorageTier::Cold;
+        node.ctime_ns = now;
+        assert_eq!(
+            online_tier_target(&node, &policy, now + 1),
+            StorageTier::Cold
+        );
+        node.mtime_ns = now;
+        assert_eq!(
+            online_tier_target(&node, &policy, now + 1),
+            StorageTier::Warm
+        );
+    }
 }

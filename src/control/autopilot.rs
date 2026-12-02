@@ -96,6 +96,9 @@ pub struct BackgroundIoPolicy {
     pub max_read_mib_s: Option<f64>,
     #[serde(default)]
     pub max_write_mib_s: Option<f64>,
+    /// Optional discretionary migration ceiling, in estimated physical bytes per UTC day.
+    #[serde(default)]
+    pub max_migration_bytes_per_day: Option<u64>,
     #[serde(default = "default_foreground_latency_target_ms")]
     pub target_foreground_p99_ms: f64,
     #[serde(default)]
@@ -109,6 +112,7 @@ impl Default for BackgroundIoPolicy {
         Self {
             max_read_mib_s: None,
             max_write_mib_s: None,
+            max_migration_bytes_per_day: None,
             target_foreground_p99_ms: default_foreground_latency_target_ms(),
             pause_if_foreground_p99_ms: None,
             pause_if_loadavg_gt: None,

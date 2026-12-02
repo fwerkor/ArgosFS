@@ -8,8 +8,6 @@ use std::time::Instant;
 const OBSERVE_INTERVAL: Duration = Duration::from_secs(60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 const SCRUB_INTERVAL: u64 = 30 * 24 * 3600;
-const MIGRATION_BYTES_PER_DAY: u64 = 1024 * 1024 * 1024;
-const MIN_TIER_AGE_NS: u64 = 24 * 3600 * 1_000_000_000;
 
 pub(super) fn load_policy() -> Result<AutopilotPolicy> {
     if let Some(path) = std::env::var_os("ARGOSFS_AUTOPILOT_POLICY") {
@@ -74,6 +72,116 @@ impl Drop for Worker {
     }
 }
 
+/// Passive kernel counters: no benchmark, SMART command or payload I/O.
+#[derive(Default)]
+struct MigrationPace {
+    devices: BTreeMap<std::path::PathBuf, (Instant, u64)>,
+    headroom: f64,
+    credit: f64,
+}
+
+impl MigrationPace {
+    fn observe(
+        &mut self,
+        pool: &ManagedPool,
+        health: &[crate::types::HealthDiskReport],
+        now: Instant,
+    ) -> Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let total: f64 = health.iter().map(|d| d.capacity_bytes as f64).sum();
+        let free: f64 = health.iter().map(|d| d.available_bytes as f64).sum();
+        // Only use measured wear when the SMART field is known and current.
+        let remaining = health
+            .iter()
+            .filter(|d| {
+                !d.smart_stale
+                    && d.health
+                        .smart_fields_observed
+                        .iter()
+                        .any(|f| f == "wear_percent")
+            })
+            .map(|d| (1.0 - d.health.wear_percent / 100.0).clamp(0.0, 1.0))
+            .fold(1.0, f64::min);
+        self.headroom = if total > 0.0 {
+            (free / total).clamp(0.0, 1.0) * remaining
+        } else {
+            0.0
+        };
+        let mut devices = BTreeMap::new();
+        for member in pool.member_devices()? {
+            let Ok(meta) = std::fs::metadata(&member.path) else {
+                continue;
+            };
+            let dev = if meta.file_type().is_block_device() {
+                meta.rdev()
+            } else {
+                meta.dev()
+            };
+            let path = std::path::PathBuf::from(format!(
+                "/sys/dev/block/{}:{}",
+                libc::major(dev),
+                libc::minor(dev)
+            ));
+            // For partitions use the containing drive's utilization.
+            let path = std::fs::canonicalize(path).ok().map(|p| {
+                if p.join("partition").exists() {
+                    p.parent().unwrap_or(&p).to_owned()
+                } else {
+                    p
+                }
+            });
+            if let Some(path) = path.map(|p| p.join("stat")) {
+                if let Some(previous) = self.devices.get(&path) {
+                    devices.insert(path, *previous);
+                } else if let Some(busy) = Self::busy_ms(&path) {
+                    devices.insert(path, (now, busy));
+                }
+            }
+        }
+        self.devices = devices;
+        Ok(())
+    }
+
+    fn busy_ms(path: &Path) -> Option<u64> {
+        std::fs::read_to_string(path)
+            .ok()?
+            .split_whitespace()
+            .nth(9)?
+            .parse()
+            .ok()
+    }
+
+    fn idle_fraction(&mut self, now: Instant) -> f64 {
+        let mut idle: f64 = 1.0;
+        for (path, (previous, busy)) in &mut self.devices {
+            if let Some(current) = Self::busy_ms(path) {
+                let elapsed = now.saturating_duration_since(*previous).as_secs_f64() * 1000.0;
+                if elapsed > 0.0 && current >= *busy {
+                    idle = idle.min((1.0 - (current - *busy) as f64 / elapsed).clamp(0.0, 1.0));
+                }
+                *previous = now;
+                *busy = current;
+            }
+        }
+        idle
+    }
+
+    fn accrue(&mut self, idle: f64) -> bool {
+        // At most one object of credit; a long idle period cannot create a
+        // burst of queued relocation work when foreground I/O returns.
+        if self.headroom <= 0.0 || idle <= 0.0 {
+            self.spent();
+            return false;
+        }
+        self.credit = (self.credit + self.headroom * idle).min(1.0);
+        self.credit >= 1.0
+    }
+
+    fn spent(&mut self) {
+        self.credit = 0.0;
+    }
+}
+
 struct Scheduler {
     policy: AutopilotPolicy,
     next_observation: Instant,
@@ -89,6 +197,7 @@ struct Scheduler {
     healthy: bool,
     paused: bool,
     migration_bytes: u64,
+    migration_pace: MigrationPace,
     budget_day: u64,
     alternate: bool,
     round: u8,
@@ -112,6 +221,7 @@ impl Scheduler {
             healthy: false,
             paused: false,
             migration_bytes: 0,
+            migration_pace: MigrationPace::default(),
             budget_day: 0,
             alternate: false,
             round: 0,
@@ -180,6 +290,10 @@ impl Scheduler {
         let busy = activity != self.last_activity || state.fs.has_pending_metadata();
         self.last_activity = activity;
         if busy {
+            self.migration_pace.spent();
+            // Keep samples current so a later idle interval does not average
+            // away an earlier foreground burst.
+            self.migration_pace.idle_fraction(now);
             return Ok(());
         }
         let MountedFilesystem::Pool(pool) = &mut state.fs else {
@@ -201,6 +315,9 @@ impl Scheduler {
             self.next_observation = now + OBSERVE_INTERVAL;
             self.paused = self.load_paused() || !pool.fs.locked_key_epochs()?.is_empty();
             let health = pool.member_health()?;
+            if self.tier_enabled() {
+                self.migration_pace.observe(pool, &health, now)?;
+            }
             self.healthy = pool.available.len() == pool.layout.devices.len()
                 && health
                     .iter()
@@ -265,8 +382,11 @@ impl Scheduler {
             .saturating_add(4096)
             .saturating_mul(pool.layout.devices.len() as u64)
             .saturating_mul(2);
-        let tier_budget =
-            self.migration_bytes.saturating_add(daily_cost) <= MIGRATION_BYTES_PER_DAY;
+        let tier_budget = self
+            .policy
+            .background_io
+            .max_migration_bytes_per_day
+            .is_none_or(|limit| self.migration_bytes.saturating_add(daily_cost) <= limit);
         if self.healthy && !self.evacuation_active {
             if self.policy.deduplicate
                 && self.dedup.is_none()
@@ -280,10 +400,20 @@ impl Scheduler {
                 self.tier = Some(OnlineTier::default());
             }
         }
+        let tier_ready = if self.tier.is_some()
+            && self.healthy
+            && tier_budget
+            && write_budget != 0
+            && !self.evacuation_active
+        {
+            let idle = self.migration_pace.idle_fraction(now);
+            self.migration_pace.accrue(idle)
+        } else {
+            false
+        };
         self.round = (self.round + 1) % 3;
         let discretionary = self.healthy
-            && ((self.dedup.is_some() && read_budget != 0)
-                || (self.tier.is_some() && write_budget != 0 && tier_budget));
+            && ((self.dedup.is_some() && read_budget != 0) || (self.tier.is_some() && tier_ready));
         if self.evacuation_active {
             if write_budget != 0 {
                 pool.ensure_metadata_headroom(512)?;
@@ -324,7 +454,7 @@ impl Scheduler {
             self.alternate = !self.alternate;
             if read_budget != 0
                 && self.dedup.is_some()
-                && (self.alternate || self.tier.is_none() || write_budget == 0 || !tier_budget)
+                && (self.alternate || self.tier.is_none() || !tier_ready)
             {
                 pool.ensure_metadata_headroom(512)?;
                 let (done, _) = pool
@@ -334,24 +464,21 @@ impl Scheduler {
                     self.dedup = None;
                     self.next_dedup = now + SWEEP_INTERVAL;
                 }
-            } else if write_budget != 0 && tier_budget {
+            } else if tier_ready {
                 if let Some(tier) = &mut self.tier {
                     let policy = TierPolicy {
                         policies: self.policy.placement.clone(),
                         paths: self.policy.paths.clone(),
                     };
                     pool.ensure_metadata_headroom(512)?;
-                    let (done, bytes) = pool.fs.online_tier_step(
-                        tier,
-                        &policy,
-                        &pool.layout,
-                        unix_ns,
-                        MIN_TIER_AGE_NS,
-                    )?;
+                    let (done, bytes) =
+                        pool.fs
+                            .online_tier_step(tier, &policy, &pool.layout, unix_ns)?;
                     // Charge an upper bound on physical payload writes,
                     // including shard padding and encryption overhead.
                     if bytes != 0 {
                         self.migration_bytes = self.migration_bytes.saturating_add(daily_cost);
+                        self.migration_pace.spent();
                     }
                     if done {
                         self.tier = None;
@@ -376,6 +503,45 @@ impl Scheduler {
 mod tests {
     use super::*;
     use crate::types::BackendKind;
+
+    #[test]
+    fn adaptive_migration_credit_follows_capacity_wear_and_disk_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let stat = dir.path().join("stat");
+        let write_stat =
+            |busy| std::fs::write(&stat, format!("0 0 0 0 0 0 0 0 0 {busy} 0")).unwrap();
+        let now = Instant::now();
+        write_stat(0);
+        let mut pace = MigrationPace {
+            headroom: 0.5,
+            devices: BTreeMap::from([(stat.clone(), (now, 0))]),
+            ..Default::default()
+        };
+        write_stat(1000);
+        let idle = pace.idle_fraction(now + Duration::from_secs(1));
+        assert_eq!(idle, 0.0);
+        assert!(!pace.accrue(idle));
+        write_stat(1500);
+        let idle = pace.idle_fraction(now + Duration::from_secs(2));
+        assert_eq!(idle, 0.5);
+        assert!(!pace.accrue(idle));
+        assert_eq!(pace.credit, 0.25);
+        assert!(!pace.accrue(1.0));
+        assert!(pace.accrue(1.0));
+        assert_eq!(pace.credit, 1.0);
+        pace.spent();
+        assert!(!pace.accrue(1.0));
+        pace.headroom = 0.0;
+        assert!(!pace.accrue(1.0));
+        assert_eq!(pace.credit, 0.0);
+        assert!(AutopilotPolicy::default()
+            .background_io
+            .max_migration_bytes_per_day
+            .is_none());
+        let policy: AutopilotPolicy =
+            serde_json::from_str(r#"{"background_io":{"max_migration_bytes_per_day":0}}"#).unwrap();
+        assert_eq!(policy.background_io.max_migration_bytes_per_day, Some(0));
+    }
 
     #[test]
     fn mounted_autopilot_idle_does_not_publish_and_busy_mount_yields() {
@@ -459,7 +625,7 @@ mod tests {
         let mut sweep = OnlineTier::default();
         assert_eq!(
             pool.fs
-                .online_tier_step(&mut sweep, &policy, &layout, u64::MAX, 0)
+                .online_tier_step(&mut sweep, &policy, &layout, u64::MAX)
                 .unwrap(),
             (true, 0)
         );
@@ -483,7 +649,7 @@ mod tests {
         for _ in 0..16 {
             let (done, moved) = pool
                 .fs
-                .online_tier_step(&mut sweep, &policy, &layout, u64::MAX, 0)
+                .online_tier_step(&mut sweep, &policy, &layout, u64::MAX)
                 .unwrap();
             bytes += moved;
             if done {
@@ -506,7 +672,7 @@ mod tests {
         for _ in 0..16 {
             let (done, moved) = pool
                 .fs
-                .online_tier_step(&mut sweep, &policy, &layout, u64::MAX, 0)
+                .online_tier_step(&mut sweep, &policy, &layout, u64::MAX)
                 .unwrap();
             assert_eq!(moved, 0);
             if done {
