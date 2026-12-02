@@ -142,9 +142,17 @@ pub fn run(
             "collect-retired" => {}
             _ => unreachable!(),
         }
+        let deduplicated_bytes = if policy.deduplicate
+            && !degraded
+            && matches!(planned, "collect-retired" | "apply-tier-policy")
+        {
+            pool.fs.deduplicate_files(budget * 256)?
+        } else {
+            0
+        };
         let collected = pool.fs.maintenance_step()?;
         pool.fs.sync()?;
-        result = json!({"progress":result,"collected":collected});
+        result = json!({"progress":result,"collected":collected,"deduplicated_logical_bytes":deduplicated_bytes});
     }
     // Telemetry after the cycle, so an executed migration is visible in the
     // same report instead of the state that only justified the decision.

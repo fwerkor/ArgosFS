@@ -1030,13 +1030,42 @@ impl Filesystem for ManagedWritable {
                 if len == 0 {
                     return Ok(0usize);
                 }
-                // Bounded staged copy: never allocate an unbounded buffer for a
-                // whole-file range request. Each chunk is read, then committed
-                // through the same certified write path as an ordinary write.
+                // Share complete immutable blocks; only unaligned edges or
+                // incompatible placement classes need actual payload copies.
                 const CHUNK: u64 = 1024 * 1024;
                 let mut copied = 0u64;
                 while copied < len {
-                    let want = (len - copied).min(CHUNK);
+                    if let Err(e) = s.metadata_headroom() {
+                        if copied > 0 {
+                            break;
+                        }
+                        return Err(e);
+                    }
+                    let State {
+                        fs, view, layout, ..
+                    } = &mut *s;
+                    match fs.clone_aligned_range(
+                        view,
+                        (ino_in.0, offset_in + copied),
+                        (ino_out.0, offset_out + copied),
+                        len - copied,
+                        layout,
+                    ) {
+                        Ok(Some(0)) => break,
+                        Ok(Some(n)) => {
+                            copied += n as u64;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) if copied == 0 || fs.configuration_fenced() => return Err(e),
+                        Err(_) => break,
+                    }
+                    let block = fs.block_size();
+                    let mut want = (len - copied).min(CHUNK);
+                    let from = (offset_in + copied) % block;
+                    if from != 0 && from == (offset_out + copied) % block {
+                        want = want.min(block - from);
+                    }
                     let data =
                         match s
                             .fs
@@ -1048,12 +1077,6 @@ impl Filesystem for ManagedWritable {
                         };
                     if data.is_empty() {
                         break;
-                    }
-                    if let Err(e) = s.metadata_headroom() {
-                        if copied > 0 {
-                            break;
-                        }
-                        return Err(e);
                     }
                     let n = data.len();
                     let State {
