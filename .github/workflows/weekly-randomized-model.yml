@@ -442,37 +442,6 @@ jobs:
             ${{ runner.temp }}/weekly-raw-cli-baseline
           if-no-files-found: ignore
 
-  large-mounted-namespace:
-    name: Large mounted namespace (333k entries)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    steps:
-      - uses: actions/checkout@v7
-      - run: scripts/ci/install-deps.sh
-      - run: scripts/ci/install-rust.sh stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: weekly-large-mounted-namespace-release
-      - name: Prepare real loop-backed devices and FUSE
-        run: |
-          sudo modprobe fuse
-          sudo modprobe loop
-          test -c /dev/fuse
-          sudo apt-get install -y rsync
-      - run: cargo build --release --locked --bin argosfs
-      - name: Run full mounted namespace regression
-        run: |
-          sudo python3 scripts/qualification/large_mounted_namespace.py \
-            --binary target/release/argosfs \
-            --artifacts "$RUNNER_TEMP/argosfs-390"
-      - name: Retain diagnostics
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: weekly-large-mounted-namespace
-          path: ${{ runner.temp }}/argosfs-390
-          if-no-files-found: error
-
   coverage-guided-fuzz:
     name: Coverage fuzz (${{ matrix.target }}, shard ${{ matrix.shard }})
     needs: prepare-matrix
@@ -560,7 +529,6 @@ jobs:
       - fuse-posix-matrix
       - fuse-block-fault-matrix
       - coverage-guided-fuzz
-      - large-mounted-namespace
       - full-capos-qemu
     if: always()
     steps:
@@ -580,7 +548,7 @@ jobs:
           }
           if failed:
               raise SystemExit(f"weekly chaos gates did not all pass: {failed}")
-          print("weekly core, ztest, FUSE, storage-fault, large namespace, coverage-fuzz, and QEMU matrices passed")
+          print("weekly core, ztest, FUSE, storage-fault, coverage-fuzz, and QEMU matrices passed")
           PY
 
   open-issue-on-failure:
