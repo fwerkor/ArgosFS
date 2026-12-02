@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """SIGKILL the production FUSE daemon during atomic file replacement.
 
-The oracle allows an unacknowledged rename to be present or absent, but
-never allows rollback of an acknowledged rename or partial file contents.
+The oracle allows a replacement without an acknowledged directory fsync to
+be present or absent, but never allows rollback past a successful durability
+barrier or partial file contents.
 """
 import argparse
 import hashlib
@@ -22,15 +23,22 @@ def payload(generation):
 
 
 def worker(mount, first):
-    for generation in range(first, first + 10000):
-        print(f"begin {generation}", flush=True)
-        candidate = mount / ".candidate"
-        with candidate.open("wb") as stream:
-            stream.write(payload(generation))
-            stream.flush()
-            os.fsync(stream.fileno())
-        candidate.replace(mount / "record")
-        print(f"ack {generation}", flush=True)
+    directory = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for generation in range(first, first + 10000):
+            print(f"begin {generation}", flush=True)
+            candidate = mount / ".candidate"
+            with candidate.open("wb") as stream:
+                stream.write(payload(generation))
+                stream.flush()
+                os.fsync(stream.fileno())
+            candidate.replace(mount / "record")
+            # The default mount accepts namespace changes asynchronously.
+            # Persist the rename, not just the candidate's file contents.
+            os.fsync(directory)
+            print(f"ack {generation}", flush=True)
+    finally:
+        os.close(directory)
 
 
 def run(binary, *args):
