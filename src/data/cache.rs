@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::util::{ensure_dir, sha256_hex};
+use crate::util::{digest_hex, ensure_dir};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::hash_map::DefaultHasher;
@@ -78,7 +78,7 @@ impl MemoryItem {
         // Existing pools may use SHA-256 block hashes. Compute the legacy
         // digest at most once; a mismatched request is still invalidated.
         self.legacy_sha256
-            .get_or_insert_with(|| sha256_hex(&self.data))
+            .get_or_insert_with(|| digest_hex(&self.data))
             == expected
     }
 }
@@ -667,7 +667,7 @@ impl BlockCache {
     }
 
     fn l2_path(&self, key: &str) -> PathBuf {
-        let digest = sha256_hex(key.as_bytes());
+        let digest = digest_hex(key.as_bytes());
         self.root.join(&digest[..2]).join(format!("{digest}.blk"))
     }
 

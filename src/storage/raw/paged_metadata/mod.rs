@@ -17,7 +17,6 @@ pub use wire::{MetadataFeatures, TreeKey, TypedKey};
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
 use member::{Member, Prepared};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -286,25 +285,25 @@ fn validate_members(arenas: &[Arena]) -> Result<usize> {
 fn namespace_identity(pool: [u8; 16], arenas: &[Arena]) -> Hash {
     let mut members = arenas.iter().collect::<Vec<_>>();
     members.sort_unstable_by(|a, b| a.disk_id.cmp(&b.disk_id));
-    let mut hash = Sha256::new();
-    hash.update(b"ArgosFS/paged-metadata/membership/v1\0");
-    hash.update(pool);
-    hash.update((members.len() as u64).to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ArgosFS/paged-metadata/membership/v1\0");
+    hasher.update(&pool);
+    hasher.update(&(members.len() as u64).to_le_bytes());
     for member in members {
-        hash.update((member.disk_id.len() as u64).to_le_bytes());
-        hash.update(member.disk_id.as_bytes());
-        hash.update(member.offset.to_le_bytes());
-        hash.update(member.length.to_le_bytes());
+        hasher.update(&(member.disk_id.len() as u64).to_le_bytes());
+        hasher.update(member.disk_id.as_bytes());
+        hasher.update(&member.offset.to_le_bytes());
+        hasher.update(&member.length.to_le_bytes());
     }
-    hash.finalize().into()
+    *hasher.finalize().as_bytes()
 }
 
 fn member_identity(namespace: Hash, disk_id: &str) -> Hash {
-    let mut hash = Sha256::new();
-    hash.update(b"ArgosFS/paged-metadata/member/v1\0");
-    hash.update(namespace);
-    hash.update(disk_id.as_bytes());
-    hash.finalize().into()
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ArgosFS/paged-metadata/member/v1\0");
+    hasher.update(&namespace);
+    hasher.update(disk_id.as_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 fn unavailable(need: usize, have: usize) -> ArgosError {

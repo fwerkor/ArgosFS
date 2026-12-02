@@ -262,7 +262,7 @@ impl NodeBody {
                 },
             )?,
         };
-        let digest = crate::util::sha256_parts(&[
+        let digest = crate::util::digest_parts(&[
             b"ArgosFS/BlockNode/binary-v1\0",
             &id.to_be_bytes(),
             bytes,
@@ -356,7 +356,7 @@ pub struct PlacementOwner {
 
 fn verify_encoding(encoding: &FileBlock, plaintext: &[u8]) -> Result<()> {
     if encoding.raw_size != plaintext.len()
-        || encoding.raw_sha256 != crate::util::sha256_hex(plaintext)
+        || encoding.raw_sha256 != crate::util::digest_hex(plaintext)
     {
         return Err(invalid("encoding does not match verified object bytes"));
     }
@@ -805,7 +805,7 @@ impl ObjectGraph {
             return Ok(None);
         };
         let data = decode(&object.placement.encoding)?;
-        if data.len() as u64 != object.length || crate::util::sha256_hex(&data) != object.digest {
+        if data.len() as u64 != object.length || crate::util::digest_hex(&data) != object.digest {
             return Err(ArgosError::Checksum(
                 "logical object content verification failed".into(),
             ));

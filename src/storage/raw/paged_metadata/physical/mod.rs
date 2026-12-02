@@ -297,7 +297,7 @@ impl AllocationMap {
             self.address(level, index, reference.slot)?,
             &mut bytes,
         )?;
-        let digest: Digest32 = crate::util::sha256(&bytes);
+        let digest: Digest32 = crate::util::digest(&bytes);
         if digest != reference.hash {
             return Err(ArgosError::Checksum(
                 "physical allocator page digest mismatch".into(),
@@ -381,7 +381,7 @@ impl AllocationMap {
             Ref {
                 slot,
                 free,
-                hash: crate::util::sha256(&bytes),
+                hash: crate::util::digest(&bytes),
             },
             bytes,
         ))

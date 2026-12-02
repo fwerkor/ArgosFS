@@ -1,7 +1,6 @@
 use super::super::objects::{BlockKey, DataRegion, ManagedObjectGraph, ObjectGraph};
 use super::*;
 use crate::types::{Compression, FileBlock, Shard, ShardLocation, StorageTier};
-use sha2::{Digest, Sha256};
 
 const ARENA_LEN: u64 = 16 * 1024 * 1024;
 const BLOCK: u64 = 4096;
@@ -54,7 +53,7 @@ pub(super) fn key(index: u64) -> BlockKey {
 }
 
 pub(super) fn template(data: &[u8], disk: &str) -> FileBlock {
-    let digest = hex::encode(Sha256::digest(data));
+    let digest = crate::util::digest_hex(data);
     FileBlock {
         layout_id: "single".into(),
         stripe_id: "managed".into(),

@@ -204,9 +204,9 @@ pub(super) fn encode(epoch: &Epoch, headers: &[RawSuperblock]) -> Result<Vec<u8>
     let mut out = vec![0; size];
     out[..8].copy_from_slice(EPOCH_MAGIC);
     out[8..16].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
-    out[16..48].copy_from_slice(&Sha256::digest(encode_catalog(headers)?));
+    out[16..48].copy_from_slice(&crate::util::digest(&encode_catalog(headers)?));
     out[48..48 + bytes.len()].copy_from_slice(&bytes);
-    let digest = Sha256::digest(&out[..size - 32]);
+    let digest = crate::util::digest(&out[..size - 32]);
     out[size - 32..].copy_from_slice(&digest);
     Ok(out)
 }
@@ -219,8 +219,8 @@ fn decode(bytes: &[u8], headers: &[RawSuperblock], slot: usize) -> Result<Option
     if size < SLOT_BYTES
         || !size.is_multiple_of(4096)
         || &bytes[..8] != EPOCH_MAGIC
-        || bytes[16..48] != Sha256::digest(encode_catalog(headers)?)[..]
-        || bytes[size - 32..] != Sha256::digest(&bytes[..size - 32])[..]
+        || bytes[16..48] != crate::util::digest(&encode_catalog(headers)?)[..]
+        || bytes[size - 32..] != crate::util::digest(&bytes[..size - 32])[..]
     {
         return Err(damaged());
     }
@@ -261,7 +261,7 @@ fn read_vote(
     let damaged = || ArgosError::CorruptedMetadata("corrupt external configuration vote".into());
     if anchor[64..80] != sb.device_uuid.as_bytes()[..]
         || anchor[88..SLOT_BYTES - 32].iter().any(|b| *b != 0)
-        || anchor[SLOT_BYTES - 32..] != Sha256::digest(&anchor[..SLOT_BYTES - 32])[..]
+        || anchor[SLOT_BYTES - 32..] != crate::util::digest(&anchor[..SLOT_BYTES - 32])[..]
     {
         return Err(damaged());
     }
@@ -291,7 +291,7 @@ fn read_vote(
         .map_err(|_| bad("configuration vote exceeds available memory"))?;
     bytes.resize(len, 0);
     backend.read_at(&sb.disk_id, region.offset, &mut bytes)?;
-    if anchor[32..64] != Sha256::digest(&bytes)[..] {
+    if anchor[32..64] != crate::util::digest(&bytes)[..] {
         return Err(damaged());
     }
     let epoch = decode(&bytes, genesis, slot)?.ok_or_else(damaged)?;
@@ -331,10 +331,10 @@ fn write_vote(
         anchor[8..16].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
         anchor[16..24].copy_from_slice(&region.offset.to_be_bytes());
         anchor[24..32].copy_from_slice(&region.length.to_be_bytes());
-        anchor[32..64].copy_from_slice(&Sha256::digest(bytes));
+        anchor[32..64].copy_from_slice(&crate::util::digest(bytes));
         anchor[64..80].copy_from_slice(sb.device_uuid.as_bytes());
         anchor[80..88].copy_from_slice(&epoch.number.to_be_bytes());
-        let digest = Sha256::digest(&anchor[..SLOT_BYTES - 32]);
+        let digest = crate::util::digest(&anchor[..SLOT_BYTES - 32]);
         anchor[SLOT_BYTES - 32..].copy_from_slice(&digest);
         write_slot(backend, sb, slot, &anchor)
     } else {
@@ -380,7 +380,7 @@ fn cert_bytes(epoch: &Epoch, identity: [u8; 32], sb: &RawSuperblock) -> Vec<u8> 
     bytes[8..16].copy_from_slice(&epoch.number.to_be_bytes());
     bytes[16..48].copy_from_slice(&identity);
     bytes[48..64].copy_from_slice(sb.device_uuid.as_bytes());
-    let digest = Sha256::digest(&bytes[..CERT_BYTES - 32]);
+    let digest = crate::util::digest(&bytes[..CERT_BYTES - 32]);
     bytes[CERT_BYTES - 32..].copy_from_slice(&digest);
     bytes
 }
@@ -397,7 +397,7 @@ fn read_certificate(
     if &bytes[..8] != CERT_MAGIC
         || bytes[48..64] != sb.device_uuid.as_bytes()[..]
         || bytes[64..CERT_BYTES - 32].iter().any(|b| *b != 0)
-        || bytes[CERT_BYTES - 32..] != Sha256::digest(&bytes[..CERT_BYTES - 32])[..]
+        || bytes[CERT_BYTES - 32..] != crate::util::digest(&bytes[..CERT_BYTES - 32])[..]
     {
         return Err(ArgosError::CorruptedMetadata(
             "corrupt managed arena certificate".into(),
@@ -473,7 +473,7 @@ fn quorum(epoch: &Epoch, members: &[RawSuperblock], votes: &[Vote]) -> bool {
         > members.len() / 2
 }
 fn identity(epoch: &Epoch, genesis: &[RawSuperblock]) -> Result<[u8; 32]> {
-    Ok(Sha256::digest(encode(epoch, genesis)?).into())
+    Ok(crate::util::digest(&encode(epoch, genesis)?))
 }
 #[derive(Clone, Debug)]
 pub(super) struct DamagedSlot {

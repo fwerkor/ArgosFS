@@ -450,7 +450,7 @@ impl NsBody {
                 )
             }
         };
-        let digest = crate::util::sha256_parts(&[
+        let digest = crate::util::digest_parts(&[
             b"ArgosFS/NamespaceNode/binary-v1\0",
             &id.to_be_bytes(),
             bytes,

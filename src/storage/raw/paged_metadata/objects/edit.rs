@@ -1194,7 +1194,6 @@ mod tests {
 
     #[test]
     fn block_node_canonical_payload_matches_record_and_reference_digest() {
-        use sha2::{Digest, Sha256};
         let body = NodeBody::Leaf(vec![(
             BlockKey {
                 inode: 1,
@@ -1207,11 +1206,11 @@ mod tests {
         )]);
         let bytes = canonical_binary(&body).unwrap();
         let ptr = body.descriptor_from_canonical(3, &bytes).unwrap();
-        let mut reference = Sha256::new();
+        let mut reference = blake3::Hasher::new();
         reference.update(b"ArgosFS/BlockNode/binary-v1\0");
-        reference.update(3u64.to_be_bytes());
+        reference.update(&3u64.to_be_bytes());
         reference.update(&bytes);
-        let expected: [u8; 32] = reference.finalize().into();
+        let expected: [u8; 32] = *reference.finalize().as_bytes();
         assert_eq!(ptr.digest, expected);
         assert_eq!(
             encode_binary_payload(bytes).unwrap(),

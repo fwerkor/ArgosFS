@@ -1,7 +1,6 @@
 use super::wire::{self, put_u32, put_u64};
 use crate::error::{ArgosError, Result};
 use crate::types::RAW_FORMAT_VERSION;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const PROTECTIVE_HEADER_OFFSET: u64 = 0;
@@ -611,11 +610,11 @@ fn validate_region(name: &str, region: RawRegion) -> Result<()> {
 }
 
 fn checksum_with_zeroed_field(bytes: &[u8], offset: usize, len: usize) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     hasher.update(&bytes[..offset]);
-    hasher.update(vec![0u8; len]);
+    hasher.update(&vec![0u8; len]);
     hasher.update(&bytes[offset + len..]);
-    hasher.finalize().into()
+    *hasher.finalize().as_bytes()
 }
 
 fn put_region(out: &mut [u8], offset: usize, region: RawRegion) {
