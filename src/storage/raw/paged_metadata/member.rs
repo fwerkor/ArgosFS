@@ -1247,6 +1247,7 @@ impl<K: TreeKey> Member<K> {
         let tree = build(&mut plan)?;
         self.alloc_hint
             .fetch_max(plan.high_water, std::sync::atomic::Ordering::Relaxed);
+        let pages_staged = plan.pages.len();
         let mut prepared = Prepared {
             slot: 1 - keep,
             root: Root {
@@ -1258,8 +1259,10 @@ impl<K: TreeKey> Member<K> {
                 }),
             },
             pages: plan.pages,
+            pages_staged,
             reads: plan.reads,
             allocation: None,
+            body_written: false,
         };
         if let Some(map) = &self.allocation {
             self.prepare_allocator(backend, map, keep, rebuilt.as_ref(), &mut prepared)?;
@@ -1549,6 +1552,9 @@ impl<K: TreeKey> Member<K> {
     }
 
     pub(super) fn write_body(&self, backend: &dyn StorageBackend, plan: &Prepared) -> Result<()> {
+        if plan.body_written {
+            return Ok(());
+        }
         // Logical pages and physical allocator pages are disjoint COW regions.
         // Neither can be referenced by a new root until both have passed the
         // same durability barrier and independent readback verification.
@@ -1640,8 +1646,8 @@ impl<K: TreeKey> Member<K> {
             .as_ref()
             .map_or(0, PreparedAllocation::pages_written);
         let io = CommitIo {
-            pages_read: plan.reads + plan.pages.len() + allocator_pages + 1,
-            pages_written: plan.pages.len() + allocator_pages + 1,
+            pages_read: plan.reads + plan.pages_staged + allocator_pages + 1,
+            pages_written: plan.pages_staged + allocator_pages + 1,
         };
         self.headers[plan.slot] = Some(plan.root);
         if self.allocation.is_some() {
@@ -1910,8 +1916,26 @@ pub(super) struct Prepared {
     slot: usize,
     pub(super) root: Root,
     pages: BTreeMap<u64, Staged>,
+    /// Number of logical pages staged, retained after the body is written and
+    /// the page bytes are released so commit accounting stays accurate.
+    pages_staged: usize,
     reads: usize,
     allocation: Option<PreparedAllocation>,
+    /// True once `write_body` has durably staged this plan. A staged
+    /// configuration can write each replica as soon as it is prepared instead
+    /// of retaining every replica's pages until publication.
+    body_written: bool,
+}
+
+impl Prepared {
+    /// Drop the staged body after it has been durably written. The logical
+    /// root and allocator update remain; `publish_plans` then skips the body
+    /// phase for this replica.
+    pub(super) fn release_staged_body(&mut self) {
+        debug_assert!(!self.body_written);
+        self.pages.clear();
+        self.body_written = true;
+    }
 }
 
 enum FreeCursor<'a> {

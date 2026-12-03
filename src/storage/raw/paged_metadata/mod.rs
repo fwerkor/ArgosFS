@@ -2096,8 +2096,22 @@ impl MetadataTree<TypedKey> {
                     }
                 }
             }
-            if let Some(plan) = plan {
-                plans.push((index, plan));
+            if let Some(mut plan) = plan {
+                // Stage each replica as soon as its plan is ready. Retaining
+                // every replica's staged pages until publication multiplies
+                // compaction memory by the member count, which is unbounded
+                // for a large namespace. The target arena is disjoint and
+                // inactive, so an early body write is safe: it becomes
+                // reachable only after the certified configuration switch.
+                match self.members[index].write_body(&*self.backend, &plan) {
+                    Ok(()) => {
+                        plan.release_staged_body();
+                        plans.push((index, plan));
+                    }
+                    Err(err) => {
+                        failures.insert(target.arena.disk_id.clone(), err.to_string());
+                    }
+                }
             } else {
                 failures.insert(
                     target.arena.disk_id.clone(),
