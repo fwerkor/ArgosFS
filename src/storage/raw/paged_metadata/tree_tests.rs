@@ -435,6 +435,79 @@ fn certified_stale_repair_reuses_verified_graph_when_space_is_tight() {
 }
 
 #[test]
+fn certified_recovery_rebuilds_damaged_replicas_before_mutation() {
+    let (_dir, backend, arenas) = fixture(5, 512);
+    let faults = Arc::new(FaultBackend::new(backend.clone()));
+    let key = TypedKey::new(1, b"data").unwrap();
+    let next = TypedKey::new(1, b"next").unwrap();
+    let mut tree = TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![1; 12000]))]))
+        .unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![2; 12000]))]))
+        .unwrap();
+    faults
+        .offline
+        .lock()
+        .extend(["disk-0003".to_owned(), "disk-0004".to_owned()]);
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![3; 12000]))]))
+        .unwrap();
+    let identity = tree.current;
+    drop(tree);
+    faults.offline.lock().clear();
+    let tree = TypedMetadata::open(faults.clone(), POOL, arenas.clone()).unwrap();
+    let mut damaged = BTreeSet::new();
+    for member in &tree.members {
+        match member.arena.disk_id.as_str() {
+            "disk-0000" | "disk-0001" => {
+                let root = member.roots[member.root_slot(identity).unwrap()].unwrap();
+                damaged.insert((member.arena.disk_id.clone(), root.tree.unwrap().page));
+            }
+            "disk-0003" | "disk-0004" => {
+                // Keep valid-looking catalog heads and certificates while
+                // corrupting descendants of both retained roots.
+                for root in member.roots.iter().flatten() {
+                    let ptr = root.tree.unwrap();
+                    let bytes = member.arena.read(&*backend, ptr.page).unwrap();
+                    let node = super::wire::Node::<TypedKey>::decode(&bytes, ptr.hash).unwrap();
+                    damaged.extend(
+                        node.children()
+                            .into_iter()
+                            .map(|child| (member.arena.disk_id.clone(), child.page)),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    drop(tree);
+    for (disk, page) in damaged {
+        let at = page * PAGE_SIZE as u64 + 20;
+        let mut byte = [0];
+        backend.read_at(&disk, at, &mut byte).unwrap();
+        byte[0] ^= 0xff;
+        backend.write_at(&disk, at, &byte).unwrap();
+        backend.flush_device(&disk).unwrap();
+    }
+    let mut tree = TypedMetadata::open(faults.clone(), POOL, arenas.clone()).unwrap();
+    assert_eq!(tree.current, identity);
+    assert_eq!(tree.replica_health().current, 1);
+    // The first mutation must restore a writable quorum from the certified
+    // generation, not roll back or depend on the damaged previous graphs.
+    tree.commit(&TypedChanges::from([(next.clone(), Some(vec![42]))]))
+        .unwrap();
+    assert_eq!(tree.txid(), identity.0 + 1);
+    assert_eq!(tree.get(key.clone()).unwrap(), Some(vec![3; 12000]));
+    assert_eq!(tree.get(next.clone()).unwrap(), Some(vec![42]));
+    let audit = tree.audit_allocators();
+    assert!(audit.values().all(Result::is_ok), "{audit:?}");
+    drop(tree);
+    let tree = TypedMetadata::open(faults, POOL, arenas).unwrap();
+    assert_eq!(tree.get(key).unwrap(), Some(vec![3; 12000]));
+    assert_eq!(tree.get(next).unwrap(), Some(vec![42]));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
 fn certified_corrupt_allocator_does_not_permit_unsafe_writes() {
     let (_dir, backend, arenas) = fixture(3, 128);
     let key = TypedKey::new(1, b"data").unwrap();

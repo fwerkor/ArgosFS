@@ -896,6 +896,16 @@ impl<K: TreeKey> Member<K> {
         Ok((roots, graph))
     }
 
+    // Fast open validates tree heads only. Before replica repair, distinguish
+    // fully readable roots from headers whose descendants are damaged.
+    pub(super) fn refresh_recovery_roots(&mut self, backend: &dyn StorageBackend) -> Result<()> {
+        // Do not leave unchecked shallow roots eligible after a failed scan.
+        self.roots = [None; 2];
+        let (roots, _) = self.scan_graph(backend)?;
+        self.roots = roots;
+        Ok(())
+    }
+
     fn allocator_root(&self, slot: usize) -> AllocatorRoot {
         self.headers[slot]
             .and_then(|root| root.physical)
@@ -1169,9 +1179,13 @@ impl<K: TreeKey> Member<K> {
         } else {
             None
         };
-        let fallback_free = rebuilt
-            .as_ref()
-            .map(|(_, graph)| FreePages::from_graph(self.data.pages(), graph));
+        let fallback_free = rebuilt.as_ref().map(|(_, graph)| {
+            let backed = backend
+                .metadata_page_limit(&self.data.disk_id, self.data.offset + self.data.length)
+                .unwrap_or(self.data.pages())
+                .min(self.data.pages());
+            FreePages::from_graph(backed, graph)
+        });
         // Resume next-fit at the highest page this handle already staged.
         // The allocator root changes on every commit, so the floor is keyed on
         // the arena geometry instead: reclaim or compaction can retire the

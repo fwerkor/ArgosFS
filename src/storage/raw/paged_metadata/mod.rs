@@ -1486,14 +1486,27 @@ impl<K: TreeKey> MetadataTree<K> {
     }
 
     fn ensure_certified_base(&mut self, allowed: Option<&BTreeSet<String>>) -> Result<()> {
-        let holders = self
-            .members
-            .iter()
-            .filter(|m| {
-                allowed.is_none_or(|ids| ids.contains(&m.arena.disk_id))
-                    && m.root_slot(self.current).is_some()
-            })
-            .count();
+        let holders = |tree: &Self| {
+            tree.members
+                .iter()
+                .filter(|m| {
+                    allowed.is_none_or(|ids| ids.contains(&m.arena.disk_id))
+                        && m.root_slot(tree.current).is_some()
+                })
+                .count()
+        };
+        if K::PERSISTENT_ALLOCATOR
+            && allowed.is_none()
+            && holders(self) < self.quorum
+            && self.members.len() >= self.quorum
+        {
+            // A durable certificate can select a generation with fewer
+            // surviving copies than a new transaction requires. Rebuild
+            // replicas before issuing mutations rather than rejecting a
+            // recoverable pool. Never expand an explicit topology quorum.
+            self.repair_stale()?;
+        }
+        let holders = holders(self);
         if holders < self.quorum {
             return Err(unavailable(self.quorum, holders));
         }
@@ -1574,76 +1587,113 @@ impl<K: TreeKey> MetadataTree<K> {
         }
         let mut report = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
-        let source_index = self
-            .members
-            .iter()
-            .position(|member| member.root_slot(self.current).is_some())
-            .ok_or_else(|| unavailable(self.quorum, 0))?;
+        let mut unreadable = BTreeSet::new();
+        if K::PERSISTENT_ALLOCATOR {
+            for (index, member) in self.members.iter_mut().enumerate() {
+                if let Err(err) = member.refresh_recovery_roots(&*self.backend) {
+                    unreadable.insert(index);
+                    report.insert(member.arena.disk_id.clone(), Err(err.to_string()));
+                }
+            }
+        }
+        if !self.members.iter().enumerate().any(|(index, member)| {
+            !unreadable.contains(&index) && member.root_slot(self.current).is_some()
+        }) {
+            return Err(wire::corrupt(
+                "latest certified metadata root has no verified repair source",
+            ));
+        }
         for index in 0..self.members.len() {
-            let current_slot = self.members[index].root_slot(self.current);
-            if current_slot
-                .is_some_and(|slot| !K::PERSISTENT_ALLOCATOR || self.members[index].paired(slot))
-            {
+            if unreadable.contains(&index) {
                 continue;
             }
             let disk = self.members[index].arena.disk_id.clone();
-            let prepared = if let Some(slot) = current_slot {
-                // The logical root is current but a torn/abandoned newer
-                // publication changed its alternate. Rebuild the physical
-                // reference map and publish the SAME logical identity in
-                // the other slot. Never treat this as an already repaired
-                // member merely because its transaction ID matches.
-                self.members[index].prepare(
-                    &*self.backend,
-                    slot,
-                    self.current.0,
-                    &TreeChanges::new(),
-                    None,
-                    true,
-                )
-            } else {
-                let source_slot = self.members[source_index]
-                    .root_slot(self.current)
-                    .ok_or_else(|| unavailable(self.quorum, 0))?;
-                self.members[index].prepare_repair(
-                    &*self.backend,
-                    &self.members[source_index],
-                    source_slot,
-                )
-            };
-            let plan = match prepared {
-                Ok(plan) => plan,
-                Err(err) => {
-                    report.insert(disk, Err(err.to_string()));
-                    continue;
-                }
-            };
-            if plan.root.identity() != self.current {
-                report.insert(disk, Err("repair changed logical root identity".into()));
-                continue;
-            }
-            if let Err(err) = self.members[index].write_body(&*self.backend, &plan) {
-                report.insert(disk, Err(err.to_string()));
-                continue;
-            }
-            let result = self.members[index].publish(&*self.backend, self.namespace, plan);
-            match result {
-                Ok(mut io) => {
-                    match self.members[index].certify(&*self.backend, self.namespace, self.current)
-                    {
-                        Ok(()) => {
-                            io.pages_written += 1;
-                            io.pages_read += 1;
-                            report.insert(disk, Ok(io));
-                        }
-                        Err(err) => {
-                            report.insert(disk, Err(err.to_string()));
-                        }
+            let mut total = CommitIo::default();
+            // If both old roots are damaged, the first publication restores
+            // one root. A second publication replaces the damaged alternate
+            // and establishes the exact allocator/root pairing.
+            for _ in 0..2 {
+                let current_slot = self.members[index].root_slot(self.current);
+                if current_slot.is_some_and(|slot| {
+                    !K::PERSISTENT_ALLOCATOR || self.members[index].paired(slot)
+                }) {
+                    if total.pages_written != 0 {
+                        report.insert(disk.clone(), Ok(total));
                     }
+                    break;
                 }
-                Err(err) => {
-                    ambiguous.insert(index);
-                    report.insert(disk, Err(err.to_string()));
+                let prepared = if let Some(slot) = current_slot {
+                    self.members[index].prepare(
+                        &*self.backend,
+                        slot,
+                        self.current.0,
+                        &TreeChanges::new(),
+                        None,
+                        true,
+                    )
+                } else {
+                    let source = self.members.iter().enumerate().find_map(|(i, member)| {
+                        if unreadable.contains(&i) || ambiguous.contains(&i) {
+                            return None;
+                        }
+                        member.root_slot(self.current).map(|slot| (member, slot))
+                    });
+                    match source {
+                        Some((source, slot)) => {
+                            self.members[index].prepare_repair(&*self.backend, source, slot)
+                        }
+                        None => Err(wire::corrupt("no verified metadata repair source")),
+                    }
+                };
+                let plan = match prepared {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        report.insert(disk.clone(), Err(err.to_string()));
+                        break;
+                    }
+                };
+                if plan.root.identity() != self.current {
+                    report.insert(
+                        disk.clone(),
+                        Err("repair changed logical root identity".into()),
+                    );
+                    break;
+                }
+                if let Err(err) = self.members[index].write_body(&*self.backend, &plan) {
+                    report.insert(disk.clone(), Err(err.to_string()));
+                    break;
+                }
+                match self.members[index].publish(&*self.backend, self.namespace, plan) {
+                    Ok(io) => {
+                        if let Err(err) = self.members[index].certify(
+                            &*self.backend,
+                            self.namespace,
+                            self.current,
+                        ) {
+                            report.insert(disk.clone(), Err(err.to_string()));
+                            break;
+                        }
+                        total.pages_written += io.pages_written + 1;
+                        total.pages_read += io.pages_read + 1;
+                        if self.members[index]
+                            .root_slot(self.current)
+                            .is_some_and(|slot| {
+                                !K::PERSISTENT_ALLOCATOR || self.members[index].paired(slot)
+                            })
+                        {
+                            report.insert(disk.clone(), Ok(total));
+                            break;
+                        }
+                        report.insert(
+                            disk.clone(),
+                            Err("metadata repair did not restore allocator pairing".into()),
+                        );
+                    }
+                    Err(err) => {
+                        ambiguous.insert(index);
+                        report.insert(disk.clone(), Err(err.to_string()));
+                        break;
+                    }
                 }
             }
         }
