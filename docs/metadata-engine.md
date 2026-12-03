@@ -75,7 +75,9 @@ payloads, metadata records, page identities and root certificates with BLAKE3,
 which runs at multiple GiB/s per core here against roughly 300 MiB/s for the
 SHA-256 it replaced on the same host; the digest width is still 32 bytes, so
 page trailers, record envelopes and key material keep their layout. SHA-256 and
-its assembly dependency are gone from the dependency graph.
+its assembly dependency are gone from the dependency graph. Raw format version 2
+identifies the BLAKE3 format; SHA-256 format version 1 is incompatible and
+rejected before digest verification. There is no in-place migration.
 
 Encoding a block is pure with respect to the graph, so independent blocks are
 encoded on a persistent worker pool and only extent allocation stays ordered.
@@ -110,14 +112,13 @@ format, digests and verification levels are unchanged.
 Every staged shard is hashed when it is encoded and that digest is part of the
 certified record, so a later read or scrub detects corruption regardless of
 what was re-read at write time. What remains is how much of a fresh write is
-read back through the page cache before the referencing metadata is published.
+read back from the device before the referencing metadata is published.
 The default samples one extent in sixteen and always covers the first extent
 of every device, so a device that silently discards writes is still caught
 before its metadata becomes durable while a sequential write avoids a second
 full pass over the data it just wrote. The sampled comparison reads the staged
-bytes back from the page cache without flushing first: those bytes are in the
-cache by design at that point, and flushing would both serialise the write
-pipeline and discard the cache the comparison is about to use. `-o verify_write=full` performs a
+bytes back after flushing the member and requesting eviction of the sampled
+ranges, so dirty cached data cannot mask a failed write. `-o verify_write=full` performs a
 complete readback for qualification runs, and offline relocation, repair and
 re-encoding always read back completely because their results are the evidence
 a degraded or replacement member depends on.

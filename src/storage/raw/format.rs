@@ -272,7 +272,7 @@ impl RawSuperblock {
         let mut out = [0u8; SUPERBLOCK_SIZE];
         out[..16].copy_from_slice(RAW_SUPER_MAGIC);
         put_u32(&mut out, 16, RAW_FORMAT_VERSION);
-        put_u32(&mut out, 20, 1);
+        put_u32(&mut out, 20, RAW_FORMAT_VERSION);
         put_u32(&mut out, 24, ENDIAN_MARKER);
         put_u64(&mut out, 32, self.generation);
         put_u64(&mut out, 40, self.feature_flags);

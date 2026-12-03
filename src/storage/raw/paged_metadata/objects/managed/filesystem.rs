@@ -20,8 +20,6 @@ const MAX_DEPTH: usize = 1024;
 /// to 128 requests and 32 MiB into a group, so the compound path has to accept
 /// at least that much or every large group fails once as an aggregate and then
 /// retries per request, losing the grouping it was formed for.
-const MAX_COMPOUND_WRITES: usize = 128;
-const MAX_COMPOUND_WRITE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InodeUpdate {
@@ -206,6 +204,9 @@ pub struct ManagedFilesystem {
 }
 
 impl ManagedFilesystem {
+    pub(crate) const MAX_COMPOUND_WRITES: usize = 128;
+    pub(crate) const MAX_COMPOUND_WRITE_BYTES: usize = 32 * 1024 * 1024;
+
     pub fn initialize(tree: TypedMetadata, regions: Vec<DataRegion>) -> Result<Self> {
         Self::initialize_with_block_size(tree, regions, BLOCK_SIZE)
     }
@@ -2055,12 +2056,12 @@ impl ManagedFilesystem {
         if writes.is_empty() {
             return Ok(());
         }
-        if writes.len() > MAX_COMPOUND_WRITES
+        if writes.len() > Self::MAX_COMPOUND_WRITES
             || writes
                 .iter()
-                .any(|(_, _, data)| data.len() > MAX_COMPOUND_WRITE_BYTES)
+                .any(|(_, _, data)| data.len() > Self::MAX_COMPOUND_WRITE_BYTES)
             || writes.iter().map(|(_, _, data)| data.len()).sum::<usize>()
-                > MAX_COMPOUND_WRITE_BYTES
+                > Self::MAX_COMPOUND_WRITE_BYTES
             || writes
                 .iter()
                 .map(|(ino, _, _)| ino)

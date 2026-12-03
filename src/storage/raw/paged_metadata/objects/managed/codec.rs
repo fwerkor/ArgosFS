@@ -271,7 +271,7 @@ struct EncodePool {
 /// owned even if it costs one copy per block.
 struct PoolWork {
     /// Each job is (result slot, object id, owned block bytes).
-    jobs: Vec<(usize, u64, Vec<u8>)>,
+    jobs: std::sync::Arc<[(usize, u64, Vec<u8>)]>,
     layout: ObjectLayout,
     results: std::sync::Arc<std::sync::Mutex<Vec<Option<EncodeOutcome>>>>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -330,11 +330,11 @@ impl EncodePool {
         // group size and it buys a hard guarantee: no worker can hold a
         // pointer into caller memory after this function returns, on the
         // deadline path or the channel-error path.
-        let work_jobs = blocks
+        let work_jobs: std::sync::Arc<[_]> = blocks
             .iter()
             .enumerate()
             .map(|(index, data)| (index, id_seed + index as u64, data.to_vec()))
-            .collect::<Vec<_>>();
+            .collect();
         let results = std::sync::Arc::new(std::sync::Mutex::new(
             (0..total)
                 .map(|_| None::<EncodeOutcome>)
@@ -346,7 +346,7 @@ impl EncodePool {
         let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for sender in self.inboxes.iter().take(workers) {
             let work = PoolWork {
-                jobs: work_jobs.clone(),
+                jobs: std::sync::Arc::clone(&work_jobs),
                 layout: layout.clone(),
                 results: results.clone(),
                 next: next.clone(),

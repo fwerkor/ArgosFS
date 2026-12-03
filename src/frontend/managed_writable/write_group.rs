@@ -9,8 +9,8 @@ use std::{
 // One group shares one allocation and publication pass, so it should cover a
 // useful slice of a streaming write rather than a few FUSE requests. The byte
 // ceiling keeps a single group bounded for a memory-constrained device.
-const MAX_GROUP: usize = 128;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GROUP: usize = ManagedFilesystem::MAX_COMPOUND_WRITES;
+const MAX_BYTES: usize = ManagedFilesystem::MAX_COMPOUND_WRITE_BYTES;
 /// Group at least this much before waiting for more requests. Only a writer
 /// already streaming large blocks benefits from sharing an allocation pass.
 const RENDEZVOUS_MIN_BYTES: usize = 1024 * 1024;
