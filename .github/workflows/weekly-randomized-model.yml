@@ -111,6 +111,15 @@ jobs:
     with:
       matrix: '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04","profile":"release","lib_tests":true},{"arch":"arm64","runner":"ubuntu-24.04-arm","profile":"release","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"debug","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"ztest","lib_tests":false}]}'
 
+  performance-validation:
+    name: Full performance validation
+    needs: shared-host-build
+    uses: ./.github/workflows/performance-report.yml
+    with:
+      reuse_host_build: true
+      mode: full
+      iterations: "5"
+
   core-randomized-matrix:
     name: Core model (${{ matrix.arch }}, ${{ matrix.seed }})
     needs: [prepare-matrix, shared-host-build]
@@ -523,6 +532,7 @@ jobs:
       - fuse-block-fault-matrix
       - coverage-guided-fuzz
       - full-capos-qemu
+      - performance-validation
     if: always()
     steps:
       - name: Verify all weekly matrices
@@ -541,7 +551,7 @@ jobs:
           }
           if failed:
               raise SystemExit(f"weekly chaos gates did not all pass: {failed}")
-          print("weekly core, ztest, FUSE, storage-fault, coverage-fuzz, and QEMU matrices passed")
+          print("weekly core, ztest, FUSE, storage-fault, coverage-fuzz, QEMU, and full performance matrices passed")
           PY
 
   open-issue-on-failure:
@@ -574,7 +584,7 @@ jobs:
           - FUSE seeds: $FUSE_SEEDS
           - FUSE block-fault seeds: $FAULT_SEEDS
 
-          The required gate covers the direct core reference model on x86_64 and arm64, strict ztest model, concurrent storage maintenance, and exhaustive observed transaction crash boundaries on the certified metadata engine, mounted FUSE randomized/POSIX compatibility, FUSE plus real device-mapper faults, sharded coverage-guided libFuzzer campaigns, and the full CapOS QEMU matrix on x86_64 and arm64. Download the seed manifest and the failing shard artifacts for exact replay parameters and logs.
+          The required gate covers the direct core reference model on x86_64 and arm64, strict ztest model, concurrent storage maintenance, and exhaustive observed transaction crash boundaries on the certified metadata engine, mounted FUSE randomized/POSIX compatibility, FUSE plus real device-mapper faults, sharded coverage-guided libFuzzer campaigns, the full CapOS QEMU matrix on x86_64 and arm64, and completion of the full performance benchmark. Download the seed manifest and the failing shard artifacts for exact replay parameters and logs.
           EOF
           )"
           if [ -n "$existing" ]; then
