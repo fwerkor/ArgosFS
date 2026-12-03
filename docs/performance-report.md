@@ -16,22 +16,31 @@ Ubuntu runner. It also measures a regular directory on the runner filesystem.
 
 ## Topology matrix
 
-Quick CI covers the single-device baseline plus two-device stripe and mirror.
-The weekly scheduled **Performance report** workflow and manual full runs add
-the remaining groups below. Each multi-device member is a fresh sparse 1 GiB
-image. The four-disk two-copy group is not equivalent to ArgosFS 2+2 parity.
+Quick CI covers the previous full matrix, excluding the unsupported
+four-device two-copy configuration: 8 ArgosFS layouts and 42 scenarios.
+Full adds layouts up to 16 devices: 28 ArgosFS layouts and 118 scenarios.
+Each multi-device member is a fresh sparse 1 GiB image.
 
-| Group | ArgosFS | OpenZFS | Btrfs | ext4/XFS + md |
-|---|---|---|---|---|
-| Single | 1+0 | Single | Single | Native single |
-| 2 devices, no redundancy | 2+0 | Stripe | RAID0 | RAID0 |
-| 2 devices, one loss | 1+1 | Mirror | RAID1 | RAID1 |
-| 4 devices, no redundancy | 4+0 | Stripe | RAID0 | RAID0 |
-| 4 devices, any three losses | 1+3 | Mirror | RAID1C4 | RAID1 |
-| 4 devices, two copies | — | Two mirrors | RAID10 | RAID10 |
-| 4 devices, one loss | 3+1 | RAIDZ1 | RAID5 | RAID5 |
-| 4 devices, two losses | 2+2 | RAIDZ2 | RAID6 | RAID6 |
-| 6 devices, two losses | 4+2 | RAIDZ2 | RAID6 | RAID6 |
+| Members | Quick ArgosFS layouts | Full ArgosFS layouts |
+|---:|---|---|
+| 1 | 1+0 | 1+0 |
+| 2 | 2+0, 1+1 | 2+0, 1+1 |
+| 3 | — | 3+0, 2+1, 1+2 |
+| 4 | 4+0, 3+1, 2+2, 1+3 | 4+0, 3+1, 2+2, 1+3 |
+| 6 | 4+2 | 6+0, 5+1, 4+2, 3+3 |
+| 8 | — | 8+0, 7+1, 6+2, 5+3, 4+4 |
+| 12 | — | 12+0, 11+1, 10+2, 9+3, 8+4 |
+| 16 | — | 16+0, 14+2, 13+3, 12+4 |
+
+| ArgosFS layout | OpenZFS | Btrfs | ext4/XFS + md |
+|---|---|---|---|
+| Single | Single | Single | Native single |
+| N+0 | Stripe | RAID0 | RAID0 |
+| 1+1 / 1+2 / 1+3 | Mirror | RAID1 / RAID1C3 / RAID1C4 | RAID1 |
+| K+1 (K >= 2) | RAIDZ1 | RAID5 | RAID5 |
+| K+2 (K >= 2) | RAIDZ2 | RAID6 | RAID6 |
+| K+3 (K >= 2) | RAIDZ3 | — | — |
+| K+4 | — | — | — |
 
 Btrfs RAID5/6 uses RAID1/RAID1C3 metadata, respectively. Parity modes are
 benchmarked for performance only; this is not a claim of equal crash safety.
@@ -53,8 +62,9 @@ assessed separately (see [metadata performance plan](metadata-performance-plan.m
 ## Report and artifacts
 
 The Actions summary starts with an ArgosFS overview, followed by one table
-per protection class. Absolute rates and same-topology ext4/md ratios are
-shown together; unavailable baselines produce no ratio. Additional metrics
+per protection class. Absolute rates and same-topology baseline ratios are
+shown together (ext4/md, or OpenZFS for triple parity); four-parity layouts
+have no equivalent baseline, so only absolute measurements are shown. Additional metrics
 and sample variability are collapsible. Missing/failed/skipped samples
 remain visible, including partially completed runs.
 
