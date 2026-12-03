@@ -142,9 +142,10 @@ def render_markdown(
         f"{environment.get('cpu_count', 'unknown')} logical CPUs",
         f"- CPU model: {environment.get('cpu_model', 'unknown')}",
         "",
-        "Median throughput; higher is better. Parentheses show the ratio to ext4 "
-        "with the **same protection class** (md RAID for multi-device cases). "
-        "If that baseline is unavailable, no ratio is shown. "
+        "Median throughput; higher is better. Parentheses show the ratio to a "
+        "baseline with the **same member count and nominal redundancy**: ext4 "
+        "(md RAID for multi-device cases), or OpenZFS for triple parity. "
+        "If there is no equivalent baseline or its sample is unavailable, no ratio is shown. "
         "See the CPU model before comparing different CI runs.",
         "",
         "## Overview", "",
@@ -165,7 +166,8 @@ def render_markdown(
         if not samples:
             return "n/a"
         value = median(samples)
-        base = aggregates[baseline_name(name)][metric]
+        reference = baseline_name(name)
+        base = aggregates[reference][metric] if reference else []
         suffix = f" ({format_ratio(value, median(base))})" if ratio and base else ""
         return f"{format_value(value)} {unit}{suffix}"
 
@@ -221,7 +223,6 @@ def render_markdown(
     lines.extend(["", "## Interpretation limits", "",
         "- All devices are disposable files on the same runner storage; this measures software overhead, not physical-disk scaling.",
         "- ArgosFS uses FUSE; native drivers have different caching and metadata policies. ZFS compression is off; Btrfs RAID5/6 uses mirrored metadata.",
-        "- The four-device two-copy group is distinct from 2+2 erasure coding; ArgosFS has no equivalent two-copy placement policy here.",
         "- Sequential and random reads are warm/buffered; writes include a final fsync, small-file creation/deletion does not. Random I/O is 4 KiB, queue depth 1; concurrent creation uses four workers.",
         "- RAID parity/mirror groups compare nominal data redundancy, not identical crash semantics. md arrays are initialized with assume-clean on new zero-filled images.",
         "- Hosted runner hardware varies. Results are diagnostic, not regression gates.",
@@ -249,7 +250,7 @@ def render_csv(
             for metric, _, _ in ALL_METRICS:
                 samples = aggregates[scenario][metric]
                 value = median(samples)
-                base = median(aggregates[baseline][metric])
+                base = median(aggregates[baseline][metric]) if baseline else 0.0
                 ratio = value / base if samples and base else ""
                 row.extend([value if samples else "", ratio if group(scenario) == "single" else "",
                             variation(samples) if len(samples) > 1 else "", ratio])
