@@ -1967,19 +1967,22 @@ pub(crate) fn mount_pool_with_config(
         .map(|listen| {
             let state = filesystem.state.clone();
             let counters = state.read().counters.clone();
-            super::metrics::MountedMetricsServer::start_managed(listen, move |commit_only| {
+            super::metrics::MountedMetricsServer::start_managed(listen, move |scope| {
                 let mut result = super::metrics::render_managed_counters(*counters.lock());
-                // This path never waits on the filesystem transaction lock.
-                if !commit_only {
+                if scope != super::metrics::MetricsScope::Commit {
                     let state = state.read();
                     if state.shutting_down {
                         return Err(ArgosError::Conflict("mount is shutting down".into()));
                     }
-                    let full = match &state.fs {
-                        MountedFilesystem::Pool(pool) => super::metrics::render_pool(pool, true)?,
-                        _ => super::metrics::render_managed(&state.fs, true)?,
+                    // Only the explicit /metrics/full endpoint may run the
+                    // exhaustive namespace/tier audit. A normal scrape stays
+                    // bounded and never holds the mount lock for an audit.
+                    let full = scope == super::metrics::MetricsScope::Full;
+                    let rendered = match &state.fs {
+                        MountedFilesystem::Pool(pool) => super::metrics::render_pool(pool, full)?,
+                        _ => super::metrics::render_managed(&state.fs, full)?,
                     };
-                    result.push_str(&full);
+                    result.push_str(&rendered);
                 }
                 Ok(result)
             })

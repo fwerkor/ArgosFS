@@ -398,8 +398,11 @@ pub(crate) fn mount_with_monitor(
     let _metrics = metrics
         .map(|listen| {
             let fs = filesystem.fs.clone();
-            super::metrics::MountedMetricsServer::start_managed(listen, move |commit_only| {
-                super::metrics::render_managed(&fs, !commit_only)
+            super::metrics::MountedMetricsServer::start_managed(listen, move |scope| {
+                // The exhaustive tier audit is explicit; default scrapes stay
+                // bounded and do not walk the namespace.
+                let full = scope == super::metrics::MetricsScope::Full;
+                super::metrics::render_managed(&fs, full)
             })
         })
         .transpose()?;

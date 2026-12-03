@@ -209,9 +209,12 @@ complete QEMU boot and power-loss qualification remains a release gate.
 
 Both root and ordinary certified FUSE mounts accept `--metrics-listen` and
 serve authenticated transaction, encryption, data capacity and backed metadata
-free-page counters from the mounted engine. No namespace scan or competing
-device lease is required. The standalone `prometheus pool.json` command
-holds the exclusive pool lease and is intended for offline observation.
+free-page counters from the mounted engine. `/metrics` and `/commit-metrics`
+are bounded and require no namespace scan or competing device lease. The
+explicit `/metrics/full` endpoint adds the exhaustive tier accounting; it can
+block writers while it runs and should not be a routine scrape target. The
+standalone `prometheus pool.json` command holds the exclusive pool lease and is
+intended for offline observation.
 Fenced state returns HTTP 503. Accepted clients are bounded and drained
 when the mounted server is dropped. Legacy commit-phase histograms have not
 yet been ported to the certified engine.
