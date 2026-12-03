@@ -49,6 +49,9 @@ jobs:
   prepare-matrix:
     name: Prepare randomized seed matrices
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       seeds: ${{ steps.seeds.outputs.seeds }}
       fuse_seeds: ${{ steps.seeds.outputs.fuse_seeds }}
@@ -101,11 +104,21 @@ jobs:
           cat "$SEED_MANIFEST"
 
       - name: Summarize weekly matrices
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if started_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq '.run_started_at // empty') &&
+             [ -n "$started_at" ] &&
+             start_time=$(TZ=Asia/Shanghai date -d "$started_at" '+%Y-%m-%d %H:%M:%S Asia/Shanghai'); then
+            :
+          else
+            echo "::warning::Unable to determine workflow start time"
+            start_time=unavailable
+          fi
           {
             echo "### Weekly chaos run"
             echo
-            echo "- Schedule: Wednesday 03:00 Asia/Shanghai"
+            echo "- Start time: $start_time"
             echo "- Seed source: ${{ steps.seeds.outputs.source }}"
             echo "- Core seeds: ${{ steps.seeds.outputs.seeds }}"
             echo "- FUSE seeds: ${{ steps.seeds.outputs.fuse_seeds }}"
