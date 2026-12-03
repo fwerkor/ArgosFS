@@ -23,6 +23,13 @@ fn reclaim_reserve_pages(pages: u64) -> u64 {
     (pages / 64).clamp(16, 8192)
 }
 
+/// Bytes of the reclamation reserve for an arena with `backed_bytes` of
+/// backed metadata. Configuration staging must leave this much free space in
+/// the new bank so the subsequent committed edit can publish its root.
+pub(in crate::storage::raw) fn reclaim_reserve_bytes(backed_bytes: u64) -> u64 {
+    reclaim_reserve_pages(backed_bytes / PAGE_SIZE as u64) * PAGE_SIZE as u64
+}
+
 /// Leave enough pages for at least a header-only follow-up commit. A
 /// reclamation commit may consume the rest of the reserve, but never the
 /// pages needed to publish the root that actually releases its records.
@@ -1247,6 +1254,7 @@ impl<K: TreeKey> Member<K> {
         let tree = build(&mut plan)?;
         self.alloc_hint
             .fetch_max(plan.high_water, std::sync::atomic::Ordering::Relaxed);
+        let pages_staged = plan.pages.len();
         let mut prepared = Prepared {
             slot: 1 - keep,
             root: Root {
@@ -1258,8 +1266,10 @@ impl<K: TreeKey> Member<K> {
                 }),
             },
             pages: plan.pages,
+            pages_staged,
             reads: plan.reads,
             allocation: None,
+            body_written: false,
         };
         if let Some(map) = &self.allocation {
             self.prepare_allocator(backend, map, keep, rebuilt.as_ref(), &mut prepared)?;
@@ -1549,6 +1559,9 @@ impl<K: TreeKey> Member<K> {
     }
 
     pub(super) fn write_body(&self, backend: &dyn StorageBackend, plan: &Prepared) -> Result<()> {
+        if plan.body_written {
+            return Ok(());
+        }
         // Logical pages and physical allocator pages are disjoint COW regions.
         // Neither can be referenced by a new root until both have passed the
         // same durability barrier and independent readback verification.
@@ -1616,6 +1629,21 @@ impl<K: TreeKey> Member<K> {
         Ok(())
     }
 
+    /// Stage and verify the body before publishing any replica root.
+    /// Allocator-backed publication no longer needs the logical page bytes.
+    pub(super) fn stage_body(
+        &self,
+        backend: &dyn StorageBackend,
+        plan: &mut Prepared,
+    ) -> Result<()> {
+        self.write_body(backend, plan)?;
+        if self.allocation.is_some() {
+            plan.pages.clear();
+        }
+        plan.body_written = true;
+        Ok(())
+    }
+
     pub(super) fn publish(
         &mut self,
         backend: &dyn StorageBackend,
@@ -1640,8 +1668,8 @@ impl<K: TreeKey> Member<K> {
             .as_ref()
             .map_or(0, PreparedAllocation::pages_written);
         let io = CommitIo {
-            pages_read: plan.reads + plan.pages.len() + allocator_pages + 1,
-            pages_written: plan.pages.len() + allocator_pages + 1,
+            pages_read: plan.reads + plan.pages_staged + allocator_pages + 1,
+            pages_written: plan.pages_staged + allocator_pages + 1,
         };
         self.headers[plan.slot] = Some(plan.root);
         if self.allocation.is_some() {
@@ -1910,8 +1938,15 @@ pub(super) struct Prepared {
     slot: usize,
     pub(super) root: Root,
     pages: BTreeMap<u64, Staged>,
+    /// Number of logical pages staged, retained after the body is written and
+    /// the page bytes are released so commit accounting stays accurate.
+    pages_staged: usize,
     reads: usize,
     allocation: Option<PreparedAllocation>,
+    /// True once `write_body` has durably staged this plan. A staged
+    /// configuration can write each replica as soon as it is prepared instead
+    /// of retaining every replica's pages until publication.
+    body_written: bool,
 }
 
 enum FreeCursor<'a> {
