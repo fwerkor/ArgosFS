@@ -9,7 +9,7 @@ use crate::workload::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use argosfs::storage::backend::StorageBackend;
-use argosfs::types::{BackendKind, Compression, ShardLocation, VolumeConfig};
+use argosfs::types::{Compression, ShardLocation, VolumeConfig};
 use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -161,23 +161,8 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
         fs.sync()?;
     }
 
-    let data_floor = images
-        .iter()
-        .map(|image| {
-            argosfs::storage::raw::member_scan::inspect_device(
-                BackendKind::LoopBlock,
-                image.clone(),
-            )
-            .map(|(superblock, _)| superblock.data.offset)
-        })
-        .collect::<argosfs::Result<Vec<_>>>()?
-        .into_iter()
-        .min()
-        .unwrap_or(16 * 1024 * 1024);
-
     let mut fault = config.fault.clone();
     fault.seed = seed;
-    fault.data_floor = data_floor;
     let mut worker_config = WorkerConfig {
         images: images.clone(),
         oracle: oracle_path.clone(),

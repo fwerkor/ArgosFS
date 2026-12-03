@@ -659,6 +659,9 @@ impl StorageBackend for Backend {
         }
         self.inner.write_batch(id, &mapped)
     }
+    fn write_shard_batch(&self, id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
+        self.inner.write_shard_batch(id, writes)
+    }
     fn read_shard_at(&self, id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.inner.read_shard_at(id, offset, buf)
     }

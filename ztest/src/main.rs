@@ -326,7 +326,6 @@ fn run_config(args: RunArgs) -> Result<RunConfig> {
         reorder_pending: args.reorder_pending,
         bit_rot_data_only: !args.bit_rot_metadata,
         metadata_write_fault_scale: args.metadata_write_fault_scale,
-        data_floor: 16 * 1024 * 1024,
         max_latency_us: args.max_latency_us,
         error_errno: libc::EIO,
     };

@@ -62,15 +62,11 @@ pub struct FaultConfig {
     /// Persist independent writes out of issue order within a flush epoch.
     #[serde(default)]
     pub reorder_pending: bool,
-    /// Restrict durable bit rot to offsets at or above `data_floor`.
+    /// Restrict durable bit rot to explicitly classified payload shard I/O.
     pub bit_rot_data_only: bool,
-    /// Scale write-side fault probabilities for metadata/journal offsets below
-    /// `data_floor`.  A single metadata write error can fence a member and stop
+    /// Scale write-side fault probabilities for metadata/journal I/O.  A single metadata write error can fence a member and stop
     /// the workload, so this defaults below the data-write rate.
     pub metadata_write_fault_scale: f64,
-    /// Offset of the first data extent, used by `bit_rot_data_only` and
-    /// `metadata_write_fault_scale`.
-    pub data_floor: u64,
     /// Artificial per-operation delay, in microseconds. Zero disables it.
     pub max_latency_us: u64,
     /// errno returned for injected read/write errors.
@@ -97,7 +93,6 @@ impl Default for FaultConfig {
             reorder_pending: false,
             bit_rot_data_only: true,
             metadata_write_fault_scale: 0.1,
-            data_floor: 16 * 1024 * 1024,
             max_latency_us: 0,
             error_errno: libc::EIO,
         }
@@ -475,7 +470,7 @@ impl FaultBackend {
             let rng = &mut device.rng;
             let read_error = rng.chance(config.read_error);
             let durable_bit_rot = !read_error
-                && (!config.bit_rot_data_only || offset >= config.data_floor)
+                && (!config.bit_rot_data_only || shard_read)
                 && rng.chance(config.durable_bit_rot);
             let transient_flip =
                 !read_error && !durable_bit_rot && rng.chance(config.read_bit_flip);
@@ -585,33 +580,13 @@ impl FaultBackend {
         bytes
     }
 
-    fn torn_prefix(&self, rng: &mut SplitMix64, data: &[u8]) -> usize {
-        let sector = self.config.torn_sector_bytes.max(1) as usize;
-        let sectors = data.len().div_ceil(sector).max(1);
-        // 0..sectors-1 keeps the result strictly shorter than the write, so a
-        // nominally torn write is always observable as lost sectors.
-        rng.below(sectors) * sector
-    }
-}
-
-impl StorageBackend for FaultBackend {
-    fn backend_kind(&self) -> BackendKind {
-        self.inner().backend_kind()
-    }
-
-    fn list_devices(&self) -> Result<Vec<BackendDeviceInfo>> {
-        self.inner().list_devices()
-    }
-
-    fn read_at(&self, device_id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.read_impl(device_id, offset, buf, false)
-    }
-
-    fn read_shard_at(&self, device_id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.read_impl(device_id, offset, buf, true)
-    }
-
-    fn write_at(&self, device_id: &DeviceId, offset: u64, data: &[u8]) -> Result<()> {
+    fn write_impl(
+        &self,
+        device_id: &DeviceId,
+        offset: u64,
+        data: &[u8],
+        shard_write: bool,
+    ) -> Result<()> {
         self.check_member(device_id, offset, data.len())?;
         self.recovery_boundary(true, device_id, offset, data.len())?;
         let inner = self.inner();
@@ -625,7 +600,7 @@ impl StorageBackend for FaultBackend {
             let config = &self.config;
             let device = Self::device(&mut state, config, device_id);
             let rng = &mut device.rng;
-            let scale = if offset >= config.data_floor {
+            let scale = if shard_write {
                 1.0
             } else {
                 config.metadata_write_fault_scale.clamp(0.0, 1.0)
@@ -638,7 +613,7 @@ impl StorageBackend for FaultBackend {
             let write_bit_rot = !write_error
                 && !error_after_write
                 && !lost_write
-                && (!config.bit_rot_data_only || offset >= config.data_floor)
+                && (!config.bit_rot_data_only || shard_write)
                 && rng.chance(config.write_bit_rot * scale);
             let torn_boundary = if !write_error
                 && !error_after_write
@@ -734,6 +709,47 @@ impl StorageBackend for FaultBackend {
             return Err(self.injected_error());
         }
         Ok(())
+    }
+
+    fn torn_prefix(&self, rng: &mut SplitMix64, data: &[u8]) -> usize {
+        let sector = self.config.torn_sector_bytes.max(1) as usize;
+        let sectors = data.len().div_ceil(sector).max(1);
+        // 0..sectors-1 keeps the result strictly shorter than the write, so a
+        // nominally torn write is always observable as lost sectors.
+        rng.below(sectors) * sector
+    }
+}
+
+impl StorageBackend for FaultBackend {
+    fn backend_kind(&self) -> BackendKind {
+        self.inner().backend_kind()
+    }
+
+    fn list_devices(&self) -> Result<Vec<BackendDeviceInfo>> {
+        self.inner().list_devices()
+    }
+
+    fn read_at(&self, device_id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_impl(device_id, offset, buf, false)
+    }
+
+    fn read_shard_at(&self, device_id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_impl(device_id, offset, buf, true)
+    }
+
+    fn write_at(&self, device_id: &DeviceId, offset: u64, data: &[u8]) -> Result<()> {
+        self.write_impl(device_id, offset, data, false)
+    }
+
+    fn write_shard_batch(&self, device_id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
+        for (offset, data) in writes {
+            self.write_impl(device_id, *offset, data, true)?;
+        }
+        Ok(())
+    }
+
+    fn read_recovery_at(&self, device_id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_impl(device_id, offset, buf, false)
     }
 
     fn flush_device(&self, device_id: &DeviceId) -> Result<()> {
@@ -1011,11 +1027,73 @@ mod tests {
     }
 
     #[test]
+    fn data_only_bit_rot_uses_io_role_not_physical_offset() {
+        let mut config = quiet_config();
+        config.durable_bit_rot = 1.0;
+        config.write_bit_rot = 1.0;
+        config.metadata_write_fault_scale = 1.0;
+        let (fault, inner, stats) = backend(config);
+        let disk = "disk-0000".to_string();
+        let metadata_offset = 48 * 1024;
+        let payload_offset = 8 * 1024;
+        let original = [0xA5; 64];
+        fault.arm();
+        fault.write_at(&disk, metadata_offset, &original).unwrap();
+        fault
+            .write_batch(&disk, &[(metadata_offset + 64, &original)])
+            .unwrap();
+        let mut read = [0; 64];
+        fault.read_at(&disk, metadata_offset, &mut read).unwrap();
+        assert_eq!(read, original);
+        fault
+            .read_recovery_at(&disk, metadata_offset + 64, &mut read)
+            .unwrap();
+        assert_eq!(read, original);
+        assert_eq!(stats.snapshot().durable_bit_rots, 0);
+        assert_eq!(stats.snapshot().write_bit_rots, 0);
+        fault
+            .write_shard_batch(&disk, &[(payload_offset, &original)])
+            .unwrap();
+        assert_eq!(stats.snapshot().write_bit_rots, 1);
+        fault
+            .read_shard_at(&disk, payload_offset, &mut read)
+            .unwrap();
+        assert_eq!(stats.snapshot().durable_bit_rots, 1);
+        let stored = inner.bytes(&disk);
+        assert_eq!(
+            &stored[metadata_offset as usize..metadata_offset as usize + 64],
+            &original
+        );
+    }
+
+    #[test]
+    fn metadata_fault_opt_in_and_write_scale_are_preserved() {
+        let mut config = quiet_config();
+        config.bit_rot_data_only = false;
+        config.durable_bit_rot = 1.0;
+        config.write_bit_rot = 1.0;
+        config.metadata_write_fault_scale = 0.0;
+        let (fault, _, stats) = backend(config);
+        let disk = "disk-0000".to_string();
+        let original = [0xA5; 64];
+        fault.arm();
+        fault.write_at(&disk, 48 * 1024, &original).unwrap();
+        assert_eq!(stats.snapshot().write_bit_rots, 0);
+        fault
+            .write_shard_batch(&disk, &[(8 * 1024, &original)])
+            .unwrap();
+        assert_eq!(stats.snapshot().write_bit_rots, 1);
+        let mut read = [0; 64];
+        fault.read_at(&disk, 48 * 1024, &mut read).unwrap();
+        assert_eq!(stats.snapshot().durable_bit_rots, 1);
+    }
+
+    #[test]
     fn torn_write_persists_only_a_prefix() {
         let mut config = quiet_config();
         config.torn_write = 1.0;
         config.torn_sector_bytes = 512;
-        config.data_floor = 0;
+        config.metadata_write_fault_scale = 1.0;
         let (fault, inner, stats) = backend(config);
         fault.arm();
         let payload = [0xABu8; 4096];

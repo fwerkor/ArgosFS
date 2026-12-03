@@ -319,6 +319,22 @@ impl StorageBackend for GuardedBackend {
         })
     }
 
+    fn write_shard_batch(&self, device_id: &String, writes: &[(u64, &[u8])]) -> Result<()> {
+        let inner = self.inner.clone();
+        let id = device_id.clone();
+        let owned: Vec<_> = writes
+            .iter()
+            .map(|(offset, data)| (*offset, data.to_vec()))
+            .collect();
+        self.run(device_id, "write shard batch", move || {
+            let ranges: Vec<_> = owned
+                .iter()
+                .map(|(offset, data)| (*offset, data.as_slice()))
+                .collect();
+            inner.write_shard_batch(&id, &ranges)
+        })
+    }
+
     fn write_owned_batch(
         &self,
         device_id: &String,

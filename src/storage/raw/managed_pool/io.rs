@@ -59,6 +59,9 @@ impl StorageBackend for Router {
     fn write_batch(&self, id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
         self.0.read().write_batch(id, writes)
     }
+    fn write_shard_batch(&self, id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
+        self.0.read().write_shard_batch(id, writes)
+    }
     fn write_owned_batch(
         &self,
         id: &DeviceId,

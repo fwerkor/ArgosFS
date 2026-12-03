@@ -107,7 +107,10 @@ Useful fault-rate options are percentages: `--read-error-pct`,
 `--read-flip-pct`, `--bit-rot-pct`, `--write-error-pct`,
 `--write-eio-after-pct`, `--write-bit-rot-pct`, `--torn-write-pct`,
 `--lost-write-pct`, `--drop-flush-pct`. `--bit-rot-metadata` extends durable bit
-rot to metadata/journal regions; `--discard-pending-on-drop-flush` makes a
+rot to metadata/journal regions; by default only explicitly tagged payload
+shard I/O receives durable bit rot, even when dynamically grown metadata
+segments share the physical data address range. Transient errors still apply
+to all I/O; `--discard-pending-on-drop-flush` makes a
 dropped flush also discard volatile writes, modelling a cache that lies about
 what it persisted.
 

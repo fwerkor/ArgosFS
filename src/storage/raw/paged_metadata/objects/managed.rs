@@ -792,7 +792,7 @@ impl ManagedObjectGraph {
                     .iter()
                     .map(|(offset, _, data)| (*offset, data.as_ref()))
                     .collect::<Vec<_>>();
-                let result = backend.write_batch(disk, &writes).and_then(|()| {
+                let result = backend.write_shard_batch(disk, &writes).and_then(|()| {
                     if !defer {
                         // Sample by position in this device's batch so the
                         // first extent of every device is always read back and

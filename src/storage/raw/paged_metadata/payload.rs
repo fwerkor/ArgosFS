@@ -89,7 +89,7 @@ fn read_back_sorted(
         }
         let _ = backend.drop_cache(disk, offset, extent_end - offset);
         actual.resize(size, 0);
-        backend.read_at(disk, offset, &mut actual)?;
+        backend.read_shard_at(disk, offset, &mut actual)?;
         let mut at = 0;
         for (_, _, expected) in &sorted[start..end] {
             if &actual[at..at + expected.len()] != *expected {

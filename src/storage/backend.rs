@@ -61,6 +61,12 @@ pub trait StorageBackend: Send + Sync {
         }
         Ok(())
     }
+    /// Persist payload shards at physical extents. Unlike metadata writes,
+    /// these extents belong to the data redundancy domain, regardless of
+    /// where dynamically allocated metadata segments reside on the device.
+    fn write_shard_batch(&self, device_id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
+        self.write_batch(device_id, writes)
+    }
     /// Owned batches allow a deadline worker to transfer its payloads into
     /// the optional asynchronous backend without another copy.
     fn write_owned_batch(
