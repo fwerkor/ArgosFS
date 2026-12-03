@@ -54,7 +54,7 @@ struct RunArgs {
     #[arg(long, default_value_t = 5)]
     cycles: usize,
     /// 64-bit seed. Zero chooses a random seed.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, value_parser = parse_seed)]
     seed: u64,
     #[arg(long, default_value_t = 5)]
     devices: usize,
@@ -151,7 +151,7 @@ struct RunArgs {
 struct ModelArgs {
     #[arg(long)]
     work_dir: PathBuf,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, value_parser = parse_seed)]
     seed: u64,
     #[arg(long, default_value_t = 64)]
     operations: usize,
@@ -182,7 +182,7 @@ struct ModelArgs {
 struct MixedArgs {
     #[arg(long)]
     work_dir: PathBuf,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, value_parser = parse_seed)]
     seed: u64,
     #[arg(long, default_value_t = 2)]
     rounds: usize,
@@ -406,9 +406,54 @@ fn parse_bytes(value: &str) -> std::result::Result<u64, String> {
         .ok_or_else(|| format!("byte size overflows u64: {value:?}"))
 }
 
+fn parse_seed(value: &str) -> std::result::Result<u64, String> {
+    let value = value.trim();
+    let (digits, radix) = if let Some(rest) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        (rest, 16)
+    } else if let Some(rest) = value
+        .strip_prefix("0o")
+        .or_else(|| value.strip_prefix("0O"))
+    {
+        (rest, 8)
+    } else if let Some(rest) = value
+        .strip_prefix("0b")
+        .or_else(|| value.strip_prefix("0B"))
+    {
+        (rest, 2)
+    } else {
+        (value, 10)
+    };
+    u64::from_str_radix(digits, radix).map_err(|_| {
+        format!("invalid seed: {value:?} (expected decimal, 0x hex, 0o octal or 0b binary)")
+    })
+}
+
 fn parse_kib(value: &str) -> std::result::Result<u64, String> {
     value
         .trim()
         .parse()
         .map_err(|_| format!("invalid KiB value: {value:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_seed;
+
+    #[test]
+    fn seeds_accept_the_hex_format_used_by_ci() {
+        assert_eq!(
+            parse_seed("0x39d9ad8d94d23cac").unwrap(),
+            0x39d9_ad8d_94d2_3cac
+        );
+        assert_eq!(parse_seed("0X0A").unwrap(), 10);
+        assert_eq!(parse_seed("0o17").unwrap(), 15);
+        assert_eq!(parse_seed("0b1011").unwrap(), 11);
+        assert_eq!(parse_seed("18446744073709551615").unwrap(), u64::MAX);
+        assert!(parse_seed("0x10000000000000000").is_err());
+        assert!(parse_seed("not-a-seed").is_err());
+        assert!(parse_seed("").is_err());
+    }
 }
