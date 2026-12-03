@@ -44,7 +44,7 @@ jobs:
   rootfs-performance:
     name: Single & multi-device filesystem comparison
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     env:
       PERF_MODE: ${{ github.event_name == 'schedule' && 'full' || inputs.mode || 'quick' }}
       PERF_ITERATIONS: ${{ github.event_name == 'schedule' && '5' || inputs.iterations || '3' }}
@@ -107,7 +107,9 @@ jobs:
         run: |
           mkdir -p "$PERF_OUTPUT"
           set +e
-          timeout --signal=TERM --kill-after=30s 60m \
+          limit=60m
+          if [ "$PERF_MODE" = full ]; then limit=150m; fi
+          timeout --signal=TERM --kill-after=30s "$limit" \
             python3 scripts/experiments/run_rootfs_perf.py \
               --mode "$PERF_MODE" \
               --iterations "$PERF_ITERATIONS" \
@@ -117,7 +119,7 @@ jobs:
           status=$?
           set -e
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-            echo "::error::Rootfs performance benchmark exceeded the 60-minute limit"
+            echo "::error::Rootfs performance benchmark exceeded the $limit limit"
             exit 1
           fi
           exit "$status"
