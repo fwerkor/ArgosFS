@@ -1410,6 +1410,76 @@ fn metadata_digest_upgrade_preserves_snapshots_and_mixed_pages() {
     assert!(tree.audit_allocators().values().all(Result::is_ok));
 }
 
+#[test]
+fn staged_transfer_body_failure_preserves_source_and_requires_quorum() {
+    for failed in [1, 2] {
+        let (_dir, backend, all) = fixture(3, 4096);
+        let faults = Arc::new(FaultBackend::new(backend));
+        let source_arenas: Vec<_> = all
+            .iter()
+            .map(|a| Arena {
+                length: a.length / 2,
+                ..a.clone()
+            })
+            .collect();
+        let target_arenas: Vec<_> = all
+            .iter()
+            .map(|a| Arena {
+                offset: a.length / 2,
+                length: a.length / 2,
+                ..a.clone()
+            })
+            .collect();
+        let key = TypedKey::new(1, b"transfer").unwrap();
+        let value = vec![7; 8192];
+        let mut source =
+            TypedMetadata::format(faults.clone(), POOL, source_arenas.clone()).unwrap();
+        source
+            .commit(&TypedChanges::from([(key.clone(), Some(value.clone()))]))
+            .unwrap();
+        let snapshot = source.create_snapshot("before-transfer").unwrap();
+        let identity = source.root_hash();
+        let mut target =
+            TypedMetadata::format(faults.clone(), POOL, target_arenas.clone()).unwrap();
+        let empty_identity = target.root_hash();
+        *faults.failures.lock() = (0..failed)
+            .map(|i| (format!("disk-{i:04}"), Phase::Body))
+            .collect();
+        let result = target.transfer_from(&mut source);
+        faults.failures.lock().clear();
+        if failed == 1 {
+            let report = result.unwrap();
+            assert_eq!(report.members.len(), 2);
+            assert_eq!(report.failures.len(), 1);
+            assert!(report.members.values().all(|io| io.pages_written > 1));
+            assert_eq!(target.root_hash(), identity);
+            assert_eq!(
+                target.snapshot_info("before-transfer").unwrap(),
+                Some(snapshot)
+            );
+            assert_eq!(target.get(key.clone()).unwrap(), Some(value.clone()));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(target.root_hash(), empty_identity);
+        }
+        drop(target);
+        drop(source);
+        let target = TypedMetadata::open(faults.clone(), POOL, target_arenas).unwrap();
+        assert_eq!(
+            target.root_hash(),
+            if failed == 1 {
+                identity
+            } else {
+                empty_identity
+            }
+        );
+        let source = TypedMetadata::open(faults, POOL, source_arenas).unwrap();
+        assert_eq!(source.root_hash(), identity);
+        assert_eq!(source.get(key).unwrap(), Some(value));
+        assert!(source.audit_allocators().values().all(Result::is_ok));
+    }
+}
+
 #[cfg(feature = "sha256-checksums")]
 #[test]
 fn metadata_digest_upgrade_transfers_mixed_graph_and_features() {

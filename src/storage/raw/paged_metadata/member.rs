@@ -1629,6 +1629,21 @@ impl<K: TreeKey> Member<K> {
         Ok(())
     }
 
+    /// Stage and verify the body before publishing any replica root.
+    /// Allocator-backed publication no longer needs the logical page bytes.
+    pub(super) fn stage_body(
+        &self,
+        backend: &dyn StorageBackend,
+        plan: &mut Prepared,
+    ) -> Result<()> {
+        self.write_body(backend, plan)?;
+        if self.allocation.is_some() {
+            plan.pages.clear();
+        }
+        plan.body_written = true;
+        Ok(())
+    }
+
     pub(super) fn publish(
         &mut self,
         backend: &dyn StorageBackend,
@@ -1932,17 +1947,6 @@ pub(super) struct Prepared {
     /// configuration can write each replica as soon as it is prepared instead
     /// of retaining every replica's pages until publication.
     body_written: bool,
-}
-
-impl Prepared {
-    /// Drop the staged body after it has been durably written. The logical
-    /// root and allocator update remain; `publish_plans` then skips the body
-    /// phase for this replica.
-    pub(super) fn release_staged_body(&mut self) {
-        debug_assert!(!self.body_written);
-        self.pages.clear();
-        self.body_written = true;
-    }
 }
 
 enum FreeCursor<'a> {

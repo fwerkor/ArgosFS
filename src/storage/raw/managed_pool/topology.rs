@@ -4,6 +4,15 @@
 use super::epochs;
 use super::*;
 
+fn compaction_staging_bytes(backed: u64, free: u64) -> u64 {
+    let reserve = crate::storage::raw::paged_metadata::reclaim_reserve_bytes(backed);
+    backed
+        .saturating_sub(free.saturating_mul(4096))
+        .saturating_add(reserve)
+        .saturating_add(4 * 1024 * 1024)
+        .max(2 * 1024 * 1024)
+}
+
 impl ManagedPool {
     /// Add new devices and/or remove completely evacuated old members.
     /// The selected new layout applies to future object writes only.
@@ -60,12 +69,7 @@ impl ManagedPool {
         // 4 MiB margin is not enough for a large namespace, and the committed
         // edit that publishes the staged bank then fails with ENOSPC even
         // though the copy itself succeeded.
-        let reserve = crate::storage::raw::paged_metadata::reclaim_reserve_bytes(backed);
-        let needed = backed
-            .saturating_sub(free.saturating_mul(4096))
-            .saturating_add(reserve)
-            .saturating_add(4 * 1024 * 1024)
-            .max(2 * 1024 * 1024);
+        let needed = compaction_staging_bytes(backed, free);
         self.reconfigure_inner(&[], &[], self.epoch.k, self.epoch.m, Some(needed), true)?;
         self.reclaim_metadata_mounted()
     }
@@ -232,5 +236,22 @@ impl ManagedPool {
             self.fs.fence_configuration();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compaction_staging_bytes;
+
+    #[test]
+    fn compaction_staging_includes_reserve_and_publication_margin() {
+        const MIB: u64 = 1024 * 1024;
+        let backed = 3 * 1024 * MIB;
+        let free = 128 * MIB / 4096;
+        assert_eq!(
+            compaction_staging_bytes(backed, free),
+            backed - 128 * MIB + 32 * MIB + 4 * MIB
+        );
+        assert_eq!(compaction_staging_bytes(64 * MIB, 256), 68 * MIB);
     }
 }

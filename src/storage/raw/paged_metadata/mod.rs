@@ -2104,11 +2104,8 @@ impl MetadataTree<TypedKey> {
                 // for a large namespace. The target arena is disjoint and
                 // inactive, so an early body write is safe: it becomes
                 // reachable only after the certified configuration switch.
-                match self.members[index].write_body(&*self.backend, &plan) {
-                    Ok(()) => {
-                        plan.release_staged_body();
-                        plans.push((index, plan));
-                    }
+                match target.stage_body(&*self.backend, &mut plan) {
+                    Ok(()) => plans.push((index, plan)),
                     Err(err) => {
                         failures.insert(target.arena.disk_id.clone(), err.to_string());
                     }
