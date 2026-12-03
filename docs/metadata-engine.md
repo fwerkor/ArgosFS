@@ -640,8 +640,9 @@ historical data.
 Run the current mounted-FUSE, namespace, topology, recovery, fault
 injection and CapOS suites described in [testing](testing.md). The
 large mounted namespace regression for issue #390 uses
-`scripts/qualification/large_mounted_namespace.py`; smoke coverage is
-not equivalent to the full 333k-entry, 4+4-to-nine-member workload.
+`scripts/qualification/large_mounted_namespace.py`. Rust CI runs only
+the 2,048-entry regression; the full 333k-entry, 4+4-to-nine-member
+workload remains available for standalone qualification.
 Full-size slow-device, crash and capacity qualification must report
 actual results, not infer success from small fixtures.
 See [performance acceptance](metadata-performance-plan.md) for the
