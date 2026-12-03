@@ -1,6 +1,6 @@
 [package]
 name = "argosfs"
-version = "1.2.2"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -20,30 +20,31 @@ path = "src/bin/argosfs.rs"
 [features]
 # Explicit opt-in for the standalone crash-sweep harness only.
 ztest-clock = []
+# Optional second algorithm for exercising certified digest evolution.
+sha256-checksums = ["dep:sha2"]
 
 [dependencies]
 anyhow = "1.0"
 argon2 = "0.6"
-base64 = "0.23"
 blake3 = "1.5"
+sha2 = { version = "0.11", optional = true }
 chacha20poly1305 = "0.11"
+zeroize = "1.8"
 clap = { version = "4.5", features = ["derive"] }
-fuser_crate = { package = "fuser", version = "0.18", features = ["libfuse3"] }
 hex = "0.4"
 io-uring = "0.7"
-imbl = { version = "7.0.2", features = ["serde"] }
 libc = "0.2"
 lz4_flex = "0.14"
 memmap2 = "0.9.11"
 parking_lot = "0.12.5"
 rand = "0.10"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.11"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 thiserror = "2.0"
 uuid = { version = "1.23", features = ["v4", "serde"] }
 walkdir = "2.5"
 zstd = "0.14"
+postcard = { version = "=1.1.3", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 # Test-only oracle for persisted legacy GF(2^8) parity and reconstruction.

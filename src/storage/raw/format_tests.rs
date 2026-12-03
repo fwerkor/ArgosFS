@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn sha256_format_is_rejected_before_digest_verification() {
+    let sb = sample_superblock();
+    let mut superblock = sb.encode();
+    assert_eq!(get_u32(&superblock, 16).unwrap(), RAW_FORMAT_VERSION);
+    assert_eq!(get_u32(&superblock, 20).unwrap(), RAW_FORMAT_VERSION);
+    put_u32(&mut superblock, 16, 1);
+    put_u32(&mut superblock, 20, 1);
+    assert!(matches!(
+        RawSuperblock::decode(&superblock),
+        Err(ArgosError::IncompatibleFormat(_))
+    ));
+
+    let mut label = sb.device_label().encode();
+    assert_eq!(get_u32(&label, 16).unwrap(), RAW_FORMAT_VERSION);
+    put_u32(&mut label, 16, 1);
+    assert!(matches!(
+        RawDeviceLabel::decode(&label),
+        Err(ArgosError::IncompatibleFormat(_))
+    ));
+}
+
+#[test]
 fn superblock_round_trips_and_detects_corruption() {
     let sb = RawSuperblock::new(
         Uuid::new_v4(),
@@ -163,7 +185,7 @@ fn constructor_and_large_layout_cover_capacity_and_overflow_edges() {
     assert_eq!(small.metadata.length, METADATA_REGION_SIZE);
     let large = create(LARGE_LAYOUT_MIN_DEVICE_BYTES, 1, 0).unwrap();
     assert_eq!(large.journal.length, LARGE_JOURNAL_REGION_SIZE);
-    assert_eq!(large.metadata.length, LARGE_METADATA_REGION_SIZE);
+    assert_eq!(large.metadata.length, METADATA_REGION_SIZE);
     assert_eq!(large.device_label().disk_id, "disk");
 }
 
@@ -186,7 +208,7 @@ fn metadata_region_scales_with_device_capacity() {
 
     assert_eq!(
         create(LARGE_LAYOUT_MIN_DEVICE_BYTES).metadata.length,
-        LARGE_METADATA_REGION_SIZE
+        METADATA_REGION_SIZE
     );
     assert_eq!(
         create(32 * 1024 * 1024 * 1024).metadata.length,
@@ -220,7 +242,7 @@ fn previously_formatted_large_devices_keep_their_original_regions() {
     )
     .unwrap();
     let new_metadata_size = original.metadata.length;
-    let old_metadata_size = LARGE_METADATA_REGION_SIZE;
+    let old_metadata_size = 64 * 1024 * 1024;
     assert!(new_metadata_size > old_metadata_size);
     let size_difference = new_metadata_size - old_metadata_size;
 
@@ -476,168 +498,20 @@ fn codec_identifier_does_not_change_existing_superblock_geometry() {
 }
 
 #[test]
-fn paged_layout_at_the_large_boundary_leaves_room_for_a_staging_arena() {
-    let capacity = LARGE_LAYOUT_MIN_DEVICE_BYTES;
-    let create = |paged| {
-        RawSuperblock::new_with_layout(
+fn initial_layout_leaves_room_for_a_disjoint_metadata_bank() {
+    for capacity in [127, 128, 129, 256, 512, 1024].map(|mib| mib * 1024 * 1024) {
+        let member = RawSuperblock::new(
             Uuid::new_v4(),
             Uuid::new_v4(),
-            "disk-0000".to_string(),
+            "disk-0000".into(),
             0,
             2,
             1,
-            262_144,
+            65536,
             capacity,
-            "pool".to_string(),
-            paged,
+            "pool".into(),
         )
-        .unwrap()
-    };
-    let paged = create(true);
-    assert_eq!(
-        paged.metadata.length,
-        align_down(capacity / 12, RAW_BLOCK_SIZE)
-    );
-    assert!(paged.metadata.length < LARGE_METADATA_REGION_SIZE);
-    // Reconfiguration reserves a second arena from the data tail, so the
-    // data region must remain larger than one arena even before any writes.
-    assert!(paged.data.length >= 2 * paged.metadata.length);
-    // The legacy checkpoint layout keeps its historical 64 MiB floor.
-    assert_eq!(create(false).metadata.length, LARGE_METADATA_REGION_SIZE);
-}
-
-#[test]
-fn paged_layout_reserves_metadata_for_record_pages() {
-    let capacity = 32 * 1024 * 1024 * 1024u64;
-    let legacy = RawSuperblock::new(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        "disk-0000".to_string(),
-        0,
-        4,
-        4,
-        262_144,
-        capacity,
-        "pool".to_string(),
-    )
-    .unwrap();
-    let paged = RawSuperblock::new_with_layout(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        "disk-0000".to_string(),
-        0,
-        4,
-        4,
-        262_144,
-        capacity,
-        "pool".to_string(),
-        true,
-    )
-    .unwrap();
-    assert_eq!(legacy.metadata.length, capacity / 64);
-    assert_eq!(paged.metadata.length, (capacity / 12) & !4095);
-    assert!(paged.data.length < legacy.data.length);
-    // Very large members keep the reserve bounded.
-    let huge = RawSuperblock::new_with_layout(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        "disk-0000".to_string(),
-        0,
-        4,
-        4,
-        262_144,
-        1024 * 1024 * 1024 * 1024,
-        "pool".to_string(),
-        true,
-    )
-    .unwrap();
-    assert_eq!(huge.metadata.length, 4 * 1024 * 1024 * 1024);
-}
-
-#[test]
-fn explicit_paged_arena_size_overrides_the_capacity_default() {
-    let capacity = 32 * 1024 * 1024 * 1024u64;
-    let explicit = 6 * 1024 * 1024 * 1024u64;
-    let sb = RawSuperblock::new_with_layout_and_metadata(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        "disk-0000".to_string(),
-        0,
-        4,
-        4,
-        262_144,
-        capacity,
-        "pool".to_string(),
-        true,
-        Some(explicit),
-    )
-    .unwrap();
-    assert_eq!(sb.metadata.length, explicit);
-    assert_eq!(sb.data.offset, sb.allocator.offset + sb.allocator.length);
-    // The encoded superblock must decode with the same custom geometry.
-    assert_eq!(RawSuperblock::decode(&sb.encode()).unwrap(), sb);
-    assert!(sb.data.length > 20 * 1024 * 1024 * 1024);
-
-    // Small (<128 MiB) layouts also honor an explicit region by moving the
-    // allocator and data regions after it; the default stays byte-identical.
-    let small_default = RawSuperblock::new_with_layout(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        "disk-0000".to_string(),
-        0,
-        2,
-        1,
-        262_144,
-        64 * 1024 * 1024,
-        "small".to_string(),
-        true,
-    )
-    .unwrap();
-    assert_eq!(small_default.metadata.length, METADATA_REGION_SIZE);
-    assert_eq!(small_default.data.offset, DATA_REGION_OFFSET);
-    let small_explicit = RawSuperblock::new_with_layout_and_metadata(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        "disk-0000".to_string(),
-        0,
-        2,
-        1,
-        262_144,
-        64 * 1024 * 1024,
-        "small".to_string(),
-        true,
-        Some(2 * 1024 * 1024),
-    )
-    .unwrap();
-    assert_eq!(small_explicit.metadata.length, 2 * 1024 * 1024);
-    assert_eq!(small_explicit.metadata.offset, METADATA_REGION_OFFSET);
-    assert_eq!(small_explicit.data.offset, 10 * 1024 * 1024);
-    assert_eq!(
-        RawSuperblock::decode(&small_explicit.encode()).unwrap(),
-        small_explicit
-    );
-}
-
-#[test]
-fn explicit_paged_arena_size_rejects_invalid_geometry() {
-    let build = |capacity: u64, bytes: u64| {
-        RawSuperblock::new_with_layout_and_metadata(
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            "disk-0000".to_string(),
-            0,
-            1,
-            1,
-            262_144,
-            capacity,
-            "pool".to_string(),
-            true,
-            Some(bytes),
-        )
-    };
-    assert!(build(64 * 1024 * 1024, 4097).is_err());
-    assert!(build(64 * 1024 * 1024, 4096).is_err());
-    assert!(build(64 * 1024 * 1024, 64 * 1024).is_ok());
-    // The reserve must still leave a usable data region.
-    assert!(build(64 * 1024 * 1024, 64 * 1024 * 1024).is_err());
+        .unwrap();
+        assert!(member.data.length >= 2 * member.metadata.length);
+    }
 }

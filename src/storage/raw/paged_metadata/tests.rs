@@ -143,25 +143,41 @@ enum Phase {
     Certificate,
 }
 
-struct FaultBackend {
+pub(crate) struct FaultBackend {
     inner: Arc<dyn StorageBackend>,
     failures: Mutex<BTreeMap<String, Phase>>,
     offline: Mutex<BTreeSet<String>>,
+    errno_offline: Mutex<BTreeSet<String>>,
+    payload_outage: Mutex<Option<(String, u64)>>,
     reads: Mutex<BTreeMap<(String, u64), usize>>,
     read_calls: std::sync::atomic::AtomicUsize,
+    flush_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl FaultBackend {
-    fn new(inner: Arc<dyn StorageBackend>) -> Self {
+    pub(crate) fn new(inner: Arc<dyn StorageBackend>) -> Self {
         Self {
             inner,
             failures: Mutex::new(BTreeMap::new()),
             offline: Mutex::new(BTreeSet::new()),
+            errno_offline: Mutex::new(BTreeSet::new()),
+            payload_outage: Mutex::new(None),
             reads: Mutex::new(BTreeMap::new()),
             read_calls: std::sync::atomic::AtomicUsize::new(0),
+            flush_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    pub(crate) fn set_errno_offline(&self, disk: &str, offline: bool) {
+        if offline {
+            self.errno_offline.lock().insert(disk.into());
+        } else {
+            self.errno_offline.lock().remove(disk);
         }
     }
     fn check(&self, disk: &str) -> Result<()> {
+        if self.errno_offline.lock().contains(disk) {
+            return Err(ArgosError::Io(std::io::Error::from_raw_os_error(libc::EIO)));
+        }
         if self.offline.lock().contains(disk) {
             return Err(ArgosError::MissingDevice(disk.into()));
         }
@@ -191,6 +207,17 @@ impl StorageBackend for FaultBackend {
     }
     fn write_at(&self, id: &DeviceId, offset: u64, data: &[u8]) -> Result<()> {
         self.check(id)?;
+        if self
+            .payload_outage
+            .lock()
+            .as_ref()
+            .is_some_and(|(disk, start)| disk == id && offset >= *start)
+        {
+            return Err(ArgosError::DeviceFailed {
+                disk_id: id.clone(),
+                reason: "injected payload member outage".into(),
+            });
+        }
         let phase = match offset / PAGE_SIZE as u64 {
             0..=1 => Phase::Root,
             2..=3 => Phase::Certificate,
@@ -207,6 +234,8 @@ impl StorageBackend for FaultBackend {
     }
     fn flush_device(&self, id: &DeviceId) -> Result<()> {
         self.check(id)?;
+        self.flush_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.flush_device(id)
     }
     fn flush_all(&self) -> Result<()> {
@@ -253,6 +282,68 @@ fn torn_body_and_minority_root_preserve_previous_quorum() {
     let committed = tree.commit(&change).unwrap();
     assert_eq!(committed.txid, 2);
     assert_eq!(tree.get(1).unwrap(), Some(b"new".to_vec()));
+}
+
+#[test]
+fn sampled_payload_verification_flushes_each_device_and_checks_first_extent() {
+    use std::sync::atomic::Ordering;
+    let (_dir, backend, arenas) = fixture(1, 32);
+    let disk = &arenas[0].disk_id;
+    let fault = FaultBackend::new(backend);
+    let data = vec![17; PAGE_SIZE];
+    let bad = vec![18; PAGE_SIZE];
+    fault.write_at(disk, 0, &data).unwrap();
+    fault.write_at(disk, PAGE_SIZE as u64, &bad).unwrap();
+    let batch = [
+        (0, PAGE_SIZE as u64, data.as_slice()),
+        (PAGE_SIZE as u64, PAGE_SIZE as u64, data.as_slice()),
+    ];
+    // The first extent is sampled; the second is deliberately not sampled.
+    payload::verify_batch_sampled(&fault, disk, &batch, 16).unwrap();
+    assert_eq!(fault.flush_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fault.read_calls.load(Ordering::Relaxed), 1);
+    fault.write_at(disk, 0, &bad).unwrap();
+    assert!(matches!(
+        payload::verify_batch_sampled(&fault, disk, &batch, 16),
+        Err(ArgosError::Checksum(_))
+    ));
+    assert_eq!(fault.flush_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn certified_body_and_allocator_share_one_durability_barrier() {
+    use std::sync::atomic::Ordering;
+    let (_dir, backend, arenas) = fixture(1, 1024);
+    let fault = Arc::new(FaultBackend::new(backend));
+    let mut tree = TypedMetadata::format(fault.clone(), POOL, arenas.clone()).unwrap();
+    let key = TypedKey::new(1, b"body").unwrap();
+    fault.flush_calls.store(0, Ordering::Relaxed);
+    tree.commit(&BTreeMap::from([(key.clone(), Some(vec![17; 9000]))]))
+        .unwrap();
+    assert_eq!(
+        fault.flush_calls.load(Ordering::Relaxed),
+        3,
+        "body + root + certificate"
+    );
+    drop(tree);
+    let tree = TypedMetadata::open(fault, POOL, arenas).unwrap();
+    assert_eq!(tree.get(key).unwrap(), Some(vec![17; 9000]));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
+fn confirmed_paired_generation_does_not_rewrite_certificates() {
+    use std::sync::atomic::Ordering;
+    let (_dir, backend, arenas) = fixture(3, 1024);
+    let fault = Arc::new(FaultBackend::new(backend));
+    let mut tree = TypedMetadata::format(fault.clone(), POOL, arenas).unwrap();
+    let key = TypedKey::new(1, b"data").unwrap();
+    tree.commit(&BTreeMap::from([(key.clone(), Some(vec![7; 64]))]))
+        .unwrap();
+    let reads = fault.read_calls.load(Ordering::Relaxed);
+    tree.confirm_all(3).unwrap();
+    assert_eq!(fault.read_calls.load(Ordering::Relaxed), reads);
+    assert_eq!(tree.get(key).unwrap(), Some(vec![7; 64]));
 }
 
 #[test]
@@ -330,67 +421,6 @@ fn corrupt_page_is_not_a_quorum_vote() {
 }
 
 #[test]
-fn typed_image_roundtrip_and_incremental_dirty_inode_commit() {
-    let root = tempfile::tempdir().unwrap();
-    let fs = crate::ArgosFs::create(
-        root.path(),
-        crate::VolumeConfig {
-            k: 1,
-            m: 0,
-            ..Default::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    fs.write_file("/file", b"small", 0o600).unwrap();
-    let mut metadata = fs.metadata_snapshot();
-    let template = metadata
-        .inodes
-        .values()
-        .find(|inode| inode.kind == crate::types::NodeKind::File)
-        .unwrap()
-        .clone();
-    for key in 10_000..18_192 {
-        let mut inode = template.clone();
-        inode.id = key;
-        metadata.inodes.insert(key, inode);
-    }
-    metadata.next_inode = 18_192;
-    let pool = uuid::Uuid::parse_str(&metadata.uuid).unwrap();
-    let (_dir, backend, arenas) = fixture(1, 8_192);
-    let mut store = ImageStore::format(backend.clone(), arenas.clone(), &mut metadata).unwrap();
-    let mut next = store.snapshot();
-    next.txid += 1;
-    next.inodes.get_mut(&12_345).unwrap().uid = 123;
-    let report = store.commit(&mut next).unwrap();
-    assert!(report.members["disk-0000"].pages_written <= 12);
-    assert_eq!(next.inodes.pending_changes(), 0);
-    assert_eq!(metadata.inodes.get(&12_345).unwrap().uid, template.uid);
-    let expected =
-        serde_json::from_slice::<crate::types::Metadata>(&serde_json::to_vec(&next).unwrap())
-            .unwrap();
-    drop(store);
-    let mut store = ImageStore::open(backend, pool, arenas).unwrap();
-    let recovered = store.snapshot();
-    assert_eq!(
-        serde_json::to_vec(&recovered).unwrap(),
-        serde_json::to_vec(&expected).unwrap()
-    );
-    assert_eq!(store.root_hash(), report.root_hash);
-    // A snapshot from before the commit has an independent dirty baseline;
-    // the fallback must discover every deletion and insertion.
-    metadata.txid = next.txid + 1;
-    metadata.inodes.remove(&12_345);
-    let mut added = template;
-    added.id = 20_000;
-    metadata.inodes.insert(20_000, added);
-    store.commit(&mut metadata).unwrap();
-    assert!(!store.snapshot().inodes.contains_key(&12_345));
-    assert!(store.snapshot().inodes.contains_key(&20_000));
-}
-
-#[test]
 #[ignore = "large-scale explicit metadata-page regression"]
 fn two_hundred_ninety_four_thousand_records_stay_path_bounded() {
     let (_dir, backend, arenas) = fixture(1, 32_768);
@@ -465,72 +495,6 @@ fn copied_member_bytes_do_not_vote_as_a_second_device() {
 }
 
 #[test]
-#[ignore = "large real-inode metadata arena performance regression"]
-fn paged_real_inode_population_294k_incremental_commit() {
-    let root = tempfile::tempdir().unwrap();
-    let fs = crate::ArgosFs::create(
-        root.path(),
-        crate::VolumeConfig {
-            k: 1,
-            m: 0,
-            ..Default::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    fs.write_file("/file", b"small", 0o600).unwrap();
-    let mut meta = fs.metadata_snapshot();
-    let template = meta
-        .inodes
-        .values()
-        .find(|inode| inode.kind == crate::types::NodeKind::File)
-        .unwrap()
-        .clone();
-    for ino in 3..=294000 {
-        let mut inode = template.clone();
-        inode.id = ino;
-        meta.inodes.insert(ino, inode);
-        meta.inodes
-            .get_mut(&1)
-            .unwrap()
-            .entries
-            .insert(format!("file-{ino:06}"), ino);
-    }
-    meta.next_inode = 294001;
-    let pool = uuid::Uuid::parse_str(&meta.uuid).unwrap();
-    let (_dir, backend, arenas) = fixture(1, 65536);
-    let start = std::time::Instant::now();
-    let mut store = ImageStore::format(backend.clone(), arenas.clone(), &mut meta).unwrap();
-    let build = start.elapsed();
-    let mut next = store.snapshot();
-    next.txid += 1;
-    next.inodes.get_mut(&147000).unwrap().uid = 123;
-    next.inodes
-        .get_mut(&1)
-        .unwrap()
-        .entries
-        .remove("file-147000");
-    next.inodes
-        .get_mut(&1)
-        .unwrap()
-        .entries
-        .insert("renamed-file".into(), 147000);
-    let start = std::time::Instant::now();
-    let report = store.commit(&mut next).unwrap();
-    let elapsed = start.elapsed();
-    let io = report.members["disk-0000"];
-    eprintln!("294k inode-shaped records and directory entries: build {build:?}, edit {} reads, {} writes ({elapsed:?})",io.pages_read,io.pages_written);
-    assert!(io.pages_read < 80 && io.pages_written < 40);
-    drop(store);
-    let recovered = ImageStore::open(backend, pool, arenas).unwrap().snapshot();
-    assert_eq!(recovered.inodes.len(), 294000);
-    assert_eq!(recovered.inodes[&147000].uid, 123);
-    assert_eq!(recovered.inodes[&1].entries["renamed-file"], 147000);
-    assert!(!recovered.inodes[&1].entries.contains_key("file-147000"));
-}
-
-#[test]
 fn cold_open_reads_shared_cow_pages_only_once_per_member() {
     let (_dir, backend, arenas) = fixture(3, 4096);
     let faults = Arc::new(FaultBackend::new(backend));
@@ -573,6 +537,21 @@ fn cold_open_reads_shared_cow_pages_only_once_per_member() {
     assert_eq!(tree.get(113).unwrap().unwrap().len(), 9000);
 }
 
+#[path = "tree_tests.rs"]
+mod tree_tests;
+
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
+
+#[path = "object_tests.rs"]
+mod object_tests;
+
+#[path = "managed_object_tests.rs"]
+mod managed_object_tests;
+
+#[path = "conversion_tests.rs"]
+mod conversion_tests;
+
 #[test]
 fn arena_exhaustion_is_capacity_not_a_lost_quorum() {
     let (_dir, backend, arenas) = fixture(3, 64);
@@ -588,6 +567,11 @@ fn arena_exhaustion_is_capacity_not_a_lost_quorum() {
     };
     assert!(matches!(err, ArgosError::DiskFull { .. }), "{err:?}");
     assert_eq!(err.errno(), libc::ENOSPC);
+    let health = tree.replica_health();
+    assert!(!health.fenced);
+    assert_eq!(health.last_failure_stage, Some("prepare"));
+    assert_eq!(health.last_member_errors.len(), 3);
+    assert_eq!(health.current, health.configured);
     assert!(
         tree.test_live_pages()[0].2 > 0,
         "no pages left for reclamation"
@@ -598,6 +582,9 @@ fn arena_exhaustion_is_capacity_not_a_lost_quorum() {
         tree.commit(&BTreeMap::from([(reclaimed, None)])).unwrap();
     }
     tree.commit(&BTreeMap::from([(key, Some(value))])).unwrap();
+    let health = tree.replica_health();
+    assert_eq!(health.certified, health.configured);
+    assert!(health.last_member_errors.is_empty());
 }
 
 /// When only a minority of members still has arena space, the commit cannot

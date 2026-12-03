@@ -1,18 +1,13 @@
 use crate::acl;
 use crate::crypto;
-use crate::fusefs;
-use crate::journal;
 use crate::metrics;
 use crate::rootfs::{self, RootMountMode};
 use crate::scan;
 use crate::types::{
-    BackendKind, Compression, DiskStatus, FsckReport, HealthReport, IoMode, NodeKind, StorageTier,
-    TransactionReport, VolumeConfig, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
+    BackendKind, Compression, DiskStatus, IoMode, StorageTier, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
     DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
 };
-use crate::util::clean_path;
-use crate::volume::NodeAttr;
-use crate::{ArgosError, ArgosFs, AutopilotPolicy};
+use crate::{ArgosError, AutopilotPolicy};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
@@ -30,10 +25,11 @@ use std::time::Duration;
 const DEFAULT_LOOP_IMAGE_SIZE: u64 = 64 * 1024 * 1024;
 
 mod commands;
+mod managed;
+mod production;
 mod tree;
 
 use commands::{BackendArgs, CacheCommand, Command};
-use tree::{export_tree, import_tree};
 
 #[derive(Parser)]
 #[command(name = "argosfs", version, arg_required_else_help = true)]
@@ -77,6 +73,7 @@ fn mkfs_commit_policy(
 pub fn run() -> Result<()> {
     let Cli { command, json } = Cli::parse();
     match command {
+        Command::Managed { command } => managed::run(command)?,
         Command::Mkfs {
             root,
             storage,
@@ -94,13 +91,38 @@ pub fn run() -> Result<()> {
             defer_data_flush,
             deferred_commit_interval_ms,
             deferred_commit_max_transactions,
-            paged_metadata,
-            arena_size,
-            legacy_metadata,
             force,
         } => {
             let storage = storage.resolve(BackendKind::Host)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
+            if storage.backend != BackendKind::Host {
+                if disks.is_some()
+                    || defer_journal_flush
+                    || defer_metadata_commit
+                    || defer_data_flush
+                {
+                    bail!("host disk count and obsolete journal deferral options are not valid for block pools");
+                }
+                let label = pool_name
+                    .or_else(|| storage.pool.clone())
+                    .unwrap_or_else(|| "argosfs-root".into());
+
+                if force {
+                    eprintln!("--force does not erase existing pools; use empty devices");
+                }
+                production::mkfs(
+                    storage,
+                    k,
+                    m,
+                    image_size,
+                    &label,
+                    compression,
+                    compression_level,
+                    chunk_size as u64,
+                    strict_durability,
+                )?;
+                return Ok(());
+            }
             let (defer_journal_flush, defer_metadata_commit, defer_data_flush) = mkfs_commit_policy(
                 storage.backend,
                 strict_durability,
@@ -108,147 +130,39 @@ pub fn run() -> Result<()> {
                 defer_metadata_commit,
                 defer_data_flush,
             );
-            let config = VolumeConfig {
-                k,
-                m,
-                chunk_size,
+            let _ = (defer_journal_flush, defer_metadata_commit, defer_data_flush);
+            reject_option(image_size.is_some(), "--image-size", BackendKind::Host)?;
+            reject_option(
+                pool_name.is_some() || storage.pool.is_some(),
+                "--pool-name/pool config identity",
+                BackendKind::Host,
+            )?;
+            if deferred_commit_interval_ms != DEFAULT_DEFERRED_COMMIT_INTERVAL_MS
+                || deferred_commit_max_transactions != DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS
+            {
+                bail!("the segmented engine commits certified transactions synchronously");
+            }
+            let root = root.context("host mkfs requires ROOT")?;
+            let requested = disks.unwrap_or(6);
+            // `--disks` may exceed `--k + --m`, as it always has; the extra
+            // members are simply not part of the initial layout.
+            if k == 0 || k.checked_add(m).is_none_or(|n| n > requested) {
+                bail!("--disks must be at least --k + --m for a host volume");
+            }
+            let count = k + m;
+
+            production::mkfs_host(
+                &root,
+                count,
+                k as u32,
+                m as u32,
+                None,
                 compression,
                 compression_level,
-                defer_journal_flush,
-                defer_metadata_commit,
-                defer_data_flush,
-                deferred_commit_interval_ms,
-                deferred_commit_max_transactions,
-                ..VolumeConfig::default()
-            };
-            let fs = match storage.backend {
-                BackendKind::Host => {
-                    reject_option(paged_metadata, "--paged-metadata", BackendKind::Host)?;
-                    reject_option(arena_size.is_some(), "--arena-size", BackendKind::Host)?;
-                    reject_option(legacy_metadata, "--legacy-metadata", BackendKind::Host)?;
-                    reject_option(image_size.is_some(), "--image-size", BackendKind::Host)?;
-                    reject_option(
-                        pool_name.is_some() || storage.pool.is_some(),
-                        "--pool-name/pool config identity",
-                        BackendKind::Host,
-                    )?;
-                    let root = root.context("host mkfs requires ROOT")?;
-                    ArgosFs::create(root, config, disks.unwrap_or(6), force)?
-                }
-                BackendKind::LoopBlock => {
-                    reject_option(disks.is_some(), "--disks", BackendKind::LoopBlock)?;
-                    let paths = require_paths(
-                        storage.images,
-                        "loop mkfs requires --images or --pool-config",
-                    )?;
-                    let pool_name = pool_name
-                        .or(storage.pool)
-                        .unwrap_or_else(|| "argosfs-root".to_string());
-                    let image_size = image_size.unwrap_or(DEFAULT_LOOP_IMAGE_SIZE);
-                    if legacy_metadata {
-                        ArgosFs::create_loop_legacy(&paths, config, image_size, &pool_name, force)?
-                    } else {
-                        ArgosFs::create_loop_paged_with_arena(
-                            &paths, config, image_size, &pool_name, force, arena_size,
-                        )?
-                    }
-                }
-                BackendKind::RawBlock => {
-                    reject_option(disks.is_some(), "--disks", BackendKind::RawBlock)?;
-                    reject_option(image_size.is_some(), "--image-size", BackendKind::RawBlock)?;
-                    let paths = require_paths(
-                        storage.devices,
-                        "raw mkfs requires --devices or --pool-config",
-                    )?;
-                    let pool_name = pool_name
-                        .or(storage.pool)
-                        .unwrap_or_else(|| "argosfs-root".to_string());
-                    if legacy_metadata {
-                        ArgosFs::create_raw_legacy(&paths, config, &pool_name, force)?
-                    } else {
-                        ArgosFs::create_raw_paged_with_arena(
-                            &paths, config, &pool_name, force, arena_size,
-                        )?
-                    }
-                }
-            };
-            print_health_report(&fs.health_report(), json, true)?;
-        }
-        Command::UpgradeIntegrity {
-            storage,
-            offline_confirmed,
-        } => {
-            if !offline_confirmed {
-                bail!("unmount all other users of this pool, then pass --offline-confirmed");
-            }
-            let storage = storage.resolve(BackendKind::LoopBlock)?;
-            if storage.backend == BackendKind::Host {
-                bail!("upgrade-integrity requires a raw or loop backend");
-            }
-            let mut fs =
-                open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let metadata = fs.metadata_snapshot();
-            if metadata.integrity.hash_scheme
-                == Some(crate::storage::raw::paged_metadata::PAGED_INTEGRITY_SCHEME)
-            {
-                fs.mark_clean_unmount()?;
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "upgraded": false,
-                        "already_paged": true,
-                        "required_feature": "raw-paged-metadata-v1",
-                        "pool_uuid": metadata.uuid
-                    })
-                );
-                return Ok(());
-            }
-            fs.upgrade_delta_integrity()?;
-            fs.mark_clean_unmount()?;
-            println!(
-                "{}",
-                serde_json::json!({
-                    "upgraded": true,
-                    // Keep the original field for existing consumers.
-                    "required_feature": "raw-delta-integrity-v2",
-                    "required_features": [
-                        "raw-delta-integrity-v2",
-                        "raw-journal-array-splice",
-                        "raw-journal-lz4"
-                    ],
-                    "pool_uuid": fs.metadata_snapshot().uuid
-                })
-            );
-        }
-        Command::UpgradePagedMetadata {
-            storage,
-            offline_confirmed,
-            arena_size,
-        } => {
-            if !offline_confirmed {
-                bail!("unmount all other writers, supply all active members, then pass --offline-confirmed");
-            }
-            let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let paths = match storage.backend {
-                BackendKind::LoopBlock => {
-                    require_paths(storage.images, "upgrade requires all loop images")?
-                }
-                BackendKind::RawBlock => {
-                    require_paths(storage.devices, "upgrade requires all raw devices")?
-                }
-                BackendKind::Host => bail!("upgrade-paged-metadata requires raw or loop backend"),
-            };
-            let meta = crate::raw_store::upgrade_paged_metadata(
-                storage.backend,
-                &paths,
-                storage.pool.as_deref(),
-                arena_size,
+                force,
+                chunk_size as u64,
+                strict_durability,
             )?;
-            println!(
-                "{}",
-                serde_json::json!({"upgraded": true, "pool_uuid": meta.uuid, "txid": meta.txid, "required_feature": "raw-paged-metadata-v1"})
-            );
         }
         Command::Scan { storage } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
@@ -285,7 +199,8 @@ pub fn run() -> Result<()> {
             }
         }
         Command::InspectDevice { path, backend } => {
-            let (superblock, label) = crate::raw_store::inspect_device(backend, path)?;
+            let (superblock, label) =
+                crate::storage::raw::member_scan::inspect_device(backend, path)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -320,53 +235,25 @@ pub fn run() -> Result<()> {
         }
         Command::InspectPool { storage } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(
-                None,
-                storage.backend,
-                storage.images,
-                storage.devices,
-                false,
-            )?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let report = fs.health_report();
-            let (cache_files, cache_bytes) = fs.cache_disk_footprint()?;
-            if structured_json_requested(json) {
-                let mut value = serde_json::to_value(&report)?;
-                if let Some(object) = value.as_object_mut() {
-                    object.insert(
-                        "cache_disk".to_string(),
-                        json!({
-                            "path": fs.cache_dir(),
-                            "files": cache_files,
-                            "bytes": cache_bytes,
-                        }),
-                    );
-                }
-                println!("{}", serde_json::to_string_pretty(&value)?);
-            } else {
-                print_health_report(&report, false, false)?;
-                println!(
-                    "  L2 cache on disk: {} files, {} bytes at {}",
-                    cache_files,
-                    cache_bytes,
-                    fs.cache_dir().display()
-                );
-            }
+            let pool = production::open(storage, true)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "pool_uuid":pool.pool_uuid,"pool_name":pool.label(),"layout":pool.layout,
+                    "available":pool.available,"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?,
+                    "metadata_backed_bytes":pool.metadata_backed_bytes()
+                }))?
+            );
         }
         Command::Cache { command } => run_cache_command(command, json)?,
         Command::ListDevices { storage } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(
-                None,
-                storage.backend,
-                storage.images,
-                storage.devices,
-                false,
-            )?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
+            let pool = production::open(storage, true)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&fs.metadata_snapshot().disks)?
+                serde_json::to_string_pretty(
+                    &json!({"members":pool.layout.devices,"available":pool.available,"capacity":pool.fs.capacity_usage()?})
+                )?
             );
         }
         Command::AddDevice {
@@ -376,28 +263,26 @@ pub fn run() -> Result<()> {
             force,
         } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let image_size = block_image_size(storage.backend, image_size)?;
-            let fs = open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let disk_id = fs.add_block_device(device, image_size, force)?;
-            fs.sync()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({"disk_id": disk_id}))?
-            );
+            let backend = storage.backend;
+            let _ = force;
+            let pool = production::open(storage, false)?;
+            production::new_member(backend, &device, image_size)?;
+            let before = pool.available.clone();
+            let k = u32::try_from(pool.layout.data_shards + 1)?;
+            let m = u32::try_from(pool.layout.parity_shards)?;
+            let pool = pool.reconfigure(&[device], &[], k, m, None)?;
+            let id = pool
+                .available
+                .iter()
+                .find(|d| !before.contains(d))
+                .context("new member missing")?;
+            println!("{}", json!({"disk_id":id,"epoch":pool.metadata_epoch()}));
         }
         Command::DrainDevice { storage, device } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let rewritten = fs.drain_disk(&device)?;
-            fs.sync()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"disk_id": device, "rewritten_files": rewritten})
-                )?
-            );
+            let mut pool = production::open(storage, false)?;
+            let migrated = production::evacuate(&mut pool, &device)?;
+            println!("{}", json!({"disk_id":device,"migrated_objects":migrated}));
         }
         Command::ReplaceDevice {
             storage,
@@ -408,60 +293,99 @@ pub fn run() -> Result<()> {
         } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
             let backend = storage.backend;
-            let pool = storage.pool;
-            let mut images = storage.images;
-            let mut devices = storage.devices;
-            let image_size = block_image_size(backend, image_size)?;
-            let fs = open_backend(None, backend, images.clone(), devices.clone(), true)?;
-            validate_requested_pool(&fs, pool.as_deref())?;
-            let new_id = fs.add_block_device(new.clone(), image_size, force)?;
-            fs.sync()?;
-            drop(fs);
-            match backend {
-                BackendKind::LoopBlock => images.push(new),
-                BackendKind::RawBlock => devices.push(new),
-                BackendKind::Host => bail!("replace-device is only supported for loop/raw pools"),
+            let _ = force;
+            let pool = production::open(storage, true)?;
+            production::new_member(backend, &new, image_size)?;
+            if !pool.available.contains(&old) {
+                let (pool, report) = pool.replace_missing(&old, new)?;
+                println!(
+                    "{}",
+                    json!({"disk_id":old,"epoch":pool.metadata_epoch(),"objects":report.objects})
+                );
+            } else {
+                if pool.available.len() != pool.layout.devices.len() {
+                    bail!("replacement of a present member requires complete membership");
+                }
+                let before = pool.available.clone();
+                let k = u32::try_from(pool.layout.data_shards)?;
+                let m = u32::try_from(pool.layout.parity_shards)?;
+                let mut pool = pool.reconfigure(&[new], &[], k + 1, m, None)?;
+                let new_id = pool
+                    .available
+                    .iter()
+                    .find(|id| !before.contains(id))
+                    .context("replacement member missing")?
+                    .clone();
+                let migrated = production::evacuate(&mut pool, &old)?;
+                let pool = pool.reconfigure(&[], std::slice::from_ref(&old), k, m, None)?;
+                println!(
+                    "{}",
+                    json!({"old_disk_id":old,"new_disk_id":new_id,"migrated_objects":migrated,"epoch":pool.metadata_epoch()})
+                );
             }
-            let fs = open_backend(None, backend, images, devices, true)?;
-            validate_requested_pool(&fs, pool.as_deref())?;
-            let rewritten = fs.remove_disk(&old)?;
-            fs.sync()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "old_disk_id": old,
-                    "new_disk_id": new_id,
-                    "rewritten_files": rewritten
-                }))?
-            );
         }
         Command::RemoveDevice { storage, device } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let rewritten = fs.remove_disk(&device)?;
-            fs.sync()?;
+            let mut pool = production::open(storage, false)?;
+            let target = production::evacuation_layout(&pool, &device)?;
+            let migrated = production::evacuate(&mut pool, &device)?;
+            let pool = pool.reconfigure(
+                &[],
+                std::slice::from_ref(&device),
+                u32::try_from(target.data_shards)?,
+                u32::try_from(target.parity_shards)?,
+                None,
+            )?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"disk_id": device, "rewritten_files": rewritten})
-                )?
+                json!({"disk_id":device,"migrated_objects":migrated,"epoch":pool.metadata_epoch()})
             );
         }
         Command::Mount {
             root,
             mountpoint,
-            foreground,
+            foreground: _,
             option,
             metrics_listen,
         } => {
-            fusefs::mount_with_metrics(
-                root,
-                mountpoint,
-                foreground,
-                option,
-                metrics_listen.as_deref(),
-            )?;
+            if let Some(pool) = production::open_location(&root, true)? {
+                let mode = if option.iter().flat_map(|s| s.split(',')).any(|s| s == "ro") {
+                    RootMountMode::ReadOnly
+                } else {
+                    RootMountMode::ReadWrite
+                };
+                let report = rootfs::report_pool(&pool, mode, false);
+                if !report.ok {
+                    bail!("mount preflight failed: {}", report.errors.join("; "));
+                }
+                let mut options = option;
+                if !options
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .any(|s| matches!(s, "dev" | "nodev"))
+                {
+                    options.push("nodev".into());
+                }
+                if !options
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .any(|s| matches!(s, "suid" | "nosuid"))
+                {
+                    options.push("nosuid".into());
+                }
+                return production::mount_root(
+                    pool,
+                    mode,
+                    &mountpoint,
+                    &options,
+                    None,
+                    metrics_listen.as_deref(),
+                );
+            }
+            bail!(
+                "{} is not a segmented pool; use a freshly formatted pool",
+                root.display()
+            );
         }
         Command::MountRoot {
             storage,
@@ -470,137 +394,140 @@ pub fn run() -> Result<()> {
             foreground,
             option,
             metrics_listen,
+            control_socket,
         } => {
+            let _ = foreground;
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let backend = storage.backend;
-            let images = storage.images;
-            let devices = storage.devices;
-            let pool = storage.pool;
-            let write = matches!(
-                mode,
-                RootMountMode::ReadWrite | RootMountMode::DegradedReadWrite
-            );
-            if write {
-                let (preflight_fs, report) =
-                    open_backend_for_preflight(backend, images.clone(), devices.clone())?;
-                validate_requested_pool(&preflight_fs, pool.as_deref())?;
-                rootfs::preflight_volume_from_open(&preflight_fs, mode, report)?;
-                // The writable open builds its own recovery snapshot. Keeping
-                // the read-only preflight handle alive across the blocking
-                // FUSE mount would pin two independent inode tables.
-                drop(preflight_fs);
-                let fs = open_backend(None, backend, images, devices, true)?;
-                validate_requested_pool(&fs, pool.as_deref())?;
-                fusefs::mount_volume_with_metrics(
-                    fs,
-                    target,
-                    foreground,
-                    root_mount_options(option),
-                    metrics_listen.as_deref(),
-                )?;
-            } else {
-                let (fs, report) = open_backend_for_preflight(backend, images, devices)?;
-                validate_requested_pool(&fs, pool.as_deref())?;
-                rootfs::preflight_volume_from_open(&fs, mode, report)?;
-                fusefs::mount_volume_with_metrics(
-                    fs,
-                    target,
-                    foreground,
-                    root_mount_options(option),
-                    metrics_listen.as_deref(),
-                )?;
+            let pool = production::open(storage, true)?;
+            let report = rootfs::report_pool(&pool, mode, true);
+            if !report.ok {
+                bail!("root preflight failed: {}", report.errors.join("; "));
             }
+            production::mount_root(
+                pool,
+                mode,
+                &target,
+                &root_mount_options(option),
+                control_socket.as_deref(),
+                metrics_listen.as_deref(),
+            )?;
         }
         Command::PreflightRoot { storage, mode } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let (fs, open_report) =
-                open_backend_for_preflight(storage.backend, storage.images, storage.devices)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let report = rootfs::preflight_report_from_open(&fs, mode, open_report);
+            let pool = production::open(storage, true)?;
+            let report = rootfs::report_pool(&pool, mode, true);
             print_preflight_report(&report, json)?;
             if !report.ok {
                 bail!("root preflight failed: {}", report.errors.join("; "));
             }
         }
-        Command::ReplayJournal { storage } => {
-            let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let fs = open_backend(None, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            fs.sync()?;
-            let reset = fs.reset_stale_journals()?;
-            if reset > 0 {
-                eprintln!("reset {reset} stale journal region(s)");
-            }
-            let report = fs.transaction_report()?;
-            print_transaction_report(&report, json)?;
+        Command::ReplayJournal { mut root, storage } => {
+            let storage = storage.resolve_location(&mut root)?;
+            let mut pool = match root.as_deref() {
+                Some(location) => {
+                    production::open_location(location, false)?.context("not a segmented pool")?
+                }
+                None => production::open(storage, false)?,
+            };
+            pool.fs.sync()?;
+            println!(
+                "{}",
+                json!({"metadata_source":"certified-root","last_valid_txid":pool.fs.txid(),"invalid_entries":0,"replayed":false})
+            );
         }
         Command::MountRecovery { storage, target } => {
             let storage = storage.resolve(BackendKind::LoopBlock)?;
-            let (fs, report) =
-                open_backend_for_preflight(storage.backend, storage.images, storage.devices)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            rootfs::preflight_volume_from_open(&fs, RootMountMode::Recovery, report)?;
-            fusefs::mount_volume(fs, target, true, root_mount_options(vec!["ro".to_string()]))?;
+            let pool = production::open(storage, true)?;
+            let report = rootfs::report_pool(&pool, RootMountMode::Recovery, false);
+            if !report.ok {
+                bail!("root preflight failed: {}", report.errors.join("; "));
+            }
+            production::mount_root(
+                pool,
+                RootMountMode::Recovery,
+                &target,
+                &["ro".into(), "nosuid".into(), "nodev".into()],
+                None,
+                None,
+            )?;
         }
         Command::Put { root, local, path } => {
-            let fs = ArgosFs::open(root)?;
-            let data = fs::read(&local).with_context(|| format!("read {}", local.display()))?;
-            let mode = fs::metadata(&local)
-                .map(|m| m.permissions().mode() & 0o7777)
-                .unwrap_or(0o644);
-            fs.write_file(&path, &data, mode)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                return production::put(&mut pool, &local, &path);
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Get { root, path, local } => {
-            let fs = ArgosFs::open(root)?;
-            let data = fs.read_file(&path, true)?;
-            if let Some(parent) = local.parent() {
-                fs::create_dir_all(parent)?;
+            if let Some(pool) = production::open_location(&root, true)? {
+                // Resolve and check source before creating/truncating host output.
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                if pool.fs.stat("live", id)?.kind
+                    != crate::storage::raw::paged_metadata::objects::NamespaceKind::File
+                {
+                    bail!("get source is not a file");
+                }
+                if let Some(parent) = local.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(local)
+                    .context("get destination must not already exist")?;
+                production::copy_out(&pool, &path, &mut out)?;
+                return Ok(());
             }
-            fs::write(local, data)?;
+            return Err(not_segmented_pool(&root));
         }
         Command::Cat { root, path } => {
-            let fs = ArgosFs::open(root)?;
-            let file_bytes = fs.read_file(&path, true)?;
-            io::copy(&mut file_bytes.as_slice(), &mut io::stdout().lock())?;
+            if let Some(pool) = production::open_location(&root, true)? {
+                return production::copy_out(&pool, &path, &mut io::stdout().lock());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Ls { root, path } => {
-            let fs = ArgosFs::open(root)?;
-            let ino = fs.resolve_path(&path, true)?;
-            let entries = fs.readdir(ino)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&entries)?);
-            } else {
-                for entry in entries
-                    .into_iter()
-                    .filter(|entry| entry.name != "." && entry.name != "..")
-                {
-                    println!(
-                        "{}\t{}\t{:o}\t{}",
-                        entry.attr.ino,
-                        kind_name(&entry.attr.kind),
-                        entry.attr.mode,
-                        entry.name
-                    );
-                }
+            if let Some(pool) = production::open_location(&root, true)? {
+                return production::list(&pool, &path, json);
             }
+            return Err(not_segmented_pool(&root));
         }
         Command::Stat { root, path } => {
-            let fs = ArgosFs::open(root)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&fs.attr_path(&path, false)?)?
-            );
+            if let Some(pool) = production::open_location(&root, true)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), false)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&pool.fs.stat("live", id)?)?
+                );
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Rm { root, path } => {
-            let fs = ArgosFs::open(root)?;
-            match fs.unlink_path(&path) {
-                Ok(()) => {}
-                Err(ArgosError::IsDirectory(_)) => fs.rmdir_path(&path)?,
-                Err(err) => return Err(err.into()),
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.unlink("live", parent, name)?;
+                pool.fs.maintenance_step()?;
+                return Ok(());
             }
+            return Err(not_segmented_pool(&root));
         }
         Command::Mkdir { root, path, mode } => {
-            ArgosFs::open(root)?.mkdir(&path, mode)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.create(
+                    "live",
+                    parent,
+                    name,
+                    crate::storage::raw::paged_metadata::objects::NamespaceKind::Directory,
+                    mode,
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() },
+                )?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Mknod {
             root,
@@ -608,77 +535,152 @@ pub fn run() -> Result<()> {
             mode,
             rdev,
         } => {
-            ArgosFs::open(root)?.mknod_path(&path, mode, rdev)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.mknod(
+                    "live",
+                    parent,
+                    name,
+                    mode,
+                    0,
+                    u32::try_from(rdev)?,
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() },
+                )?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Symlink { root, target, link } => {
-            ArgosFs::open(root)?.symlink_path(&target, &link)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (parent, name) = pool.fs.resolve_parent("live", link.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.symlink(
+                    "live",
+                    parent,
+                    name,
+                    target.as_bytes(),
+                    unsafe { libc::geteuid() },
+                    unsafe { libc::getegid() },
+                )?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Rename { root, old, new } => {
-            ArgosFs::open(root)?.rename_path(&old, &new)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let (a, old) = pool.fs.resolve_parent("live", old.as_bytes())?;
+                let (b, new) = pool.fs.resolve_parent("live", new.as_bytes())?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.rename("live", a, old, b, new)?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Chmod { root, path, mode } => {
-            ArgosFs::open(root)?.chmod_path(&path, mode)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.set_attributes("live", id, Some(mode), None, None)?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Truncate { root, path, size } => {
-            ArgosFs::open(root)?.truncate_path(&path, size)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.truncate("live", id, size, &pool.layout)?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Quota { root, path } => {
-            let (limit_bytes, used_bytes) = ArgosFs::open(root)?.directory_quota(&path)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "path": path,
-                    "limit_bytes": limit_bytes,
-                    "used_bytes": used_bytes,
-                    "available_bytes": limit_bytes.map(|limit| limit.saturating_sub(used_bytes)),
-                }))?
-            );
+            if let Some(pool) = production::open_location(&root, true)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                let (limit_bytes, used_bytes) = pool.fs.directory_quota("live", id)?;
+                println!(
+                    "{}",
+                    json!({"path":path,"limit_bytes":limit_bytes,"used_bytes":used_bytes,"available_bytes":limit_bytes.map(|limit|limit.saturating_sub(used_bytes))})
+                );
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::SetQuota { root, path, size } => {
-            let fs = ArgosFs::open(root)?;
-            fs.set_directory_quota(&path, size)?;
-            let (_, used_bytes) = fs.directory_quota(&path)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "path": path,
-                    "limit_bytes": size,
-                    "used_bytes": used_bytes,
-                    "available_bytes": size.saturating_sub(used_bytes),
-                }))?
-            );
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.set_directory_quota("live", id, Some(size))?;
+                let (limit_bytes, used_bytes) = pool.fs.directory_quota("live", id)?;
+                println!(
+                    "{}",
+                    json!({"path":path,"limit_bytes":limit_bytes,"used_bytes":used_bytes,"available_bytes":limit_bytes.map(|limit|limit.saturating_sub(used_bytes))})
+                );
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::ClearQuota { root, path } => {
-            ArgosFs::open(root)?.clear_directory_quota(&path)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.set_directory_quota("live", id, None)?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::ImportTree { storage, args } => {
             let storage = storage.resolve(BackendKind::Host)?;
             let backend = storage.backend;
-            let pool = storage.pool;
             let (root, source, dest) = import_args(backend, args)?;
             validate_root_backend(root.as_deref(), backend)?;
-            let fs = open_backend(root, backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, pool.as_deref())?;
-            let _bulk_import =
-                (backend != BackendKind::Host).then(|| crate::volume::bulk_import_scope(true));
-            let import_result = import_tree(&fs, &source, &dest);
-            let sync_result = if import_result.is_ok() {
-                fs.sync()
+            if backend != BackendKind::Host {
+                let mut pool = production::open(storage, false)?;
+                production::import_tree(&mut pool, &source, &dest)?;
             } else {
-                Ok(())
-            };
-            import_result?;
-            sync_result?;
+                // ROOT may be a segmented host directory or a selector JSON
+                // that names one and supplies key material.
+                let root = root.context("host import-tree requires ROOT")?;
+                let mut pool = match production::open_location(&root, false)? {
+                    Some(pool) => pool,
+                    None => production::open(
+                        BackendArgs {
+                            pool_config: Some(root.clone()),
+                            ..Default::default()
+                        }
+                        .resolve(BackendKind::Host)?,
+                        false,
+                    )?,
+                };
+                production::import_tree(&mut pool, &source, &dest)?;
+                pool.fs.sync()?;
+            }
         }
         Command::ExportTree { storage, args } => {
             let storage = storage.resolve(BackendKind::Host)?;
             let backend = storage.backend;
-            let pool = storage.pool;
             let (root, dest) = export_args(backend, args)?;
             validate_root_backend(root.as_deref(), backend)?;
-            let fs = open_backend(root, backend, storage.images, storage.devices, false)?;
-            validate_requested_pool(&fs, pool.as_deref())?;
-            export_tree(&fs, &dest)?;
+            if backend != BackendKind::Host {
+                let pool = production::open(storage, true)?;
+                production::export_tree(&pool, &dest)?;
+            } else {
+                let root = root.context("host export-tree requires ROOT")?;
+                let pool = match production::open_location(&root, true)? {
+                    Some(pool) => pool,
+                    None => production::open(
+                        BackendArgs {
+                            pool_config: Some(root.clone()),
+                            ..Default::default()
+                        }
+                        .resolve(BackendKind::Host)?,
+                        true,
+                    )?,
+                };
+                production::export_tree(&pool, &dest)?;
+            }
         }
         Command::AddDisk {
             root,
@@ -688,25 +690,71 @@ pub fn run() -> Result<()> {
             capacity_bytes,
             rebalance,
         } => {
-            let id =
-                ArgosFs::open(root)?.add_disk(path, tier, weight, capacity_bytes, rebalance)?;
-            println!("{id}");
+            println!(
+                "{}",
+                production::add_host_member(
+                    &root,
+                    path.as_deref(),
+                    capacity_bytes,
+                    rebalance,
+                    tier,
+                    weight
+                )?
+            );
+        }
+        Command::SetDiskPlacement {
+            root,
+            disk_id,
+            tier,
+            weight,
+        } => {
+            if tier.is_none() && weight.is_none() {
+                bail!("specify --tier or --weight");
+            }
+            let mut pool =
+                production::open_location(&root, false)?.context("not a certified pool")?;
+            pool.set_member_placement(&disk_id, tier, weight)?;
         }
         Command::ProbeDisks { root, disk_id } => {
-            let probes = ArgosFs::open(root)?.refresh_disk_probe(disk_id.as_deref())?;
+            let mut pool =
+                production::open_location(&root, false)?.context("not a segmented pool")?;
+            let mut probes = BTreeMap::new();
+            for device in pool.member_devices()? {
+                if disk_id.as_ref().is_none_or(|id| id == &device.device_id) {
+                    let probe = pool.refresh_member_probe(&device.device_id)?;
+                    probes.insert(
+                        device.device_id,
+                        json!({"path":device.path,"member_capacity":device.capacity,"probe":probe}),
+                    );
+                }
+            }
+            if probes.is_empty() {
+                bail!("no matching present members");
+            }
             println!("{}", serde_json::to_string_pretty(&probes)?);
         }
         Command::RefreshSmart { root, disk_id } => {
-            let updates = ArgosFs::open(root)?.refresh_smart_health(disk_id.as_deref())?;
+            let mut pool =
+                production::open_location(&root, false)?.context("not a segmented pool")?;
+            let mut updates = BTreeMap::new();
+            for device in pool.member_devices()? {
+                if disk_id.as_ref().is_none_or(|id| id == &device.device_id) {
+                    updates.insert(
+                        device.device_id.clone(),
+                        pool.refresh_member_smart(&device.device_id)?,
+                    );
+                }
+            }
+            if updates.is_empty() {
+                bail!("no matching present members");
+            }
             println!("{}", serde_json::to_string_pretty(&updates)?);
         }
         Command::RemoveDisk { root, disk_id } => {
-            let rewritten = ArgosFs::open(root)?.remove_disk(&disk_id)?;
+            let rewritten = production::remove_host_member(&root, &disk_id)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"disk_id": disk_id, "rewritten_files": rewritten})
-                )?
+                json!({"disk_id": disk_id, "rewritten_objects": rewritten})
             );
         }
         Command::MarkDisk {
@@ -714,7 +762,9 @@ pub fn run() -> Result<()> {
             disk_id,
             status,
         } => {
-            ArgosFs::open(root)?.mark_disk(&disk_id, status)?;
+            let mut pool =
+                production::open_location(&root, false)?.context("not a segmented pool")?;
+            pool.mark_member_risk(&disk_id, status)?;
         }
         Command::SetHealth {
             root,
@@ -728,141 +778,116 @@ pub fn run() -> Result<()> {
             temperature_c,
             smart_status_failed,
         } => {
-            let fs = ArgosFs::open(root)?;
-            let meta = fs.metadata_snapshot();
-            let mut health = meta
-                .disks
-                .get(&disk_id)
-                .map(|disk| disk.health.clone())
-                .with_context(|| format!("unknown disk {disk_id}"))?;
-            let observations = crate::health::SmartCounterObservations {
-                reallocated_sectors: reallocated_sectors.is_some(),
-                crc_errors: crc_errors.is_some(),
-                io_errors: io_errors.is_some(),
-            };
-            if let Some(value) = reallocated_sectors {
-                health.reallocated_sectors = value;
-            }
-            if let Some(value) = pending_sectors {
-                health.pending_sectors = value;
-            }
-            if let Some(value) = crc_errors {
-                health.crc_errors = value;
-            }
-            if let Some(value) = io_errors {
-                health.io_errors = value;
-            }
-            if let Some(value) = latency_ms {
-                health.latency_ms = value;
-            }
-            if let Some(value) = wear_percent {
-                health.wear_percent = value;
-            }
-            if let Some(value) = temperature_c {
-                health.temperature_c = value;
-            }
-            if let Some(value) = smart_status_failed {
-                health.smart_status_failed = value;
-            }
-            fs.set_disk_health_overrides(&disk_id, health, observations)?;
+            let mut pool =
+                production::open_location(&root, false)?.context("not a segmented pool")?;
+            pool.set_member_health(&disk_id, |health| {
+                if let Some(value) = reallocated_sectors {
+                    health.reallocated_sectors = value;
+                }
+                if let Some(value) = pending_sectors {
+                    health.pending_sectors = value;
+                }
+                if let Some(value) = crc_errors {
+                    health.crc_errors = value;
+                }
+                if let Some(value) = io_errors {
+                    health.io_errors = value;
+                }
+                if let Some(value) = latency_ms {
+                    health.latency_ms = value;
+                }
+                if let Some(value) = wear_percent {
+                    health.wear_percent = value;
+                }
+                if let Some(value) = temperature_c {
+                    health.temperature_c = value;
+                }
+                if let Some(value) = smart_status_failed {
+                    health.smart_status_failed = value;
+                }
+            })?;
         }
         Command::Health { root } => {
-            let report = ArgosFs::open(root)?.health_report();
-            print_health_report(&report, json, false)?;
+            if let Some(pool) = production::open_location(&root, true)? {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"pool_uuid":pool.pool_uuid,"epoch":pool.metadata_epoch(),"members":pool.layout.devices,"available":pool.available,"degraded":pool.available.len()!=pool.layout.devices.len(),"capacity":pool.fs.capacity_usage()?,"metadata_address_bytes":pool.metadata_address_bytes(),"metadata_backed_bytes":pool.metadata_backed_bytes(),"disk_health":pool.member_health()?})
+                    )?
+                );
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::Fsck {
-            root,
+            mut root,
             storage,
             repair,
             remove_orphans,
         } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
+            let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
-            let fs = open_backend(
-                root,
-                storage.backend,
-                storage.images,
-                storage.devices,
-                repair || remove_orphans,
-            )?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let mut report = fs.fsck(repair, remove_orphans)?;
-            if repair || remove_orphans {
-                fs.sync()?;
-                report.journals_reset = fs.reset_stale_journals()?;
-                fs.finish_maintenance_verification(&mut report);
+            let mut pool = match root.as_deref() {
+                Some(location) => {
+                    production::open_location(location, true)?.context("not a segmented pool")?
+                }
+                None => production::open(storage, true)?,
+            };
+            if repair {
+                for (_, result) in pool.fs.repair_metadata_members()? {
+                    result.map_err(anyhow::Error::msg)?;
+                }
             }
-            print_fsck_report(&report, json)?;
+            if remove_orphans {
+                if pool.available.len() != pool.layout.devices.len() {
+                    bail!("orphan removal requires all configured members");
+                }
+                loop {
+                    pool.ensure_metadata_headroom(512)?;
+                    if pool.fs.recover_orphans("live", 128)? == 0 {
+                        break;
+                    }
+                }
+            }
+            let audit = pool.fs.audit()?;
+            let scrub = if repair {
+                Some(production::scrub(&mut pool)?)
+            } else {
+                None
+            };
+            if repair || remove_orphans {
+                pool.fs.sync()?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"metadata_audit":audit,"scrub":scrub}))?
+            );
+            if scrub.is_some_and(|p| p.failed != 0) {
+                bail!("scrub detected unrecoverable objects");
+            }
         }
         Command::Scrub {
-            root,
+            mut root,
             storage,
             member,
         } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
+            let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
-            let fs = open_backend(root, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let mut report = if let Some(member_id) = member {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "member-rebuild-start",
-                        "member": member_id,
-                        "warning": "targeted member rebuild; other shards are not verified"
-                    })
-                );
-                fs.repair_member_shards(&member_id, |done, total, report| {
-                    // Flush one durable progress record per batch. Long repairs
-                    // retain useful counters even when an external timeout
-                    // terminates the process before final JSON is printed.
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "event": "member-rebuild-progress",
-                            "member": member_id,
-                            "files_processed": done,
-                            "files_total": total,
-                            "files_repaired": report.repaired_files,
-                            "shards_reconstructed": report.reconstructed_shards,
-                            "repair_bytes_written": report.repair_bytes_written,
-                            "errors": report.errors.len()
-                        })
-                    );
-                })?
-            } else {
-                fs.scrub_with_progress(|done, total, report| {
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "event": "full-scrub-progress",
-                            "inodes_processed": done,
-                            "inodes_total": total,
-                            "files_checked": report.files_checked,
-                            "files_repaired": report.repaired_files,
-                            "shards_reconstructed": report.reconstructed_shards,
-                            "repair_bytes_written": report.repair_bytes_written,
-                            "errors": report.errors.len()
-                        })
-                    );
-                })?
-            };
-            fs.sync()?;
-            fs.finish_maintenance_verification(&mut report);
-            print_fsck_report(&report, json)?;
+            if storage.backend != BackendKind::Host {
+                let mut pool = production::open(storage, true)?;
+                if member.is_some() {
+                    bail!("use managed replace-members for missing members; targeted scrub is not yet exposed");
+                }
+                let progress = production::scrub(&mut pool)?;
+                println!("{}", serde_json::to_string_pretty(&progress)?);
+                if progress.failed != 0 {
+                    bail!("scrub detected unrecoverable objects");
+                }
+                return Ok(());
+            }
         }
         Command::Rebalance {
-            root,
+            mut root,
             storage,
             member,
             max_shards,
@@ -871,62 +896,63 @@ pub fn run() -> Result<()> {
             max_inode,
             prefer_data,
         } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
+            let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
-            if storage.backend != BackendKind::Host && member.is_none() {
-                bail!("raw/loop rebalance requires --member");
+            if path.is_some()
+                || min_inode.is_some()
+                || max_inode.is_some()
+                || prefer_data
+                || max_shards.is_some()
+            {
+                bail!("member/path/shard-filtered legacy rebalance is not supported by the object graph");
             }
-            if storage.backend == BackendKind::Host && member.is_some() {
-                bail!("--member is only supported for raw/loop storage");
+            let mut pool = match root.as_deref() {
+                Some(location) => {
+                    production::open_location(location, false)?.context("not a segmented pool")?
+                }
+                None => production::open(storage, false)?,
+            };
+            if member
+                .as_ref()
+                .is_some_and(|id| !pool.layout.devices.contains(id))
+            {
+                bail!("unknown member");
             }
-            let fs = open_backend(root, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            if let Some(member) = member {
-                let report = fs.rebalance_member_with_options(
-                    &member,
-                    max_shards.unwrap_or(usize::MAX),
-                    &crate::volume::MemberBalanceOptions {
-                        path,
-                        min_inode,
-                        max_inode,
-                        prefer_data,
-                    },
-                )?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                let rewritten = fs.rebalance()?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(
-                        &serde_json::json!({"rewritten_files": rewritten})
-                    )?
-                );
-            }
+            let rewritten = production::reencode(&mut pool, member.as_deref())?;
+            println!(
+                "{}",
+                json!({"rewritten_objects":rewritten,"layout":pool.layout})
+            );
         }
         Command::Reshape {
-            root,
+            mut root,
             storage,
             k,
             m,
             max_files,
         } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
+            let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
-            let fs = open_backend(root, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let report = fs.reshape_layout(k, m, max_files)?;
-            fs.sync()?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            if max_files.is_some() {
+                bail!("segmented reshape does not support a file-count budget");
+            }
+            let mut pool = match root.as_deref() {
+                Some(location) => {
+                    production::open_location(location, false)?.context("not a segmented pool")?
+                }
+                None => production::open(storage, false)?,
+            };
+            if k.checked_add(m) != Some(pool.layout.devices.len()) || k == 0 {
+                bail!("reshape must use every current member");
+            }
+            if pool.layout.data_shards != k || pool.layout.parity_shards != m {
+                pool = pool.reconfigure(&[], &[], u32::try_from(k)?, u32::try_from(m)?, None)?;
+            }
+            let migrated = production::reencode(&mut pool, None)?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"layout":pool.layout,"rewritten_objects":migrated})
+            );
         }
         Command::Autopilot {
             root,
@@ -936,87 +962,122 @@ pub fn run() -> Result<()> {
             explain,
             interval,
         } => loop {
-            let fs = ArgosFs::open(&root)?;
-            let autopilot_policy = load_autopilot_policy(&root, policy.as_deref())?;
-            let report = if dry_run || explain {
-                fs.autopilot_dry_run_with_policy(autopilot_policy)?
-            } else {
-                fs.autopilot_once_with_policy(autopilot_policy)?
-            };
-            print_autopilot_report(&report, json)?;
-            if once {
-                break;
+            if let Some(mut pool) = production::open_location(&root, true)? {
+                let autopilot_policy = load_autopilot_policy(&root, policy.as_deref())?;
+                let report =
+                    production::autopilot(&mut pool, &autopilot_policy, dry_run || explain)?;
+                print_autopilot_report(&report, json)?;
+                drop(pool);
+                if once || dry_run || explain {
+                    break;
+                }
+                thread::sleep(Duration::from_secs(interval));
+                continue;
             }
-            if dry_run || explain {
-                break;
-            }
-            thread::sleep(Duration::from_secs(interval));
+            return Err(not_segmented_pool(&root));
         },
         Command::Snapshot { root, name } => {
-            let path = ArgosFs::open(root)?.snapshot(&name)?;
-            println!("{}", path.display());
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.fork_view("live", &name, false)?;
+                println!("{name}");
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::EnableEncryption {
             root,
             passphrase,
             key_file,
             passphrase_stdin,
-            reencrypt,
+            reencrypt: _,
         } => {
-            let passphrase = load_passphrase(passphrase, key_file, passphrase_stdin)?;
-            let fs = ArgosFs::open(root)?;
-            fs.enable_encryption(&passphrase)?;
-            std::env::set_var("ARGOSFS_KEY", &passphrase);
-            let rewritten = if reencrypt { fs.rebalance()? } else { 0 };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"encryption_enabled": true, "rewritten_files": rewritten})
-                )?
-            );
+            let passphrase =
+                zeroize::Zeroizing::new(load_passphrase(passphrase, key_file, passphrase_stdin)?);
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                if pool.fs.active_key_epoch()?.is_some() {
+                    bail!("encryption is already enabled; use managed add-key-epoch for explicit rotation");
+                }
+                pool.ensure_metadata_headroom(512)?;
+                // A populated plaintext pool is converted in place by the
+                // ordinary resumable rekey sweep; an empty one simply gains
+                // its first epoch.
+                let layout = pool.layout.clone();
+                let report = pool.fs.convert_plaintext(&passphrase, layout)?;
+                pool.fs.sync()?;
+                println!(
+                    "{}",
+                    json!({
+                        "encryption_enabled": true,
+                        "active_key_epoch": report.epoch,
+                        // Conversion always rewrites the pre-existing
+                        // plaintext; `--reencrypt` is retained for
+                        // compatibility and no longer gates it.
+                        "rewritten_objects": report.rekeyed,
+                        "scanned_objects": report.scanned,
+                        "damaged_objects": report.damaged
+                    })
+                );
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::EncryptionStatus { root } => {
-            let meta = ArgosFs::open(root)?.metadata_snapshot();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "enabled": meta.encryption.enabled,
-                    "kdf": meta.encryption.kdf,
-                    "encrypted_blocks": meta
-                        .inodes
-                        .values()
-                        .flat_map(|inode| inode.blocks.iter())
-                        .filter(|block| block.encrypted)
-                        .count()
-                }))?
-            );
+            if let Some(pool) = production::open_location(&root, true)? {
+                let active = pool.fs.active_key_epoch()?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({"enabled":active.is_some(),"active_key_epoch":active,"registered_key_epochs":pool.fs.registered_key_epochs()?,"locked_key_epochs":pool.fs.locked_key_epochs()?})
+                    )?
+                );
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::SetIoMode {
             root,
             storage,
             mode,
-            direct_io,
-            no_zero_copy,
-            no_numa,
+            direct_io: _,
+            no_zero_copy: _,
+            no_numa: _,
         } => {
-            let storage = storage.resolve(BackendKind::Host)?;
-            validate_root_backend(root.as_deref(), storage.backend)?;
-            let fs = open_backend(root, storage.backend, storage.images, storage.devices, true)?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            fs.set_io_policy(
-                mode,
-                direct_io || mode == IoMode::Direct,
-                !no_zero_copy,
-                !no_numa,
-            )?;
+            // ROOT is a pool selector file, a segmented host directory, or
+            // absent with --images/--devices.
+            let storage = storage.resolve(BackendKind::LoopBlock)?;
+            // The certified engine has one data path: direct, read-back-verified
+            // I/O with no zero-copy or NUMA placement policy to tune. Report
+            // that instead of pretending a knob was stored.
+            let mut pool = match root.as_deref() {
+                Some(location) => {
+                    production::open_location(location, false)?.context("not a segmented pool")?
+                }
+                None => production::open(storage, false)?,
+            };
+            pool.fs.sync()?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&fs.metadata_snapshot().config)?
+                json!({
+                    "io_mode": match mode {
+                        IoMode::Buffered => "buffered",
+                        IoMode::Direct => "direct",
+                        IoMode::IoUring => "io-uring",
+                    },
+                    "tunable": false,
+                    "data_path": "certified direct I/O with readback verification",
+                    "zero_copy": false,
+                    "numa_placement": false,
+                    "note": "the segmented engine has no configurable I/O transport"
+                })
             );
         }
         Command::Prometheus { root, listen } => {
-            let fs = ArgosFs::open(root)?;
-            metrics::serve(fs, &listen)?;
+            if let Some(pool) = production::open_location(&root, true)? {
+                metrics::serve(crate::Volume::from_pool(pool), &listen)?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::SetPosixAcl {
             root,
@@ -1024,71 +1085,107 @@ pub fn run() -> Result<()> {
             acl,
             default_acl,
         } => {
-            let fs = ArgosFs::open(root)?;
-            fs.set_posix_acl_path(&path, default_acl, acl::parse_posix_acl(&acl)?)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                let name = if default_acl {
+                    acl::POSIX_ACL_DEFAULT_XATTR
+                } else {
+                    acl::POSIX_ACL_ACCESS_XATTR
+                };
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.setxattr(
+                    "live",
+                    id,
+                    name,
+                    &acl::posix_acl_to_xattr(&acl::parse_posix_acl(&acl)?),
+                )?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::GetPosixAcl {
             root,
             path,
             default_acl,
         } => {
-            let fs = ArgosFs::open(root)?;
-            let acl = fs
-                .get_posix_acl_path(&path, default_acl)?
-                .unwrap_or_default();
-            println!("{}", acl::format_posix_acl(&acl));
+            if let Some(pool) = production::open_location(&root, true)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                let name = if default_acl {
+                    acl::POSIX_ACL_DEFAULT_XATTR
+                } else {
+                    acl::POSIX_ACL_ACCESS_XATTR
+                };
+                let acl = match pool.fs.getxattr("live", id, name) {
+                    Ok(bytes) => acl::parse_posix_acl_xattr(&bytes)?,
+                    Err(ArgosError::NoData(_)) => Default::default(),
+                    Err(e) => return Err(e.into()),
+                };
+                println!("{}", acl::format_posix_acl(&acl));
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::SetNfs4Acl {
             root,
             path,
             acl_json,
         } => {
-            let fs = ArgosFs::open(root)?;
-            let acl_json = load_inline_or_file(&acl_json)?;
-            fs.set_nfs4_acl_path(&path, acl::parse_nfs4_acl_json(&acl_json)?)?;
+            if let Some(mut pool) = production::open_location(&root, false)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                pool.ensure_metadata_headroom(512)?;
+                pool.fs.setxattr(
+                    "live",
+                    id,
+                    acl::NFS4_ACL_XATTR,
+                    &serde_json::to_vec(&acl::parse_nfs4_acl_json(&load_inline_or_file(
+                        &acl_json,
+                    )?)?)?,
+                )?;
+                return Ok(());
+            }
+            return Err(not_segmented_pool(&root));
         }
         Command::GetNfs4Acl { root, path } => {
-            let fs = ArgosFs::open(root)?;
-            let acl = fs.get_nfs4_acl_path(&path)?.unwrap_or_default();
-            println!("{}", acl::nfs4_to_json(&acl)?);
-        }
-        Command::VerifyJournal { root, storage } => {
-            let default_backend = if root.is_some() {
-                BackendKind::Host
-            } else {
-                BackendKind::LoopBlock
-            };
-            let storage = storage.resolve(default_backend)?;
-            validate_root_backend(root.as_deref(), storage.backend)?;
-            let fs = open_backend(
-                root,
-                storage.backend,
-                storage.images,
-                storage.devices,
-                false,
-            )?;
-            validate_requested_pool(&fs, storage.pool.as_deref())?;
-            let report = fs.transaction_report()?;
-            print_transaction_report(&report, json)?;
-            if report.invalid_entries > 0 || report.double_write_mismatches > 0 {
-                bail!(
-                    "journal verification failed: invalid_entries={} double_write_mismatches={}",
-                    report.invalid_entries,
-                    report.double_write_mismatches
-                );
+            if let Some(pool) = production::open_location(&root, true)? {
+                let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
+                let acl = match pool.fs.getxattr("live", id, acl::NFS4_ACL_XATTR) {
+                    Ok(bytes) => serde_json::from_slice(&bytes)?,
+                    Err(ArgosError::NoData(_)) => Default::default(),
+                    Err(e) => return Err(e.into()),
+                };
+                println!("{}", acl::nfs4_to_json(&acl)?);
+                return Ok(());
             }
+            return Err(not_segmented_pool(&root));
+        }
+        Command::VerifyJournal { mut root, storage } => {
+            let storage = storage.resolve_location(&mut root)?;
+            validate_root_backend(root.as_deref(), storage.backend)?;
+            let pool = match root.as_deref() {
+                Some(location) => {
+                    production::open_location(location, true)?.context("not a segmented pool")?
+                }
+                None => production::open(storage, true)?,
+            };
+            pool.fs.audit()?;
+            println!(
+                "{}",
+                json!({"metadata_source":"certified-root","last_valid_txid":pool.fs.txid(),"invalid_entries":0,"verified":true})
+            );
         }
         Command::CompactJournal { root } => {
-            journal::compact_journal(&root)?;
-            let report = ArgosFs::audit_transactions(root)?;
-            print_transaction_report(&report, json)?;
-            if report.invalid_entries > 0 || report.double_write_mismatches > 0 {
-                bail!(
-                    "journal verification failed after compaction: invalid_entries={} double_write_mismatches={}",
-                    report.invalid_entries,
-                    report.double_write_mismatches
+            if let Some(pool) = production::open_location(&root, false)? {
+                let pool = pool.compact_metadata()?;
+                println!(
+                    "{}",
+                    json!({"epoch":pool.metadata_epoch(),"txid":pool.fs.txid(),"metadata_backed_bytes":pool.metadata_backed_bytes()})
                 );
+                return Ok(());
             }
+            bail!(
+                "{} is not a segmented pool; legacy journals are not supported",
+                root.display()
+            );
         }
     }
     Ok(())
@@ -1179,7 +1276,7 @@ fn run_cache_command(command: CacheCommand, json: bool) -> Result<()> {
             }
         }
         CacheCommand::Clear { pool, cache_dir } => {
-            let base = cache_dir.unwrap_or_else(ArgosFs::default_cache_base);
+            let base = cache_dir.unwrap_or_else(crate::cache::default_raw_cache_base);
             let removed = crate::cache::clear_cache_dir(&base, &pool)?;
             if structured_json_requested(json) {
                 println!(
@@ -1269,8 +1366,8 @@ fn cache_context(
     let base = match cache_dir {
         Some(dir) => dir,
         None => match backend {
-            BackendKind::LoopBlock => ArgosFs::loop_cache_base(&paths),
-            BackendKind::RawBlock | BackendKind::Host => ArgosFs::default_cache_base(),
+            BackendKind::LoopBlock => crate::cache::loop_cache_base(&paths),
+            BackendKind::RawBlock | BackendKind::Host => crate::cache::default_raw_cache_base(),
         },
     };
     let attached = if paths.is_empty() {
@@ -1303,43 +1400,16 @@ fn cache_storage(storage: &BackendArgs) -> Result<(BackendKind, Vec<PathBuf>)> {
     Ok((resolved.backend, paths))
 }
 
-fn open_backend(
-    root: Option<PathBuf>,
-    backend: BackendKind,
-    images: Vec<PathBuf>,
-    devices: Vec<PathBuf>,
-    write: bool,
-) -> Result<ArgosFs> {
-    Ok(match backend {
-        BackendKind::Host => ArgosFs::open(root.context("host backend requires ROOT")?)?,
-        BackendKind::LoopBlock => ArgosFs::open_loop(
-            &require_paths(images, "loop backend requires --images")?,
-            write,
-        )?,
-        BackendKind::RawBlock => ArgosFs::open_raw(
-            &require_paths(devices, "raw backend requires --devices")?,
-            write,
-        )?,
-    })
+/// The retired directory format can no longer be opened. Every caller that
+/// still reached this fallback had already tried the certified handle, so the
+/// only honest outcome is a clear error instead of a misleading format error
+/// from a reader that can never succeed.
+fn not_segmented_pool(root: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} is not a segmented pool; run `argosfs mkfs` or pass a pool selector JSON",
+        root.display()
+    )
 }
-
-fn open_backend_for_preflight(
-    backend: BackendKind,
-    images: Vec<PathBuf>,
-    devices: Vec<PathBuf>,
-) -> Result<(ArgosFs, Option<TransactionReport>)> {
-    let paths = match backend {
-        BackendKind::LoopBlock => require_paths(images, "loop backend requires --images")?,
-        BackendKind::RawBlock => require_paths(devices, "raw backend requires --devices")?,
-        BackendKind::Host => {
-            return open_backend(None, backend, images, devices, false).map(|fs| (fs, None))
-        }
-    };
-    Ok(ArgosFs::open_block_backend_with_report(
-        backend, &paths, false,
-    )?)
-}
-
 fn import_args(
     backend: BackendKind,
     args: Vec<PathBuf>,
@@ -1388,23 +1458,6 @@ fn export_args(backend: BackendKind, args: Vec<PathBuf>) -> Result<(Option<PathB
 fn path_to_cli_string(path: &Path) -> String {
     path.as_os_str().to_string_lossy().to_string()
 }
-
-fn validate_requested_pool(fs: &ArgosFs, pool: Option<&str>) -> Result<()> {
-    let Some(pool) = pool else {
-        return Ok(());
-    };
-    let meta = fs.metadata_snapshot();
-    if meta.uuid == pool || meta.raw_pool.pool_name == pool {
-        Ok(())
-    } else {
-        bail!(
-            "opened ArgosFS pool is {} ({}) but --pool requested {pool}",
-            meta.uuid,
-            meta.raw_pool.pool_name
-        )
-    }
-}
-
 fn root_mount_options(mut options: Vec<String>) -> Vec<String> {
     let has_acl = options
         .iter()
@@ -1412,13 +1465,13 @@ fn root_mount_options(mut options: Vec<String>) -> Vec<String> {
     if !has_acl {
         options.push("allow_other".to_string());
     }
-    // fuser defaults FUSE mounts to nosuid. A system root must explicitly
+    // The native FUSE transport defaults mounts to nosuid. A system root must explicitly
     // opt back into suid semantics so the VFS can honor setuid/setgid bits
     // and security.capability file capabilities (for example snap-confine).
     let has_suid_policy = options
         .iter()
         .any(|option| option == "suid" || option == "nosuid");
-    if !has_suid_policy {
+    if !has_suid_policy && unsafe { libc::geteuid() } == 0 {
         options.push("suid".to_string());
     }
     options
@@ -1455,15 +1508,6 @@ fn load_inline_or_file(value: &str) -> Result<String> {
         Ok(fs::read_to_string(path)?)
     } else {
         Ok(value.to_string())
-    }
-}
-
-fn kind_name(kind: &NodeKind) -> &'static str {
-    match kind {
-        NodeKind::File => "file",
-        NodeKind::Directory => "dir",
-        NodeKind::Symlink => "symlink",
-        NodeKind::Special => "special",
     }
 }
 
@@ -1578,103 +1622,6 @@ fn autopilot_summary_lines(report: &serde_json::Value) -> Vec<String> {
 
 fn structured_json_requested(explicit_json: bool) -> bool {
     explicit_json || !io::stdout().is_terminal()
-}
-
-fn print_health_report(
-    report: &HealthReport,
-    explicit_json: bool,
-    json_when_redirected: bool,
-) -> Result<()> {
-    if explicit_json || (json_when_redirected && !io::stdout().is_terminal()) {
-        println!("{}", serde_json::to_string_pretty(report)?);
-        return Ok(());
-    }
-    println!(
-        "volume {}: txid={} files={} directories={} devices={} io={:?} encryption={}",
-        report.volume_uuid,
-        report.txid,
-        report.files,
-        report.directories,
-        report.disks.len(),
-        report.io_mode,
-        report.encryption_enabled
-    );
-    println!(
-        "  metadata inodes={} estimated_rss={} MiB inode_limit={}",
-        report.metadata_inodes,
-        report.metadata_estimated_rss_bytes / (1024 * 1024),
-        report
-            .metadata_inode_limit
-            .map_or_else(|| "unlimited".to_string(), |n| n.to_string())
-    );
-    for disk in &report.disks {
-        println!(
-            "  {} status={:?} tier={:?} used={}/{} risk={:.2} predicted_failure={}",
-            disk.id,
-            disk.status,
-            disk.tier,
-            disk.used_bytes,
-            disk.capacity_bytes,
-            disk.risk_score,
-            disk.predicted_failure
-        );
-    }
-    Ok(())
-}
-
-fn print_fsck_report(report: &FsckReport, explicit_json: bool) -> Result<()> {
-    if structured_json_requested(explicit_json) {
-        println!("{}", serde_json::to_string_pretty(report)?);
-        return Ok(());
-    }
-    println!(
-        "checked files={} directories={} damaged={} repaired={} unrecoverable={} missing_shards={} checksum_errors={} shard_read_retries={} shard_read_recovered={} orphans={} orphan_extent_bytes={} reclaimed_extent_bytes={} journals_reset={} write_verify_checks={} write_verify_retries={} write_verify_failures={} write_verify_skipped={}",
-        report.files_checked,
-        report.directories_checked,
-        report.damaged_files,
-        report.repaired_files,
-        report.unrecoverable_files,
-        report.missing_shards,
-        report.checksum_errors,
-        report.shard_read_retries,
-        report.shard_read_recovered,
-        report.orphan_shards,
-        report.orphan_extent_bytes,
-        report.reclaimed_extent_bytes,
-        report.journals_reset,
-        report.write_verify_checks,
-        report.write_verify_retries,
-        report.write_verify_failures,
-        report.write_verify_skipped
-    );
-    for error in &report.errors {
-        eprintln!("error: {error}");
-    }
-    Ok(())
-}
-
-fn print_transaction_report(report: &TransactionReport, explicit_json: bool) -> Result<()> {
-    if structured_json_requested(explicit_json) {
-        println!("{}", serde_json::to_string_pretty(report)?);
-        return Ok(());
-    }
-    println!(
-        "journal valid={} invalid={} last_txid={} generation={} replayed={} metadata_source={} quorum={}",
-        report.valid_entries,
-        report.invalid_entries,
-        report.last_valid_txid,
-        report.last_valid_generation,
-        report.replayed,
-        report.selected_metadata_source,
-        report
-            .raw_journal_quorum
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "n/a".to_string())
-    );
-    for error in &report.errors {
-        eprintln!("error: {error}");
-    }
-    Ok(())
 }
 
 fn print_preflight_report(report: &rootfs::RootPreflightReport, explicit_json: bool) -> Result<()> {

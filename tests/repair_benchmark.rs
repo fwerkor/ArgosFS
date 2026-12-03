@@ -1,98 +1,102 @@
-//! Reproducible 9-member (4+4, one spare) shard-rebuild I/O benchmark.
+//! Reproducible 4+4 pool, eight active members and one blank replacement.
 //! Run: cargo test --test repair_benchmark -- --ignored --nocapture --test-threads=1
-
-use argosfs::{ArgosFs, Compression, DiskStatus, VolumeConfig};
+use argosfs::storage::raw::managed_pool::ManagedPool;
+use argosfs::{BackendKind, Compression, Volume};
 use std::time::Instant;
 
+fn payload(i: usize) -> Vec<u8> {
+    (0..65536usize)
+        .map(|j| ((j.wrapping_mul(17) + i.wrapping_mul(23)) % 251) as u8)
+        .collect()
+}
+
 #[test]
-#[ignore = "explicit benchmark; 151 files and fault injection"]
+#[ignore = "explicit benchmark; 151 files and physical replacement"]
 fn nine_member_4_plus_4_rebuild_151_files() {
     let root = tempfile::tempdir().unwrap();
-    let fs = ArgosFs::create(
-        root.path(),
-        VolumeConfig {
-            k: 4,
-            m: 4,
-            chunk_size: 4096,
-            compression: Compression::None,
-            ..VolumeConfig::default()
-        },
-        9,
-        false,
+    let paths: Vec<_> = (0..9)
+        .map(|i| {
+            let p = root.path().join(format!("disk-{i}.img"));
+            std::fs::File::create(&p)
+                .unwrap()
+                .set_len(256 * 1024 * 1024)
+                .unwrap();
+            p
+        })
+        .collect();
+    let fs = Volume::format(
+        BackendKind::LoopBlock,
+        &paths[..8],
+        4,
+        4,
+        "repair-benchmark",
     )
     .unwrap();
+    fs.set_compression(Compression::None, 0).unwrap();
     let files: usize = std::env::var("ARGOSFS_REPAIR_BENCH_FILES")
         .ok()
-        .and_then(|value| value.parse().ok())
+        .and_then(|v| v.parse().ok())
         .unwrap_or(151);
-    const SIZE: usize = 64 * 1024;
+    assert!(files > 0);
+    let mut before = Vec::new();
     for i in 0..files {
-        let data = (0..SIZE)
-            .map(|j| ((j.wrapping_mul(17) + i.wrapping_mul(23)) % 251) as u8)
-            .collect::<Vec<_>>();
-        fs.write_file(&format!("/f-{i:03}"), &data, 0o600).unwrap();
+        let name = format!("/f-{i:03}");
+        fs.write_file(&name, &payload(i), 0o600).unwrap();
+        let id = fs.resolve_path(&name, false).unwrap();
+        let object = fs.file_object(id, 0).unwrap().unwrap();
+        before.push((id, object));
     }
-    let before = fs.metadata_snapshot();
-    let first = before
-        .inodes
-        .values()
-        .find(|inode| inode.blocks.iter().any(|block| !block.shards.is_empty()))
+    let failed_disk = before[0].1.placement.encoding.shards[0].disk_id.clone();
+    let failed_path = fs
+        .inspect(|p| {
+            Ok(p.member_devices()?
+                .into_iter()
+                .find(|d| d.device_id == failed_disk)
+                .unwrap()
+                .path)
+        })
         .unwrap();
-    let failed_disk = first.blocks[0].shards[0].disk_id.clone();
-    fs.mark_disk(&failed_disk, DiskStatus::Removed).unwrap();
-
+    fs.sync().unwrap();
+    drop(fs);
+    let mut active: Vec<_> = paths[..8]
+        .iter()
+        .filter(|p| **p != failed_path)
+        .cloned()
+        .collect();
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &active, true).unwrap();
     let started = Instant::now();
-    let report = fs.scrub().unwrap();
+    let (pool, report) = pool
+        .replace_missing(&failed_disk, paths[8].clone())
+        .unwrap();
     let elapsed = started.elapsed();
-    assert_eq!(report.unrecoverable_files, 0, "{report:?}");
-    assert_eq!(report.files_checked, files as u64, "{report:?}");
-    assert_eq!(report.repaired_files, report.damaged_files, "{report:?}");
-    let after = fs.metadata_snapshot();
-    let mut changed_files = 0usize;
-    let mut changed_stripes = 0usize;
-    let mut changed_shards = 0usize;
-    let mut written_payload_bytes = 0usize;
-    for (id, old_inode) in before.inodes.iter() {
-        if old_inode.blocks.is_empty() {
-            continue;
-        }
-        let new_inode = &after.inodes[id];
-        assert_eq!(new_inode.blocks.len(), old_inode.blocks.len());
-        let mut file_changed = false;
-        for (old, new) in old_inode.blocks.iter().zip(&new_inode.blocks) {
-            assert_eq!(old.raw_offset, new.raw_offset);
-            assert_eq!(old.raw_sha256, new.raw_sha256);
-            let mut stripe_changed = false;
-            for shard in &new.shards {
-                let original = old
-                    .shards
-                    .iter()
-                    .find(|candidate| candidate.slot == shard.slot)
-                    .unwrap();
-                if original.disk_id != shard.disk_id
-                    || original.location != shard.location
-                    || original.relpath != shard.relpath
-                {
-                    changed_shards += 1;
-                    written_payload_bytes += shard.size;
-                    stripe_changed = true;
-                }
-            }
-            if stripe_changed {
-                file_changed = true;
-                changed_stripes += 1;
-            }
-        }
-        if file_changed {
-            changed_files += 1;
-        }
+    assert_eq!(report.objects, files as u64);
+    let expected_bytes: u64 = before
+        .iter()
+        .map(|(_, object)| {
+            object
+                .placement
+                .encoding
+                .shards
+                .iter()
+                .find(|s| s.disk_id == failed_disk)
+                .unwrap()
+                .size as u64
+        })
+        .sum();
+    assert_eq!(report.bytes, expected_bytes);
+    assert!(report.bytes > 0);
+    pool.fs.audit().unwrap();
+    drop(pool);
+    active.push(paths[8].clone());
+    let fs = Volume::open(BackendKind::LoopBlock, &active, false).unwrap();
+    for (i, (id, object)) in before.iter().enumerate() {
+        assert_eq!(fs.read_inode(*id).unwrap(), payload(i));
+        assert_eq!(
+            &fs.file_object(*id, 0).unwrap().unwrap(),
+            object,
+            "replacement changed authenticated logical placement"
+        );
     }
-    assert_eq!(changed_files as u64, report.repaired_files);
-    assert!(changed_shards > 0);
-    assert!(fs.fsck(false, false).unwrap().errors.is_empty());
-
-    println!(
-        "BENCH_RESULT {{\"files\":{files},\"file_size\":{SIZE},\"layout\":\"4+4\",\"members\":9,\"failed_disk\":\"{failed_disk}\",\"elapsed_ms\":{:.3},\"changed_files\":{changed_files},\"changed_stripes\":{changed_stripes},\"changed_shards\":{changed_shards},\"physical_payload_bytes_written\":{written_payload_bytes}}}",
-        elapsed.as_secs_f64() * 1000.0,
-    );
+    fs.inspect(|p| p.fs.audit()).unwrap();
+    println!("BENCH_RESULT {{\"files\":{files},\"file_size\":65536,\"layout\":\"4+4\",\"members\":9,\"failed_disk\":\"{failed_disk}\",\"elapsed_ms\":{:.3},\"rebuilt_objects\":{},\"physical_payload_bytes_written\":{}}}",elapsed.as_secs_f64()*1000.0,report.objects,report.bytes);
 }

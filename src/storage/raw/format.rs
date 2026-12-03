@@ -1,7 +1,6 @@
 use super::wire::{self, put_u32, put_u64};
 use crate::error::{ArgosError, Result};
 use crate::types::RAW_FORMAT_VERSION;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const PROTECTIVE_HEADER_OFFSET: u64 = 0;
@@ -17,22 +16,10 @@ pub const DATA_REGION_OFFSET: u64 = 16 * 1024 * 1024;
 pub const BACKUP_REGION_SIZE: u64 = 1024 * 1024;
 const LARGE_LAYOUT_MIN_DEVICE_BYTES: u64 = 128 * 1024 * 1024;
 const LARGE_JOURNAL_REGION_SIZE: u64 = 8 * 1024 * 1024;
-const LARGE_METADATA_REGION_SIZE: u64 = 64 * 1024 * 1024;
 const LARGE_METADATA_REGION_MAX_SIZE: u64 = 1024 * 1024 * 1024;
-// The metadata region holds the JSON inode table twice (current checkpoint and
-// mirror).  A fixed 64 MiB region only leaves about 32 MiB for the inode table,
-// which a normal home directory can exhaust after roughly 40,000 small files.
-// Scale the region with the device so larger cards do not run out of metadata
-// long before they run out of data space.
+// Initial backing is modest; certified segments grow as metadata demand rises.
+// Leave space for a disjoint bank during the first topology transition.
 const METADATA_CAPACITY_DIVISOR: u64 = 64;
-// Paged metadata stores one authenticated record per inode, directory entry,
-// extended attribute and data block, in 4 KiB COW pages. The legacy JSON
-// checkpoint region was never sized for that record density: the capacity/64
-// default was exhausted after about 84k inodes on a 32 GB member. Reserve a
-// twelfth of the member instead, bounded so large cards keep most of their
-// space for data.
-const PAGED_METADATA_CAPACITY_DIVISOR: u64 = 12;
-const PAGED_METADATA_REGION_MAX_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 pub const SUPERBLOCK_SIZE: usize = 4096;
 pub const DEVICE_LABEL_SIZE: usize = 4096;
 pub const MIN_DEVICE_BYTES: u64 = 20 * 1024 * 1024;
@@ -56,6 +43,33 @@ pub const REQUIRED_FEATURE_PAGED_METADATA: u64 = 1 << 3;
 pub const REQUIRED_FEATURE_PAGED_MIGRATION: u64 = 1 << 4;
 /// Configuration epochs and joint quorum certificates.
 pub const REQUIRED_FEATURE_PAGED_TOPOLOGY: u64 = 1 << 5;
+/// Development-only V3 metadata format, not enabled by normal mkfs.
+pub const REQUIRED_FEATURE_METADATA_V3: u64 = 1 << 6;
+/// Disk-resident managed object format. Other volume paths must refuse it.
+pub const REQUIRED_FEATURE_MANAGED_METADATA: u64 = 1 << 7;
+/// Managed metadata configuration epoch voting.
+pub const REQUIRED_FEATURE_MANAGED_EPOCHS: u64 = 1 << 8;
+/// Identity-bound joint configuration votes for managed pools.
+pub const REQUIRED_FEATURE_MANAGED_TOPOLOGY: u64 = 1 << 9;
+/// Replacement identities and predecessor-bound topology recovery.
+pub const REQUIRED_FEATURE_MANAGED_REPLACEMENT: u64 = 1 << 10;
+/// Identity-bound replacement of multiple missing members.
+pub const REQUIRED_FEATURE_MANAGED_MULTI_REPLACEMENT: u64 = 1 << 11;
+/// Authenticated logical allocation aggregates in block descriptors.
+pub const REQUIRED_FEATURE_MANAGED_BLOCK_AGGREGATES: u64 = 1 << 12;
+/// Stable logical metadata address space backed by append-only segments.
+pub const REQUIRED_FEATURE_MANAGED_SEGMENTS: u64 = 1 << 13;
+/// Ordered ACLs are enforced by the managed frontend, never ignored by older readers.
+pub const REQUIRED_FEATURE_MANAGED_ORDERED_ACL: u64 = 1 << 14;
+/// Member-wide logical metadata addressing, independent of initial segment size.
+pub const REQUIRED_FEATURE_MANAGED_FULL_ADDRESS: u64 = 1 << 15;
+/// Enlarged bootstrap catalog and compressed configuration descriptors.
+pub const REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH: u64 = 1 << 16;
+/// Fixed bootstrap mirror and separate expandable virtual metadata banks.
+pub const REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS: u64 = 1 << 17;
+/// Configuration votes may reference authenticated external payload extents.
+pub const REQUIRED_FEATURE_MANAGED_ELASTIC_VOTES: u64 = 1 << 18;
+pub(crate) const FIXED_BACKUP_SUPERBLOCK_OFFSET: u64 = 8 * 1024;
 /// Bits 8..15 of optional feature flags identify the erasure-code wire format.
 /// Zero is the implicit legacy ID used by superblocks formatted before #259.
 /// Both IDs currently use byte-identical GF(2^8) systematic Vandermonde parity.
@@ -70,15 +84,28 @@ const SUPPORTED_REQUIRED_FEATURE_FLAGS: u64 = REQUIRED_FEATURE_DELTA_INTEGRITY
     | REQUIRED_FEATURE_JOURNAL_COMPRESSION
     | REQUIRED_FEATURE_PAGED_METADATA
     | REQUIRED_FEATURE_PAGED_MIGRATION
-    | REQUIRED_FEATURE_PAGED_TOPOLOGY;
+    | REQUIRED_FEATURE_PAGED_TOPOLOGY
+    | REQUIRED_FEATURE_METADATA_V3
+    | REQUIRED_FEATURE_MANAGED_METADATA
+    | REQUIRED_FEATURE_MANAGED_EPOCHS
+    | REQUIRED_FEATURE_MANAGED_TOPOLOGY
+    | REQUIRED_FEATURE_MANAGED_REPLACEMENT
+    | REQUIRED_FEATURE_MANAGED_MULTI_REPLACEMENT
+    | REQUIRED_FEATURE_MANAGED_BLOCK_AGGREGATES
+    | REQUIRED_FEATURE_MANAGED_SEGMENTS
+    | REQUIRED_FEATURE_MANAGED_ORDERED_ACL
+    | REQUIRED_FEATURE_MANAGED_FULL_ADDRESS
+    | REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH
+    | REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS
+    | REQUIRED_FEATURE_MANAGED_ELASTIC_VOTES;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RawRegion {
     pub offset: u64,
     pub length: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RawSuperblock {
     pub pool_uuid: Uuid,
     pub device_uuid: Uuid,
@@ -126,68 +153,6 @@ impl RawSuperblock {
         capacity: u64,
         label: String,
     ) -> Result<Self> {
-        Self::new_with_layout(
-            pool_uuid,
-            device_uuid,
-            disk_id,
-            disk_index,
-            k,
-            m,
-            chunk_size,
-            capacity,
-            label,
-            false,
-        )
-    }
-
-    /// Build a superblock with a metadata reserve sized for the selected
-    /// persistent metadata format. Paged pools need substantially more
-    /// reserved space than the legacy checkpoint format.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_layout(
-        pool_uuid: Uuid,
-        device_uuid: Uuid,
-        disk_id: String,
-        disk_index: u32,
-        k: u32,
-        m: u32,
-        chunk_size: u64,
-        capacity: u64,
-        label: String,
-        paged: bool,
-    ) -> Result<Self> {
-        Self::new_with_layout_and_metadata(
-            pool_uuid,
-            device_uuid,
-            disk_id,
-            disk_index,
-            k,
-            m,
-            chunk_size,
-            capacity,
-            label,
-            paged,
-            None,
-        )
-    }
-
-    /// Build a superblock and optionally override the per-member metadata
-    /// region size. The override is used by `mkfs --arena-size` for paged
-    /// pools so a namespace can be sized beyond the capacity-derived default.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_layout_and_metadata(
-        pool_uuid: Uuid,
-        device_uuid: Uuid,
-        disk_id: String,
-        disk_index: u32,
-        k: u32,
-        m: u32,
-        chunk_size: u64,
-        capacity: u64,
-        label: String,
-        paged: bool,
-        metadata_bytes: Option<u64>,
-    ) -> Result<Self> {
         if k == 0 || k.checked_add(m).is_none() || chunk_size == 0 {
             return Err(ArgosError::Invalid(
                 "invalid raw erasure layout or chunk size".to_string(),
@@ -208,17 +173,10 @@ impl RawSuperblock {
                 "device too small for raw ArgosFS layout: {capacity} bytes, need at least {MIN_DEVICE_BYTES}"
             )));
         }
-        let regions = raw_regions_for_capacity_mode(capacity, paged, metadata_bytes)?;
+        let regions = raw_regions_for_capacity(capacity);
         let backup_superblock_offset =
             align_down(capacity.saturating_sub(BACKUP_REGION_SIZE), 4096);
         let data_end = backup_superblock_offset;
-        validate_region_order(
-            regions.journal,
-            regions.metadata,
-            regions.allocator,
-            regions.data,
-            backup_superblock_offset,
-        )?;
         if data_end <= regions.data.offset {
             return Err(ArgosError::Invalid(
                 "device has no usable data region after metadata layout".to_string(),
@@ -272,7 +230,7 @@ impl RawSuperblock {
         let mut out = [0u8; SUPERBLOCK_SIZE];
         out[..16].copy_from_slice(RAW_SUPER_MAGIC);
         put_u32(&mut out, 16, RAW_FORMAT_VERSION);
-        put_u32(&mut out, 20, 1);
+        put_u32(&mut out, 20, RAW_FORMAT_VERSION);
         put_u32(&mut out, 24, ENDIAN_MARKER);
         put_u64(&mut out, 32, self.generation);
         put_u64(&mut out, 40, self.feature_flags);
@@ -470,46 +428,12 @@ struct RawLayoutRegions {
     data: RawRegion,
 }
 
-fn large_metadata_region_size(capacity: u64, paged: bool) -> u64 {
-    let (divisor, max) = if paged {
-        (
-            PAGED_METADATA_CAPACITY_DIVISOR,
-            PAGED_METADATA_REGION_MAX_SIZE,
-        )
-    } else {
-        (METADATA_CAPACITY_DIVISOR, LARGE_METADATA_REGION_MAX_SIZE)
-    };
-    // A paged member needs a second arena of the same size to stage the next
-    // configuration. A 64 MiB floor on a 128 MiB member would reserve half of
-    // the device and leave no room for that staging arena, so every topology
-    // change (add/remove/replace/reshape) failed with DiskFull. The scaled
-    // default already leaves ample room above this threshold; only the floor
-    // forced the broken geometry. Keep the historical 64 MiB floor for the
-    // legacy checkpoint layout.
-    let min = if paged {
-        METADATA_REGION_SIZE
-    } else {
-        LARGE_METADATA_REGION_SIZE
-    };
-    let scaled = align_down(capacity / divisor, RAW_BLOCK_SIZE);
-    scaled.clamp(min, max)
+fn large_metadata_region_size(capacity: u64) -> u64 {
+    align_down(capacity / METADATA_CAPACITY_DIVISOR, RAW_BLOCK_SIZE)
+        .clamp(METADATA_REGION_SIZE, LARGE_METADATA_REGION_MAX_SIZE)
 }
 
-fn raw_regions_for_capacity_mode(
-    capacity: u64,
-    paged: bool,
-    metadata_bytes: Option<u64>,
-) -> Result<RawLayoutRegions> {
-    if let Some(length) = metadata_bytes {
-        validate_explicit_metadata_size(length)?;
-    }
-    let metadata_length = metadata_bytes.unwrap_or_else(|| {
-        if capacity >= LARGE_LAYOUT_MIN_DEVICE_BYTES {
-            large_metadata_region_size(capacity, paged)
-        } else {
-            METADATA_REGION_SIZE
-        }
-    });
+fn raw_regions_for_capacity(capacity: u64) -> RawLayoutRegions {
     if capacity >= LARGE_LAYOUT_MIN_DEVICE_BYTES {
         let journal = RawRegion {
             offset: JOURNAL_REGION_OFFSET,
@@ -517,63 +441,24 @@ fn raw_regions_for_capacity_mode(
         };
         let metadata = RawRegion {
             offset: journal.offset + journal.length,
-            length: metadata_length,
+            length: large_metadata_region_size(capacity),
         };
         let allocator = RawRegion {
-            offset: metadata
-                .offset
-                .checked_add(metadata.length)
-                .ok_or_else(|| ArgosError::Invalid("metadata region offset overflow".into()))?,
+            offset: metadata.offset + metadata.length,
             length: ALLOCATOR_REGION_SIZE,
         };
         let data = RawRegion {
-            offset: allocator
-                .offset
-                .checked_add(allocator.length)
-                .ok_or_else(|| ArgosError::Invalid("allocator region offset overflow".into()))?,
+            offset: allocator.offset + allocator.length,
             length: 0,
         };
-        return Ok(RawLayoutRegions {
+        return RawLayoutRegions {
             journal,
             metadata,
             allocator,
             data,
-        });
+        };
     }
-    // The small layout keeps the historical 1 MiB gap between the journal
-    // and metadata regions. An explicit arena size grows the metadata region
-    // from its usual offset and moves the allocator/data regions after it.
-    if metadata_bytes.is_some() {
-        let journal = RawRegion {
-            offset: JOURNAL_REGION_OFFSET,
-            length: JOURNAL_REGION_SIZE,
-        };
-        let metadata = RawRegion {
-            offset: METADATA_REGION_OFFSET,
-            length: metadata_length,
-        };
-        let allocator = RawRegion {
-            offset: metadata
-                .offset
-                .checked_add(metadata.length)
-                .ok_or_else(|| ArgosError::Invalid("metadata region offset overflow".into()))?,
-            length: ALLOCATOR_REGION_SIZE,
-        };
-        let data = RawRegion {
-            offset: allocator
-                .offset
-                .checked_add(allocator.length)
-                .ok_or_else(|| ArgosError::Invalid("allocator region offset overflow".into()))?,
-            length: 0,
-        };
-        return Ok(RawLayoutRegions {
-            journal,
-            metadata,
-            allocator,
-            data,
-        });
-    }
-    Ok(RawLayoutRegions {
+    RawLayoutRegions {
         journal: RawRegion {
             offset: JOURNAL_REGION_OFFSET,
             length: JOURNAL_REGION_SIZE,
@@ -590,16 +475,7 @@ fn raw_regions_for_capacity_mode(
             offset: DATA_REGION_OFFSET,
             length: 0,
         },
-    })
-}
-
-fn validate_explicit_metadata_size(bytes: u64) -> Result<()> {
-    if bytes < 64 * 1024 || !bytes.is_multiple_of(RAW_BLOCK_SIZE) {
-        return Err(ArgosError::Invalid(
-            "metadata arena size must be at least 64 KiB and a multiple of 4096 bytes".into(),
-        ));
     }
-    Ok(())
 }
 
 impl RawDeviceLabel {
@@ -684,11 +560,11 @@ fn validate_region(name: &str, region: RawRegion) -> Result<()> {
 }
 
 fn checksum_with_zeroed_field(bytes: &[u8], offset: usize, len: usize) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     hasher.update(&bytes[..offset]);
-    hasher.update(vec![0u8; len]);
+    hasher.update(&vec![0u8; len]);
     hasher.update(&bytes[offset + len..]);
-    hasher.finalize().into()
+    *hasher.finalize().as_bytes()
 }
 
 fn put_region(out: &mut [u8], offset: usize, region: RawRegion) {

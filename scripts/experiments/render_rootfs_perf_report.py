@@ -10,6 +10,7 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
+from perf_topologies import CASES, GROUPS, group, baseline as baseline_name
 
 METRICS = (
     ("large_write_mib_s", "Large write", "MiB/s"),
@@ -17,6 +18,13 @@ METRICS = (
     ("small_create_files_s", "Small create", "files/s"),
     ("small_stat_files_s", "Small stat", "files/s"),
 )
+EXTRA_METRICS = (
+    ("random_write_iops", "4 KiB random write", "IOPS"),
+    ("random_read_iops", "4 KiB random read", "IOPS"),
+    ("parallel_create_files_s", "4-worker create", "files/s"),
+    ("small_delete_files_s", "Small delete", "files/s"),
+)
+ALL_METRICS = METRICS + EXTRA_METRICS
 SCENARIO_ORDER = (
     "argosfs-loop-fuse-default",
     "argosfs-loop-fuse-strict",
@@ -83,14 +91,15 @@ def format_ratio(value: float, baseline: float) -> str:
 
 def ordered_scenarios(scenarios: set[str]) -> list[str]:
     known = [scenario for scenario in SCENARIO_ORDER if scenario in scenarios]
-    return known + sorted(scenarios.difference(known))
+    return known + [name for name in CASES if name in scenarios] + sorted(scenarios.difference(known).difference(CASES))
 
 
 def measured_scenarios(records: list[dict[str, Any]]) -> list[str]:
-    return ordered_scenarios({
-        str(record["scenario"])
-        for record in records if record.get("scenario") != "environment"
-    })
+    observed = {str(record["scenario"]) for record in records
+                if record.get("status") != "info"}
+    planned = {name for record in records if record.get("scenario") == "plan"
+               for name in record.get("requested", [])}
+    return ordered_scenarios(observed | planned)
 
 
 def sample_status(records: list[dict[str, Any]], scenario: str) -> str:
@@ -98,6 +107,10 @@ def sample_status(records: list[dict[str, Any]], scenario: str) -> str:
         record.get("status", "unknown") for record in records
         if record.get("scenario") == scenario
     ]
+    expected = next((record.get("iterations") for record in records
+                     if record.get("scenario") == "environment"), None)
+    if expected and len(statuses) < expected:
+        return "partial" if statuses else "missing"
     if statuses and all(status == "passed" for status in statuses):
         return "passed"
     if statuses and all(status == "skipped" for status in statuses):
@@ -116,95 +129,104 @@ def render_markdown(
     environment = next(
         (record for record in records if record.get("scenario") == "environment"), {}
     )
-    baseline = {
-        metric: median(aggregates["ext4-loop"][metric]) for metric, _, _ in METRICS
-    }
     scenarios = measured_scenarios(records)
     mode = environment.get("mode", "unknown")
-    iterations = environment.get(
-        "iterations",
-        max((int(record.get("iteration", 0)) for record in records), default=0),
-    )
-
+    iterations = environment.get("iterations", 0)
     lines = [
-        "# ArgosFS performance report",
-        "",
-        f"- Commit: `{commit}`" if commit else "- Commit: unknown",
-        f"- Mode: `{mode}`",
-        f"- Requested iterations: {iterations}",
+        "# ArgosFS performance report", "",
+        f"- Commit: `{commit or 'unknown'}`",
+        f"- Mode: **{mode}** · {iterations} requested repetitions",
         f"- Workload: {environment.get('file_mib', 'unknown')} MiB sequential file; "
         f"{environment.get('small_files', 'unknown')} small files",
-        f"- Runner: `{environment.get('platform', 'unknown')}`",
-        f"- Kernel: `{environment.get('kernel', 'unknown')}`",
-        f"- Logical CPUs: {environment.get('cpu_count', 'unknown')}",
+        f"- Runner: `{environment.get('platform', 'unknown')}` · "
+        f"{environment.get('cpu_count', 'unknown')} logical CPUs",
+        f"- CPU model: {environment.get('cpu_model', 'unknown')}",
         "",
-        "All values are medians. Ratios use the ext4 loop-image result from the same runner; higher is better.",
+        "Median throughput; higher is better. Parentheses show the ratio to a "
+        "baseline with the **same member count and nominal redundancy**: ext4 "
+        "(md RAID for multi-device cases), or OpenZFS for triple parity. "
+        "If there is no equivalent baseline or its sample is unavailable, no ratio is shown. "
+        "See the CPU model before comparing different CI runs.",
         "",
-        "| Filesystem mode | Status | Samples | Large write | vs ext4 | Large read | vs ext4 | Small create | vs ext4 | Small stat | vs ext4 |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "## Overview", "",
+        "| Topology | ArgosFS layout | Write (MiB/s) | Read (MiB/s) | Create (files/s) | Stat (files/s) |",
+        "|---|---|---:|---:|---:|---:|",
     ]
-    for scenario in scenarios:
-        sample_count = len(aggregates[scenario][METRICS[0][0]])
-        cells = [
-            SCENARIO_LABELS.get(scenario, scenario),
-            sample_status(records, scenario),
-            str(sample_count),
-        ]
-        for metric, _, unit in METRICS:
-            samples = aggregates[scenario][metric]
-            value = median(samples)
-            cells.extend(
-                [f"{format_value(value)} {unit}" if samples else "n/a",
-                 format_ratio(value, baseline[metric]) if samples else "n/a"]
-            )
+
+    def label(name):
+        if name in CASES:
+            case = CASES[name]
+            fs = {"argosfs": "ArgosFS", "zfs": "OpenZFS", "btrfs": "Btrfs",
+                  "ext4-md": "ext4 + md", "xfs-md": "XFS + md"}[case.fs]
+            return f"{fs} ({case.layout})"
+        return SCENARIO_LABELS.get(name, name)
+
+    def cell(name, metric, unit, ratio=True):
+        samples = aggregates[name][metric]
+        if not samples:
+            return "n/a"
+        value = median(samples)
+        reference = baseline_name(name)
+        base = aggregates[reference][metric] if reference else []
+        suffix = f" ({format_ratio(value, median(base))})" if ratio and base else ""
+        return f"{format_value(value)} {unit}{suffix}"
+
+    for topology, heading in GROUPS.items():
+        names = [name for name in scenarios if group(name) == topology]
+        if not names:
+            continue
+        argos = next((name for name in names if name == "argosfs-loop-fuse-default"
+                      or name in CASES and CASES[name].fs == "argosfs"), None)
+        cells = [heading, label(argos) if argos else "Not applicable"]
+        cells.extend(cell(argos, metric, unit) if argos else "—" for metric, _, unit in METRICS)
         lines.append("| " + " | ".join(cells) + " |")
 
-    lines.extend(
-        [
-            "",
-            "## Sample variability",
-            "",
-            "Coefficient of variation across iterations. Large values indicate runner noise or unstable behavior.",
-            "",
-            "| Filesystem mode | Large write | Large read | Small create | Small stat |",
-            "|---|---:|---:|---:|---:|",
-        ]
-    )
-    for scenario in scenarios:
-        cells = [SCENARIO_LABELS.get(scenario, scenario)]
-        cells.extend(
-            f"{variation(aggregates[scenario][metric]):.1f}%"
-            if aggregates[scenario][metric] else "n/a"
-            for metric, _, _ in METRICS
-        )
-        lines.append("| " + " | ".join(cells) + " |")
+    for topology, heading in GROUPS.items():
+        names = [name for name in scenarios if group(name) == topology]
+        if not names:
+            continue
+        lines.extend(["", f"## {heading}", "",
+                      "| Filesystem / layout | Status | Samples | Large write | Large read | Small create | Small stat |",
+                      "|---|---|---:|---:|---:|---:|---:|"])
+        for name in names:
+            cells = [label(name), sample_status(records, name),
+                     str(len(aggregates[name][METRICS[0][0]]))]
+            cells.extend(cell(name, metric, unit) for metric, _, unit in METRICS)
+            lines.append("| " + " | ".join(cells) + " |")
+        if any(aggregates[name][metric] for name in names for metric, _, _ in EXTRA_METRICS):
+            lines.extend(["", "<details><summary>Random I/O, concurrent creation and deletion</summary>", "",
+                          "| Filesystem / layout | 4 KiB write | 4 KiB read | 4-worker create | Delete |",
+                          "|---|---:|---:|---:|---:|"])
+            for name in names:
+                lines.append("| " + " | ".join([label(name), *(cell(name, metric, unit)
+                             for metric, _, unit in EXTRA_METRICS)]) + " |")
+            lines.extend(["", "</details>"])
+        lines.extend(["", "<details><summary>Sample variability (CV)</summary>", "",
+                      "| Filesystem / layout | " + " | ".join(title for _, title, _ in ALL_METRICS) + " |",
+                      "|---|" + "---:|" * len(ALL_METRICS)])
+        for name in names:
+            lines.append("| " + " | ".join([label(name), *(
+                f"{variation(aggregates[name][metric]):.1f}%" if len(aggregates[name][metric]) > 1 else "n/a"
+                for metric, _, _ in ALL_METRICS)]) + " |")
+        lines.extend(["", "</details>"])
 
-    non_passed = [
-        record for record in records if record.get("status") not in {"passed", "info"}
-    ]
-    if non_passed:
+    incomplete = [record for record in records if record.get("status") not in {"passed", "info"}]
+    missing = [name for name in scenarios if sample_status(records, name) in ("partial", "missing")]
+    if incomplete or missing:
         lines.extend(["", "## Incomplete samples", ""])
-        for record in non_passed:
-            lines.append(
-                f"- Iteration {record.get('iteration', '?')}, `{record.get('scenario', 'unknown')}`: "
-                f"{record.get('status', 'unknown')} — {record.get('reason', 'no reason')}"
-            )
-
-    lines.extend(
-        [
-            "",
-            "## Interpretation limits",
-            "",
-            "ArgosFS uses FUSE over a loop-backed image; ext4, XFS, Btrfs, and F2FS use kernel drivers over loop-backed images; "
-            "ZFS uses a single file-backed vdev (compression disabled). "
-            "These are single-device, same-runner comparisons, not RAID or production-device measurements. "
-            "Caching is not cleared between write and read phases. The comparison does not isolate FUSE, "
-            "cache behavior, encoding, journaling, or metadata costs.",
-            "",
-            "GitHub-hosted runners vary between executions. This report is diagnostic and is intentionally not a performance regression gate.",
-            "",
-        ]
-    )
+        for name in missing:
+            lines.append(f"- `{name}`: missing or incomplete repetitions")
+        for record in incomplete:
+            reason = str(record.get("reason", "no reason")).replace("\n", " ")
+            lines.append(f"- Iteration {record.get('iteration', '?')}, `{record.get('scenario')}`: "
+                         f"{record.get('status')} — {reason}")
+    lines.extend(["", "## Interpretation limits", "",
+        "- All devices are disposable files on the same runner storage; this measures software overhead, not physical-disk scaling.",
+        "- ArgosFS uses FUSE; native drivers have different caching and metadata policies. ZFS compression is off; Btrfs RAID5/6 uses mirrored metadata.",
+        "- Sequential and random reads are warm/buffered; writes include a final fsync, small-file creation/deletion does not. Random I/O is 4 KiB, queue depth 1; concurrent creation uses four workers.",
+        "- RAID parity/mirror groups compare nominal data redundancy, not identical crash semantics. md arrays are initialized with assume-clean on new zero-filled images.",
+        "- Hosted runner hardware varies. Results are diagnostic, not regression gates.",
+        ""])
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text("\n".join(lines), encoding="utf-8")
 
@@ -214,44 +236,24 @@ def render_csv(
     aggregates: dict[str, dict[str, list[float]]],
     output: Path,
 ) -> None:
-    baseline = {
-        metric: median(aggregates["ext4-loop"][metric]) for metric, _, _ in METRICS
-    }
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(
-            [
-                "scenario",
-                "status",
-                "samples",
-                *(
-                    column
-                    for metric, _, _ in METRICS
-                    for column in (
-                        f"{metric}_median",
-                        f"{metric}_vs_ext4",
-                        f"{metric}_cv_percent",
-                    )
-                ),
-            ]
-        )
+        writer.writerow(["scenario", "status", "samples", "topology", "baseline",
+                         *(column for metric, _, _ in ALL_METRICS for column in (
+                             f"{metric}_median", f"{metric}_vs_ext4",
+                             f"{metric}_cv_percent", f"{metric}_vs_topology_baseline"))])
         for scenario in measured_scenarios(records):
-            row: list[Any] = [
-                scenario,
-                sample_status(records, scenario),
-                len(aggregates[scenario][METRICS[0][0]]),
-            ]
-            for metric, _, _ in METRICS:
+            baseline = baseline_name(scenario)
+            row = [scenario, sample_status(records, scenario),
+                   len(aggregates[scenario][METRICS[0][0]]), group(scenario), baseline]
+            for metric, _, _ in ALL_METRICS:
                 samples = aggregates[scenario][metric]
                 value = median(samples)
-                row.extend(
-                    [
-                        value if samples else "",
-                        value / baseline[metric] if samples and baseline[metric] else "",
-                        variation(samples) if samples else "",
-                    ]
-                )
+                base = median(aggregates[baseline][metric]) if baseline else 0.0
+                ratio = value / base if samples and base else ""
+                row.extend([value if samples else "", ratio if group(scenario) == "single" else "",
+                            variation(samples) if len(samples) > 1 else "", ratio])
             writer.writerow(row)
 
 
@@ -271,14 +273,9 @@ def main() -> int:
         if record.get("status") != "passed":
             continue
         scenario = str(record.get("scenario", "unknown"))
-        for metric, _, _ in METRICS:
+        for metric, _, _ in ALL_METRICS:
             if metric in record:
                 aggregates[scenario][metric].append(float(record[metric]))
-
-    if not aggregates.get("ext4-loop"):
-        raise SystemExit("no successful ext4-loop sample was found")
-    if not any(scenario.startswith("argosfs-") for scenario in aggregates):
-        raise SystemExit("no successful ArgosFS sample was found")
 
     render_markdown(records, aggregates, args.markdown, args.commit)
     render_csv(records, aggregates, args.csv)

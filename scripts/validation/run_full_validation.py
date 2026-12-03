@@ -95,25 +95,6 @@ def make_dataset(dataset: Path) -> list[dict]:
     return rows
 
 
-def load_meta(volume: Path) -> dict:
-    return json.loads((volume / ".argosfs" / "meta.json").read_text(encoding="utf-8"))
-
-
-def corrupt_first_shard(volume: Path) -> Path:
-    meta = load_meta(volume)
-    for inode in meta["inodes"].values():
-        if inode.get("kind") == "file" and inode.get("blocks"):
-            shard = inode["blocks"][0]["shards"][0]
-            disk = meta["disks"][shard["disk_id"]]
-            disk_path = Path(disk["path"])
-            if not disk_path.is_absolute():
-                disk_path = volume / disk_path
-            shard_path = disk_path / shard["relpath"]
-            shard_path.write_bytes(b"validation-corruption")
-            return shard_path
-    raise RuntimeError("no shard found to corrupt")
-
-
 def free_tcp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -187,7 +168,14 @@ def main() -> int:
 
     cargo = Path.home() / ".cargo" / "bin" / "cargo"
     cargo_cmd = str(cargo) if cargo.exists() else "cargo"
-    manifest["steps"].append(run([cargo_cmd, "build"], repo, out / "logs"))
+    prebuilt = os.environ.get("ARGOSFS_CI_PREBUILT") == "1"
+    if prebuilt:
+        for executable in ("argosfs", "ci-lib-tests"):
+            path = repo / "target" / "debug" / executable
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise RuntimeError(f"missing prebuilt executable: {path}")
+    else:
+        manifest["steps"].append(run([cargo_cmd, "build"], repo, out / "logs"))
     binary = repo / "target" / "debug" / "argosfs"
     dataset_rows = make_dataset(dataset)
     (metrics / "datasets.json").write_text(json.dumps(dataset_rows, indent=2) + "\n", encoding="utf-8")
@@ -311,10 +299,31 @@ def main() -> int:
         run([str(binary), "encryption-status", str(volume)], repo, out / "logs", secure_env)
     )
 
+    # The retired on-disk JSON and journal crash hooks cannot exercise the
+    # certified engine. Run its real fault fixtures and retain their logs,
+    # including proof that each named test was discovered and executed.
+    for test_name in (
+        "managed_objects_certificate_failure_recovery_keeps_allocator_and_payload_atomic",
+        "managed_namespace_atomic_write_and_rename_recover_lost_certificate",
+        "managed_native_rs_reconstructs_snapshot_only_object_and_reencodes_layout",
+        "managed_degraded_mount_writes_and_scrubs_snapshot_only_objects",
+        "managed_member_evacuation_persists_exclusion_and_moves_historical_data",
+    ):
+        step = run(
+            [str(repo / "target" / "debug" / "ci-lib-tests"), test_name, "--nocapture"]
+            if prebuilt else [cargo_cmd, "test", "--locked", "--lib", test_name, "--", "--nocapture"],
+            repo, out / "logs",
+            {"RUST_MIN_STACK": os.environ.get("RUST_MIN_STACK", "8388608")} if prebuilt else None,
+        )
+        if "1 passed; 0 failed" not in step["stdout"]:
+            raise RuntimeError(f"required fault fixture did not pass: {test_name}")
+        manifest["steps"].append(step)
+
+    # This separate CLI overwrite verifies ordinary publication, not crash recovery.
     crash_old = dataset / "crash-old.txt"
     crash_new = dataset / "crash-new.txt"
-    crash_old.write_text("before injected crash\n", encoding="utf-8")
-    crash_new.write_text("after injected crash\n", encoding="utf-8")
+    crash_old.write_text("before overwrite\n", encoding="utf-8")
+    crash_new.write_text("after overwrite\n", encoding="utf-8")
     manifest["steps"].append(
         run(
             [str(binary), "put", str(volume), str(crash_old), "/data/crash.txt"],
@@ -323,17 +332,17 @@ def main() -> int:
             secure_env,
         )
     )
-    crash_env = {**secure_env, "ARGOSFS_CRASH_POINT": "after-journal"}
+    manifest["steps"].append(
+        run([str(binary), "snapshot", str(volume), "pre-overwrite"], repo, out / "logs", secure_env)
+    )
     manifest["steps"].append(
         run(
             [str(binary), "put", str(volume), str(crash_new), "/data/crash.txt"],
             repo,
             out / "logs",
-            crash_env,
-            expect_failure=True,
+            secure_env,
         )
     )
-    manifest["steps"].append(run([str(binary), "verify-journal", str(volume)], repo, out / "logs", secure_env))
     manifest["steps"].append(
         run(
             [str(binary), "get", str(volume), "/data/crash.txt", str(recovered / "crash.txt")],
@@ -342,17 +351,17 @@ def main() -> int:
             secure_env,
         )
     )
-    manifest["crash_replay_sha256"] = sha256(recovered / "crash.txt")
-
-    corrupt_path = corrupt_first_shard(volume)
-    manifest["corrupted_shard"] = str(corrupt_path)
-    manifest["steps"].append(run([str(binary), "fsck", str(volume), "--repair", "--remove-orphans"], repo, out / "logs", secure_env))
-    manifest["steps"].append(run([str(binary), "mark-disk", str(volume), "disk-0000", "failed"], repo, out / "logs", secure_env))
-    manifest["steps"].append(run([str(binary), "add-disk", str(volume), "--rebalance"], repo, out / "logs", secure_env))
-    manifest["steps"].append(run([str(binary), "set-health", str(volume), "disk-0001", "--pending-sectors", "12"], repo, out / "logs", secure_env))
+    manifest["overwrite_sha256"] = sha256(recovered / "crash.txt")
+    if manifest["overwrite_sha256"] != sha256(crash_new):
+        raise RuntimeError("overwrite did not publish the new content")
+    # A full audit must independently agree with the graph after encryption,
+    # snapshotting and overwrite.
+    manifest["steps"].append(run([str(binary), "fsck", str(volume)], repo, out / "logs", secure_env))
+    manifest["steps"].append(run([str(binary), "scrub", str(volume)], repo, out / "logs", secure_env))
     manifest["steps"].append(run([str(binary), "autopilot", str(volume), "--once"], repo, out / "logs", secure_env))
     manifest["steps"].append(run([str(binary), "health", str(volume), "--json"], repo, out / "logs", secure_env))
     manifest["steps"].append(run([str(binary), "verify-journal", str(volume)], repo, out / "logs", secure_env))
+
     manifest["steps"].append(capture_prometheus(binary, volume, metrics, secure_env))
 
     final_health = subprocess.check_output(

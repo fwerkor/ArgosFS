@@ -1,10 +1,12 @@
 use crate::error::{ArgosError, Result};
 use crate::types::{BackendKind, DiskStatus, IoMode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{
+    DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,6 +61,12 @@ pub trait StorageBackend: Send + Sync {
         }
         Ok(())
     }
+    /// Persist payload shards at physical extents. Unlike metadata writes,
+    /// these extents belong to the data redundancy domain, regardless of
+    /// where dynamically allocated metadata segments reside on the device.
+    fn write_shard_batch(&self, device_id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
+        self.write_batch(device_id, writes)
+    }
     /// Owned batches allow a deadline worker to transfer its payloads into
     /// the optional asynchronous backend without another copy.
     fn write_owned_batch(
@@ -86,6 +94,10 @@ pub trait StorageBackend: Send + Sync {
     fn capacity(&self, device_id: &DeviceId) -> Result<u64>;
     fn device_status(&self, device_id: &DeviceId) -> Result<DiskStatus>;
     fn capabilities(&self) -> BackendCapabilities;
+    /// Optional backed prefix of a stable logical metadata arena.
+    fn metadata_page_limit(&self, _device_id: &DeviceId, _allocator_offset: u64) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -98,6 +110,212 @@ impl HostFsBackend {
         Self {
             root: root.as_ref().to_path_buf(),
         }
+    }
+}
+
+/// Give the host-directory backend a real byte-address space.
+///
+/// A host volume is a directory, but the certified metadata engine needs
+/// positioned reads and writes against named members with a stable capacity.
+/// Each member becomes one preallocated sparse file under `.argosfs/host/`,
+/// which keeps the durability guarantees, the exclusive local lease and the
+/// crash-consistency tests identical to a loop pool without requiring the
+/// operator to supply images.
+#[derive(Clone)]
+pub struct HostMemberBackend {
+    root: PathBuf,
+    members: Arc<BTreeMap<DeviceId, HostMember>>,
+}
+
+#[derive(Debug, Clone)]
+struct HostMember {
+    path: PathBuf,
+    file: Arc<File>,
+    capacity: u64,
+}
+
+impl HostMemberBackend {
+    pub fn directory(root: impl AsRef<Path>) -> PathBuf {
+        root.as_ref().join(".argosfs/host")
+    }
+
+    /// The internal directories must be real, owner-only directories.
+    /// Never follow a symlink for the reserved metadata directory itself.
+    pub(crate) fn private_directory(root: &Path, create: bool) -> Result<Option<PathBuf>> {
+        let mut parent = root.to_path_buf();
+        for name in [".argosfs", "host"] {
+            parent.push(name);
+            if create {
+                let result = std::fs::DirBuilder::new().mode(0o700).create(&parent);
+                if let Err(err) = result {
+                    if err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(err.into());
+                    }
+                }
+            }
+            let dir = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(&parent)
+            {
+                Ok(dir) => dir,
+                Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            let meta = dir.metadata()?;
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return Err(ArgosError::UnsafeMount(
+                    "host metadata directory owner mismatch".into(),
+                ));
+            }
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Some(parent))
+    }
+
+    /// Create (or reopen) `count` member files under the host member
+    /// directory. Existing members are never resized or truncated.
+    pub fn ensure(root: impl AsRef<Path>, count: usize, member_bytes: u64) -> Result<Self> {
+        if count == 0 || member_bytes < 16 * 1024 * 1024 {
+            return Err(ArgosError::Invalid(
+                "host members need at least 16 MiB each".into(),
+            ));
+        }
+        std::fs::create_dir_all(root.as_ref())?;
+        let dir = Self::private_directory(root.as_ref(), true)?.expect("created host directory");
+        let mut members = BTreeMap::new();
+        for index in 0..count {
+            let id = format!("disk-{index:04}");
+            let path = dir.join(format!("{id}.img"));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)?;
+            let length = file.metadata()?.len();
+            if length == 0 {
+                file.set_len(member_bytes)?;
+            } else if length < 16 * 1024 * 1024 {
+                return Err(ArgosError::IncompatibleFormat(format!(
+                    "host member {} is too small",
+                    path.display()
+                )));
+            }
+            // A host volume is local: take the same exclusive advisory lease
+            // the loop backend uses, so a second process cannot open it.
+            let lock = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if lock != 0 {
+                return Err(ArgosError::UnsafeMount(format!(
+                    "host member {} is already in use",
+                    path.display()
+                )));
+            }
+            members.insert(
+                id,
+                HostMember {
+                    path,
+                    capacity: file.metadata()?.len(),
+                    file: Arc::new(file),
+                },
+            );
+        }
+        Ok(Self {
+            root: root.as_ref().to_path_buf(),
+            members: Arc::new(members),
+        })
+    }
+
+    fn member(&self, device_id: &DeviceId) -> Result<&HostMember> {
+        self.members
+            .get(device_id)
+            .ok_or_else(|| ArgosError::MissingDevice(device_id.clone()))
+    }
+}
+
+impl StorageBackend for HostMemberBackend {
+    fn backend_kind(&self) -> BackendKind {
+        BackendKind::Host
+    }
+
+    fn list_devices(&self) -> Result<Vec<BackendDeviceInfo>> {
+        Ok(self
+            .members
+            .iter()
+            .map(|(id, member)| BackendDeviceInfo {
+                device_id: id.clone(),
+                path: member.path.clone(),
+                capacity: member.capacity,
+                status: DiskStatus::Online,
+            })
+            .collect())
+    }
+
+    fn read_at(&self, device_id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let member = self.member(device_id)?;
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > member.capacity)
+        {
+            return Err(ArgosError::Invalid("host read outside member".into()));
+        }
+        member.file.read_exact_at(buf, offset)?;
+        Ok(())
+    }
+
+    fn write_at(&self, device_id: &DeviceId, offset: u64, data: &[u8]) -> Result<()> {
+        let member = self.member(device_id)?;
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > member.capacity)
+        {
+            return Err(ArgosError::Invalid("host write outside member".into()));
+        }
+        member.file.write_all_at(data, offset)?;
+        Ok(())
+    }
+
+    fn flush_device(&self, device_id: &DeviceId) -> Result<()> {
+        self.member(device_id)?.file.sync_data()?;
+        Ok(())
+    }
+
+    fn flush_all(&self) -> Result<()> {
+        for member in self.members.values() {
+            member.file.sync_data()?;
+        }
+        Ok(())
+    }
+
+    fn capacity(&self, device_id: &DeviceId) -> Result<u64> {
+        Ok(self.member(device_id)?.capacity)
+    }
+
+    fn device_status(&self, _device_id: &DeviceId) -> Result<DiskStatus> {
+        Ok(DiskStatus::Online)
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            direct_io: false,
+            fallocate: true,
+            discard: true,
+        }
+    }
+
+    fn metadata_page_limit(&self, _device_id: &DeviceId, _allocator_offset: u64) -> Option<u64> {
+        None
+    }
+}
+
+impl std::fmt::Debug for HostMemberBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostMemberBackend")
+            .field("root", &self.root)
+            .field("members", &self.members.keys().collect::<Vec<_>>())
+            .finish()
     }
 }
 
@@ -180,11 +398,146 @@ impl FileBlockBackend {
         devices: Vec<(DeviceId, PathBuf)>,
         write: bool,
     ) -> Result<Self> {
+        Self::open_with_ids_mode(kind, devices, write, false)
+    }
+
+    /// Local regular-file pool lease. All ordinary FileBlockBackend
+    /// opens of those files hold a shared lock, so this exclusive open
+    /// conflicts even with a legacy reader. Do not use for raw devices:
+    /// device aliases and other hosts require stronger fencing.
+    pub fn open_loop_exclusive(devices: Vec<(DeviceId, PathBuf)>) -> Result<Self> {
+        Self::open_with_ids_mode(BackendKind::LoopBlock, devices, true, true)
+    }
+
+    pub(crate) fn open_host_exclusive(devices: Vec<(DeviceId, PathBuf)>) -> Result<Self> {
+        Self::open_with_ids_mode(BackendKind::Host, devices, true, true)
+    }
+
+    pub(crate) fn harden_host_members(&self) -> Result<()> {
+        if self.kind == BackendKind::Host {
+            for device in self.devices.values() {
+                let meta = device.file.metadata()?;
+                if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+                    return Err(ArgosError::UnsafeMount(
+                        "host member owner/type mismatch".into(),
+                    ));
+                }
+                device
+                    .file
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Linux kernel exclusive block-device claim, held for the complete
+    /// handle lifetime. This is local exclusion, not distributed fencing.
+    pub fn open_raw_exclusive(devices: Vec<(DeviceId, PathBuf)>) -> Result<Self> {
+        Self::open_with_ids_mode(BackendKind::RawBlock, devices, true, true)
+    }
+    /// Remap already locked file descriptions to their verified disk IDs.
+    /// Never release/reopen between identity discovery and metadata open.
+    pub(crate) fn relabel(self, ids: BTreeMap<DeviceId, DeviceId>) -> Result<Self> {
+        let devices = Arc::try_unwrap(self.devices)
+            .map_err(|_| ArgosError::Invalid("cannot relabel shared backend".into()))?;
+        if ids.len() != devices.len() {
+            return Err(ArgosError::Invalid(
+                "backend identity count mismatch".into(),
+            ));
+        }
+        let mut result = BTreeMap::new();
+        for (old, device) in devices {
+            let id = ids
+                .get(&old)
+                .ok_or_else(|| ArgosError::Invalid("missing backend identity".into()))?;
+            if result.insert(id.clone(), device).is_some() {
+                return Err(ArgosError::Invalid("duplicate backend identity".into()));
+            }
+        }
+        Ok(Self {
+            kind: self.kind,
+            devices: Arc::new(result),
+        })
+    }
+    /// Duplicate the already claimed file descriptions, preserving the
+    /// original local exclusive lease. Never reopen by pathname.
+    fn duplicate_device(device: &BlockDevice) -> Result<BlockDevice> {
+        Ok(BlockDevice {
+            path: device.path.clone(),
+            file: device.file.try_clone()?,
+            shard_file: device
+                .shard_file
+                .as_ref()
+                .map(File::try_clone)
+                .transpose()?,
+            capacity: device.capacity,
+        })
+    }
+    pub(crate) fn join_claimed(&self, other: &Self) -> Result<Self> {
+        if self.kind != other.kind {
+            return Err(ArgosError::Invalid("mixed backend types".into()));
+        }
+        let mut devices = BTreeMap::new();
+        for (id, device) in self.devices.iter().chain(other.devices.iter()) {
+            if devices
+                .insert(id.clone(), Self::duplicate_device(device)?)
+                .is_some()
+            {
+                return Err(ArgosError::Invalid(
+                    "duplicate member ID in topology".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            kind: self.kind,
+            devices: Arc::new(devices),
+        })
+    }
+    /// Refresh sizes on the already leased file descriptions. Never reopen
+    /// by pathname (which could refer to a different device).
+    pub(crate) fn refresh_claimed_capacities(&self) -> Result<Self> {
+        let mut devices = BTreeMap::new();
+        for (id, device) in self.devices.iter() {
+            let mut next = Self::duplicate_device(device)?;
+            next.capacity = detect_capacity(&mut next.file)?;
+            if next.capacity < device.capacity {
+                return Err(ArgosError::UnsafeMount(format!("member {id} shrank")));
+            }
+            devices.insert(id.clone(), next);
+        }
+        Ok(Self {
+            kind: self.kind,
+            devices: Arc::new(devices),
+        })
+    }
+
+    pub(crate) fn subset_claimed(&self, ids: &BTreeSet<String>) -> Result<Self> {
+        let mut devices = BTreeMap::new();
+        for id in ids {
+            let device = self
+                .devices
+                .get(id)
+                .ok_or_else(|| ArgosError::MissingDevice(id.clone()))?;
+            devices.insert(id.clone(), Self::duplicate_device(device)?);
+        }
+        Ok(Self {
+            kind: self.kind,
+            devices: Arc::new(devices),
+        })
+    }
+    fn open_with_ids_mode(
+        kind: BackendKind,
+        devices: Vec<(DeviceId, PathBuf)>,
+        write: bool,
+        exclusive: bool,
+    ) -> Result<Self> {
         let random_data_reads = kind == BackendKind::RawBlock;
         let mut map = BTreeMap::new();
         for (device_id, path) in devices {
-            let device = open_block_device(&path, write, random_data_reads)?;
-            map.insert(device_id, device);
+            let device = open_block_device(&path, write, random_data_reads, exclusive)?;
+            if map.insert(device_id, device).is_some() {
+                return Err(ArgosError::Invalid("duplicate device ID".into()));
+            }
         }
         Ok(Self {
             kind,
@@ -197,7 +550,7 @@ impl FileBlockBackend {
         let mut map = BTreeMap::new();
         for (index, path) in paths.iter().enumerate() {
             let id = format!("disk-{index:04}");
-            let device = open_block_device(path, write, random_data_reads)?;
+            let device = open_block_device(path, write, random_data_reads, false)?;
             map.insert(id, device);
         }
         Ok(Self {
@@ -485,12 +838,59 @@ fn same_open_device(first: &File, second: &File) -> Result<bool> {
     Ok(a.dev() == b.dev() && a.ino() == b.ino() && a.rdev() == b.rdev())
 }
 
-fn open_block_device(path: &Path, write: bool, random_data_reads: bool) -> Result<BlockDevice> {
-    let mut file = OpenOptions::new().read(true).write(write).open(path)?;
-    // Independent open descriptions preserve sequential metadata readahead.
-    // If the path changes or a second open fails, keep the original handle
-    // and its default policy rather than reading from a different device.
-    let shard_file = if random_data_reads {
+fn open_block_device(
+    path: &Path,
+    write: bool,
+    random_data_reads: bool,
+    exclusive: bool,
+) -> Result<BlockDevice> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(write);
+    if exclusive && random_data_reads {
+        #[cfg(target_os = "linux")]
+        options.custom_flags(libc::O_EXCL);
+        #[cfg(not(target_os = "linux"))]
+        return Err(ArgosError::Unsupported(
+            "raw exclusive lease requires Linux".into(),
+        ));
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    let regular = metadata.is_file();
+    if exclusive
+        && ((!random_data_reads && !regular)
+            || (random_data_reads && !metadata.file_type().is_block_device()))
+    {
+        return Err(ArgosError::Unsupported(
+            "exclusive backend device type mismatch".into(),
+        ));
+    }
+    if regular || metadata.file_type().is_block_device() {
+        let mode = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        // A newly attached block device can briefly be held by udev/blkid.
+        // A bounded retry still requires the real exclusive lease; ordinary
+        // image locks and permanent contention remain fail-closed.
+        let block = metadata.file_type().is_block_device();
+        // A parallel subprocess may also briefly inherit an image's
+        // close-on-exec file description during fork/exec. Keep that
+        // tolerance short; a live second writer still cannot acquire it.
+        let (attempts, delay) = if block { (20, 100) } else { (5, 20) };
+        for attempt in 0..=attempts {
+            if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::WouldBlock || attempt == attempts {
+                return Err(ArgosError::Io(error));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    }
+    let shard_file = if random_data_reads && !exclusive {
         match File::open(path) {
             Ok(shard) if same_open_device(&file, &shard).unwrap_or(false) => {
                 advise_random_access(&shard);

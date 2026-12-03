@@ -1,10 +1,10 @@
 //! Reproducible, fault-free semantic workload with exact external state.
 //! Fault-free is deliberate: an arbitrary I/O failure cannot excuse a mismatch.
+use crate::certified::{self, verify_clean};
 use crate::combinations::{Features, Profile};
-use crate::invariants::verify_clean;
 use anyhow::{ensure, Context, Result};
 use argosfs::types::{Compression, VolumeConfig};
-use argosfs::{ArgosError, ArgosFs};
+use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -16,7 +16,6 @@ use std::sync::Barrier;
 pub struct Trace {
     pub version: u32,
     pub seed: u64,
-    pub paged: bool,
     pub ops: Vec<Operation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
@@ -95,7 +94,7 @@ fn is_zero(value: &usize) -> bool {
 }
 
 impl Trace {
-    pub fn generate(seed: u64, paged: bool, count: usize, topology: bool) -> Self {
+    pub fn generate(seed: u64, count: usize, topology: bool) -> Self {
         let mut state = seed;
         let mut next = || {
             state = state.wrapping_add(0x9e3779b97f4a7c15);
@@ -146,9 +145,8 @@ impl Trace {
         }
         ops.push(Operation::Reopen);
         Self {
-            version: 1,
+            version: 2,
             seed,
-            paged,
             ops,
             profile: None,
             directory_entries: 0,
@@ -221,14 +219,9 @@ fn absent<T>(result: argosfs::Result<T>) -> Result<()> {
     Ok(())
 }
 
-fn verify(fs: &ArgosFs, expected: &BTreeMap<u8, Vec<u8>>) -> Result<()> {
+fn verify(fs: &Volume, expected: &BTreeMap<u8, Vec<u8>>) -> Result<()> {
     let dir = fs.resolve_path("/model", true)?;
-    let actual: BTreeSet<_> = fs
-        .readdir(dir)?
-        .into_iter()
-        .filter(|entry| entry.name != "." && entry.name != "..")
-        .map(|entry| entry.name)
-        .collect();
+    let actual = certified::names(fs, dir)?;
     let names: BTreeSet<_> = expected.keys().map(|slot| format!("file-{slot}")).collect();
     ensure!(
         actual == names,
@@ -236,14 +229,14 @@ fn verify(fs: &ArgosFs, expected: &BTreeMap<u8, Vec<u8>>) -> Result<()> {
     );
     for (slot, bytes) in expected {
         ensure!(
-            fs.read_file(&path(*slot), false)? == *bytes,
+            fs.read_file(path(*slot), false)? == *bytes,
             "content mismatch at slot {slot}"
         );
     }
     Ok(())
 }
 
-fn shared(fs: &ArgosFs) -> Result<()> {
+fn shared(fs: &Volume) -> Result<()> {
     // All writes target one inode. Disjoint regions must all survive, and
     // overlapping full-region writes must be one complete legal last writer.
     const WIDTH: usize = 8192;
@@ -301,7 +294,7 @@ fn shared(fs: &ArgosFs) -> Result<()> {
             let barrier = &barrier;
             handles.push(scope.spawn(move || {
                 barrier.wait();
-                (i, fs.rename_path("/race-source", &format!("/race-{i}")))
+                (i, fs.rename_path("/race-source", format!("/race-{i}")))
             }));
         }
         let mut winner = None;
@@ -336,7 +329,7 @@ fn shared(fs: &ArgosFs) -> Result<()> {
     Ok(())
 }
 
-fn links(fs: &ArgosFs) -> Result<()> {
+fn links(fs: &Volume) -> Result<()> {
     fs.write_file("/link-source", b"link identity", 0o644)?;
     let ino = fs.resolve_path("/link-source", true)?;
     let root = fs.resolve_path("/", true)?;
@@ -368,14 +361,13 @@ fn links(fs: &ArgosFs) -> Result<()> {
 }
 
 pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
-    ensure!(trace.version == 1, "unsupported trace version");
+    ensure!(trace.version == 2, "unsupported trace version");
     ensure!(
         trace.directory_entries <= 4096,
         "directory entry count exceeds 4096"
     );
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
-    let mut images: Vec<_> = (0..5).map(|i| dir.join(format!("disk{i}.img"))).collect();
     let mut config = VolumeConfig {
         k: 3,
         m: 2,
@@ -387,12 +379,19 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
     if let Some(profile) = trace.profile {
         profile.configure(&mut config);
     }
-    let create = if trace.paged {
-        ArgosFs::create_loop_paged
+    let mut images: Vec<_> = (0..config.k + config.m)
+        .map(|i| dir.join(format!("disk{i}.img")))
+        .collect();
+    let image_size = if trace
+        .ops
+        .iter()
+        .any(|op| matches!(op, Operation::Topology | Operation::TopologyRound { .. }))
+    {
+        2 * 1024 * 1024 * 1024
     } else {
-        ArgosFs::create_loop_legacy
+        128 * 1024 * 1024
     };
-    let mut fs = create(&images, config, 64 * 1024 * 1024, "ztest-model", false)?;
+    let mut fs = certified::create(&images, config, image_size, "ztest-model")?;
     if trace.profile.is_some_and(Profile::encrypted) {
         fs.enable_encryption(crate::combinations::TEST_KEY)?;
     }
@@ -408,7 +407,7 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
                     pattern,
                 } => {
                     let bytes = data(size, pattern);
-                    fs.write_file(&path(slot), &bytes, 0o644)?;
+                    fs.write_file(path(slot), &bytes, 0o644)?;
                     expected.insert(slot, bytes);
                 }
                 Operation::Range {
@@ -419,7 +418,7 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
                 } => {
                     if let Some(bytes) = expected.get_mut(&slot) {
                         let payload = data(size, pattern);
-                        let ino = fs.resolve_path(&path(slot), true)?;
+                        let ino = fs.resolve_path(path(slot), true)?;
                         ensure!(
                             fs.write_inode_range(ino, offset as u64, &payload)? == payload.len(),
                             "short range write"
@@ -428,30 +427,30 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
                         bytes.resize(bytes.len().max(start + payload.len()), 0);
                         bytes[start..start + payload.len()].copy_from_slice(&payload);
                     } else {
-                        absent(fs.resolve_path(&path(slot), true))?;
+                        absent(fs.resolve_path(path(slot), true))?;
                     }
                 }
                 Operation::Truncate { slot, size } => {
                     if let Some(bytes) = expected.get_mut(&slot) {
-                        fs.truncate_path(&path(slot), size as u64)?;
+                        fs.truncate_path(path(slot), size as u64)?;
                         bytes.resize(size as usize, 0);
                     } else {
-                        absent(fs.truncate_path(&path(slot), size as u64))?;
+                        absent(fs.truncate_path(path(slot), size as u64))?;
                     }
                 }
                 Operation::Rename { from, to } => {
                     if let Some(bytes) = expected.remove(&from) {
-                        fs.rename_path(&path(from), &path(to))?;
+                        fs.rename_path(path(from), path(to))?;
                         expected.insert(to, bytes);
                     } else {
-                        absent(fs.rename_path(&path(from), &path(to)))?;
+                        absent(fs.rename_path(path(from), path(to)))?;
                     }
                 }
                 Operation::Delete { slot } => {
                     if expected.remove(&slot).is_some() {
-                        fs.unlink_path(&path(slot))?;
+                        fs.unlink_path(path(slot))?;
                     } else {
-                        absent(fs.unlink_path(&path(slot)))?;
+                        absent(fs.unlink_path(path(slot)))?;
                     }
                 }
                 Operation::Reopen
@@ -468,13 +467,10 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
         result.with_context(|| format!("{} operation {index}", op.kind()))?;
         if matches!(op, Operation::Reopen) {
             fs.sync()?;
-            let txid = fs.metadata_snapshot().txid;
+            let txid = fs.txid();
             drop(fs);
-            fs = ArgosFs::open_loop(&images, true).context("reopen operation")?;
-            ensure!(
-                fs.metadata_snapshot().txid >= txid,
-                "durable transaction ID regressed"
-            );
+            fs = certified::open(&images).context("reopen operation")?;
+            ensure!(fs.txid() >= txid, "durable transaction ID regressed");
             verify(&fs, &expected).context("reopen operation")?;
             verify_clean(&fs).context("reopen operation")?;
         } else if matches!(op, Operation::Topology | Operation::TopologyRound { .. }) {
@@ -505,8 +501,7 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
             verify(&fs, &expected).context("atomic operation")?;
         } else if let Operation::Capacity { seed } = *op {
             let capacity_dir = dir.join(format!("capacity-{index:05}"));
-            crate::combinations::capacity(&capacity_dir, trace.paged, seed)
-                .context("capacity operation")?;
+            crate::combinations::capacity(&capacity_dir, seed).context("capacity operation")?;
             std::fs::remove_dir_all(capacity_dir)?;
         } else if let Operation::Features { seed } = *op {
             if let Some(old) = features.take() {
@@ -560,10 +555,9 @@ pub fn run(trace: Trace, dir: &Path, minimize: bool) -> Result<()> {
         Ok(()) => {
             fs::remove_dir_all(initial)?;
             eprintln!(
-                "ztest model: {} trace operations verified (seed {}, paged={})",
+                "ztest model: {} trace operations verified (seed {})",
                 trace.ops.len(),
-                trace.seed,
-                trace.paged
+                trace.seed
             );
             return Ok(());
         }
@@ -635,8 +629,7 @@ mod tests {
 
     #[test]
     fn combined_trace_preserves_profiles_and_topology_modes() {
-        let mut trace =
-            Trace::generate(356, true, 72, true).with_profile(Profile::ZstdDeferred, true);
+        let mut trace = Trace::generate(356, 72, true).with_profile(Profile::ZstdDeferred, true);
         trace.directory_entries = 12;
         let encoded = serde_json::to_vec(&trace).unwrap();
         let decoded: Trace = serde_json::from_slice(&encoded).unwrap();
@@ -672,16 +665,16 @@ mod tests {
 
     #[test]
     fn generated_trace_roundtrips_and_reproduces() {
-        let trace = Trace::generate(356, true, 32, true);
+        let trace = Trace::generate(356, 32, true);
         let encoded = serde_json::to_vec(&trace).unwrap();
         let decoded: Trace = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(serde_json::to_vec(&decoded).unwrap(), encoded);
         assert_eq!(
-            serde_json::to_vec(&Trace::generate(356, true, 32, true)).unwrap(),
+            serde_json::to_vec(&Trace::generate(356, 32, true)).unwrap(),
             encoded
         );
         assert_ne!(
-            serde_json::to_vec(&Trace::generate(357, true, 32, true)).unwrap(),
+            serde_json::to_vec(&Trace::generate(357, 32, true)).unwrap(),
             encoded
         );
     }

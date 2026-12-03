@@ -99,14 +99,14 @@
             <h2>Changes leave a record.</h2>
             <div>
               <p>
-                Metadata copies, checksummed journals, replay, and checkpoints
-                support recovery. The current implementation still serializes
-                logical metadata as JSON; keyed-page helpers and raw checkpoint
-                indexes are steps toward a more scalable store.
+                Authenticated disk-resident metadata trees, copy-on-write pages,
+                and quorum-certified roots support recovery without loading
+                the entire namespace. Segmented allocation supports metadata
+                growth and reclamation.
               </p>
               <a
                 class="text-link"
-                href="https://github.com/fwerkor/ArgosFS/blob/main/docs/metadata-scalability.md"
+                href="https://github.com/fwerkor/ArgosFS/blob/main/docs/metadata-engine.md"
                 >Metadata design &amp; current limits
                 <span aria-hidden="true">↗</span></a
               >
@@ -172,7 +172,7 @@
               <span class="item-number">04</span>
               <h3>Verify</h3>
               <p>
-                Check journal, filesystem, and shard state after maintenance.
+                Check certified metadata, filesystem, and shard state after maintenance.
                 Verification failures can downgrade the automation mode.
               </p>
             </article>

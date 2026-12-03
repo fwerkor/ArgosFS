@@ -3,9 +3,11 @@
 ArgosFS keeps implementation, integration assets, validation harnesses, and research artifacts in separate top-level areas:
 
 - `src/` contains the Rust library and CLI implementation.
-  - `src/volume/` is split by responsibility: namespace operations, data-plane encode/decode I/O, maintenance/repair, autopilot state, shared helpers, and tests.
+  - `src/volume_api.rs` exposes the shared certified volume handle.
+  - `src/storage/raw/managed_pool.rs` owns member discovery, leases, topology, and pool-level administration.
+  - `src/storage/raw/paged_metadata/` implements the authenticated tree, namespace, object ownership, allocation, and maintenance.
   - `src/cli/` separates clap command definitions from tree import/export helpers and command dispatch.
-- `tests/` contains Rust integration tests. `tests/integration.rs` holds shared fixtures and loads feature-grouped modules from `tests/integration/`.
+- `tests/` contains Rust integration tests. `tests/managed_pool.rs` and `tests/volume.rs` exercise the certified engine; `tests/integration.rs` covers independent utilities and CLI flows.
 - `scripts/ci/` contains reusable CI setup and logging helpers.
 - `scripts/tests/host/` contains host-side validation scripts that can run without a prepared QEMU image.
 - `scripts/qemu/` contains CapOS image build helpers and QEMU boot/runtime test harnesses.

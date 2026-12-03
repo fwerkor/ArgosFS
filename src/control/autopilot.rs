@@ -28,6 +28,57 @@ pub struct AutopilotPolicy {
     pub placement: PlacementPolicy,
     #[serde(default)]
     pub paths: PathPolicy,
+    /// Automatic failure handling: evacuate a member whose health is predicted
+    /// to fail, without waiting for an operator.
+    #[serde(default)]
+    pub failure_handling: FailureHandlingPolicy,
+    /// Periodic scrub cadence.
+    #[serde(default)]
+    pub scrub: ScrubSchedulePolicy,
+    /// Background whole-file deduplication; no foreground write index.
+    #[serde(default)]
+    pub deduplicate: bool,
+    /// Background SMART polling. Null disables it; omission uses the default.
+    #[serde(default = "default_smart_refresh_interval")]
+    pub smart_refresh_interval_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FailureHandlingPolicy {
+    /// Evacuate a member the health model flags as predicted-to-fail.
+    #[serde(default)]
+    pub evacuate_predicted_failure: bool,
+    /// Minimum risk score (0..=100) that triggers evacuation.
+    #[serde(default = "default_evacuation_risk_threshold")]
+    pub risk_threshold: f64,
+    /// Require an explicit degraded pool before any evacuation is attempted.
+    #[serde(default)]
+    pub require_degraded: bool,
+}
+
+impl Default for FailureHandlingPolicy {
+    fn default() -> Self {
+        Self {
+            evacuate_predicted_failure: false,
+            risk_threshold: default_evacuation_risk_threshold(),
+            require_degraded: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ScrubSchedulePolicy {
+    /// Re-run a full scrub this often, in seconds. `None` disables the
+    /// schedule; an operator can still start one explicitly.
+    #[serde(default)]
+    pub interval_seconds: Option<u64>,
+    /// Stop a sweep if a page reports more damaged objects than this.
+    #[serde(default)]
+    pub max_damaged_per_page: Option<u64>,
+}
+
+fn default_smart_refresh_interval() -> Option<u64> {
+    Some(6 * 60 * 60)
 }
 
 impl Default for AutopilotPolicy {
@@ -39,6 +90,10 @@ impl Default for AutopilotPolicy {
             background_io: BackgroundIoPolicy::default(),
             placement: PlacementPolicy::default(),
             paths: PathPolicy::default(),
+            failure_handling: FailureHandlingPolicy::default(),
+            scrub: ScrubSchedulePolicy::default(),
+            deduplicate: false,
+            smart_refresh_interval_seconds: default_smart_refresh_interval(),
         }
     }
 }
@@ -49,6 +104,9 @@ pub struct BackgroundIoPolicy {
     pub max_read_mib_s: Option<f64>,
     #[serde(default)]
     pub max_write_mib_s: Option<f64>,
+    /// Optional discretionary migration ceiling, in estimated physical bytes per UTC day.
+    #[serde(default)]
+    pub max_migration_bytes_per_day: Option<u64>,
     #[serde(default = "default_foreground_latency_target_ms")]
     pub target_foreground_p99_ms: f64,
     #[serde(default)]
@@ -62,6 +120,7 @@ impl Default for BackgroundIoPolicy {
         Self {
             max_read_mib_s: None,
             max_write_mib_s: None,
+            max_migration_bytes_per_day: None,
             target_foreground_p99_ms: default_foreground_latency_target_ms(),
             pause_if_foreground_p99_ms: None,
             pause_if_loadavg_gt: None,
@@ -77,6 +136,63 @@ pub struct PlacementPolicy {
     pub min_boot_copies: Option<usize>,
     #[serde(default)]
     pub failure_domain_aware: Option<bool>,
+    /// Seconds of inactivity after which a cold candidate may be demoted.
+    #[serde(default)]
+    pub cold_after_seconds: Option<u64>,
+    /// Size threshold, in bytes, above which a file is never treated as hot.
+    #[serde(default)]
+    pub hot_max_bytes: Option<u64>,
+}
+
+/// Namespace placement policy the Autopilot applies to live files.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct TierPolicy {
+    pub policies: PlacementPolicy,
+    pub paths: PathPolicy,
+}
+
+impl TierPolicy {
+    /// Decide the tier a file belongs on. Boot-critical paths never demote;
+    /// `cold_candidates` demote after their idle window; everything else
+    /// follows its size against `hot_max_bytes`.
+    pub fn classify(
+        &self,
+        _directory: bool,
+        size: u64,
+        boot_critical: bool,
+        now_ns: u64,
+        _atime_ns: u64,
+        mtime_ns: u64,
+    ) -> StorageTier {
+        if boot_critical {
+            return self
+                .policies
+                .boot_critical_tier
+                .unwrap_or(StorageTier::Warm);
+        }
+        let idle = now_ns.saturating_sub(mtime_ns);
+        if let Some(after) = self.policies.cold_after_seconds {
+            if idle >= after.saturating_mul(1_000_000_000) {
+                return StorageTier::Cold;
+            }
+        }
+        match self.policies.hot_max_bytes {
+            Some(max) if size <= max => StorageTier::Hot,
+            _ => StorageTier::Warm,
+        }
+    }
+
+    /// Encoding layout for a tier, or `None` if this policy has no layout
+    /// for it. Compaction and parity are left to the caller's layout.
+    pub fn tier_layout(
+        &self,
+        tier: StorageTier,
+        base: &crate::storage::raw::paged_metadata::objects::ObjectLayout,
+    ) -> Option<crate::storage::raw::paged_metadata::objects::ObjectLayout> {
+        let mut layout = base.clone();
+        layout.tier = tier;
+        Some(layout)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -159,6 +275,21 @@ impl AutopilotPolicy {
             "background_io.pause_if_loadavg_gt",
             self.background_io.pause_if_loadavg_gt,
         )?;
+        if !(0.0..=100.0).contains(&self.failure_handling.risk_threshold) {
+            return Err(ArgosError::Invalid(
+                "failure_handling.risk_threshold must be within 0..=100".to_string(),
+            ));
+        }
+        if self.smart_refresh_interval_seconds == Some(0) {
+            return Err(ArgosError::Invalid(
+                "smart_refresh_interval_seconds must be positive when set".into(),
+            ));
+        }
+        if self.scrub.interval_seconds == Some(0) {
+            return Err(ArgosError::Invalid(
+                "scrub.interval_seconds must be positive when set".to_string(),
+            ));
+        }
         if let Some(copies) = self.placement.min_boot_copies {
             if copies == 0 {
                 return Err(ArgosError::Invalid(
@@ -299,6 +430,18 @@ fn default_max_drains_per_day() -> u64 {
 
 fn default_foreground_latency_target_ms() -> f64 {
     75.0
+}
+
+fn default_evacuation_risk_threshold() -> f64 {
+    80.0
+}
+
+/// Whether the certified engine exposes the foreground latency telemetry the
+/// throttle decisions need. The managed engine reports per-member capacity,
+/// tier and object counters but not request latency, so a latency-based pause
+/// must not silently pretend it is satisfied.
+pub fn has_latency_telemetry() -> bool {
+    false
 }
 
 fn validate_optional_rate(name: &str, value: Option<f64>) -> Result<()> {

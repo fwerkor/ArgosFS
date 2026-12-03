@@ -7,12 +7,11 @@
 ArgosFS is a self-driving, erasure-coded filesystem with a Rust core and FUSE
 frontend. It now has three storage backends:
 
-- `HostFsBackend` for development and compatibility, storing shards as ordinary
-  files under a host directory.
+- `HostFsBackend` using sparse member files under a host directory.
 - `LoopBlockBackend` for unprivileged raw-layout testing over fixed-size image
   files.
 - `RawBlockBackend` for real block devices and partitions using ArgosFS
-  superblocks, labels, allocator state, journal, metadata checkpoints, and data
+  certified configuration, segmented metadata, allocator state and payload
   extents directly on the device.
 
 HostFsBackend is not the recommended CapOS rootfs backend. CapOS rootfs support
@@ -29,12 +28,8 @@ target/debug/argosfs scan --backend loop --images disk0.img,disk1.img,disk2.img 
 target/debug/argosfs preflight-root --backend loop --images disk0.img,disk1.img,disk2.img --mode rw
 ```
 
-New raw/loop pools use authenticated paged metadata by default. Use
-`mkfs --legacy-metadata` when the original checkpoint/journal format is required.
-`mkfs --arena-size SIZE` reserves more per-member paged metadata for a very
-large namespace (the default is capacity/12, bounded to 8 MiB..4 GiB; reserve
-roughly 6 KiB per inode, so 4-6 GiB for 500k inodes).
-Existing pools retain their format; migration is explicitly offline and one-way.
+Host, raw and loop pools use the same disk-resident authenticated metadata
+engine. The retired formats are not supported; create a fresh pool.
 
 See `docs/cli.md`, `docs/raw-backend.md`, `docs/capos-rootfs.md`, and
 `docs/repository-layout.md` and `docs/erasure-codec.md` for CLI selection/configuration, the raw layout,
@@ -49,7 +44,7 @@ ArgosFS is implemented in Rust for memory safety and future kernel-adjacent
 reuse. The data plane uses mature crates rather than hand-rolled primitives:
 
 - Native GF(256) Reed–Solomon engine with portable runtime-dispatched SIMD.
-- `fuser`/libfuse3 for the Linux filesystem mount frontend.
+- Native Rust Linux FUSE protocol endpoint (direct `/dev/fuse` I/O).
 - `zstd` and `lz4_flex` for transparent block compression.
 - `chacha20poly1305` and `argon2` for built-in authenticated encryption.
 - `io-uring`, `O_DIRECT`, and mmap-backed read staging for advanced I/O.
@@ -71,7 +66,7 @@ reuse. The data plane uses mature crates rather than hand-rolled primitives:
   XChaCha20-Poly1305. Missing or invalid keys fail reads/writes with `EACCES`.
 - Reed-Solomon erasure coding with configurable `k+m` redundancy; layouts such
   as `4+2` tolerate two failed shards/disks per stripe.
-- Per-shard SHA-256 verification and raw-stripe SHA-256 validation.
+- Per-shard BLAKE3 verification and raw-stripe BLAKE3 validation.
 - Automatic read reconstruction, deferred self-heal when replacement capacity is
   unavailable, and `fsck`/`scrub` repair when enough online disks exist.
 - Dynamic add-disk, drain/remove-disk, and weighted rebalance for host volumes;
@@ -98,13 +93,11 @@ reuse. The data plane uses mature crates rather than hand-rolled primitives:
   preference when sysfs exposes disk node locality.
 - Transparent per-stripe compression with `zstd`, `lz4`, or `none`.
 - Built-in Prometheus exporter at `/metrics`.
-- Persistent metadata with copy-on-write JSON commits, triple metadata copies
-  (`meta.json`, `meta.primary.json`, and `meta.secondary.json`), hash-checked
-  transaction journal snapshots, automatic journal replay, double-write
-  mismatch detection, and named metadata snapshots.
-- Bounded raw/loop group commit for rootfs workloads: configurable time and
-  transaction limits, data-before-journal ordering, immediate `fsync`/`O_SYNC`
-  durability, periodic FUSE commits, and crash-safe deferred extent reclamation.
+- Disk-resident authenticated metadata with certified copy-on-write roots,
+  segmented allocation, stable object ownership and shared snapshots.
+- Bounded deferred metadata worksets, grouped writes and creates,
+  data-before-certificate ordering, explicit durability barriers and
+  crash-safe extent reclamation.
 - RAM + persistent L2 block cache.
 - Health scoring from SMART-like counters plus an `autopilot` planner with
   persistent risk memory, confirmation/cooldown gates, incremental scrub,
@@ -125,19 +118,18 @@ cargo install argosfs --locked
 nix profile install github:fwerkor/ArgosFS
 ~~~
 
-Binary archives are Linux-specific and require compatible FUSE3/glibc
-runtime libraries. Building and mounting ArgosFS also require the relevant
-system permissions and FUSE/kernel support.
+Binary archives are Linux-specific and require compatible glibc. Mounting
+requires kernel FUSE support and appropriate permissions; ordinary users
+use the system `fusermount3` helper.
 
 ## Build
 
-ArgosFS requires Rust 1.89 or newer. The FUSE frontend also needs libfuse3
-headers and `pkg-config` at build time.
+ArgosFS requires Rust 1.89 or newer. The native FUSE frontend requires no libfuse headers or library.
 
 Install the required system packages:
 
 ```bash
-sudo apt-get install -y build-essential pkg-config libfuse3-dev fuse3 smartmontools
+sudo apt-get install -y build-essential pkg-config fuse3 smartmontools
 curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 rustup default stable
@@ -250,7 +242,7 @@ ancestor quotas before committing the operation.
 decimal, octal (`755` or `0o755`), and hex (`0x...`) syntax.
 
 `mount --foreground` is accepted for compatibility with service files and
-scripts. The current libfuse frontend runs in the foreground either way.
+scripts. The native FUSE frontend runs in the foreground either way.
 
 Encryption reads the key from `ARGOSFS_KEY` or `ARGOSFS_KEY_FILE` during normal
 operation. Use `--key-file` or `--passphrase-stdin` when enabling encryption.
@@ -261,16 +253,12 @@ rest; new writes are encrypted immediately after encryption is enabled.
 `set-io-mode` persists the data-plane policy in volume metadata, and
 `--direct-io` also asks FUSE clients to use direct I/O handles.
 
-`verify-journal` validates the transaction hash chain, metadata snapshot hashes,
-and all metadata copies. Opening a volume also performs recovery: ArgosFS picks
-the newest valid metadata copy, replays a newer journal snapshot when needed,
-and rewrites inconsistent metadata copies.
-
-For crash testing, set `ARGOSFS_CRASH_POINT` to one of
-`before-journal`, `after-journal`, `after-primary-metadata`,
-`after-secondary-metadata`, or `after-compatible-metadata`. Set
-`ARGOSFS_CRASH_ABORT=1` to abort the process instead of returning an injected
-I/O error.
+`verify-journal` audits the certified metadata graph and reports the
+last certified transaction. Recovery elects a quorum-certified root and
+validates its ownership and allocator state. Unknown formats are rejected;
+there is no automatic migration from an older metadata engine. See
+[certified metadata engine](docs/metadata-engine.md) and [testing](docs/testing.md)
+for durability and fault-injection details.
 
 ## Root Filesystem Use
 
@@ -288,7 +276,7 @@ argosfs mount-root --pool-config /etc/argosfs/root-pool.json \
   --target /newroot --mode rw --foreground
 ```
 
-An initramfs must include the binary, libfuse3, `/dev/fuse`, stable device
+An initramfs must include the binary, `/dev/fuse`, stable device
 identification, and the replay/fsck/preflight/mount sequence before
 `switch_root`. See `docs/rootfs.md`, `docs/boot.md`, `docs/capos-rootfs.md`, and
 `integrations/` for complete flows. The positional `mount ROOT MOUNTPOINT`

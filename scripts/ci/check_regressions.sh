@@ -41,15 +41,15 @@ fi
 echo "[3/9] mounted FUSE compatibility checks"
 bash scripts/compat/run_mounted_fuse_compat.sh
 
-echo "[4/9] block lossy xattr/FUSE regressions"
-require_absent 'name\.to_string_lossy\(\)' src/frontend/fusefs.rs \
+echo "[4/9] byte-safe namespace and FUSE regressions"
+cargo test --locked --test volume namespace_names_links_and_read_transactions
+cargo test --locked --test volume rename_and_open_orphans_preserve_inode_identity
+require_absent 'name\.to_string_lossy\(\)' src/frontend/managed_writable.rs \
   "FUSE xattr/name handling must not use to_string_lossy"
-require_present 'fn xattr_name\(name: &OsStr\) -> Result<&str>' src/frontend/fusefs.rs \
-  "FUSE should use explicit UTF-8 xattr validation helper"
-require_present 'unsupported setxattr position' src/frontend/fusefs.rs \
+require_present 'let Some\(name\) = name\.to_str\(\)' src/frontend/managed_writable.rs \
+  "FUSE xattrs must explicitly validate UTF-8 names"
+require_present 'position != 0' src/frontend/managed_writable.rs \
   "FUSE setxattr must reject nonzero position"
-require_present 'flags & !supported' src/frontend/fusefs.rs \
-  "FUSE setxattr/rename should reject unsupported flags"
 
 echo "[5/9] import/export metadata guard"
 require_present 'iter_path_bytes' src/cli/tree.rs \
@@ -72,20 +72,19 @@ require_absent 'Some\(libc::EACCES\).*return Ok\(Vec::new\(\)\)' src/cli/tree.rs
   "import must not treat xattr EACCES as no xattrs"
 
 echo "[6/9] device number / mknod guard"
-require_present 'rdev: u64' src/model/types.rs \
-  "Inode/NodeAttr rdev must be u64"
-require_present 'rdev: u64' src/volume/mod.rs \
-  "mknod paths must carry u64 rdev"
-require_present 'parse_u64_auto' src/cli/mod.rs \
-  "CLI mknod --rdev must parse u64"
+require_present 'rdev: u32' src/storage/raw/paged_metadata/objects/namespace.rs \
+  "certified device metadata must retain the full FUSE wire device number"
+require_present 'u32::try_from\(rdev\)' src/cli/mod.rs \
+  "CLI must reject overflowing device numbers instead of truncating"
 
 echo "[7/9] transaction and durability guard"
-require_present 'load_or_recover' src/volume/mod.rs \
-  "failed uncommitted/conflict commits should reload metadata"
-require_present 'before-journal' src/metadata/journal.rs \
-  "commit failure handling must distinguish before-journal"
-require_present 'file\.sync_all\(\)\?' src/volume/mod.rs \
-  "ArgosFs::sync must flush shard file contents"
+cargo test --locked --test certified_durability
+cargo test --locked --lib managed_objects_certificate_failure_recovery_keeps_allocator_and_payload_atomic
+cargo test --locked --lib managed_namespace_atomic_write_and_rename_recover_lost_certificate
+cargo test --locked --lib managed_parallel_payload_batch_failure_does_not_publish
+if [[ -e src/volume/mod.rs || -e src/metadata/journal.rs || -e src/storage/raw/store.rs ]]; then
+  fail "retired metadata engines must not return"
+fi
 
 echo "[8/9] compat script guard"
 require_present 'cd "\$mountpoint"' scripts/compat/run_pjdfstest.sh \
@@ -94,8 +93,8 @@ require_present 'mountpoint -q "\$mountpoint"' scripts/compat/run_pjdfstest.sh \
   "pjdfstest must verify actual mountpoint"
 require_present 'mountpoint -q "\$ARGOSFS_COMPAT_MOUNTPOINT"' scripts/compat/run_fuse_smoke.sh \
   "fuse smoke must verify actual mountpoint"
-require_present 'no readable pool config or device selector' integrations/capos/systemd/argosfs-watchdog.service \
-  "rootfs watchdog must fail visibly when no pool selector is configured"
+require_present 'managed control --socket /run/argosfs-control/root.sock health' integrations/capos/systemd/argosfs-watchdog.service \
+  "rootfs watchdog must query the mount owner rather than reopening leased devices"
 require_present 'kill -0 "\$pid"' scripts/compat/with_fuse_mount.sh \
   "FUSE helper must fail if mount process exits"
 require_present 'mountpoint -q "\$mountpoint"' scripts/compat/with_fuse_mount.sh \

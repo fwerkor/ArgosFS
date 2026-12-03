@@ -1,0 +1,1287 @@
+//! Managed data-plane prototype for the canonical object graph.
+//!
+//! A caller must exclusively own the pool/backend for the handle lifetime,
+//! including quiescing old asynchronous I/O before reopen. The Rust borrow
+//! prevents a same-handle reader from racing reclamation. Production process
+//! raw-device leases and production format integration remain release gates.
+use super::*;
+use crate::types::DiskStatus;
+
+mod codec;
+mod filesystem;
+pub(super) use filesystem::valid_namespace_block_size;
+pub(super) use filesystem::{observations_key, MetadataReclaim};
+pub use filesystem::{FileCreate, InodeUpdate, ManagedFilesystem};
+pub(crate) use filesystem::{MemberObservation, OnlineDedup, OnlineTier};
+mod free;
+mod keys;
+pub use keys::ConversionReport;
+pub(super) use keys::{encoding_epoch, registry_key, KeyRegistry};
+mod maintenance;
+mod replacement;
+pub use codec::ObjectLayout;
+pub(super) use free::audit_free;
+pub(super) use maintenance::{evacuation_key, scrub_key};
+pub use maintenance::{EvacuationProgress, ScrubFailure, ScrubPage, ScrubProgress};
+pub use replacement::ReplacementReport;
+
+pub(super) const REGION: u16 = 8;
+pub(super) const FREE: u16 = 9;
+const MAX_SHARDS: usize = 256;
+const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DataRegion {
+    pub disk_id: String,
+    pub start: u64,
+    pub end: u64,
+    pub block_size: u64,
+    /// Additional disjoint, ordered data intervals (start, exclusive end).
+    /// A gap is reserved metadata; adjacent intervals are always coalesced.
+    pub additional: Vec<(u64, u64)>,
+}
+impl DataRegion {
+    pub(crate) fn spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        std::iter::once((self.start, self.end)).chain(self.additional.iter().copied())
+    }
+    /// Exclusive end of the highest data span. This is the physical data end
+    /// even after a metadata interval is carved out of the middle.
+    pub(crate) fn data_end(&self) -> u64 {
+        self.additional.last().map_or(self.end, |(_, end)| *end)
+    }
+    pub(crate) fn validate_geometry(&self) -> Result<()> {
+        if !(4096..=65536).contains(&self.block_size) || !self.block_size.is_power_of_two() {
+            return Err(invalid("invalid managed data geometry"));
+        }
+        let mut previous = None;
+        for (start, end) in self.spans() {
+            if start >= end
+                || !start.is_multiple_of(self.block_size)
+                || !end.is_multiple_of(self.block_size)
+                || previous.is_some_and(|p| p >= start)
+            {
+                return Err(invalid("invalid or unmerged managed data interval"));
+            }
+            previous = Some(end);
+        }
+        Ok(())
+    }
+    pub(crate) fn capacity(&self) -> Result<u64> {
+        self.validate_geometry()?;
+        self.spans().try_fold(0u64, |total, (start, end)| {
+            total
+                .checked_add(end - start)
+                .ok_or_else(|| corrupt("data capacity overflow"))
+        })
+    }
+    pub(crate) fn contains(&self, start: u64, end: u64) -> bool {
+        if start >= end || start < self.start {
+            return false;
+        }
+        if end <= self.end {
+            return true;
+        }
+        let i = self.additional.partition_point(|(a, _)| *a <= start);
+        i.checked_sub(1)
+            .is_some_and(|i| end <= self.additional[i].1)
+    }
+    /// Remove an interval from the region's own spans, splitting whichever
+    /// span contains it. Unlike `reclaim_extent` this hollows the region out;
+    /// the interval becomes reserved metadata, not data space.
+    pub(crate) fn carve_extent(&mut self, offset: u64, length: u64) -> Result<()> {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| invalid("carved interval overflow"))?;
+        self.validate_geometry()?;
+        if offset >= end
+            || !offset.is_multiple_of(self.block_size)
+            || !end.is_multiple_of(self.block_size)
+        {
+            return Err(invalid("invalid carved interval"));
+        }
+        let mut result = Vec::with_capacity(self.additional.len() + 2);
+        let mut carved = false;
+        for (start, span_end) in self.spans() {
+            if end <= start || offset >= span_end {
+                result.push((start, span_end));
+                continue;
+            }
+            if offset < start || end > span_end {
+                return Err(invalid("carved interval crosses a data span"));
+            }
+            carved = true;
+            if start < offset {
+                result.push((start, offset));
+            }
+            if end < span_end {
+                result.push((end, span_end));
+            }
+        }
+        if !carved || result.is_empty() {
+            return Err(invalid("carved interval is not within the data region"));
+        }
+        self.start = result[0].0;
+        self.end = result[0].1;
+        self.additional = result.split_off(1);
+        self.validate_geometry()
+    }
+    pub(crate) fn contains_region(&self, other: &Self) -> bool {
+        self.disk_id == other.disk_id
+            && self.start == other.start
+            && self.block_size == other.block_size
+            && other.spans().all(|(a, b)| self.contains(a, b))
+    }
+    pub(crate) fn reclaim_extent(&mut self, offset: u64, length: u64) -> Result<()> {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| invalid("reclaimed interval overflow"))?;
+        self.validate_geometry()?;
+        if offset < self.start
+            || offset >= end
+            || !offset.is_multiple_of(self.block_size)
+            || !end.is_multiple_of(self.block_size)
+            || self.spans().any(|(a, b)| offset < b && a < end)
+        {
+            return Err(invalid("invalid or overlapping reclaimed interval"));
+        }
+        let mut spans = self
+            .spans()
+            .chain(std::iter::once((offset, end)))
+            .collect::<Vec<_>>();
+        spans.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in spans {
+            if let Some(last) = merged.last_mut() {
+                if last.1 == a {
+                    last.1 = b;
+                    continue;
+                }
+            }
+            merged.push((a, b));
+        }
+        self.start = merged[0].0;
+        self.end = merged[0].1;
+        self.additional = merged.split_off(1);
+        self.validate_geometry()
+    }
+}
+
+fn region_key(disk: &str) -> Result<TypedKey> {
+    let prefix = placement_prefix(disk)?;
+    TypedKey::new(REGION, &prefix.as_bytes()[2..])
+}
+
+/// A per-member authenticated capacity counter, updated in the same
+/// transaction as both free indexes and physical ownership.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DataUsage {
+    pub disk_id: String,
+    pub capacity: u64,
+    pub free: u64,
+}
+fn usage_key(disk: &str) -> Result<TypedKey> {
+    let prefix = placement_prefix(disk)?;
+    let mut bytes = vec![0xff];
+    bytes.extend_from_slice(&prefix.as_bytes()[2..]);
+    TypedKey::new(REGION, &bytes)
+}
+fn change_free(
+    tx: &mut edit::Edit<'_>,
+    region: &DataRegion,
+    amount: u64,
+    release: bool,
+) -> Result<()> {
+    let key = usage_key(&region.disk_id)?;
+    let mut usage: DataUsage = tx.require(key.clone())?;
+    if usage.disk_id != region.disk_id
+        || usage.capacity != region.capacity()?
+        || usage.free > usage.capacity
+    {
+        return Err(corrupt("invalid managed capacity counter"));
+    }
+    usage.free = if release {
+        usage.free.checked_add(amount)
+    } else {
+        usage.free.checked_sub(amount)
+    }
+    .filter(|n| *n <= usage.capacity)
+    .ok_or_else(|| corrupt("managed free counter overflow"))?;
+    tx.put(key, &usage)
+}
+
+fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool) -> Result<()> {
+    if (!degraded && tree.members.len() != tree.configured_members)
+        || regions.len() != tree.configured_members
+    {
+        return Err(invalid(
+            "managed object graph requires all configured metadata members",
+        ));
+    }
+    let devices = tree
+        .backend
+        .list_devices()?
+        .into_iter()
+        .map(|d| (d.device_id.clone(), d))
+        .collect::<BTreeMap<_, _>>();
+    let mut seen = BTreeSet::new();
+    for region in regions {
+        region.validate_geometry()?;
+        if !seen.insert(&region.disk_id) {
+            return Err(invalid("invalid managed data region geometry"));
+        }
+        let arena = tree
+            .members
+            .iter()
+            .find(|m| m.arena.disk_id == region.disk_id);
+        match (arena, devices.get(&region.disk_id)) {
+            (Some(arena), Some(device)) => {
+                let arena_end = arena
+                    .arena
+                    .offset
+                    .checked_add(arena.arena.length)
+                    .ok_or_else(|| invalid("metadata arena overflow"))?;
+                if device.status != DiskStatus::Online
+                    || region.spans().any(|(start, end)| {
+                        end > device.capacity || (start < arena_end && arena.arena.offset < end)
+                    })
+                {
+                    return Err(invalid("invalid or overlapping managed data region"));
+                }
+            }
+            (None, _) if degraded => {}
+            _ => return Err(invalid("unavailable managed member")),
+        }
+    }
+    if tree
+        .members
+        .iter()
+        .any(|m| !seen.contains(&m.arena.disk_id))
+    {
+        return Err(corrupt("configured member has no data region"));
+    }
+    Ok(())
+}
+
+/// How much staged payload the write path reads back before publishing the
+/// metadata that references it.
+///
+/// Every payload write is already hashed in memory and the shard digest is
+/// part of the certified record, so a later read still detects corruption.
+/// Re-reading every extent through the page cache costs a second full pass
+/// over the payload inside the durability barrier. Sampling reduces immediate
+/// verification work at the cost of coverage; offline handles default to full
+/// verification.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WriteVerification {
+    /// Read back one extent per this many, plus the first of every device.
+    Sampled(u32),
+    /// Read back every staged extent before publication.
+    #[default]
+    Full,
+}
+
+pub struct ManagedObjectGraph {
+    graph: ObjectGraph,
+    regions: BTreeMap<String, DataRegion>,
+    degraded: bool,
+    keys: BTreeMap<u64, zeroize::Zeroizing<[u8; 32]>>,
+    write_verification: WriteVerification,
+}
+
+impl ManagedObjectGraph {
+    pub fn initialize(tree: TypedMetadata, regions: Vec<DataRegion>) -> Result<Self> {
+        Self::initialize_inner(tree, regions, None)
+    }
+
+    fn initialize_inner(
+        tree: TypedMetadata,
+        regions: Vec<DataRegion>,
+        namespace_block_size: Option<u64>,
+    ) -> Result<Self> {
+        validate_regions(&tree, &regions, false)?;
+        let mut records = TypedChanges::new();
+        for region in &regions {
+            records.insert(
+                region_key(&region.disk_id)?,
+                Some(encode_binary_record(region)?),
+            );
+            let capacity = region.capacity()?;
+            records.insert(
+                usage_key(&region.disk_id)?,
+                Some(encode_binary_record(&DataUsage {
+                    disk_id: region.disk_id.clone(),
+                    capacity,
+                    free: capacity,
+                })?),
+            );
+            for (start, end) in region.spans() {
+                let extent = free::Range {
+                    offset: start,
+                    length: end - start,
+                };
+                for key in free::range_keys(&region.disk_id, extent)? {
+                    records.insert(key, Some(encode_binary_record(&extent)?));
+                }
+            }
+        }
+        let graph = ObjectGraph::initialize_with(tree, true, records, namespace_block_size)?;
+        Ok(Self {
+            graph,
+            degraded: false,
+            keys: BTreeMap::new(),
+            write_verification: WriteVerification::default(),
+            regions: regions
+                .into_iter()
+                .map(|r| (r.disk_id.clone(), r))
+                .collect(),
+        })
+    }
+
+    pub fn open(tree: TypedMetadata) -> Result<Self> {
+        let graph = Self::open_inner(tree)?;
+        let view: View = required(&graph.graph.tree, view_key("live")?)?;
+        if view.namespace.is_some() {
+            return Err(invalid("namespace arena requires ManagedFilesystem"));
+        }
+        Ok(graph)
+    }
+
+    pub fn open_degraded(tree: TypedMetadata) -> Result<Self> {
+        let graph = Self::open_inner_mode(tree, true)?;
+        let view: View = required(&graph.graph.tree, view_key("live")?)?;
+        if view.namespace.is_some() {
+            return Err(invalid("namespace arena requires ManagedFilesystem"));
+        }
+        Ok(graph)
+    }
+    fn open_inner(tree: TypedMetadata) -> Result<Self> {
+        Self::open_inner_mode(tree, false)
+    }
+    fn open_inner_mode(tree: TypedMetadata, degraded: bool) -> Result<Self> {
+        let graph = ObjectGraph::open_with(tree, true)?;
+        if let Some(registry) = read::<KeyRegistry>(&graph.tree, registry_key())? {
+            registry.validate()?;
+        }
+        // Geometry is replicated, including absent members. Bound startup
+        // by the configured member count; no data extent or inode scan.
+        let limit = graph
+            .tree
+            .configured_members
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| corrupt("member count overflow"))?;
+        let page = graph.tree.scan(&prefix_window(key(REGION, b""), limit))?;
+        if page.more || page.records.len() != graph.tree.configured_members * 2 {
+            return Err(corrupt("managed member catalog count mismatch"));
+        }
+        let mut regions = Vec::new();
+        for (key, value) in page.records {
+            if key.as_bytes().get(2) == Some(&0xff) {
+                continue;
+            }
+            let region: DataRegion = decode_record(&value)?;
+            if region_key(&region.disk_id)? != key {
+                return Err(corrupt("data region key mismatch"));
+            }
+            regions.push(region);
+        }
+        validate_regions(&graph.tree, &regions, degraded)?;
+        for region in &regions {
+            let usage: DataUsage = required(&graph.tree, usage_key(&region.disk_id)?)?;
+            if usage.disk_id != region.disk_id
+                || usage.capacity != region.capacity()?
+                || usage.free > usage.capacity
+            {
+                return Err(corrupt("invalid managed capacity counter"));
+            }
+        }
+        Ok(Self {
+            graph,
+            degraded,
+            keys: BTreeMap::new(),
+            write_verification: WriteVerification::default(),
+            regions: regions
+                .into_iter()
+                .map(|r| (r.disk_id.clone(), r))
+                .collect(),
+        })
+    }
+
+    pub fn set_write_verification(&mut self, verification: WriteVerification) {
+        self.write_verification = verification;
+        self.graph.tree.set_drain_verify_every(match verification {
+            WriteVerification::Full => 1,
+            WriteVerification::Sampled(every) => every.max(1) as usize,
+        });
+    }
+
+    pub fn write_verification(&self) -> WriteVerification {
+        self.write_verification
+    }
+
+    pub fn capacity_usage(&self) -> Result<Vec<DataUsage>> {
+        self.regions
+            .values()
+            .map(|region| {
+                let usage: DataUsage = required(&self.graph.tree, usage_key(&region.disk_id)?)?;
+                if usage.disk_id != region.disk_id
+                    || usage.capacity != region.capacity()?
+                    || usage.free > usage.capacity
+                {
+                    return Err(corrupt("invalid managed capacity counter"));
+                }
+                Ok(usage)
+            })
+            .collect()
+    }
+
+    pub fn txid(&self) -> u64 {
+        self.graph.txid()
+    }
+    /// Inspect mapping metadata; use read_verified for actual I/O.
+    pub fn resolve(&self, view: &str, key: BlockKey) -> Result<Option<Object>> {
+        self.graph.resolve(view, key)
+    }
+    pub fn view_digest(&self, view: &str) -> Result<Option<[u8; 32]>> {
+        self.graph.view_digest(view)
+    }
+    pub fn fork_view(&mut self, source: &str, name: &str, writable: bool) -> Result<u64> {
+        self.graph.fork_view(source, name, writable)
+    }
+    pub fn delete_view(&mut self, name: &str) -> Result<()> {
+        self.graph.delete_view(name)
+    }
+    pub fn unmap(&mut self, view: &str, key: BlockKey) -> Result<()> {
+        self.graph.unmap(view, key)
+    }
+    pub fn share_object(&mut self, view: &str, key: BlockKey, object: u64) -> Result<()> {
+        self.graph.share_object(view, key, object)
+    }
+    pub fn rollback_blocks(&mut self, dest: &str, source: &str) -> Result<()> {
+        self.graph.rollback_blocks(dest, source)
+    }
+    pub fn rotate(&mut self) -> Result<()> {
+        self.graph.rotate()
+    }
+    pub fn collect_nodes(&mut self, budget: usize) -> Result<usize> {
+        self.graph.collect_nodes(budget)
+    }
+    pub fn audit(&self) -> Result<audit::AuditReport> {
+        self.graph.audit()
+    }
+
+    /// Every published view with its name, for bounded policy walks.
+    pub(super) fn views(&self) -> Result<Vec<(String, View)>> {
+        let page = self.graph.tree.scan(&prefix_window(key(VIEW, b""), 64))?;
+        let mut views = Vec::new();
+        for (record, value) in page.records {
+            if record.as_bytes().len() <= 2 {
+                continue;
+            }
+            let name = std::str::from_utf8(&record.as_bytes()[2..])
+                .map_err(|_| corrupt("invalid view name"))?
+                .to_string();
+            views.push((name, decode_record(&value)?));
+        }
+        Ok(views)
+    }
+
+    /// All namespace nodes keyed by id, for a single semantic walk.
+    pub(super) fn namespace_nodes(&self) -> Result<BTreeMap<u64, namespace::NsNode>> {
+        // A namespace can be arbitrarily large, so page through it instead
+        // of asking for one impossible scan window.
+        let mut nodes = BTreeMap::new();
+        let mut after: Option<TypedKey> = None;
+        loop {
+            let mut window = prefix_window(key(NODE, b""), 4096);
+            if let Some(after) = after {
+                window.start = Bound::Excluded(after);
+            }
+            let page = self.graph.tree.scan(&window)?;
+            for (record, value) in &page.records {
+                if record.as_bytes().len() != 11 {
+                    continue;
+                }
+                let id = namespace::node_id(&record.as_bytes()[2..])?;
+                let mut node = decode_record(value)?;
+                let ledger = required(&self.graph.tree, namespace::node_ref_key(id))?;
+                namespace::attach_ledger(id, &mut node, ledger)?;
+                nodes.insert(id, node);
+            }
+            let Some(last) = page.records.last().map(|(k, _)| k.clone()) else {
+                break;
+            };
+            after = Some(last);
+            if !page.more {
+                break;
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Visit the canonical live mapping tree, optionally limited to one inode.
+    fn visit_live_mappings(
+        &self,
+        inode: Option<u64>,
+        mut visit: impl FnMut(BlockKey, Mapping) -> Result<()>,
+    ) -> Result<()> {
+        let view: View = required(&self.graph.tree, view_key("live")?)?;
+        let mut pending = view.root.into_iter().collect::<Vec<_>>();
+        while let Some(ptr) = pending.pop() {
+            if inode.is_some_and(|id| id < ptr.min.inode || id > ptr.max.inode) {
+                continue;
+            }
+            match verified_node(&self.graph.tree, ptr)?.body {
+                NodeBody::Branch(children) => pending.extend(children.into_iter().rev()),
+                NodeBody::Leaf(items) => {
+                    for (key, mapping) in items {
+                        if inode.is_none_or(|id| key.inode == id) {
+                            visit(key, mapping)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn inode_mappings(&self, inode: u64) -> Result<BTreeMap<u64, Vec<BlockKey>>> {
+        let mut objects = BTreeMap::<_, Vec<_>>::new();
+        self.visit_live_mappings(Some(inode), |key, mapping| {
+            objects.entry(mapping.object).or_default().push(key);
+            Ok(())
+        })?;
+        Ok(objects)
+    }
+
+    /// Only cross-inode owners affect live placement policy. References
+    /// from snapshots and retired recovery roots are deliberately excluded.
+    pub(super) fn shared_live_objects(&self) -> Result<BTreeMap<u64, BTreeSet<u64>>> {
+        let mut first = std::collections::HashMap::new();
+        let mut shared = BTreeMap::<_, BTreeSet<_>>::new();
+        self.visit_live_mappings(None, |key, mapping| {
+            let original = *first.entry(mapping.object).or_insert(key.inode);
+            if original != key.inode {
+                let owners = shared.entry(mapping.object).or_default();
+                owners.insert(original);
+                owners.insert(key.inode);
+            }
+            Ok(())
+        })?;
+        Ok(shared)
+    }
+
+    /// Record a new storage tier for one live inode and its objects.
+    pub(super) fn set_storage_class(
+        &mut self,
+        inode: u64,
+        tier: crate::types::StorageTier,
+    ) -> Result<()> {
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let mut node = namespace::inode(&tx, "live", inode)?;
+        if node.storage_class == tier {
+            return Ok(());
+        }
+        node.storage_class = tier;
+        node.ctime_ns = namespace::now_ns();
+        namespace::set_inode(&mut tx, "live", node)?;
+        let changes = tx.finish()?;
+        self.graph.tree.commit(&changes).map(|_| ())
+    }
+
+    pub(super) fn fenced(&self) -> bool {
+        self.graph.tree.fenced
+    }
+
+    pub fn repair_metadata_members(
+        &mut self,
+    ) -> Result<BTreeMap<String, std::result::Result<super::super::CommitIo, String>>> {
+        self.graph.tree.repair_stale()
+    }
+
+    fn ensure_data_barrier(&mut self) -> Result<()> {
+        let tree = &mut self.graph.tree;
+        if tree.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "managed graph must reopen".into(),
+            ));
+        }
+        // Deliberately conservative: every configured member must certify
+        // the current generation before allocating or reusing data space.
+        if self.degraded {
+            tree.ensure_certified_base(None)
+        } else {
+            // Metadata-only mutations may commit with a quorum while a
+            // configured member is temporarily unavailable. Before allocating
+            // payload space, bring that replica (including its allocator pair)
+            // back to the certified base. Never reuse extents until it agrees.
+            if tree.members.len() == tree.configured_members
+                && tree.members.iter().any(|member| {
+                    member
+                        .root_slot(tree.current)
+                        .is_none_or(|slot| !member.paired(slot))
+                })
+            {
+                for (disk, result) in tree.repair_stale()? {
+                    result.map_err(|reason| ArgosError::DeviceFailed {
+                        disk_id: disk,
+                        reason,
+                    })?;
+                }
+            }
+            tree.confirm_all(tree.configured_members)
+        }
+    }
+
+    fn ensure_layout_available(&self, encoding: &FileBlock) -> Result<()> {
+        if self
+            .evacuation_progress()?
+            .is_some_and(|p| encoding.shards.iter().any(|s| s.disk_id == p.disk))
+        {
+            return Err(invalid(
+                "member excluded from new allocations by evacuation",
+            ));
+        }
+        if self.degraded {
+            let available = self
+                .graph
+                .tree
+                .members
+                .iter()
+                .filter(|m| m.root_slot(self.graph.tree.current).is_some())
+                .map(|m| m.arena.disk_id.as_str())
+                .collect::<BTreeSet<_>>();
+            if encoding
+                .shards
+                .iter()
+                .any(|s| !available.contains(s.disk_id.as_str()))
+            {
+                return Err(invalid(
+                    "degraded writes require an explicitly available, certified-member layout",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_encoding(
+        regions: &BTreeMap<String, DataRegion>,
+        tx: &mut edit::Edit<'_>,
+        mut encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        native_source: Option<&[u8]>,
+    ) -> Result<FileBlock> {
+        if encoding.shards.is_empty()
+            || encoding.shards.len() > MAX_SHARDS
+            || encoding.shards.len() != payloads.len()
+            || encoding.raw_size > MAX_PAYLOAD
+        {
+            return Err(invalid("unsupported managed encoding geometry"));
+        }
+        ContentDigest::validate_encoding(tx.tree, &encoding)?;
+        // Only our own native encoder may supply its original source.
+        // For the identity layout, raw and shard hashes cover the same
+        // bytes, and exact comparison proves the generated payload matches.
+        // All external, compressed, encrypted and parity layouts retain
+        // independent per-shard hashing.
+        let identity_source = native_source.filter(|source| {
+            encoding.layout_id == "managed-rs-v1:1:0"
+                && encoding.stripe_id == "managed-rs-v1"
+                && !encoding.encrypted
+                && encoding.codec == crate::types::Compression::None
+                && encoding.shards.len() == 1
+                && encoding.raw_size == source.len()
+                && encoding.compressed_size == source.len()
+                && encoding.shards[0].sha256 == encoding.raw_sha256
+        });
+        encoding.raw_offset = 0;
+        let mut total = 0usize;
+        for (shard, payload) in encoding.shards.iter_mut().zip(payloads) {
+            total = total
+                .checked_add(payload.len())
+                .filter(|n| *n <= MAX_PAYLOAD)
+                .ok_or_else(|| invalid("managed write exceeds payload budget"))?;
+            if payload.is_empty()
+                || shard.location.is_some()
+                || shard.size != payload.len()
+                || match identity_source {
+                    Some(source) => payload.as_slice() != source,
+                    None => !ContentDigest::matches(payload, &shard.sha256),
+                }
+            {
+                return Err(invalid("managed shard template or checksum mismatch"));
+            }
+            let region = regions
+                .get(&shard.disk_id)
+                .ok_or_else(|| invalid("unconfigured placement device"))?;
+            let generation = tx.id()?;
+            let extent = free::allocate(tx, region, payload.len() as u64, generation)?;
+            shard.location = Some(ShardLocation::RawExtent(extent));
+        }
+        Ok(encoding)
+    }
+
+    fn persist_payloads(&mut self, encoding: &FileBlock, payloads: &[Vec<u8>]) -> Result<()> {
+        // This path publishes outside the deferred overlay, so it covers
+        // offline relocation, repair and re-encoding. Those operations are
+        // evidence for a degraded or repaired member and keep a complete
+        // readback regardless of the foreground sampling policy.
+        let sampling = self.write_verification;
+        self.write_verification = WriteVerification::Full;
+        let result = self
+            .persist_payload_batches(
+                std::iter::once((encoding, payloads.iter().map(Vec::as_slice))),
+                false,
+            )
+            .map(|_| ());
+        self.write_verification = sampling;
+        result
+    }
+
+    /// One data durability barrier per device per compound transaction.
+    /// Each device receives its own ordered batch; independent devices
+    /// run concurrently. All scoped workers finish before publication or
+    /// error return, so no late I/O can target a reused extent.
+    fn persist_payload_batches<E, I, P>(
+        &mut self,
+        objects: impl Iterator<Item = (E, I)>,
+        defer: bool,
+    ) -> Result<Vec<super::super::payload::PendingPayload>>
+    where
+        E: std::borrow::Borrow<FileBlock>,
+        I: IntoIterator<Item = P>,
+        I::IntoIter: ExactSizeIterator,
+        P: AsRef<[u8]> + Into<Vec<u8>> + Sync,
+    {
+        // These buffers target only fresh, privately allocated extents.
+        // No allocator/mapping changes have been accepted or certified.
+        // An explicitly unavailable member can reject this edit without
+        // fencing earlier accepted work. Unknown I/O failures and checksum
+        // mismatches still require reopening, as do publication failures.
+        let unavailable = |err: &ArgosError| {
+            matches!(
+                err,
+                ArgosError::DeviceFailed { .. } | ArgosError::MissingDevice(_)
+            )
+        };
+        let verification = self.write_verification;
+        let tree = &mut self.graph.tree;
+        let graph_verification = verification;
+        let result = (|| {
+            let mut batches = BTreeMap::<String, Vec<(u64, u64, P)>>::new();
+            for (encoding, payloads) in objects {
+                let encoding = encoding.borrow();
+                let payloads = payloads.into_iter();
+                if encoding.shards.len() != payloads.len() {
+                    return Err(corrupt("prepared shard count mismatch"));
+                }
+                for (shard, data) in encoding.shards.iter().zip(payloads) {
+                    let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                        return Err(corrupt("missing prepared data placement"));
+                    };
+                    batches.entry(extent.disk_id.clone()).or_default().push((
+                        extent.offset,
+                        extent.length,
+                        data,
+                    ));
+                }
+            }
+            let backend = &*tree.backend;
+            let persist = |disk: &String, batch: &[(u64, u64, P)]| -> Result<()> {
+                let writes = batch
+                    .iter()
+                    .map(|(offset, _, data)| (*offset, data.as_ref()))
+                    .collect::<Vec<_>>();
+                let result = backend.write_shard_batch(disk, &writes).and_then(|()| {
+                    if !defer {
+                        // Sample by position in this device's batch so the
+                        // first extent of every device is always read back and
+                        // the rest are covered at the configured rate.
+                        let sample = match graph_verification {
+                            WriteVerification::Full => 1usize,
+                            WriteVerification::Sampled(every) => every.max(1) as usize,
+                        };
+                        let verify = batch
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| index % sample == 0)
+                            .map(|(_, (offset, length, data))| (*offset, *length, data.as_ref()))
+                            .collect::<Vec<_>>();
+                        if !verify.is_empty() {
+                            super::super::payload::verify_batch(backend, disk, &verify)?;
+                        }
+                    }
+                    Ok(())
+                });
+                // Raw block I/O returns errno rather than a typed outage.
+                // Confirm the member itself is unreadable before treating
+                // this unpublished edit as recoverable. A localized write
+                // failure or readback mismatch remains fenced.
+                result.map_err(|error| {
+                    if matches!(error, ArgosError::Io(_)) && error.is_fatal_device_error() {
+                        let offset = crate::storage::raw::format::PRIMARY_SUPERBLOCK_OFFSET;
+                        let _ = backend.drop_cache(disk, offset, 4096);
+                        if backend
+                            .read_at(disk, offset, &mut [0; 4096])
+                            .is_err_and(|probe| probe.is_fatal_device_error())
+                        {
+                            return ArgosError::DeviceFailed {
+                                disk_id: disk.clone(),
+                                reason: error.to_string(),
+                            };
+                        }
+                    }
+                    error
+                })
+            };
+            if batches.len() <= 1 {
+                for (disk, batch) in &batches {
+                    persist(disk, batch)?;
+                }
+            } else {
+                std::thread::scope(|scope| {
+                    let workers = batches
+                        .iter()
+                        .map(|(disk, batch)| scope.spawn(|| persist(disk, batch)))
+                        .collect::<Vec<_>>();
+                    let mut first = None;
+                    for worker in workers {
+                        let result = worker.join().unwrap_or_else(|_| {
+                            Err(ArgosError::Message("managed data worker panicked".into()))
+                        });
+                        if let Err(err) = result {
+                            // Join every worker. An unavailable member must
+                            // not mask a simultaneous integrity/unknown I/O
+                            // failure on another device.
+                            if first
+                                .as_ref()
+                                .is_none_or(|previous| unavailable(previous) && !unavailable(&err))
+                            {
+                                first = Some(err);
+                            }
+                        }
+                    }
+                    first.map_or(Ok(()), Err)
+                })?;
+            }
+            if !defer {
+                return Ok(Vec::new());
+            }
+            Ok(batches
+                .into_iter()
+                .flat_map(|(disk, batch)| {
+                    batch.into_iter().map(move |(offset, length, bytes)| {
+                        super::super::payload::PendingPayload {
+                            disk: disk.clone(),
+                            offset,
+                            length,
+                            bytes: bytes.into(),
+                        }
+                    })
+                })
+                .collect())
+        })();
+        if result.as_ref().is_err_and(|err| !unavailable(err)) {
+            tree.fenced = true;
+        }
+        result
+    }
+
+    // Only foreground edits participate in deferred data durability. Offline
+    // repairs, relocations and maintenance retain immediate verification.
+    fn commit_foreground_payloads<E: std::borrow::Borrow<FileBlock>>(
+        &mut self,
+        changes: super::super::ForegroundChanges<TypedKey>,
+        objects: impl Iterator<Item = (E, Vec<Vec<u8>>)>,
+    ) -> Result<()> {
+        let defer = self.graph.tree.deferred();
+        let pending = self.persist_payload_batches(objects, defer)?;
+        self.graph
+            .tree
+            .commit_foreground_with_payloads(changes, pending)
+    }
+
+    /// The engine allocates addresses itself, validates the complete edit,
+    /// writes/flushes/verifies the staged shards, then publishes mapping,
+    /// ownership and allocator changes in one quorum transaction.
+    /// The decoder is trusted code operating on the supplied encoded bytes.
+    pub fn write_new(
+        &mut self,
+        view: &str,
+        key: BlockKey,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<u64> {
+        self.write_with_edit(view, key, encoding, payloads, decode, |_| Ok(()))
+    }
+
+    fn write_with_edit(
+        &mut self,
+        view: &str,
+        key: BlockKey,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+        namespace_edit: impl FnOnce(&mut edit::Edit<'_>) -> Result<()>,
+    ) -> Result<u64> {
+        self.require_unencrypted_api()?;
+        if encoding.encrypted {
+            return Err(invalid("external encrypted payload unsupported"));
+        }
+        self.ensure_data_barrier()?;
+        self.ensure_layout_available(&encoding)?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let object = Self::stage_object(
+            &self.regions,
+            &mut tx,
+            view,
+            key,
+            encoding,
+            payloads,
+            decode,
+        )?;
+        let id = object.id;
+        namespace_edit(&mut tx)?;
+        let changes = tx.finish()?;
+        self.persist_payloads(&object.placement.encoding, payloads)?;
+        self.graph.tree.commit(&changes)?;
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_object(
+        regions: &BTreeMap<String, DataRegion>,
+        tx: &mut edit::Edit<'_>,
+        view: &str,
+        key: BlockKey,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<Object> {
+        let id = tx.id()?;
+        Self::stage_object_with_id(regions, tx, view, key, id, encoding, payloads, decode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_object_with_id(
+        regions: &BTreeMap<String, DataRegion>,
+        tx: &mut edit::Edit<'_>,
+        view: &str,
+        key: BlockKey,
+        id: u64,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<Object> {
+        let object = Self::stage_object_record(regions, tx, id, encoding, payloads, decode)?;
+        tx.replace_mapping(
+            view,
+            key,
+            Some(Mapping {
+                object: id,
+                length: object.length,
+            }),
+        )?;
+        Ok(object)
+    }
+
+    fn stage_object_record(
+        regions: &BTreeMap<String, DataRegion>,
+        tx: &mut edit::Edit<'_>,
+        id: u64,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<Object> {
+        let encoding = Self::prepare_encoding(regions, tx, encoding, payloads, None)?;
+        verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
+        Self::record_verified_placement(tx, id, encoding)
+    }
+
+    // Callers must validate encoded shard hashes and decoded source content
+    // before staging a placement. This helper does not perform data I/O.
+    fn record_verified_placement(
+        tx: &mut edit::Edit<'_>,
+        id: u64,
+        encoding: FileBlock,
+    ) -> Result<Object> {
+        let object = Object {
+            id,
+            length: encoding.raw_size as u64,
+            digest: encoding.raw_sha256.clone(),
+            placement: Placement {
+                revision: 1,
+                written_txid: tx.tree.txid() + 1,
+                encoding,
+            },
+        };
+        tx.index_placement(id, &object.placement)?;
+        tx.put_verified(
+            id_key(OBJECT, id),
+            encode_binary_record(&object)?,
+            (object.id, object.length),
+        );
+        tx.put_cached(id_key(OBJECT_REF, id), 0u64)?;
+        Ok(object)
+    }
+
+    pub fn relocate(
+        &mut self,
+        id: u64,
+        expected_revision: u64,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.require_unencrypted_api()?;
+        if encoding.encrypted {
+            return Err(invalid("external encrypted payload unsupported"));
+        }
+        self.relocate_inner(id, expected_revision, encoding, payloads, decode)
+    }
+    fn relocate_inner(
+        &mut self,
+        id: u64,
+        expected_revision: u64,
+        encoding: FileBlock,
+        payloads: &[Vec<u8>],
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.ensure_data_barrier()?;
+        self.ensure_layout_available(&encoding)?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let mut object: Object = tx.require(id_key(OBJECT, id))?;
+        if object.id != id
+            || object.placement.revision != expected_revision
+            || tx.object_ref_count(id)? == 0
+        {
+            return Err(ArgosError::Conflict(
+                "object placement revision changed".into(),
+            ));
+        }
+        let encoding = Self::prepare_encoding(&self.regions, &mut tx, encoding, payloads, None)?;
+        verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
+        if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
+            return Err(invalid("relocation changes object bytes"));
+        }
+        let revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| corrupt("placement revision exhausted"))?;
+        let next = Placement {
+            revision,
+            written_txid: self.graph.tree.txid() + 1,
+            encoding,
+        };
+        tx.index_placement(id, &next)?;
+        tx.retire_placement(id, object.placement)?;
+        object.placement = next;
+        tx.put(id_key(OBJECT, id), &object)?;
+        let changes = tx.finish()?;
+        self.persist_payloads(&object.placement.encoding, payloads)?;
+        self.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+
+    fn read_shards(&self, encoding: &FileBlock) -> Result<Vec<Option<Vec<u8>>>> {
+        self.read_shards_mode(encoding, None)
+    }
+
+    // Foreground reads need only authenticated data shards when all are
+    // present. Scrub/repair and verification always use read_shards instead.
+    fn read_shards_mode(
+        &self,
+        encoding: &FileBlock,
+        data_count: Option<usize>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        if encoding.shards.is_empty() || encoding.shards.len() > MAX_SHARDS {
+            return Err(corrupt("invalid managed shard count"));
+        }
+        let mut payloads = Vec::new();
+        let mut total = 0usize;
+        for (index, shard) in encoding.shards.iter().enumerate() {
+            let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                return Err(corrupt("missing managed extent"));
+            };
+            if shard.disk_id != extent.disk_id {
+                return Err(corrupt("managed shard device identity mismatch"));
+            }
+            let region = self
+                .regions
+                .get(&extent.disk_id)
+                .ok_or_else(|| corrupt("unknown managed data region"))?;
+            free::validate_range(
+                region,
+                free::Range {
+                    offset: extent.offset,
+                    length: extent.length,
+                },
+            )?;
+            total = total
+                .checked_add(shard.size)
+                .filter(|n| *n <= MAX_PAYLOAD)
+                .ok_or_else(|| corrupt("managed read exceeds budget"))?;
+            if shard.size == 0 || shard.size as u64 > extent.length {
+                return Err(corrupt("invalid managed shard size"));
+            }
+            if data_count.is_some_and(|k| index >= k && payloads[..k].iter().all(Option::is_some)) {
+                payloads.push(None);
+                continue;
+            }
+            if self.degraded
+                && !self
+                    .graph
+                    .tree
+                    .members
+                    .iter()
+                    .any(|m| m.arena.disk_id == extent.disk_id)
+            {
+                payloads.push(None);
+                continue;
+            }
+            let mut data = vec![0; shard.size];
+            let read =
+                self.graph
+                    .tree
+                    .backend
+                    .read_shard_at(&extent.disk_id, extent.offset, &mut data);
+            if read.is_ok() && ContentDigest::matches(&data, &shard.sha256) {
+                payloads.push(Some(data));
+            } else {
+                payloads.push(None);
+            }
+        }
+        Ok(payloads)
+    }
+
+    pub fn read_verified(
+        &self,
+        view: &str,
+        key: BlockKey,
+        decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.require_unencrypted_api()?;
+        self.graph.read_verified(view, key, |encoding| {
+            let payloads = self
+                .read_shards(encoding)?
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| ArgosError::Checksum("managed shard missing or damaged".into()))?;
+            decode(encoding, &payloads)
+        })
+    }
+
+    /// Reclaim at most a bounded number of retired placements. The previous
+    /// root must no longer expose them, and all configured members must
+    /// certify that root. The ownership index, retirement record and free
+    /// intervals change in the SAME certified transaction.
+    pub fn can_collect_placements(&self) -> bool {
+        let tree = &self.graph.tree;
+        !tree.fenced
+            && tree.members.len() == tree.configured_members
+            && tree
+                .members
+                .iter()
+                .all(|m| m.root_slot(tree.current).is_some())
+    }
+
+    fn oldest_retained_for_gc(&mut self) -> Result<u64> {
+        if self.graph.tree.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "managed graph must reopen".into(),
+            ));
+        }
+        self.graph
+            .tree
+            .confirm_all(self.graph.tree.configured_members)?;
+        // A repaired member may retain a much older alternate root even
+        // after it certifies the newest generation. A numeric txid gap
+        // alone does not prove that every old physical reader root rotated.
+        self.graph
+            .tree
+            .members
+            .iter()
+            .flat_map(|member| member.roots.iter().flatten().map(|root| root.txid))
+            .min()
+            .ok_or_else(|| corrupt("missing retained metadata root"))
+    }
+
+    fn stage_collect_placements(
+        &self,
+        tx: &mut edit::Edit<'_>,
+        oldest_retained: u64,
+        budget: usize,
+    ) -> Result<usize> {
+        if !(1..=32).contains(&budget) {
+            return Err(invalid("placement GC budget must be 1..32"));
+        }
+        let (retired, _) = self.graph.retired_placements(None, budget)?;
+        let mut done = 0;
+        for (id, record) in retired {
+            if record.retired_at >= self.graph.txid() || oldest_retained < record.retired_at {
+                break;
+            }
+            if record.placement.encoding.shards.len() > MAX_SHARDS {
+                return Err(corrupt("invalid retired placement fanout"));
+            }
+            for shard in &record.placement.encoding.shards {
+                let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                    return Err(corrupt("missing retired extent"));
+                };
+                let index = placement_key(extent)?;
+                let owner: PlacementOwner = tx.require(index.clone())?;
+                if owner.object != record.object
+                    || owner.revision != record.placement.revision
+                    || owner.slot != shard.slot
+                    || owner.extent != *extent
+                {
+                    return Err(corrupt("retired physical owner mismatch"));
+                }
+                let region = self
+                    .regions
+                    .get(&extent.disk_id)
+                    .ok_or_else(|| corrupt("missing retired data region"))?;
+                free::release(tx, region, extent)?;
+                tx.remove(index);
+            }
+            tx.remove(retirement_key(b'P', id));
+            done += 1;
+        }
+        Ok(done)
+    }
+
+    pub fn collect_placements(&mut self, budget: usize) -> Result<usize> {
+        if !(1..=32).contains(&budget) {
+            return Err(invalid("placement GC budget must be 1..32"));
+        }
+        let oldest = self.oldest_retained_for_gc()?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let done = self.stage_collect_placements(&mut tx, oldest, budget)?;
+        if done != 0 {
+            self.graph.tree.commit(&tx.finish()?)?;
+        }
+        Ok(done)
+    }
+
+    /// Reclaim eligible namespace, block-tree and physical placement records
+    /// in one certified edit. The shared base is still pinned until publish.
+    fn collect_retired_batch(&mut self) -> Result<usize> {
+        let oldest = if self.can_collect_placements() {
+            Some(self.oldest_retained_for_gc()?)
+        } else {
+            None
+        };
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let nodes = ObjectGraph::stage_collect_nodes(&mut tx, 32)?;
+        let placements = if let Some(oldest) = oldest {
+            self.stage_collect_placements(&mut tx, oldest, 16)?
+        } else {
+            0
+        };
+        let done = nodes + placements;
+        if done != 0 {
+            self.graph.tree.commit(&tx.finish()?)?;
+        }
+        Ok(done)
+    }
+}

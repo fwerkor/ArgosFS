@@ -1,6 +1,6 @@
 //! Crash-consistent oracle written outside the ArgosFS pool.
 //!
-//! An epoch is published only after `ArgosFs::sync()` succeeds. A crash before
+//! An epoch is published only after `Volume::sync()` succeeds. A crash before
 //! that point leaves the previous oracle intact, so recovery is allowed to
 //! contain a partially written newer epoch. A crash after the atomic rename
 //! makes the new epoch mandatory. Old epochs may still exist on disk after the

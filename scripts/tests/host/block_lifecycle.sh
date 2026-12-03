@@ -6,7 +6,7 @@ artifacts="${ARGOSFS_TEST_ARTIFACTS:-$repo/target/argosfs-test-artifacts/block-l
 rm -rf "$artifacts"
 mkdir -p "$artifacts"/{src,out,logs}
 
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs --locked
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" debug
 argosfs="$repo/target/debug/argosfs"
 images="$artifacts/disk0.img,$artifacts/disk1.img,$artifacts/disk2.img"
 all_images="$images"
@@ -65,14 +65,12 @@ from pathlib import Path
 import json
 import sys
 report = json.loads(Path(sys.argv[1]).read_text())
-statuses = {disk_id: disk.get("status") for disk_id, disk in report.items()}
-if statuses.get("disk-0000") != "removed":
-    raise SystemExit(f"disk-0000 was not removed: {statuses}")
-if statuses.get("disk-0001") != "removed":
-    raise SystemExit(f"disk-0001 was not replaced/removed: {statuses}")
-online = [disk_id for disk_id, status in statuses.items() if status == "online"]
-if len(online) < 3:
-    raise SystemExit(f"expected at least 3 online disks after lifecycle operations, got {online}")
+members = set(report["members"])
+online = set(report["available"])
+if "disk-0000" in members or "disk-0001" in members:
+    raise SystemExit(f"retired members remain active: {members}")
+if online != members or len(online) != 3:
+    raise SystemExit(f"expected three available current members, got {online} / {members}")
 print("block lifecycle metadata checks passed")
 PY
 

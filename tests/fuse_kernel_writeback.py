@@ -25,11 +25,13 @@ def main():
                         "--disks", "1", "--compression", "none"],
                        check=True, stdout=subprocess.DEVNULL, timeout=90)
 
-        def start(writeback, *, kernel_permissions=True, direct=False):
+        def start(writeback, *, kernel_permissions=True, direct=False, asynchronous=True):
             command = [binary, "mount", str(volume), str(mount), "--foreground",
                        "-o", "allow_other"]
-            if kernel_permissions:
-                command += ["-o", "default_permissions"]
+            if asynchronous:
+                command += ["-o", "async"]
+            if not kernel_permissions:
+                command += ["-o", "nfs4_acl"]
             if direct:
                 command += ["-o", "direct_io"]
             if not writeback and kernel_permissions and not direct:
@@ -41,7 +43,11 @@ def main():
                 if server.poll() is not None:
                     raise RuntimeError(log_path.read_text())
                 if subprocess.run(["mountpoint", "-q", str(mount)]).returncode == 0:
-                    enabled = "kernel writeback enabled" in log_path.read_text()
+                    log = log_path.read_text()
+                    enabled = "kernel writeback enabled" in log
+                    if "deferred metadata enabled" not in log:
+                        stop(server)
+                        raise RuntimeError("deferred metadata was not enabled: " + log)
                     if enabled != writeback:
                         stop(server)
                         raise RuntimeError("unexpected kernel writeback negotiation")
@@ -53,12 +59,43 @@ def main():
 
         def stop(server):
             try:
-                subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=20)
+                if subprocess.run(["mountpoint", "-q", str(mount)]).returncode == 0:
+                    subprocess.run(["fusermount3", "-u", str(mount)], check=True, timeout=20)
                 server.wait(timeout=20)
             finally:
                 if server.poll() is None:
                     server.terminate()
                     server.wait(timeout=20)
+
+        # pjdfstest chmod/12.t: a write-authorized nonowner must be able
+        # to write a set-id file, but must not acquire chmod authority.
+        if os.geteuid() == 0:
+            for writeback in (False, True):
+                server = start(writeback)
+                try:
+                    setid = mount / "setid-write"
+                    setid.write_bytes(b"x")
+                    for mode in (0o4777, 0o2777, 0o6777):
+                        setid.chmod(mode)
+                        subprocess.run([sys.executable, "-c", """
+import os, stat, sys
+path = sys.argv[1]
+try:
+    os.chmod(path, 0o777)
+except PermissionError:
+    pass
+else:
+    raise AssertionError("nonowner chmod unexpectedly succeeded")
+with open(path, "r+b", buffering=0) as f:
+    assert f.write(b"y") == 1
+    assert stat.S_IMODE(os.fstat(f.fileno()).st_mode) == 0o777
+    os.fsync(f.fileno())
+""", str(setid)], user=65534, group=65534, extra_groups=[],
+                            check=True, timeout=30)
+                        assert setid.stat().st_mode & 0o7777 == 0o777
+                    setid.unlink()
+                finally:
+                    stop(server)
 
         file = mount / "data"
         expected = bytearray(b"A" * 16384)
@@ -139,6 +176,26 @@ else:
             finally:
                 os.close(fd)
                 sparse.unlink()
+            # Overlapping non-EOF dirty writes, truncate and sparse extension
+            # must remain visible through a separate reader before the barrier.
+            overlay = mount / "dirty-overlap"
+            model = bytearray(b"A" * (128 * 1024))
+            with overlay.open("w+b") as handle:
+                handle.write(model)
+                handle.flush()
+                for offset, patch in [(65521, b"B" * 4099), (66000, b"C" * 173), (200000, b"D" * 11)]:
+                    assert os.pwrite(handle.fileno(), patch, offset) == len(patch)
+                    if offset + len(patch) > len(model):
+                        model.extend(b"\0" * (offset + len(patch) - len(model)))
+                    model[offset:offset + len(patch)] = patch
+                    assert overlay.read_bytes() == model
+                os.ftruncate(handle.fileno(), 70001)
+                del model[70001:]
+                os.ftruncate(handle.fileno(), 131072)
+                model.extend(b"\0" * (131072 - len(model)))
+                assert overlay.read_bytes() == model
+                os.fsync(handle.fileno())
+            assert overlay.read_bytes() == model
             file.chmod(0o600)
             assert file.read_bytes() == expected
             with file.open("r+b") as handle:
@@ -180,8 +237,42 @@ else:
                 os.fsync(handle.fileno())
         finally:
             stop(server)
+        # Always exercise directory fsync on an ordinary and an explicit
+        # async mount. syncfs is a durability barrier only if negotiated.
+        # A clean unmount or a second barrier would mask a missing barrier.
+        import ctypes
+        for asynchronous, syncfs, name in [
+            (False, False, "default-fsyncdir-durable"),
+            (True, False, "async-fsyncdir-durable"),
+            (False, True, "syncfs-durable"),
+        ]:
+            server = start(False, asynchronous=asynchronous)
+            try:
+                if syncfs and "filesystem-wide sync negotiated" not in (root / "mount.log").read_text():
+                    continue
+                durable = mount / name
+                durable.write_bytes(b"pool-wide durability")
+                fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    if syncfs:
+                        libc = ctypes.CDLL(None, use_errno=True)
+                        assert libc.syncfs(fd) == 0, ctypes.get_errno()
+                    else:
+                        os.fsync(fd)
+                finally:
+                    os.close(fd)
+                server.kill()
+                server.wait(timeout=20)
+            finally:
+                stop(server)
+            server = start(False)
+            try:
+                assert (mount / name).read_bytes() == b"pool-wide durability"
+            finally:
+                stop(server)
         server = start(False)
         try:
+            assert (mount / "dirty-overlap").read_bytes() == model
             assert file.read_bytes() == expected
         finally:
             stop(server)

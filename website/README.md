@@ -52,7 +52,7 @@ node --test scripts/website/lab-model.test.mjs
 Keep shared navigation and footer markup consistent across all five pages.
 Implementation descriptions should follow the current code and these documents:
 
-- `docs/architecture.md`, `docs/raw-backend.md`, and `docs/metadata-scalability.md`
+- `docs/architecture.md`, `docs/raw-backend.md`, and `docs/metadata-engine.md`
 - `docs/self-driving-model.md` and `docs/safety-invariants.md`
 - `docs/cli.md` and `src/cli/commands.rs`
 - `docs/compatibility-report.md`, `docs/limitations.md`, and `docs/testing.md`

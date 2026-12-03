@@ -1,11 +1,10 @@
-use super::inodes::TrackedInodes;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const FORMAT_VERSION: &str = "argosfs-rust-v1";
-pub const RAW_FORMAT_VERSION: u32 = 1;
+// Version 2 switches all persisted integrity digests from SHA-256 to BLAKE3.
+pub const RAW_FORMAT_VERSION: u32 = 2;
 pub const DEFAULT_DEFERRED_COMMIT_INTERVAL_MS: u64 = 5_000;
 pub const DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS: u64 = 128;
 pub type InodeId = u64;
@@ -123,7 +122,7 @@ impl std::str::FromStr for Compression {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StorageTier {
     Hot,
@@ -390,7 +389,7 @@ pub struct HealthCounters {
     pub recent_io_error_delta_at: f64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct DiskProbe {
     pub class: DiskClass,
     pub backing_device: Option<PathBuf>,
@@ -514,227 +513,6 @@ pub struct FileBlock {
     pub storage_class: StorageTier,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum NodeKind {
-    File,
-    Directory,
-    Symlink,
-    Special,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Inode {
-    pub id: InodeId,
-    pub kind: NodeKind,
-    pub mode: u32,
-    pub uid: u32,
-    pub gid: u32,
-    pub nlink: u32,
-    pub size: u64,
-    pub rdev: u64,
-    pub atime: f64,
-    pub mtime: f64,
-    pub ctime: f64,
-    /// Persistent ordered directory map: snapshots share untouched branches.
-    pub entries: imbl::OrdMap<String, InodeId>,
-    pub target: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "inline_data_base64"
-    )]
-    pub inline_data: Option<Vec<u8>>,
-    #[serde(default)]
-    pub inline_sha256: String,
-    pub blocks: super::file_blocks::FileBlocks,
-    pub xattrs: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota_bytes: Option<u64>,
-    #[serde(default)]
-    pub posix_acl_access: Option<PosixAcl>,
-    #[serde(default)]
-    pub posix_acl_default: Option<PosixAcl>,
-    #[serde(default)]
-    pub nfs4_acl: Option<Nfs4Acl>,
-    pub access_count: u64,
-    pub write_count: u64,
-    pub read_bytes: u64,
-    pub write_bytes: u64,
-    pub storage_class: StorageTier,
-    #[serde(default)]
-    pub boot_critical: bool,
-    #[serde(default)]
-    pub workload_score: f64,
-    #[serde(default)]
-    pub last_accessed_at: f64,
-    #[serde(default)]
-    pub last_written_at: f64,
-}
-
-mod inline_data_base64 {
-    use super::*;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S>(value: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        value
-            .as_ref()
-            .map(|data| BASE64.encode(data))
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let Some(encoded) = Option::<String>::deserialize(deserializer)? else {
-            return Ok(None);
-        };
-        BASE64
-            .decode(encoded)
-            .map(Some)
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Metadata {
-    pub format: String,
-    pub uuid: String,
-    #[serde(default)]
-    pub backend: BackendKind,
-    #[serde(default)]
-    pub raw_pool: RawPoolMetadata,
-    pub created_at: f64,
-    pub updated_at: f64,
-    pub txid: u64,
-    pub next_inode: InodeId,
-    pub next_stripe: u64,
-    pub config: VolumeConfig,
-    #[serde(default)]
-    pub layouts: BTreeMap<String, LayoutConfig>,
-    #[serde(default)]
-    pub current_write_layout: String,
-    #[serde(default)]
-    pub reshape: Option<ReshapeState>,
-    #[serde(default)]
-    pub encryption: EncryptionConfig,
-    #[serde(default)]
-    pub integrity: MetadataIntegrity,
-    pub disks: BTreeMap<String, Disk>,
-    pub inodes: TrackedInodes,
-    /// Optional raw checkpoint extension, consumed only after physical and
-    /// semantic verification. Never enters canonical metadata/journal JSON.
-    #[doc(hidden)]
-    #[serde(default, skip_serializing)]
-    pub checkpoint_member_catalog: Option<super::inodes::CheckpointMemberCatalog>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct RawPoolMetadata {
-    pub pool_name: String,
-    #[serde(default)]
-    pub format_version: u32,
-    #[serde(default)]
-    pub clean: bool,
-    #[serde(default)]
-    pub dirty_since_txid: u64,
-    #[serde(default)]
-    pub mount_generation: u64,
-    #[serde(default)]
-    pub allocators: BTreeMap<String, RawAllocatorState>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct RawAllocatorState {
-    pub block_size: u64,
-    pub data_start: u64,
-    pub data_end: u64,
-    pub next_offset: u64,
-    #[serde(default)]
-    /// Persistent sequence: snapshots share unchanged extent chunks. Serde
-    /// continues to encode the same JSON array in the same order.
-    pub free_extents: super::free_extents::FreeExtents,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RawFreeExtent {
-    pub offset: u64,
-    pub length: u64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct MetadataIntegrity {
-    pub generation: u64,
-    pub previous_meta_hash: String,
-    pub meta_hash: String,
-    /// Only present on versioned raw delta-chain transactions. Legacy
-    /// checkpoints retain their exact JSON encoding and hash identities.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash_scheme: Option<u32>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct MetadataCandidateReport {
-    pub path: String,
-    pub present: bool,
-    pub valid: bool,
-    pub txid: u64,
-    pub generation: u64,
-    pub meta_hash: String,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct RawJournalMemberReport {
-    pub disk_id: String,
-    pub readable: bool,
-    pub valid_entries: u64,
-    pub invalid_entries: u64,
-    pub last_valid_txid: u64,
-    pub last_valid_generation: u64,
-    pub last_valid_record_hash: String,
-    pub journal_end: u64,
-    pub error: Option<String>,
-}
-
-/// An authenticated, bounded event record in a paged metadata pool.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PagedAuditEvent {
-    pub sequence: u64,
-    pub txid: u64,
-    pub time: f64,
-    pub action: String,
-    pub details: serde_json::Value,
-    pub advisory: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct TransactionReport {
-    pub valid_entries: u64,
-    pub legacy_entries: u64,
-    pub invalid_entries: u64,
-    pub last_valid_txid: u64,
-    pub last_valid_generation: u64,
-    pub last_valid_record_hash: String,
-    pub latest_snapshot_txid: u64,
-    pub latest_snapshot_generation: u64,
-    pub replayed: bool,
-    pub selected_metadata_source: String,
-    pub double_write_mismatches: u64,
-    pub metadata_candidates: Vec<MetadataCandidateReport>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub raw_journal_members: Vec<RawJournalMemberReport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_journal_quorum: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paged_events: Vec<PagedAuditEvent>,
-    pub errors: Vec<String>,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HealthDiskReport {
     pub id: String,
@@ -809,6 +587,11 @@ pub struct FsckReport {
     pub shard_read_retries: u64,
     /// Shards that a retry read successfully after a mismatch.
     pub shard_read_recovered: u64,
+    /// Historical shard placements verified by the experimental V3 audit.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub snapshot_shards_checked: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub snapshot_shards_damaged: u64,
     pub orphan_shards: u64,
     pub removed_orphans: u64,
     /// Allocated raw extent bytes with no durable shard reference.
@@ -832,6 +615,10 @@ pub struct FsckReport {
     #[serde(default)]
     pub write_verify_skipped: u64,
     pub errors: Vec<String>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]

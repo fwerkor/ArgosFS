@@ -1,0 +1,59 @@
+name: Build shared host executables
+
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        description: Host runner, architecture, profile and library test requirements
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }}, ${{ matrix.profile }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install system dependencies
+        run: scripts/ci/install-deps.sh
+      - name: Install Rust toolchain
+        run: scripts/ci/install-rust.sh stable
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.profile == 'ztest' && 'ztest' || '.' }}
+          key: shared-host-${{ matrix.arch }}-${{ matrix.profile }}
+      - name: Build executable bundle
+        env:
+          PROFILE: ${{ matrix.profile }}
+          LIB_TESTS: ${{ matrix.lib_tests }}
+        run: scripts/ci/build-host-artifact.sh "$PROFILE" "$LIB_TESTS" "$RUNNER_TEMP/host-build"
+      - name: Upload executable bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-host-${{ matrix.arch }}-${{ matrix.profile }}
+          path: ${{ runner.temp }}/host-build/host-build.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+      - name: Upload library test bundle
+        if: matrix.lib_tests
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-host-${{ matrix.arch }}-${{ matrix.profile }}-lib-tests
+          path: ${{ runner.temp }}/host-build/lib-tests.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true

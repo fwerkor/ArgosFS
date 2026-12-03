@@ -1,22 +1,25 @@
-//! Experimental persistent metadata engine for an explicitly reserved raw
-//! region. This is the opt-in raw paged format, separate from legacy
-//! checkpoint storage. Fixed membership is authenticated by the manifest.
-//!
-//! Fixed membership, majority quorum, one serialized writer. Each device has
-//! a private page allocator and two checksummed root slots. Commit writes
-//! unreachable COW pages and flushes them before publishing the new root.
-//! Reopening verifies both root graphs and reconstructs free space; steady
-//! state commits update reference counts only on changed paths.
-mod image;
+//! Authenticated copy-on-write metadata tree used by every pool.
+//! The ordered compound-key codec, quorum certificates and per-member
+//! persistent allocator are the sole production format. Publication
+//! flushes unreachable pages before certifying a new logical root.
 mod member;
+pub(in crate::storage::raw) use member::reclaim_reserve_bytes;
+pub mod objects;
+mod payload;
+pub mod physical;
+mod reader;
+pub mod typed;
+mod typed_cache;
+pub use reader::CertifiedReader;
+pub use typed_cache::{CacheInfo, RecordCache};
 mod wire;
-pub use image::{ImageStore, PAGED_INTEGRITY_SCHEME};
+pub use wire::{MetadataFeatures, TreeKey, TypedKey};
 
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
 use member::{Member, Prepared};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::Arc;
 use wire::{Hash, Root, PAGE_SIZE, RESERVED_PAGES};
 
@@ -30,8 +33,93 @@ pub struct Arena {
     pub length: u64,
 }
 
+// Domain 14 is owned by the physical snapshot index. Generic record writes
+// may not fabricate references into the allocator's live graph.
+pub(super) const SNAPSHOT_DOMAIN: u16 = 14;
+// Private prototype domain: final design reserves 17 for writable View.
+pub(super) const SNAPSHOT_PIN_DOMAIN: u16 = 0xff00;
+
+#[derive(Clone, Debug)]
+pub(super) enum SnapshotEdit<K> {
+    Create(K),
+    Delete(K),
+}
+
 /// Sorted, unique changes. None deletes a record; Some(empty) is a value.
-pub type Changes = BTreeMap<u64, Option<Vec<u8>>>;
+pub type TreeChanges<K> = BTreeMap<K, Option<Vec<u8>>>;
+
+/// Foreground graph edits can prove that a deleted node was allocated after
+/// the durable lifecycle cursor. Such keys exist only in the pending overlay.
+// The generic physical tree never interprets the typed inode workset.
+type MappingKey = (String, objects::BlockKey);
+type MappingChanges = BTreeMap<MappingKey, Option<objects::Mapping>>;
+type EntryKey = (String, u64, Vec<u8>);
+type EntryChanges = BTreeMap<EntryKey, Option<u64>>;
+type InodeChanges = BTreeMap<(String, u64), Option<objects::NamespaceInode>>;
+type InodeMaterializer<K> = fn(&MetadataTree<K>) -> Result<ForegroundChanges<K>>;
+
+struct ForegroundChanges<K: TreeKey> {
+    changes: TreeChanges<K>,
+    discarded: BTreeSet<K>,
+    verified: DecodedCache<K>,
+    inodes: InodeChanges,
+    entries: EntryChanges,
+    mappings: MappingChanges,
+    materialize_inodes: Option<InodeMaterializer<K>>,
+}
+
+#[cfg(test)]
+pub type Changes = TreeChanges<u64>;
+pub type TypedChanges = TreeChanges<TypedKey>;
+#[cfg(test)]
+pub type PagedMetadata = MetadataTree<u64>;
+pub type TypedMetadata = MetadataTree<TypedKey>;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScanOrder {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+/// Bounded ordered query. Resume using Excluded(last returned key) as the
+/// start bound for ascending queries, or the end bound for descending queries.
+/// The byte budget includes encoded keys and expanded (not on-disk) values.
+#[derive(Clone, Debug)]
+pub struct ScanWindow<K> {
+    pub start: Bound<K>,
+    pub end: Bound<K>,
+    pub max_records: usize,
+    pub max_bytes: usize,
+    pub order: ScanOrder,
+}
+
+impl<K: Ord> ScanWindow<K> {
+    fn validate(&self) -> Result<()> {
+        if self.max_records == 0 || self.max_bytes == 0 {
+            return Err(ArgosError::Invalid(
+                "metadata scan budget must be nonzero".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn window_empty<K: Ord>(window: &ScanWindow<K>) -> bool {
+    match (&window.start, &window.end) {
+        (Bound::Included(a), Bound::Included(b)) => a > b,
+        (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) => {
+            a >= b
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScanPage<K> {
+    pub records: Vec<(K, Vec<u8>)>,
+    pub more: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CommitIo {
@@ -45,27 +133,139 @@ pub struct CommitReport {
     pub root_hash: [u8; 32],
     pub members: BTreeMap<String, CommitIo>,
     pub failures: BTreeMap<String, String>,
-    /// Members that failed this commit because their local arena ran out of
-    /// pages. A full arena is a capacity condition, not a device failure, so
-    /// callers must not quarantine these members or count their data shards
-    /// as unavailable.
-    pub capacity_failures: BTreeSet<String>,
-    /// Members whose write or flush failed with a fatal device error. Only
-    /// these members make their data shards unavailable; a stale member that
-    /// merely lacked the current root is not counted.
-    pub fatal_failures: BTreeSet<String>,
 }
 
 /// A single-writer handle. The caller must hold exclusive access to every
 /// supplied region for its entire lifetime, including recovery.
-pub struct PagedMetadata {
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct ReplicaHealth {
+    pub configured: usize,
+    pub present: usize,
+    pub current: usize,
+    pub certified: usize,
+    pub quorum: usize,
+    pub fenced: bool,
+    pub stale_members: Vec<String>,
+    pub last_failure_stage: Option<&'static str>,
+    pub last_member_errors: BTreeMap<String, String>,
+}
+
+type DecodedValue = (usize, Box<dyn std::any::Any + Send + Sync>);
+struct DecodedCache<K> {
+    entries: BTreeMap<K, DecodedValue>,
+    bytes: usize,
+}
+impl<K> Default for DecodedCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+}
+impl<K: Ord> DecodedCache<K> {
+    fn insert(&mut self, key: K, entry: DecodedValue) {
+        const BUDGET: usize = 16 * 1024 * 1024;
+        if entry.0 > BUDGET {
+            return;
+        }
+        self.remove(&key);
+        if self.bytes > BUDGET - entry.0 {
+            self.clear();
+        }
+        self.bytes += entry.0;
+        self.entries.insert(key, entry);
+    }
+
+    fn remember<T: Clone + Send + Sync + 'static>(&mut self, key: K, bytes: &[u8], value: T) {
+        let expanded = bytes
+            .get(8..12)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .unwrap_or(bytes.len());
+        let charge = expanded.saturating_mul(4).saturating_add(256);
+        self.insert(key, (charge, Box::new(value)));
+    }
+
+    fn get<T: Clone + Send + Sync + 'static>(&self, key: &K) -> Result<Option<T>> {
+        self.entries
+            .get(key)
+            .map(|(_, entry)| {
+                entry
+                    .downcast_ref::<T>()
+                    .cloned()
+                    .ok_or_else(|| wire::corrupt("decoded metadata cache type mismatch"))
+            })
+            .transpose()
+    }
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+    fn remove(&mut self, key: &K) {
+        if let Some((charge, _)) = self.entries.remove(key) {
+            self.bytes -= charge;
+        }
+    }
+}
+
+fn entry_charge(key: &EntryKey) -> usize {
+    key.0.len().saturating_add(key.2.len()).saturating_add(128)
+}
+
+fn inode_charge(inode: &objects::NamespaceInode) -> usize {
+    // Use the typed value's owned capacity accounting, never serialize solely
+    // to determine a workset budget.
+    inode.workset_charge()
+}
+
+// Undo only the foreground edit's touched entries, not the entire dirty
+// workset. Used when a batch publishes before the new operation is acknowledged.
+struct PendingUndo<K: TreeKey> {
+    records: Vec<(K, Option<Option<Vec<u8>>>)>,
+    inodes: Vec<((String, u64), Option<objects::NamespaceInode>)>,
+    entries: EntryChanges,
+    mappings: MappingChanges,
+    entry_bytes: usize,
+    materialize_inodes: Option<InodeMaterializer<K>>,
+    bytes: usize,
+    inode_bytes: usize,
+    ops: usize,
+    payload_len: usize,
+    payload_bytes: usize,
+}
+
+pub struct MetadataTree<K: TreeKey> {
     backend: Arc<dyn StorageBackend>,
     namespace: Hash,
+    pool: [u8; 16],
+    configured_members: usize,
     quorum: usize,
-    members: Vec<Member>,
+    members: Vec<Member<K>>,
     current: (u64, Hash),
     fenced: bool,
+    pending: TreeChanges<K>,
+    pending_bytes: usize,
+    pending_ops: usize,
+    pending_inodes: BTreeMap<(String, u64), objects::NamespaceInode>,
+    pending_inode_bytes: usize,
+    pending_entries: BTreeMap<EntryKey, u64>,
+    pending_mappings: BTreeMap<MappingKey, objects::Mapping>,
+    pending_entry_bytes: usize,
+    materialize_inodes: Option<InodeMaterializer<K>>,
+    pending_payloads: Vec<payload::PendingPayload>,
+    pending_payload_bytes: usize,
+    deferred: bool,
+    /// Readback stride for a drained deferred payload group. Set by the
+    /// caller that owns the write-verification policy.
+    drain_verify_every: usize,
+    runtime_cache: bool,
+    visible_revision: u64,
+    decoded_cache: parking_lot::Mutex<DecodedCache<K>>,
+    point_budget: usize,
+    point_cache: parking_lot::Mutex<typed_cache::State<K>>,
     capacity_alerted: bool,
+    last_failure_stage: Option<&'static str>,
+    last_member_errors: BTreeMap<String, String>,
 }
 
 fn validate_members(arenas: &[Arena]) -> Result<usize> {
@@ -86,25 +286,25 @@ fn validate_members(arenas: &[Arena]) -> Result<usize> {
 fn namespace_identity(pool: [u8; 16], arenas: &[Arena]) -> Hash {
     let mut members = arenas.iter().collect::<Vec<_>>();
     members.sort_unstable_by(|a, b| a.disk_id.cmp(&b.disk_id));
-    let mut hash = Sha256::new();
-    hash.update(b"ArgosFS/paged-metadata/membership/v1\0");
-    hash.update(pool);
-    hash.update((members.len() as u64).to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ArgosFS/paged-metadata/membership/v1\0");
+    hasher.update(&pool);
+    hasher.update(&(members.len() as u64).to_le_bytes());
     for member in members {
-        hash.update((member.disk_id.len() as u64).to_le_bytes());
-        hash.update(member.disk_id.as_bytes());
-        hash.update(member.offset.to_le_bytes());
-        hash.update(member.length.to_le_bytes());
+        hasher.update(&(member.disk_id.len() as u64).to_le_bytes());
+        hasher.update(member.disk_id.as_bytes());
+        hasher.update(&member.offset.to_le_bytes());
+        hasher.update(&member.length.to_le_bytes());
     }
-    hash.finalize().into()
+    *hasher.finalize().as_bytes()
 }
 
 fn member_identity(namespace: Hash, disk_id: &str) -> Hash {
-    let mut hash = Sha256::new();
-    hash.update(b"ArgosFS/paged-metadata/member/v1\0");
-    hash.update(namespace);
-    hash.update(disk_id.as_bytes());
-    hash.finalize().into()
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ArgosFS/paged-metadata/member/v1\0");
+    hasher.update(&namespace);
+    hasher.update(disk_id.as_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 fn unavailable(need: usize, have: usize) -> ArgosError {
@@ -115,29 +315,55 @@ fn unavailable(need: usize, have: usize) -> ArgosError {
     }
 }
 
-type Selection = (Hash, usize, Vec<Member>, (u64, Hash));
+type Selection<K> = (Hash, usize, Vec<Member<K>>, (u64, Hash));
 
-fn select_members(
+fn select_members<K: TreeKey>(
     backend: &dyn StorageBackend,
     pool: [u8; 16],
     arenas: Vec<Arena>,
-) -> Result<Selection> {
+) -> Result<Selection<K>> {
+    select_members_inner::<K>(backend, pool, arenas, !K::PERSISTENT_ALLOCATOR)
+}
+
+fn select_members_inner<K: TreeKey>(
+    backend: &dyn StorageBackend,
+    pool: [u8; 16],
+    arenas: Vec<Arena>,
+    full: bool,
+) -> Result<Selection<K>> {
     let quorum = validate_members(&arenas)?;
     let namespace = namespace_identity(pool, &arenas);
-    let members: Vec<_> = std::thread::scope(|scope| {
+    let opened = std::thread::scope(|scope| {
         let jobs = arenas
-            .into_iter()
-            .map(|arena| scope.spawn(move || Member::open(backend, arena, namespace)))
+            .iter()
+            .map(|arena| {
+                scope.spawn(move || Member::<K>::open(backend, arena.clone(), namespace, full))
+            })
             .collect::<Vec<_>>();
         jobs.into_iter()
-            .filter_map(|job| job.join().expect("metadata member recovery panicked").ok())
-            .collect()
+            .map(|job| job.join().expect("metadata member recovery panicked"))
+            .collect::<Vec<_>>()
     });
+    let mut members = Vec::new();
+    for result in opened {
+        match result {
+            Ok(member) => members.push(member),
+            Err(err @ ArgosError::IncompatibleFormat(_)) => return Err(err),
+            Err(_) => {}
+        }
+    }
     let valid_members = members
         .iter()
-        .filter(|member| member.roots.iter().any(Option::is_some))
+        .filter(|member| member.headers_complete && member.roots.iter().any(Option::is_some))
         .count();
-    if valid_members < quorum {
+    // A damaged logical body does not erase the identity of a present
+    // member. Certified recovery can rebuild such a member, but only when
+    // a configured majority has readable, member-bound header evidence.
+    let evidence_members = members
+        .iter()
+        .filter(|member| member.has_member_evidence())
+        .count();
+    if valid_members < quorum && (!K::PERSISTENT_ALLOCATOR || evidence_members < quorum) {
         return Err(unavailable(quorum, valid_members));
     }
     let mut votes = BTreeMap::<(u64, Hash), usize>::new();
@@ -162,7 +388,7 @@ fn select_members(
     }
     // A certificate is evidence even when its associated root or body
     // is damaged. Never silently fall back behind a known commit.
-    let mut eligible = certified;
+    let mut eligible = certified.clone();
     eligible.extend(
         votes
             .iter()
@@ -178,6 +404,24 @@ fn select_members(
             "divergent metadata roots at the same transaction have quorum evidence".into(),
         ));
     }
+    for member in &members {
+        for root in member
+            .roots
+            .iter()
+            .chain(member.certificates.iter())
+            .flatten()
+        {
+            if root.identity() == current {
+                root.validate_features(true)?;
+            }
+        }
+    }
+    if valid_members < quorum && !certified.contains(&current) {
+        return Err(unavailable(quorum, valid_members));
+    }
+    if !full && !certified.contains(&current) {
+        return select_members_inner::<K>(backend, pool, arenas, true);
+    }
     if !votes.contains_key(&current) {
         return Err(ArgosError::CorruptedMetadata(
             "latest certified metadata root has no intact copy; refusing rollback".into(),
@@ -186,25 +430,115 @@ fn select_members(
     Ok((namespace, quorum, members, current))
 }
 
-pub(super) fn recover_records(
-    backend: &dyn StorageBackend,
-    pool: [u8; 16],
-    arenas: Vec<Arena>,
-) -> Result<(BTreeMap<u64, Vec<u8>>, Hash)> {
-    let (_, quorum, members, current) = select_members(backend, pool, arenas)?;
-    let mut last = None;
-    for member in &members {
-        if let Some(slot) = member.root_slot(current) {
-            match member.records(backend, slot) {
-                Ok(records) => return Ok((records, current.1)),
-                Err(err) => last = Some(err),
-            }
-        }
+/// Keep the four publication phases separate; avoid spawning and joining
+/// a thread for the common single-member case. Multi-member I/O stays parallel.
+fn member_phase<T: Send, R: Send>(jobs: Vec<T>, run: impl Fn(T) -> R + Sync) -> Vec<R> {
+    if jobs.len() <= 1 {
+        return jobs.into_iter().map(run).collect();
     }
-    Err(last.unwrap_or_else(|| unavailable(quorum, 0)))
+    std::thread::scope(|scope| {
+        let run = &run;
+        let jobs = jobs
+            .into_iter()
+            .map(|job| scope.spawn(move || run(job)))
+            .collect::<Vec<_>>();
+        jobs.into_iter()
+            .map(|job| job.join().expect("metadata member phase panicked"))
+            .collect()
+    })
 }
 
-impl PagedMetadata {
+impl MetadataTree<TypedKey> {
+    /// Change the digest used for newly written tree pages and objects.
+    /// The BLAKE3 bootstrap, existing pages and immutable objects are not rewritten.
+    pub fn set_digest_algorithm(&mut self, algorithm: &str) -> Result<()> {
+        let sha256 = match algorithm {
+            "blake3" => false,
+            "sha256" if cfg!(feature = "sha256-checksums") => true,
+            _ => {
+                return Err(ArgosError::IncompatibleFormat(format!(
+                    "unsupported digest algorithm {algorithm}"
+                )))
+            }
+        };
+        self.set_digest_preference(sha256)
+    }
+
+    pub fn features(&self) -> Result<MetadataFeatures> {
+        self.members
+            .iter()
+            .find_map(|member| {
+                member
+                    .root_slot(self.current)
+                    .and_then(|slot| member.roots[slot])
+                    .and_then(|root| root.physical)
+                    .map(|physical| physical.features)
+            })
+            .ok_or_else(|| wire::corrupt("missing certified features"))
+    }
+
+    fn set_digest_preference(&mut self, sha256: bool) -> Result<()> {
+        if self.has_pending() || self.fenced {
+            return Err(ArgosError::Conflict(
+                "feature activation requires a healthy drained writer".into(),
+            ));
+        }
+        self.ensure_certified_base(None)?;
+        self.confirm_all(self.configured_members)?;
+        let old = self.features()?;
+        let mut features = old;
+        if sha256 {
+            features.incompat |= MetadataFeatures::SHA256_CAPABILITY;
+            features.compat |= MetadataFeatures::PREFER_SHA256;
+        } else {
+            features.compat &= !MetadataFeatures::PREFER_SHA256;
+        }
+        if old == features {
+            return Ok(());
+        }
+        features.validate(true)?;
+        let txid = self
+            .current
+            .0
+            .checked_add(1)
+            .ok_or_else(|| ArgosError::Invalid("metadata transaction ID exhausted".into()))?;
+        let mut plans = Vec::with_capacity(self.members.len());
+        for (index, member) in self.members.iter().enumerate() {
+            let slot = member
+                .root_slot(self.current)
+                .ok_or_else(|| wire::corrupt("missing feature activation member root"))?;
+            plans.push((
+                index,
+                member.prepare_feature_upgrade(&*self.backend, slot, txid, features)?,
+            ));
+        }
+        self.publish_plans(plans, BTreeMap::new(), None, None, None)?;
+        self.visible_revision = self.visible_revision.wrapping_add(1);
+        // A successful quorum is authoritative even if a member fails after
+        // publication. Report the committed state and require repair before
+        // claiming all members have been fenced against old software.
+        if let Err(err) = self.confirm_all(self.configured_members) {
+            self.fenced = true;
+            return Err(ArgosError::CommittedDurabilityLoss(format!(
+                "feature activation certified but not confirmed on every member: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Format a new empty metadata arena with explicitly negotiated features.
+    /// Existing pools must use a certified upgrade transaction instead.
+    pub fn format_with_features(
+        backend: Arc<dyn StorageBackend>,
+        pool: [u8; 16],
+        arenas: Vec<Arena>,
+        features: MetadataFeatures,
+    ) -> Result<Self> {
+        Self::format_selected_with_features(backend, pool, arenas, None, features)
+    }
+}
+
+impl<K: TreeKey> MetadataTree<K> {
     /// Initialize previously unused, zero-rooted regions. All members must
     /// be accessible. This is intentionally not an in-place legacy migration.
     pub fn format(
@@ -221,6 +555,23 @@ impl PagedMetadata {
         arenas: Vec<Arena>,
         selected: Option<&BTreeSet<String>>,
     ) -> Result<Self> {
+        Self::format_selected_with_features(
+            backend,
+            pool,
+            arenas,
+            selected,
+            MetadataFeatures::default(),
+        )
+    }
+
+    fn format_selected_with_features(
+        backend: Arc<dyn StorageBackend>,
+        pool: [u8; 16],
+        arenas: Vec<Arena>,
+        selected: Option<&BTreeSet<String>>,
+        features: MetadataFeatures,
+    ) -> Result<Self> {
+        features.validate(true)?;
         let quorum = validate_members(&arenas)?;
         let chosen = arenas
             .iter()
@@ -232,7 +583,7 @@ impl PagedMetadata {
 
         let namespace = namespace_identity(pool, &arenas);
         for arena in &chosen {
-            arena.validate(&*backend)?;
+            arena.views::<K>(&*backend)?;
             for slot in 0..RESERVED_PAGES {
                 if arena.read(&*backend, slot)?.iter().any(|byte| *byte != 0) {
                     return Err(ArgosError::Conflict(format!(
@@ -245,13 +596,17 @@ impl PagedMetadata {
         let empty = Root {
             txid: 0,
             tree: None,
+            physical: K::PERSISTENT_ALLOCATOR.then_some(wire::PhysicalState {
+                features,
+                ..Default::default()
+            }),
         };
         for arena in &chosen {
             for slot in 0..2 {
                 arena.write(
                     &*backend,
                     slot,
-                    &empty.encode(
+                    &empty.encode::<K>(
                         member_identity(namespace, &arena.disk_id),
                         arena.pages(),
                         false,
@@ -265,7 +620,7 @@ impl PagedMetadata {
                 arena.write(
                     &*backend,
                     slot,
-                    &empty.encode(
+                    &empty.encode::<K>(
                         member_identity(namespace, &arena.disk_id),
                         arena.pages(),
                         true,
@@ -286,15 +641,41 @@ impl PagedMetadata {
         pool: [u8; 16],
         arenas: Vec<Arena>,
     ) -> Result<Self> {
-        let (namespace, quorum, members, current) = select_members(&*backend, pool, arenas)?;
+        let configured_members = arenas.len();
+        let (namespace, quorum, members, current) = select_members::<K>(&*backend, pool, arenas)?;
         Ok(Self {
             backend,
             namespace,
+            pool,
+            configured_members,
             quorum,
             members,
             current,
             fenced: false,
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+            pending_ops: 0,
+            pending_inodes: BTreeMap::new(),
+            pending_inode_bytes: 0,
+            pending_entries: BTreeMap::new(),
+            pending_mappings: BTreeMap::new(),
+            pending_entry_bytes: 0,
+            materialize_inodes: None,
+            pending_payloads: Vec::new(),
+            pending_payload_bytes: 0,
+            deferred: false,
+            drain_verify_every: 1,
+            runtime_cache: false,
+            visible_revision: 0,
+            decoded_cache: parking_lot::Mutex::new(DecodedCache {
+                entries: BTreeMap::new(),
+                bytes: 0,
+            }),
+            point_budget: 0,
+            point_cache: parking_lot::Mutex::new(typed_cache::State::default()),
             capacity_alerted: false,
+            last_failure_stage: None,
+            last_member_errors: BTreeMap::new(),
         })
     }
 
@@ -312,24 +693,527 @@ impl PagedMetadata {
     pub fn root_hash(&self) -> [u8; 32] {
         self.current.1
     }
-    /// Per-member metadata arena size currently in use. A member added to an
-    /// existing pool must reserve the same region so it does not become the
-    /// smallest replica and cap the namespace.
-    pub fn arena_bytes(&self) -> Option<u64> {
-        self.members.iter().map(|member| member.arena.length).max()
+
+    pub(crate) fn visible_revision(&self) -> u64 {
+        self.visible_revision
+    }
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+            || !self.pending_payloads.is_empty()
+            || !self.pending_inodes.is_empty()
+            || !self.pending_entries.is_empty()
+            || !self.pending_mappings.is_empty()
+    }
+    /// Readback stride used when a deferred payload group drains. `1` keeps a
+    /// complete readback before publication, matching offline repair.
+    pub(crate) fn set_drain_verify_every(&mut self, every: usize) {
+        self.drain_verify_every = every.max(1);
+    }
+
+    pub(crate) fn set_deferred(&mut self, enabled: bool) -> Result<()> {
+        if !enabled {
+            self.flush_pending()?;
+        }
+        self.deferred = enabled;
+        self.set_runtime_cache(enabled);
+        Ok(())
+    }
+    pub(crate) fn set_runtime_cache(&mut self, enabled: bool) {
+        self.runtime_cache = enabled;
+        self.decoded_cache.get_mut().clear();
+        for member in &mut self.members {
+            member.set_plan_cache(enabled);
+        }
+    }
+    pub(crate) fn deferred(&self) -> bool {
+        self.deferred
+    }
+
+    /// Accept one already validated foreground edit into a bounded overlay.
+    /// All edits in the overlay target the same next certified generation.
+    /// The durable identity is not advanced until the entire batch publishes.
+    #[cfg(test)]
+    pub(crate) fn commit_foreground(&mut self, changes: TreeChanges<K>) -> Result<()> {
+        self.commit_foreground_edit(ForegroundChanges {
+            changes,
+            discarded: BTreeSet::new(),
+            verified: DecodedCache::default(),
+            inodes: BTreeMap::new(),
+            entries: BTreeMap::new(),
+            mappings: BTreeMap::new(),
+            materialize_inodes: None,
+        })
+    }
+
+    fn commit_foreground_edit(&mut self, edit: ForegroundChanges<K>) -> Result<()> {
+        self.commit_foreground_with_payloads(edit, Vec::new())
+    }
+
+    fn commit_foreground_with_payloads(
+        &mut self,
+        edit: ForegroundChanges<K>,
+        payloads: Vec<payload::PendingPayload>,
+    ) -> Result<()> {
+        if !self.deferred {
+            return self.stage_foreground(edit, payloads);
+        }
+        // Upper counts deliberately include replaced entries. Near the backed
+        // allocator limit, shorten the dirty group and actually certify it
+        // before acknowledging this operation. This is a pressure signal,
+        // not an allocation estimate used to reject writes.
+        let incoming_bytes = edit.changes.iter().fold(0usize, |sum, (key, value)| {
+            sum.saturating_add(key.encoded_len() + value.as_ref().map_or(0, Vec::len) + 64)
+        });
+        let incoming_inode_bytes = edit
+            .inodes
+            .values()
+            .filter_map(Option::as_ref)
+            .fold(0usize, |sum, inode| sum.saturating_add(inode_charge(inode)));
+        let incoming_entry_bytes = edit
+            .entries
+            .iter()
+            .filter(|(_, value)| value.is_some())
+            .fold(0usize, |sum, (key, _)| {
+                sum.saturating_add(entry_charge(key))
+            });
+        let entries = self
+            .pending_entries
+            .len()
+            .saturating_add(edit.entries.len());
+        let entry_bytes = self
+            .pending_entry_bytes
+            .saturating_add(incoming_entry_bytes);
+        let mappings = self
+            .pending_mappings
+            .len()
+            .saturating_add(edit.mappings.len());
+        let records = self.pending.len().saturating_add(edit.changes.len());
+        let inodes = self.pending_inodes.len().saturating_add(edit.inodes.len());
+        let bytes = self.pending_bytes.saturating_add(incoming_bytes);
+        let inode_bytes = self
+            .pending_inode_bytes
+            .saturating_add(incoming_inode_bytes);
+        let payload_bytes = payloads.iter().fold(self.pending_payload_bytes, |sum, p| {
+            sum.saturating_add(p.bytes.len())
+        });
+        let pressure_pages = 64u64
+            .saturating_add((records as u64).saturating_mul(4))
+            .saturating_add((inodes as u64).saturating_mul(16))
+            .saturating_add((entries as u64).saturating_mul(16))
+            .saturating_add((mappings as u64).saturating_mul(8))
+            .saturating_add(
+                (bytes
+                    .saturating_add(inode_bytes)
+                    .saturating_add(entry_bytes)
+                    .div_ceil(PAGE_SIZE) as u64)
+                    .saturating_mul(4),
+            );
+        let roomy = self
+            .members
+            .iter()
+            .filter(|member| {
+                member
+                    .growth_free(&*self.backend, self.current)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|free| free >= pressure_pages)
+            })
+            .count()
+            >= self.quorum;
+        // Group size decides how often a publication pays the root and
+        // certificate barriers, so the limits scale with the metadata space
+        // actually available instead of a fixed request count. A quota of a
+        // few dozen operations means a streaming write certifies every few
+        // MiB, which costs more than the data itself. The ceiling stays far
+        // below the reserve so a group can never exhaust the arena mid-commit,
+        // and a pool that is genuinely short on pages keeps the tight limits.
+        let headroom_pages = self
+            .members
+            .iter()
+            .filter_map(|member| {
+                member
+                    .growth_free(&*self.backend, self.current)
+                    .ok()
+                    .flatten()
+            })
+            .min()
+            .unwrap_or(0);
+        let pages_per_mapping = 2u64;
+        let capacity_ops = headroom_pages
+            .saturating_sub(pressure_pages)
+            .checked_div(pages_per_mapping)
+            .unwrap_or(0);
+        let op_limit = capacity_ops.clamp(31, 4096) as usize;
+        let bytes_per_op = 256 * 1024usize;
+        let record_limit = capacity_ops.saturating_mul(16).clamp(8192, 1 << 20) as usize;
+        // A group's payload needs its mappings plus one record per block, so
+        // the page budget bounds it directly rather than through a fixed
+        // constant that kept every group at the same small size regardless of
+        // how much metadata space the pool actually has.
+        // Each 256 KiB block costs a mapping record plus its share of the
+        // block tree and ledgers, which measured at roughly one metadata page
+        // per block. Reserving the other half of the headroom keeps a group
+        // from consuming the pages a concurrent publish needs.
+        let payload_limit = headroom_pages
+            .saturating_sub(pressure_pages)
+            .saturating_mul(128 * 1024)
+            .clamp(32 * 1024 * 1024u64, 1024 * 1024 * 1024u64) as usize;
+        let publish = !roomy
+            || self.pending_ops >= op_limit
+            || bytes >= op_limit.saturating_mul(bytes_per_op)
+            || records >= record_limit
+            || payload_bytes >= payload_limit
+            || inode_bytes >= 8 * 1024 * 1024
+            || inodes >= 8192
+            || mappings >= record_limit
+            || entries >= 8192
+            || entry_bytes >= 4 * 1024 * 1024;
+        if !publish {
+            return self.stage_foreground(edit, payloads);
+        }
+        let undo = self.pending_undo(&edit);
+        self.stage_foreground(edit, payloads)?;
+        let result = self.flush_pending();
+        if matches!(result, Err(ArgosError::DiskFull { .. })) && !self.fenced {
+            // The newly submitted operation was not acknowledged. Keep the
+            // previously accepted overlay, including its staged payloads.
+            self.restore_pending(undo);
+        }
+        result
+    }
+
+    fn pending_undo(&self, edit: &ForegroundChanges<K>) -> PendingUndo<K> {
+        PendingUndo {
+            records: edit
+                .changes
+                .keys()
+                .map(|key| (key.clone(), self.pending.get(key).cloned()))
+                .collect(),
+            inodes: edit
+                .inodes
+                .keys()
+                .map(|key| (key.clone(), self.pending_inodes.get(key).cloned()))
+                .collect(),
+            entries: edit
+                .entries
+                .keys()
+                .map(|key| (key.clone(), self.pending_entries.get(key).copied()))
+                .collect(),
+            mappings: edit
+                .mappings
+                .keys()
+                .map(|key| (key.clone(), self.pending_mappings.get(key).copied()))
+                .collect(),
+            entry_bytes: self.pending_entry_bytes,
+            materialize_inodes: self.materialize_inodes,
+            bytes: self.pending_bytes,
+            inode_bytes: self.pending_inode_bytes,
+            ops: self.pending_ops,
+            payload_len: self.pending_payloads.len(),
+            payload_bytes: self.pending_payload_bytes,
+        }
+    }
+
+    fn restore_pending(&mut self, undo: PendingUndo<K>) {
+        for (key, old) in undo.records {
+            match old {
+                Some(value) => {
+                    self.pending.insert(key, value);
+                }
+                None => {
+                    self.pending.remove(&key);
+                }
+            }
+        }
+        for (key, old) in undo.inodes {
+            match old {
+                Some(value) => {
+                    self.pending_inodes.insert(key, value);
+                }
+                None => {
+                    self.pending_inodes.remove(&key);
+                }
+            }
+        }
+        for (key, old) in undo.entries {
+            if let Some(id) = old {
+                self.pending_entries.insert(key, id);
+            } else {
+                self.pending_entries.remove(&key);
+            }
+        }
+        for (key, value) in undo.mappings {
+            if let Some(mapping) = value {
+                self.pending_mappings.insert(key, mapping);
+            } else {
+                self.pending_mappings.remove(&key);
+            }
+        }
+        self.pending_entry_bytes = undo.entry_bytes;
+        self.materialize_inodes = undo.materialize_inodes;
+        self.pending_bytes = undo.bytes;
+        self.pending_inode_bytes = undo.inode_bytes;
+        self.pending_ops = undo.ops;
+        self.pending_payloads.truncate(undo.payload_len);
+        self.pending_payload_bytes = undo.payload_bytes;
+        self.visible_revision = self.visible_revision.wrapping_add(1);
+        self.point_cache.get_mut().clear();
+        self.decoded_cache.get_mut().clear();
+    }
+
+    fn stage_foreground(
+        &mut self,
+        edit: ForegroundChanges<K>,
+        payloads: Vec<payload::PendingPayload>,
+    ) -> Result<()> {
+        let ForegroundChanges {
+            changes,
+            discarded,
+            verified,
+            inodes,
+            entries,
+            mappings,
+            materialize_inodes,
+        } = edit;
+        if changes.is_empty()
+            && inodes.is_empty()
+            && entries.is_empty()
+            && mappings.is_empty()
+            && !payloads.is_empty()
+        {
+            return Err(ArgosError::Invalid(
+                "deferred payload without metadata ownership edit".into(),
+            ));
+        }
+        if !self.deferred {
+            if !payloads.is_empty()
+                || !discarded.is_empty()
+                || !inodes.is_empty()
+                || !entries.is_empty()
+                || !mappings.is_empty()
+            {
+                return Err(ArgosError::Invalid(
+                    "unexpected deferred payloads in strict mode".into(),
+                ));
+            }
+            self.commit(&changes)?;
+            self.admit_verified(verified);
+            return Ok(());
+        }
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "metadata writer must reopen".into(),
+            ));
+        }
+        if self.current.0 == u64::MAX {
+            return Err(ArgosError::Invalid(
+                "metadata transaction ID exhausted".into(),
+            ));
+        }
+        // The graph supplies this evidence only for monotonically allocated
+        // node IDs newer than the certified lifecycle cursor. Check that
+        // every hinted deletion actually removes a visible pending value.
+        for key in &discarded {
+            if !matches!(changes.get(key), Some(None))
+                || !matches!(self.pending.get(key), Some(Some(_)))
+            {
+                return Err(wire::corrupt("invalid unpublished record discard"));
+            }
+        }
+        let changes = changes
+            .into_iter()
+            .map(|(key, value)| {
+                let absent = value.is_none()
+                    && (discarded.contains(&key) || self.get_durable(key.clone())?.is_none());
+                Ok((key, value, absent))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (key, value, absent) in changes {
+            self.decoded_cache.get_mut().remove(&key);
+            let charge =
+                |v: &Option<Vec<u8>>| key.encoded_len() + v.as_ref().map_or(0, Vec::len) + 64;
+            if let Some(old) = self.pending.remove(&key) {
+                self.pending_bytes -= charge(&old);
+            }
+            if absent {
+                continue;
+            }
+            self.pending_bytes = self.pending_bytes.saturating_add(charge(&value));
+            self.pending.insert(key, value);
+        }
+        if let Some(materializer) = materialize_inodes {
+            self.materialize_inodes = Some(materializer);
+        }
+        for (key, value) in inodes {
+            if let Some(old) = self.pending_inodes.remove(&key) {
+                self.pending_inode_bytes =
+                    self.pending_inode_bytes.saturating_sub(inode_charge(&old));
+            }
+            if let Some(inode) = value {
+                self.pending_inode_bytes = self
+                    .pending_inode_bytes
+                    .saturating_add(inode_charge(&inode));
+                self.pending_inodes.insert(key, inode);
+            }
+        }
+        for (key, value) in entries {
+            let charge = entry_charge(&key);
+            if self.pending_entries.remove(&key).is_some() {
+                self.pending_entry_bytes = self.pending_entry_bytes.saturating_sub(charge);
+            }
+            if let Some(id) = value {
+                self.pending_entry_bytes = self.pending_entry_bytes.saturating_add(charge);
+                self.pending_entries.insert(key, id);
+            }
+        }
+        for (key, value) in mappings {
+            if let Some(mapping) = value {
+                self.pending_mappings.insert(key, mapping);
+            } else {
+                self.pending_mappings.remove(&key);
+            }
+        }
+        self.admit_verified(verified);
+        for payload in payloads {
+            self.pending_payload_bytes = self
+                .pending_payload_bytes
+                .saturating_add(payload.bytes.len());
+            self.pending_payloads.push(payload);
+        }
+        self.pending_ops += 1;
+        self.visible_revision = self.visible_revision.wrapping_add(1);
+        Ok(())
+    }
+    fn admit_verified(&mut self, verified: DecodedCache<K>) {
+        if self.runtime_cache && !self.fenced {
+            let cache = self.decoded_cache.get_mut();
+            for (key, entry) in verified.entries {
+                cache.insert(key, entry);
+            }
+        }
+    }
+
+    /// Only a known pre-publication capacity error is recoverable in place.
+    /// Retain acknowledged work on ENOSPC; ambiguous publication or payload
+    /// integrity errors still fence the handle.
+    pub(crate) fn flush_pending(&mut self) -> Result<()> {
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "metadata writer must reopen".into(),
+            ));
+        }
+        if !self.has_pending() {
+            return Ok(());
+        }
+        let mut materialized_undo = None;
+        if !self.pending_inodes.is_empty()
+            || !self.pending_entries.is_empty()
+            || !self.pending_mappings.is_empty()
+        {
+            let result = self
+                .materialize_inodes
+                .ok_or_else(|| wire::corrupt("missing inode materializer"))
+                .and_then(|materialize| materialize(self))
+                .and_then(|edit| {
+                    materialized_undo = Some(self.pending_undo(&edit));
+                    self.stage_foreground(edit, Vec::new())
+                });
+            if let Err(error) = result {
+                self.fenced = true;
+                self.point_cache.get_mut().clear();
+                self.decoded_cache.get_mut().clear();
+                return Err(error);
+            }
+            if !self.pending_inodes.is_empty()
+                || !self.pending_entries.is_empty()
+                || !self.pending_mappings.is_empty()
+            {
+                self.fenced = true;
+                return Err(wire::corrupt("inode workset was not drained"));
+            }
+        }
+        let changes = std::mem::take(&mut self.pending);
+        let payloads = std::mem::take(&mut self.pending_payloads);
+        let payload_bytes = std::mem::take(&mut self.pending_payload_bytes);
+        let pending_bytes = std::mem::take(&mut self.pending_bytes);
+        let pending_ops = std::mem::take(&mut self.pending_ops);
+        let visible_cache = std::mem::take(self.decoded_cache.get_mut());
+        // A payload verification error is never treated as a metadata-space
+        // condition. Only the commit planner can return recoverable DiskFull.
+        let verified = payload::verify_pending(&*self.backend, &payloads, self.drain_verify_every);
+        let result = match verified {
+            Ok(()) => match self.commit(&changes) {
+                Err(error @ ArgosError::DiskFull { .. }) if !self.fenced => {
+                    self.pending = changes;
+                    self.pending_payloads = payloads;
+                    self.pending_payload_bytes = payload_bytes;
+                    self.pending_bytes = pending_bytes;
+                    self.pending_ops = pending_ops;
+                    *self.decoded_cache.get_mut() = visible_cache;
+                    if let Some(undo) = materialized_undo {
+                        self.restore_pending(undo);
+                    }
+                    return Err(error);
+                }
+                other => other.map(|_| ()),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            self.fenced = true;
+            self.point_cache.get_mut().clear();
+            self.decoded_cache.get_mut().clear();
+            return Err(error);
+        }
+        *self.decoded_cache.get_mut() = visible_cache;
+        Ok(())
     }
 
     /// Page reads/writes count the engine's operations, excluding recovery
     /// scans and device flushes. No full namespace traversal is performed.
-    pub fn commit(&mut self, changes: &Changes) -> Result<CommitReport> {
+    pub fn commit(&mut self, changes: &TreeChanges<K>) -> Result<CommitReport> {
         self.commit_allowed(changes, None)
     }
 
     pub(super) fn commit_allowed(
         &mut self,
-        changes: &Changes,
+        changes: &TreeChanges<K>,
         allowed: Option<&BTreeSet<String>>,
     ) -> Result<CommitReport> {
+        self.commit_with_snapshot(changes, allowed, None)
+    }
+
+    pub(super) fn commit_with_snapshot(
+        &mut self,
+        changes: &TreeChanges<K>,
+        allowed: Option<&BTreeSet<String>>,
+        snapshot: Option<&SnapshotEdit<K>>,
+    ) -> Result<CommitReport> {
+        self.commit_with_snapshot_mode(changes, allowed, snapshot, false)
+    }
+
+    /// `allow_reserve` lets a commit consume the reclamation reserve. Only the
+    /// path that is explicitly reclaiming metadata may do that.
+    pub(super) fn commit_with_snapshot_mode(
+        &mut self,
+        changes: &TreeChanges<K>,
+        allowed: Option<&BTreeSet<String>>,
+        snapshot: Option<&SnapshotEdit<K>>,
+        allow_reserve: bool,
+    ) -> Result<CommitReport> {
+        if changes
+            .keys()
+            .any(|key| key.domain_id() == Some(SNAPSHOT_DOMAIN))
+        {
+            return Err(ArgosError::Invalid(
+                "snapshot domain requires the snapshot transaction API".into(),
+            ));
+        }
+        if self.has_pending() {
+            return Err(ArgosError::Conflict(
+                "drain pending metadata before certified control transaction".into(),
+            ));
+        }
         if self.fenced {
             return Err(ArgosError::IndeterminateCommit(
                 "paged metadata writer must reopen".into(),
@@ -341,85 +1225,149 @@ impl PagedMetadata {
             .0
             .checked_add(1)
             .ok_or_else(|| ArgosError::Invalid("metadata transaction ID exhausted".into()))?;
-        let eligible = self
+        // A first publication and any transaction that deletes records may
+        // consume the reclamation reserve: those are exactly the commits that
+        // can repay it. An explicit caller decision can widen that.
+        let allow_reserve =
+            allow_reserve || self.current.1 == [0; 32] || changes.values().any(Option::is_none);
+        let mut failures = BTreeMap::new();
+        let mut capacity_failures = 0usize;
+        let mut capacity_error = None;
+        let jobs: Vec<_> = self
             .members
             .iter()
-            .filter(|member| allowed.is_none_or(|ids| ids.contains(&member.arena.disk_id)))
-            .count();
-        let allow_reserve = self.current.1 == [0; 32] || changes.values().any(Option::is_none);
-        let mut failures = BTreeMap::new();
-        let mut capacity_failures = BTreeSet::new();
-        let mut fatal_failures = BTreeSet::new();
-        let mut capacity_error = None;
-        let plans: Vec<(usize, Prepared)> = std::thread::scope(|scope| {
-            let jobs = self
-                .members
-                .iter()
-                .enumerate()
-                .filter_map(|(index, member)| {
-                    if allowed.is_some_and(|ids| !ids.contains(&member.arena.disk_id)) {
-                        return None;
-                    }
-                    let slot = member.root_slot(self.current)?;
-                    let backend = &self.backend;
-                    Some(scope.spawn(move || {
-                        (
-                            index,
-                            member.prepare(&**backend, slot, txid, changes, allow_reserve),
-                        )
-                    }))
-                })
-                .collect::<Vec<_>>();
-            jobs.into_iter()
-                .filter_map(|job| {
-                    let (index, plan) = job.join().expect("metadata plan panicked");
-                    match plan {
-                        Ok(plan) => Some((index, plan)),
-                        Err(err) => {
-                            let disk = self.members[index].arena.disk_id.clone();
-                            let message = err.to_string();
-                            if matches!(err, ArgosError::DiskFull { .. }) {
-                                capacity_failures.insert(disk.clone());
-                                capacity_error.get_or_insert(err);
-                            } else if err.is_fatal_device_error() {
-                                fatal_failures.insert(disk.clone());
-                            }
-                            failures.insert(disk, message);
-                            None
-                        }
-                    }
-                })
-                .collect()
-        });
+            .enumerate()
+            .filter_map(|(index, member)| {
+                if allowed.is_some_and(|ids| !ids.contains(&member.arena.disk_id)) {
+                    return None;
+                }
+                Some((index, member, member.root_slot(self.current)?))
+            })
+            .collect();
+        let eligible = jobs.len();
+        let plans = member_phase(jobs, |(index, member, slot)| {
+            (
+                index,
+                member.prepare(&*self.backend, slot, txid, changes, snapshot, allow_reserve),
+            )
+        })
+        .into_iter()
+        .filter_map(|(index, plan)| match plan {
+            Ok(plan) => Some((index, plan)),
+            Err(err) => {
+                failures.insert(self.members[index].arena.disk_id.clone(), err.to_string());
+                if matches!(err, ArgosError::DiskFull { .. }) {
+                    capacity_failures += 1;
+                    capacity_error.get_or_insert(err);
+                }
+                None
+            }
+        })
+        .collect();
+        let report = self.publish_plans(
+            plans,
+            failures,
+            None,
+            Some((eligible, Some(capacity_failures))),
+            capacity_error,
+        )?;
+        // Only the writer can change the root. Point cache entries whose
+        // keys were not changed remain valid across certified commits.
+        // Snapshot-domain edits are not represented in changes.
+        if self.point_budget > 0 {
+            let cache = self.point_cache.get_mut();
+            if snapshot.is_some() {
+                cache.clear();
+            } else {
+                for key in changes.keys() {
+                    cache.remove(key);
+                }
+            }
+        }
+        if snapshot.is_some() {
+            self.decoded_cache.get_mut().clear();
+        } else {
+            for key in changes.keys() {
+                self.decoded_cache.get_mut().remove(key);
+            }
+        }
+        self.visible_revision = self.visible_revision.wrapping_add(1);
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replica_health(&self) -> ReplicaHealth {
+        let mut current = 0;
+        let mut certified = 0;
+        let mut stale_members = Vec::new();
+        for member in &self.members {
+            if let Some(slot) = member.root_slot(self.current) {
+                current += 1;
+                if member.is_certified(slot) {
+                    certified += 1;
+                }
+            } else {
+                stale_members.push(member.arena.disk_id.clone());
+            }
+        }
+        ReplicaHealth {
+            configured: self.configured_members,
+            present: self.members.len(),
+            current,
+            certified,
+            quorum: self.quorum,
+            fenced: self.fenced,
+            stale_members,
+            last_failure_stage: self.last_failure_stage,
+            last_member_errors: self.last_member_errors.clone(),
+        }
+    }
+
+    fn record_member_failure(&mut self, stage: &'static str, failures: &BTreeMap<String, String>) {
+        self.last_failure_stage = Some(stage);
+        for (disk, error) in failures {
+            self.last_member_errors
+                .entry(disk.clone())
+                .or_insert_with(|| error.clone());
+        }
+        eprintln!("argosfs: metadata transaction failure ({stage}): {failures:?}");
+    }
+
+    fn publish_plans(
+        &mut self,
+        plans: Vec<(usize, Prepared)>,
+        mut failures: BTreeMap<String, String>,
+        expected: Option<(u64, Hash)>,
+        capacity: Option<(usize, Option<usize>)>,
+        capacity_error: Option<ArgosError>,
+    ) -> Result<CommitReport> {
         if plans.len() < self.quorum {
-            // A quorum could not be staged because member arenas are full.
-            // That is local capacity exhaustion, not a lost metadata quorum:
-            // report ENOSPC so the mount stays writable and callers can free
-            // space. Every eligible voter must either have staged a plan or
-            // failed with DiskFull; a stale or failing member still means the
-            // commit could not establish a quorum.
-            if eligible >= self.quorum
-                && !capacity_failures.is_empty()
-                && plans.len() + capacity_failures.len() == eligible
-            {
-                if let Some(err) = capacity_error {
-                    if !self.capacity_alerted {
-                        eprintln!(
-                            "argosfs: paged metadata arena is full on too many voting members; \
-                             writes fail with ENOSPC until space is reclaimed or the \
-                             metadata reserve is enlarged"
-                        );
-                        self.capacity_alerted = true;
+            self.record_member_failure("prepare", &failures);
+            // All current voters either prepared or ran out of local pages.
+            // No root has been published; a current quorum blocked solely
+            // by capacity is not a loss of the certified base.
+            if let Some((ec, ce)) = capacity {
+                if ec >= self.quorum && ce.is_some_and(|n| plans.len() + n == ec) {
+                    if let Some(err) = capacity_error {
+                        if !self.capacity_alerted {
+                            eprintln!(
+                                "argosfs: paged metadata arena is full on too many current voters; \
+                                 writes fail with ENOSPC until space is reclaimed or the \
+                                 metadata reserve is enlarged"
+                            );
+                            self.capacity_alerted = true;
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
             }
             return Err(unavailable(self.quorum, plans.len()));
         }
         let identity = plans[0].1.root.identity();
-        if plans
-            .iter()
-            .any(|(_, plan)| plan.root.identity() != identity)
+        if expected.is_some_and(|expected| expected != identity)
+            || plans
+                .iter()
+                .any(|(_, plan)| plan.root.identity() != identity)
         {
             return Err(ArgosError::Conflict(
                 "replicas produced different logical metadata roots".into(),
@@ -427,38 +1375,21 @@ impl PagedMetadata {
         }
         // Complete the body write/flush phase on a quorum before publishing
         // any root. A failed body write cannot change an acknowledged root.
-        let durable: Vec<(usize, Prepared)> = std::thread::scope(|scope| {
-            let jobs = plans
-                .into_iter()
-                .map(|(index, plan)| {
-                    let backend = &self.backend;
-                    let member = &self.members[index];
-                    scope.spawn(move || {
-                        let result = member.write_body(&**backend, &plan);
-                        (index, plan, result)
-                    })
-                })
-                .collect::<Vec<_>>();
-            jobs.into_iter()
-                .filter_map(|job| {
-                    let (index, plan, result) = job.join().expect("metadata body write panicked");
-                    match result {
-                        Ok(()) => Some((index, plan)),
-                        Err(err) => {
-                            let disk = self.members[index].arena.disk_id.clone();
-                            if matches!(err, ArgosError::DiskFull { .. }) {
-                                capacity_failures.insert(disk.clone());
-                            } else if err.is_fatal_device_error() {
-                                fatal_failures.insert(disk.clone());
-                            }
-                            failures.insert(disk, err.to_string());
-                            None
-                        }
-                    }
-                })
-                .collect()
-        });
+        let durable: Vec<(usize, Prepared)> = member_phase(plans, |(index, plan)| {
+            let result = self.members[index].write_body(&*self.backend, &plan);
+            (index, plan, result)
+        })
+        .into_iter()
+        .filter_map(|(index, plan, result)| match result {
+            Ok(()) => Some((index, plan)),
+            Err(err) => {
+                failures.insert(self.members[index].arena.disk_id.clone(), err.to_string());
+                None
+            }
+        })
+        .collect();
         if durable.len() < self.quorum {
+            self.record_member_failure("body", &failures);
             return Err(unavailable(self.quorum, durable.len()));
         }
         // A root write or flush error may nonetheless have reached storage.
@@ -467,23 +1398,16 @@ impl PagedMetadata {
         // in-memory allocation state.
         let mut by_index = durable.into_iter().collect::<BTreeMap<_, _>>();
         let namespace = self.namespace;
-        let results = std::thread::scope(|scope| {
-            let jobs = self
-                .members
-                .iter_mut()
-                .enumerate()
-                .filter_map(|(index, member)| {
-                    let plan = by_index.remove(&index)?;
-                    let backend = &self.backend;
-                    Some(scope.spawn(move || {
-                        let result = member.publish(&**backend, namespace, plan);
-                        (index, member.arena.disk_id.clone(), result)
-                    }))
-                })
-                .collect::<Vec<_>>();
-            jobs.into_iter()
-                .map(|job| job.join().expect("metadata root publication panicked"))
-                .collect::<Vec<_>>()
+        let jobs = self
+            .members
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, member)| Some((index, member, by_index.remove(&index)?)))
+            .collect();
+        let backend = &*self.backend;
+        let results = member_phase(jobs, |(index, member, plan)| {
+            let result = member.publish(backend, namespace, plan);
+            (index, member.arena.disk_id.clone(), result)
         });
         let mut committed = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
@@ -493,9 +1417,6 @@ impl PagedMetadata {
                     committed.insert(disk, io);
                 }
                 Err(err) => {
-                    if err.is_fatal_device_error() {
-                        fatal_failures.insert(disk.clone());
-                    }
                     failures.insert(disk, err.to_string());
                     ambiguous.insert(index);
                 }
@@ -508,6 +1429,7 @@ impl PagedMetadata {
             keep
         });
         if committed.len() < self.quorum {
+            self.record_member_failure("root", &failures);
             self.fenced = true;
             return Err(ArgosError::IndeterminateCommit(format!(
                 "paged metadata root: confirmed {} of {} required members",
@@ -518,22 +1440,15 @@ impl PagedMetadata {
         // Publish independent certificates only after a root quorum is
         // durable. This second barrier prevents silent rollback if an
         // acknowledged root subsequently loses one of its original voters.
-        let certificates = std::thread::scope(|scope| {
-            let jobs = self
-                .members
-                .iter_mut()
-                .filter(|member| committed.contains_key(&member.arena.disk_id))
-                .map(|member| {
-                    let backend = &self.backend;
-                    scope.spawn(move || {
-                        let result = member.certify(&**backend, namespace, identity);
-                        (member.arena.disk_id.clone(), result)
-                    })
-                })
-                .collect::<Vec<_>>();
-            jobs.into_iter()
-                .map(|job| job.join().expect("metadata certification panicked"))
-                .collect::<Vec<_>>()
+        let jobs = self
+            .members
+            .iter_mut()
+            .filter(|member| committed.contains_key(&member.arena.disk_id))
+            .collect();
+        let backend = &*self.backend;
+        let certificates = member_phase(jobs, |member| {
+            let result = member.certify(backend, namespace, identity);
+            (member.arena.disk_id.clone(), result)
         });
         let mut certified = 0;
         for (disk, result) in certificates {
@@ -545,41 +1460,64 @@ impl PagedMetadata {
                     io.pages_read += 1;
                 }
                 Err(err) => {
-                    if err.is_fatal_device_error() {
-                        fatal_failures.insert(disk.clone());
-                    }
                     failures.insert(disk, err.to_string());
                 }
             }
         }
         if certified < self.quorum {
+            self.record_member_failure("certificate", &failures);
             self.fenced = true;
             return Err(ArgosError::IndeterminateCommit(format!(
                 "paged metadata certificate: confirmed {certified} of {} required members",
                 self.quorum
             )));
         }
+        if !failures.is_empty() {
+            self.record_member_failure("partial", &failures);
+        }
+        // Retain the first causal diagnostic for a stale replica until it
+        // actually participates in a successful certified transaction again.
+        for disk in committed
+            .keys()
+            .filter(|disk| !failures.contains_key(*disk))
+        {
+            self.last_member_errors.remove(disk);
+        }
+        if self.last_member_errors.is_empty() {
+            self.last_failure_stage = None;
+        }
         self.current = identity;
         self.capacity_alerted = false;
         Ok(CommitReport {
-            txid,
+            txid: identity.0,
             root_hash: identity.1,
             members: committed,
             failures,
-            capacity_failures,
-            fatal_failures,
         })
     }
 
     fn ensure_certified_base(&mut self, allowed: Option<&BTreeSet<String>>) -> Result<()> {
-        let holders = self
-            .members
-            .iter()
-            .filter(|m| {
-                allowed.is_none_or(|ids| ids.contains(&m.arena.disk_id))
-                    && m.root_slot(self.current).is_some()
-            })
-            .count();
+        let holders = |tree: &Self| {
+            tree.members
+                .iter()
+                .filter(|m| {
+                    allowed.is_none_or(|ids| ids.contains(&m.arena.disk_id))
+                        && m.root_slot(tree.current).is_some()
+                })
+                .count()
+        };
+        if K::PERSISTENT_ALLOCATOR
+            && allowed.is_none()
+            && holders(self) < self.quorum
+            && self.members.len() >= self.quorum
+        {
+            // A durable certificate can select a generation with fewer
+            // surviving copies than a new transaction requires. Rebuild
+            // replicas before issuing mutations rather than rejecting a
+            // recoverable pool. Never expand an explicit topology quorum.
+            self.repair_stale()?;
+        }
+        let holders = holders(self);
         if holders < self.quorum {
             return Err(unavailable(self.quorum, holders));
         }
@@ -627,10 +1565,20 @@ impl PagedMetadata {
                 .any(|m| m.root_slot(self.current).is_none())
         {
             return Err(ArgosError::Conflict(
-                "not every configured member has the staged metadata root".into(),
+                format!("not every configured member has the staged metadata root (txid {}, missing {:?}, present {}/{count})", self.current.0, self.members.iter().filter(|m| m.root_slot(self.current).is_none()).map(|m| &m.arena.disk_id).collect::<Vec<_>>(), self.members.len()),
             ));
         }
         for member in &mut self.members {
+            // A paired, already verified certificate belongs to the exact
+            // current root. The exclusive writer cannot lose it without a
+            // failed publication or a topology change. Do not rewrite and
+            // flush it again before every payload transaction.
+            if member
+                .root_slot(self.current)
+                .is_some_and(|slot| member.has_verified_certificate(slot))
+            {
+                continue;
+            }
             member.certify(&*self.backend, self.namespace, self.current)?;
         }
         Ok(())
@@ -650,51 +1598,113 @@ impl PagedMetadata {
         }
         let mut report = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
-        let source_index = self
-            .members
-            .iter()
-            .position(|member| member.root_slot(self.current).is_some())
-            .ok_or_else(|| unavailable(self.quorum, 0))?;
-        let source_slot = self.members[source_index].root_slot(self.current).unwrap();
+        let mut unreadable = BTreeSet::new();
+        if K::PERSISTENT_ALLOCATOR {
+            for (index, member) in self.members.iter_mut().enumerate() {
+                if let Err(err) = member.refresh_recovery_roots(&*self.backend) {
+                    unreadable.insert(index);
+                    report.insert(member.arena.disk_id.clone(), Err(err.to_string()));
+                }
+            }
+        }
+        if !self.members.iter().enumerate().any(|(index, member)| {
+            !unreadable.contains(&index) && member.root_slot(self.current).is_some()
+        }) {
+            return Err(wire::corrupt(
+                "latest certified metadata root has no verified repair source",
+            ));
+        }
         for index in 0..self.members.len() {
-            if self.members[index].root_slot(self.current).is_some() {
+            if unreadable.contains(&index) {
                 continue;
             }
             let disk = self.members[index].arena.disk_id.clone();
-            let prepared = self.members[index].prepare_repair(
-                &*self.backend,
-                &self.members[source_index],
-                source_slot,
-            );
-            let plan = match prepared {
-                Ok(plan) => plan,
-                Err(err) => {
-                    report.insert(disk, Err(err.to_string()));
-                    continue;
-                }
-            };
-            if let Err(err) = self.members[index].write_body(&*self.backend, &plan) {
-                report.insert(disk, Err(err.to_string()));
-                continue;
-            }
-            let result = self.members[index].publish(&*self.backend, self.namespace, plan);
-            match result {
-                Ok(mut io) => {
-                    match self.members[index].certify(&*self.backend, self.namespace, self.current)
-                    {
-                        Ok(()) => {
-                            io.pages_written += 1;
-                            io.pages_read += 1;
-                            report.insert(disk, Ok(io));
-                        }
-                        Err(err) => {
-                            report.insert(disk, Err(err.to_string()));
-                        }
+            let mut total = CommitIo::default();
+            // If both old roots are damaged, the first publication restores
+            // one root. A second publication replaces the damaged alternate
+            // and establishes the exact allocator/root pairing.
+            for _ in 0..2 {
+                let current_slot = self.members[index].root_slot(self.current);
+                if current_slot.is_some_and(|slot| {
+                    !K::PERSISTENT_ALLOCATOR || self.members[index].paired(slot)
+                }) {
+                    if total.pages_written != 0 {
+                        report.insert(disk.clone(), Ok(total));
                     }
+                    break;
                 }
-                Err(err) => {
-                    ambiguous.insert(index);
-                    report.insert(disk, Err(err.to_string()));
+                let prepared = if let Some(slot) = current_slot {
+                    self.members[index].prepare(
+                        &*self.backend,
+                        slot,
+                        self.current.0,
+                        &TreeChanges::new(),
+                        None,
+                        true,
+                    )
+                } else {
+                    let source = self.members.iter().enumerate().find_map(|(i, member)| {
+                        if unreadable.contains(&i) || ambiguous.contains(&i) {
+                            return None;
+                        }
+                        member.root_slot(self.current).map(|slot| (member, slot))
+                    });
+                    match source {
+                        Some((source, slot)) => {
+                            self.members[index].prepare_repair(&*self.backend, source, slot)
+                        }
+                        None => Err(wire::corrupt("no verified metadata repair source")),
+                    }
+                };
+                let plan = match prepared {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        report.insert(disk.clone(), Err(err.to_string()));
+                        break;
+                    }
+                };
+                if plan.root.identity() != self.current {
+                    report.insert(
+                        disk.clone(),
+                        Err("repair changed logical root identity".into()),
+                    );
+                    break;
+                }
+                if let Err(err) = self.members[index].write_body(&*self.backend, &plan) {
+                    report.insert(disk.clone(), Err(err.to_string()));
+                    break;
+                }
+                match self.members[index].publish(&*self.backend, self.namespace, plan) {
+                    Ok(io) => {
+                        if let Err(err) = self.members[index].certify(
+                            &*self.backend,
+                            self.namespace,
+                            self.current,
+                        ) {
+                            report.insert(disk.clone(), Err(err.to_string()));
+                            break;
+                        }
+                        total.pages_written += io.pages_written + 1;
+                        total.pages_read += io.pages_read + 1;
+                        if self.members[index]
+                            .root_slot(self.current)
+                            .is_some_and(|slot| {
+                                !K::PERSISTENT_ALLOCATOR || self.members[index].paired(slot)
+                            })
+                        {
+                            report.insert(disk.clone(), Ok(total));
+                            break;
+                        }
+                        report.insert(
+                            disk.clone(),
+                            Err("metadata repair did not restore allocator pairing".into()),
+                        );
+                    }
+                    Err(err) => {
+                        ambiguous.insert(index);
+                        report.insert(disk.clone(), Err(err.to_string()));
+                        break;
+                    }
                 }
             }
         }
@@ -707,16 +1717,282 @@ impl PagedMetadata {
         Ok(report)
     }
 
-    pub fn get(&self, key: u64) -> Result<Option<Vec<u8>>> {
-        self.read_current(|member, slot| member.get(&*self.backend, slot, key))
+    /// Cache decoded authenticated records, never authorization results.
+    /// Mutable ledgers are keyed and invalidated on each visible replacement.
+    /// Bound the charge using the expanded envelope length.
+    pub(super) fn cached_verified<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: K,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        self.cached_record(key, decode)?
+            .ok_or_else(|| wire::corrupt("missing decoded metadata record"))
+    }
+
+    pub(super) fn cached_record<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: K,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if self.runtime_cache && !self.fenced {
+            if let Some(value) = self.decoded_cache.lock().get(&key)? {
+                return Ok(Some(value));
+            }
+        }
+        let Some(bytes) = self.get(key.clone())? else {
+            return Ok(None);
+        };
+        let value = decode(&bytes)?;
+        if self.runtime_cache && !self.fenced {
+            self.decoded_cache
+                .lock()
+                .remember(key, &bytes, value.clone());
+        }
+        Ok(Some(value))
+    }
+    pub fn set_point_cache_budget(&mut self, budget: usize) {
+        self.point_cache.get_mut().clear();
+        self.decoded_cache.get_mut().clear();
+        self.point_budget = budget;
+    }
+    pub fn point_cache_info(&self) -> CacheInfo {
+        self.point_cache.lock().info(self.point_budget)
+    }
+    pub fn get(&self, key: K) -> Result<Option<Vec<u8>>> {
+        if !self.fenced {
+            if let Some(value) = self.pending.get(&key) {
+                return Ok(value.clone());
+            }
+        }
+        self.get_durable(key)
+    }
+
+    pub(super) fn get_durable(&self, key: K) -> Result<Option<Vec<u8>>> {
+        if self.point_budget == 0 || self.fenced {
+            return self.get_uncached(key);
+        }
+        if let Some(value) = self.point_cache.lock().lookup(&key) {
+            return Ok(value);
+        }
+        let value = self.get_uncached(key.clone())?;
+        self.point_cache
+            .lock()
+            .insert(self.point_budget, key, value.clone());
+        Ok(value)
+    }
+
+    fn get_uncached(&self, key: K) -> Result<Option<Vec<u8>>> {
+        if K::PERSISTENT_ALLOCATOR {
+            let window = ScanWindow {
+                start: Bound::Included(key.clone()),
+                end: Bound::Included(key),
+                max_records: 1,
+                max_bytes: wire::MAX_VALUE + 4096,
+                order: ScanOrder::Ascending,
+            };
+            return Ok(self
+                .read_current(|member, slot| member.seek_first(&*self.backend, slot, &window))?
+                .map(|(_, value)| value));
+        }
+        self.read_current(|member, slot| member.get(&*self.backend, slot, &key))
+    }
+
+    fn scan_durable(&self, window: &ScanWindow<K>) -> Result<ScanPage<K>> {
+        self.read_current(|member, slot| member.scan(&*self.backend, slot, window))
+    }
+    /// Seek only the next visible record, without traversing additional
+    /// leaves to determine pagination. A closer dirty record bounds the
+    /// durable lookup, and tombstones suppress the old value.
+    pub(super) fn seek_first(&self, window: &ScanWindow<K>) -> Result<Option<(K, Vec<u8>)>> {
+        self.seek_with_overlay(window, &BTreeMap::new())
+    }
+
+    pub(super) fn seek_with_overlay(
+        &self,
+        window: &ScanWindow<K>,
+        local: &TreeChanges<K>,
+    ) -> Result<Option<(K, Vec<u8>)>> {
+        window.validate()?;
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "paged metadata reader must reopen".into(),
+            ));
+        }
+        if window_empty(window) {
+            return Ok(None);
+        }
+        let descending = window.order == ScanOrder::Descending;
+        let nearest = |map: &TreeChanges<K>, skip_local: bool| {
+            let mut range = map
+                .range((window.start.clone(), window.end.clone()))
+                .filter(|(key, value)| {
+                    value.is_some() && (!skip_local || !local.contains_key(*key))
+                });
+            let found = if descending {
+                range.next_back()
+            } else {
+                range.next()
+            };
+            found.map(|(key, value)| (key.clone(), value.as_ref().unwrap().clone()))
+        };
+        let candidate = match (nearest(local, false), nearest(&self.pending, true)) {
+            (Some(a), Some(b)) => Some(
+                if (descending && a.0 >= b.0) || (!descending && a.0 <= b.0) {
+                    a
+                } else {
+                    b
+                },
+            ),
+            (a, b) => a.or(b),
+        };
+        let mut bound = window.clone();
+        if let Some((key, _)) = &candidate {
+            if descending {
+                bound.start = Bound::Excluded(key.clone());
+            } else {
+                bound.end = Bound::Excluded(key.clone());
+            }
+        }
+        while !window_empty(&bound) {
+            let Some((key, value)) =
+                self.read_current(|member, slot| member.seek_first(&*self.backend, slot, &bound))?
+            else {
+                break;
+            };
+            if !local.contains_key(&key) && !self.pending.contains_key(&key) {
+                return Ok(Some((key, value)));
+            }
+            if descending {
+                bound.end = Bound::Excluded(key);
+            } else {
+                bound.start = Bound::Excluded(key);
+            }
+        }
+        if let Some((key, value)) = &candidate {
+            if key.encoded_len().saturating_add(value.len()) > window.max_bytes {
+                return Err(ArgosError::Invalid(
+                    "metadata scan byte budget smaller than next record".into(),
+                ));
+            }
+        }
+        Ok(candidate)
+    }
+
+    pub fn scan(&self, window: &ScanWindow<K>) -> Result<ScanPage<K>> {
+        window.validate()?;
+        if self.pending.is_empty() || self.fenced {
+            return self.scan_durable(window);
+        }
+        match (&window.start, &window.end) {
+            (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b))
+                if a > b =>
+            {
+                return Ok(ScanPage {
+                    records: Vec::new(),
+                    more: false,
+                })
+            }
+            (Bound::Excluded(a), Bound::Excluded(b)) if a == b => {
+                return Ok(ScanPage {
+                    records: Vec::new(),
+                    more: false,
+                })
+            }
+            _ => {}
+        }
+        let descending = window.order == ScanOrder::Descending;
+        let mut overlay = self
+            .pending
+            .range((window.start.clone(), window.end.clone()));
+        let mut next_overlay = if descending {
+            overlay.next_back()
+        } else {
+            overlay.next()
+        };
+        let mut base_window = window.clone();
+        base_window.max_records = window.max_records.min(128);
+        base_window.max_bytes = window.max_bytes.max(wire::MAX_VALUE + 4096);
+        let mut base = std::collections::VecDeque::new();
+        let mut base_more = true;
+        let mut result = ScanPage {
+            records: Vec::new(),
+            more: false,
+        };
+        let mut bytes = 0usize;
+        loop {
+            if base.is_empty() && base_more {
+                let page = self.scan_durable(&base_window)?;
+                base_more = page.more;
+                if let Some((last, _)) = page.records.last() {
+                    if descending {
+                        base_window.end = Bound::Excluded(last.clone());
+                    } else {
+                        base_window.start = Bound::Excluded(last.clone());
+                    }
+                } else {
+                    base_more = false;
+                }
+                base = page.records.into();
+            }
+            let take_overlay = match (next_overlay, base.front()) {
+                (Some((key, _)), Some((other, _))) => {
+                    if descending {
+                        key >= other
+                    } else {
+                        key <= other
+                    }
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let next = if take_overlay {
+                let (key, value) = next_overlay.take().unwrap();
+                if base.front().is_some_and(|(other, _)| other == key) {
+                    base.pop_front();
+                }
+                next_overlay = if descending {
+                    overlay.next_back()
+                } else {
+                    overlay.next()
+                };
+                value.as_ref().map(|v| (key.clone(), v.clone()))
+            } else if let Some(item) = base.pop_front() {
+                Some(item)
+            } else {
+                break;
+            };
+            let Some((key, value)) = next else {
+                continue;
+            };
+            let cost = key.encoded_len().saturating_add(value.len());
+            if result.records.len() == window.max_records
+                || cost > window.max_bytes.saturating_sub(bytes)
+            {
+                if result.records.is_empty() {
+                    return Err(ArgosError::Invalid(
+                        "metadata scan byte budget smaller than next record".into(),
+                    ));
+                }
+                result.more = true;
+                break;
+            }
+            bytes += cost;
+            result.records.push((key, value));
+        }
+        Ok(result)
     }
 
     /// Full traversal for recovery, migration and offline verification only.
-    pub fn records(&self) -> Result<BTreeMap<u64, Vec<u8>>> {
+    pub fn records(&self) -> Result<BTreeMap<K, Vec<u8>>> {
+        if self.has_pending() {
+            return Err(ArgosError::Conflict(
+                "drain pending metadata before full traversal".into(),
+            ));
+        }
         self.read_current(|member, slot| member.records(&*self.backend, slot))
     }
 
-    fn read_current<T>(&self, read: impl Fn(&Member, usize) -> Result<T>) -> Result<T> {
+    fn read_current<T>(&self, read: impl Fn(&Member<K>, usize) -> Result<T>) -> Result<T> {
         if self.fenced {
             return Err(ArgosError::IndeterminateCommit(
                 "paged metadata reader must reopen".into(),
@@ -740,5 +2016,261 @@ impl PagedMetadata {
     }
 }
 
+/// A named, immutable metadata generation. The digest contains no local
+/// page addresses and is identical on every voting member.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotInfo {
+    pub txid: u64,
+    pub root_hash: [u8; 32],
+}
+
+impl SnapshotInfo {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != 40 {
+            return Err(wire::corrupt("invalid snapshot descriptor"));
+        }
+        Ok(Self {
+            txid: u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            root_hash: bytes[8..].try_into().unwrap(),
+        })
+    }
+}
+
+fn snapshot_key(name: &str) -> Result<TypedKey> {
+    if name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\0'])
+    {
+        return Err(ArgosError::Invalid("invalid snapshot name".into()));
+    }
+    TypedKey::new(SNAPSHOT_DOMAIN, name.as_bytes())
+}
+
+impl MetadataTree<TypedKey> {
+    /// Transfer the complete certified logical DAG to a newly formatted
+    /// disjoint staging arena. Translate physical pointers but preserve the
+    /// logical root identity and every named snapshot. The source remains
+    /// authoritative until the caller certifies its configuration switch.
+    pub(super) fn transfer_from(&mut self, source: &mut Self) -> Result<CommitReport> {
+        if self.fenced
+            || source.fenced
+            || self.txid() != 0
+            || source.txid() == 0
+            || self.pool != source.pool
+            || !Arc::ptr_eq(&self.backend, &source.backend)
+        {
+            return Err(ArgosError::Conflict(
+                "certified graph transfer requires empty same-pool disjoint staging".into(),
+            ));
+        }
+        for target in &self.members {
+            for old in &source.members {
+                let a = &target.arena;
+                let b = &old.arena;
+                if a.disk_id == b.disk_id
+                    && a.offset < b.offset.saturating_add(b.length)
+                    && b.offset < a.offset.saturating_add(a.length)
+                {
+                    return Err(ArgosError::Conflict(
+                        "certified graph transfer arenas overlap".into(),
+                    ));
+                }
+            }
+        }
+        source.ensure_certified_base(None)?;
+        self.ensure_certified_base(None)?;
+        let mut failures = BTreeMap::new();
+        let mut plans = Vec::new();
+        for (index, target) in self.members.iter().enumerate() {
+            let mut last = None;
+            let mut plan = None;
+            for old in &source.members {
+                if let Some(slot) = old.root_slot(source.current) {
+                    match target.prepare_repair(&*self.backend, old, slot) {
+                        Ok(prepared) => {
+                            plan = Some(prepared);
+                            break;
+                        }
+                        Err(err) => last = Some(err.to_string()),
+                    }
+                }
+            }
+            if let Some(mut plan) = plan {
+                // Stage each replica as soon as its plan is ready. Retaining
+                // every replica's staged pages until publication multiplies
+                // compaction memory by the member count, which is unbounded
+                // for a large namespace. The target arena is disjoint and
+                // inactive, so an early body write is safe: it becomes
+                // reachable only after the certified configuration switch.
+                match target.stage_body(&*self.backend, &mut plan) {
+                    Ok(()) => plans.push((index, plan)),
+                    Err(err) => {
+                        failures.insert(target.arena.disk_id.clone(), err.to_string());
+                    }
+                }
+            } else {
+                failures.insert(
+                    target.arena.disk_id.clone(),
+                    last.unwrap_or_else(|| "no verified certified transfer source".into()),
+                );
+            }
+        }
+        let report = self.publish_plans(plans, failures, Some(source.current), None, None)?;
+        self.point_cache.get_mut().clear();
+        Ok(report)
+    }
+
+    /// Pin the current catalog without copying its domain trees. This is
+    /// an engine snapshot only; callers must separately pin data extents
+    /// before offering a filesystem-level snapshot.
+    pub fn create_snapshot(&mut self, name: &str) -> Result<SnapshotInfo> {
+        let key = snapshot_key(name)?;
+        if self.get(key.clone())?.is_some() {
+            return Err(ArgosError::AlreadyExists(name.into()));
+        }
+        self.commit_with_snapshot(
+            &TypedChanges::new(),
+            None,
+            Some(&SnapshotEdit::Create(key.clone())),
+        )?;
+        match self.get(key).and_then(|bytes| {
+            bytes
+                .as_deref()
+                .map(SnapshotInfo::decode)
+                .transpose()?
+                .ok_or_else(|| wire::corrupt("committed snapshot missing"))
+        }) {
+            Ok(info) => Ok(info),
+            Err(err) => {
+                self.fenced = true;
+                Err(ArgosError::CommittedDurabilityLoss(format!(
+                    "snapshot committed but descriptor readback failed: {err}"
+                )))
+            }
+        }
+    }
+
+    pub fn delete_snapshot(&mut self, name: &str) -> Result<CommitReport> {
+        let key = snapshot_key(name)?;
+        if self.get(key.clone())?.is_none() {
+            return Err(ArgosError::NotFound(name.into()));
+        }
+        self.commit_with_snapshot(&TypedChanges::new(), None, Some(&SnapshotEdit::Delete(key)))
+    }
+
+    pub fn snapshot_info(&self, name: &str) -> Result<Option<SnapshotInfo>> {
+        self.get(snapshot_key(name)?)?
+            .as_deref()
+            .map(SnapshotInfo::decode)
+            .transpose()
+    }
+
+    pub fn scan_snapshot(
+        &self,
+        name: &str,
+        window: &ScanWindow<TypedKey>,
+    ) -> Result<ScanPage<TypedKey>> {
+        window.validate()?;
+        let key = snapshot_key(name)?;
+        self.read_current(|member, slot| member.scan_snapshot(&*self.backend, slot, &key, window))
+    }
+
+    pub fn snapshot_page(
+        &self,
+        after: Option<&str>,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<(String, SnapshotInfo)>, bool)> {
+        let prefix = TypedKey::new(SNAPSHOT_DOMAIN, &[])?;
+        let page = self.scan(&ScanWindow {
+            start: match after {
+                Some(name) => Bound::Excluded(snapshot_key(name)?),
+                None => Bound::Included(prefix.clone()),
+            },
+            end: Bound::Excluded(prefix.prefix_end().expect("snapshot domain has successor")),
+            max_records,
+            max_bytes,
+            order: ScanOrder::Ascending,
+        })?;
+        let records = page
+            .records
+            .into_iter()
+            .map(|(key, value)| {
+                let name = std::str::from_utf8(&key.as_bytes()[2..])
+                    .map_err(|_| wire::corrupt("invalid snapshot name"))?
+                    .to_owned();
+                snapshot_key(&name)?;
+                Ok((name, SnapshotInfo::decode(&value)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((records, page.more))
+    }
+
+    /// Minimum backed free pages across healthy current member allocators.
+    /// None means a member needs repair or the tree lacks persistent allocation.
+    pub fn minimum_backed_free_pages(&self) -> Result<Option<u64>> {
+        if self.members.len() != self.configured_members {
+            return Ok(None);
+        }
+        let mut min = u64::MAX;
+        for member in &self.members {
+            let Some(free) = member.backed_free(&*self.backend, self.current)? else {
+                return Ok(None);
+            };
+            min = min.min(free);
+        }
+        Ok(Some(min))
+    }
+
+    /// Minimum ordinary allocation headroom, excluding the reclamation
+    /// reserve. Using raw free pages here can miss an impending ENOSPC.
+    pub(crate) fn minimum_growth_free_pages(&self) -> Result<Option<u64>> {
+        if self.members.len() != self.configured_members {
+            return Ok(None);
+        }
+        let mut min = u64::MAX;
+        for member in &self.members {
+            let Some(free) = member.growth_free(&*self.backend, self.current)? else {
+                return Ok(None);
+            };
+            min = min.min(free);
+        }
+        Ok(Some(min))
+    }
+
+    pub(crate) fn highest_referenced_pages(&self) -> Result<BTreeMap<String, u64>> {
+        if self.members.len() != self.configured_members {
+            return Err(ArgosError::Invalid(
+                "reclaim requires complete membership".into(),
+            ));
+        }
+        self.members
+            .iter()
+            .map(|m| {
+                Ok((
+                    m.arena.disk_id.clone(),
+                    m.highest_referenced(&*self.backend, self.current)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Full physical/semantic allocator audit; does not run on fast mount.
+    /// Results are per member, including stale or corrupt members.
+    pub fn audit_allocators(&self) -> BTreeMap<String, Result<()>> {
+        self.members
+            .iter()
+            .map(|member| {
+                (
+                    member.arena.disk_id.clone(),
+                    member.audit_allocator(&*self.backend, self.current),
+                )
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

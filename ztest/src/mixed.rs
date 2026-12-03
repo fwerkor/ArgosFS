@@ -1,15 +1,13 @@
 //! Concurrent foreground transactions and storage-management operations.
 //! Each round has a finite legal-state oracle, even when the order of
 //! conflicting writes is nondeterministic.
+use crate::certified::{self, verify_clean};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats};
-use crate::invariants::verify_clean;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use argosfs::storage::backend::StorageBackend;
-use argosfs::{
-    ArgosError, ArgosFs, AutopilotConfig, Compression, DiskStatus, StorageTier, VolumeConfig,
-};
+use argosfs::{ArgosError, BackendKind, Compression, StorageTier, Volume, VolumeConfig};
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
@@ -38,16 +36,11 @@ fn config(k: usize, m: usize) -> VolumeConfig {
     }
 }
 
-fn create(images: &[PathBuf], cfg: VolumeConfig, paged: bool, size: u64) -> Result<ArgosFs> {
-    let create = if paged {
-        ArgosFs::create_loop_paged
-    } else {
-        ArgosFs::create_loop_legacy
-    };
-    Ok(create(images, cfg, size, "ztest-mixed", false)?)
+fn create(images: &[PathBuf], cfg: VolumeConfig, size: u64) -> Result<Volume> {
+    certified::create(images, cfg, size, "ztest-mixed")
 }
 
-fn absent(fs: &ArgosFs, path: &str) -> Result<()> {
+fn absent(fs: &Volume, path: &str) -> Result<()> {
     ensure!(
         matches!(fs.resolve_path(path, false), Err(ArgosError::NotFound(_))),
         "unexpected path {path}"
@@ -97,43 +90,27 @@ fn legal_states(
     states
 }
 
-fn autopilot(fs: &ArgosFs) -> Result<()> {
-    let result = fs.autopilot_once_with_config(AutopilotConfig {
-        probe_interval_sec: u64::MAX,
-        smart_interval_sec: u64::MAX,
-        scrub_interval_sec: 0,
-        rebalance_interval_sec: 0,
-        rebalance_min_skew: 0.0,
-        scrub_files_per_run: 128,
-        rebalance_files_per_run: 128,
-        max_drains_per_run: 0,
-        ..AutopilotConfig::default()
+fn autopilot(fs: &Volume) -> Result<()> {
+    let mut policy = argosfs::AutopilotPolicy {
+        mode: argosfs::autopilot::AutopilotMode::Balanced,
+        ..Default::default()
+    };
+    policy.scrub.interval_seconds = Some(1);
+    let report = fs.transact(|p| {
+        argosfs::control::certified_autopilot::run(p, &policy, false)
+            .map_err(|e| ArgosError::Message(e.to_string()))
     })?;
-    let actions = result["actions"]
-        .as_array()
-        .context("missing autopilot actions")?;
     ensure!(
-        actions.iter().any(|a| a["action"] == "scrub-incremental"),
-        "autopilot did not exercise scrub: {result}"
+        report["planner"]["pause_reason"].is_null(),
+        "autopilot paused: {report}"
     );
-    for action in actions {
-        ensure!(
-            action["action"] != "rebalance-skipped",
-            "autopilot rebalance failed: {action}"
-        );
-        if let Some(report) = action.get("report") {
-            ensure!(
-                report["unrecoverable_files"].as_u64().unwrap_or(0) == 0,
-                "autopilot reported lost data: {action}"
-            );
-        }
-    }
+    ensure!(
+        report["decisions"][0]["executed"] == true,
+        "autopilot did not execute"
+    );
     Ok(())
 }
 
-// DeviceFailed for the injected member is a precommit failure, not an
-// acknowledgement. Retry only that error after the member is marked failed;
-// the full serial-state oracle still checks the eventual successful writes.
 fn during_outage<T>(
     victim: Option<&str>,
     done: &AtomicBool,
@@ -156,7 +133,7 @@ fn during_outage<T>(
 // thread. The shared inode stays alive through an anchor hard link; unlink
 // is therefore independent of the three competing content mutations.
 fn race(
-    fs: &ArgosFs,
+    fs: &Volume,
     seed: u64,
     phase: usize,
     sentinel: &[u8],
@@ -208,8 +185,7 @@ fn race(
         let reader = scope.spawn(|| -> Result<()> {
             barrier.wait();
             for _ in 0..8 {
-                let actual =
-                    during_outage(victim, &done, || fs.read_inode(ino, 0, usize::MAX, false))?;
+                let actual = during_outage(victim, &done, || fs.read_inode(ino))?;
                 ensure!(
                     intermediate.contains(&actual),
                     "concurrent read saw a torn shared inode"
@@ -262,7 +238,7 @@ fn race(
     Ok(actual)
 }
 
-fn quota(fs: &ArgosFs, seed: u64) -> Result<()> {
+fn quota(fs: &Volume, seed: u64) -> Result<()> {
     fs.mkdir("/quota", 0o755)?;
     fs.set_directory_quota("/quota", 65536)?;
     let first = bytes(seed, 32768);
@@ -294,310 +270,222 @@ fn quota(fs: &ArgosFs, seed: u64) -> Result<()> {
     Ok(())
 }
 
-fn reopen_check(
-    fs: ArgosFs,
-    images: &[PathBuf],
-    sentinel: &[u8],
-    shared: &[u8],
-) -> Result<ArgosFs> {
+fn reopen_check(fs: Volume, images: &[PathBuf], sentinel: &[u8], shared: &[u8]) -> Result<Volume> {
     fs.sync()?;
-    fs.mark_clean_unmount()?;
-    let before = fs.metadata_snapshot();
-    let txid = before.txid;
-    let dir = images[0].parent().context("image directory missing")?;
-    let prefix = dir.join(format!("reopen-{txid}"));
-    fs::write(
-        prefix.with_extension("before.json"),
-        serde_json::to_vec(&before)?,
-    )?;
+    let txid = fs.txid();
     drop(fs);
-    // Check recovery read-only before opening writable: a writable mount
-    // can reset journals and thereby erase the most useful failure evidence.
-    let recovered = ArgosFs::open_loop(images, false)?;
-    let after = recovered.metadata_snapshot();
-    fs::write(
-        prefix.with_extension("after.json"),
-        serde_json::to_vec(&after)?,
-    )?;
-    ensure!(
-        after.txid >= txid,
-        "durable metadata regressed across reopen: {txid} -> {}",
-        after.txid
-    );
+    let recovered = certified::open(images)?;
+    ensure!(recovered.txid() >= txid, "durable transaction regressed");
     let root = recovered.resolve_path("/", true)?;
-    let expected = std::collections::BTreeSet::from(["quota", "sentinel", "shared-anchor"]);
-    let entries = recovered.readdir(root)?;
-    let actual: std::collections::BTreeSet<_> = entries
-        .iter()
-        .filter(|e| e.name != "." && e.name != "..")
-        .map(|e| e.name.as_str())
+    let expected = ["quota", "sentinel", "shared-anchor"]
+        .into_iter()
+        .map(str::to_owned)
         .collect();
     ensure!(
-        actual == expected,
-        "unexpected recovered namespace: {actual:?}"
+        certified::names(&recovered, root)? == expected,
+        "unexpected recovered namespace"
     );
     ensure!(
-        recovered.read_file("/sentinel", false)? == sentinel,
+        recovered.read_file("/sentinel", true)? == sentinel,
         "sentinel lost on reopen"
     );
     ensure!(
-        recovered.read_file("/shared-anchor", false)? == shared,
+        recovered.read_file("/shared-anchor", true)? == shared,
         "shared state lost on reopen"
     );
     absent(&recovered, "/shared")?;
-    drop(recovered);
-    let fs = ArgosFs::open_loop(images, true)?;
-    fs.unlink_path("/shared-anchor")?;
-    Ok(fs)
+    recovered.unlink_path("/shared-anchor")?;
+    Ok(recovered)
 }
 
-fn mixed_pool(dir: &Path, paged: bool, seed: u64, rounds: usize) -> Result<()> {
+fn mixed_pool(dir: &Path, seed: u64, rounds: usize) -> Result<()> {
     fs::create_dir(dir)?;
-    let mut images: Vec<_> = (0..6).map(|i| dir.join(format!("disk{i}.img"))).collect();
-    let mut fs = create(&images, config(3, 2), paged, 64 * 1024 * 1024)?;
-    // The CLI owns this process. Never change the environment in a
-    // concurrent unit test. This is a synthetic test key, not a credential.
-    const KEY: &str = "ztest-only synthetic encryption key";
-    let sentinel = bytes(seed ^ 0xcafe, 98304);
-    fs.write_file("/sentinel", &sentinel, 0o600)?;
-    fs.sync()?;
+    let mut images: Vec<_> = (0..5).map(|i| dir.join(format!("disk{i}.img"))).collect();
+    let mut fs = create(&images, config(3, 2), 2 * 1024 * 1024 * 1024)?;
+    let sentinel = bytes(seed, 96 * 1024);
+    fs.write_file("/sentinel", &sentinel, 0o644)?;
     quota(&fs, seed)?;
+    let verify = |pool: &Volume| -> Result<()> {
+        ensure!(
+            pool.read_file("/sentinel", true)? == sentinel,
+            "sentinel changed"
+        );
+        let mut expected_quota = bytes(seed, 32768);
+        expected_quota.resize(65536, 0);
+        ensure!(
+            pool.read_file("/quota/a", true)? == expected_quota,
+            "quota content changed"
+        );
+        ensure!(
+            pool.directory_quota("/quota")? == (Some(65536), 65536),
+            "quota lost"
+        );
+        Ok(())
+    };
     for round in 0..rounds {
-        let meta = fs.metadata_snapshot();
-        let ino = fs.resolve_path("/sentinel", true)?;
-        let candidates: std::collections::BTreeSet<_> = meta.inodes[&ino]
-            .blocks
-            .iter()
-            .flat_map(|block| &block.shards)
-            .map(|shard| shard.disk_id.clone())
-            .collect();
-        let online: Vec<_> = meta
-            .disks
-            .values()
-            .filter(|d| d.status == DiskStatus::Online && candidates.contains(&d.id))
-            .collect();
-        ensure!(!online.is_empty(), "sentinel has no online shards");
+        let devices = fs.inspect(|p| p.member_devices())?;
         let victim =
-            online[(seed.wrapping_add(round as u64) % online.len() as u64) as usize].clone();
-        drop(meta);
+            devices[(seed.wrapping_add(round as u64) % devices.len() as u64) as usize].clone();
         fs.sync()?;
         drop(fs);
         let backend = Arc::new(FaultBackend::new(
             FaultConfig::default(),
             Arc::new(FaultStats::default()),
-            Some(std::fs::File::create(
-                dir.join(format!("outage-{round}.jsonl")),
-            )?),
+            Some(File::create(dir.join(format!("outage-{round}.jsonl")))?),
         ));
         let wrapper = backend.clone();
-        fs = ArgosFs::open_loop_with_backend(&images, true, move |inner| {
+        fs = certified::open_with_backend(&images, move |inner| {
             wrapper.set_inner(inner);
             wrapper.clone() as Arc<dyn StorageBackend>
         })?;
-        let mut replacement = dir.join(format!("replacement-{round}.img"));
-        eprintln!("ztest mixed: round {round}, failure of {}", victim.id);
-        let state = race(&fs, seed, round * 4, &sentinel, Some(&victim.id), || {
-            backend.fail_member(victim.id.clone());
-            // Verify an actual device I/O error, not just a metadata status
-            // transition. Scrub reads the durable shards despite L2 hits.
-            let report = fs.fsck(false, false).context("outage scrub")?;
-            ensure!(
-                report.unrecoverable_files == 0,
-                "one-member outage lost data: {:?}",
-                report.errors
-            );
-            fs.mark_disk(&victim.id, DiskStatus::Failed)
-                .context("mark failed member")?;
-            Ok(())
-        })
-        .context("foreground versus member failure")?;
+        // A real single-member outage is observable through the storage path.
+        // Foreground transactions that encounter the unavailable shard retry
+        // only after that specific fault is cleared; no generic EIO exemption.
+        let state = race(
+            &fs,
+            seed,
+            round * 4,
+            &sentinel,
+            Some(&victim.device_id),
+            || {
+                backend.fail_member(victim.device_id.clone());
+                let report = certified::scrub(&fs, false);
+                backend.restore_member();
+                let report = report?;
+                ensure!(
+                    report.unrecoverable_files == 0 && report.damaged > 0,
+                    "one-member outage lost data"
+                );
+                Ok(())
+            },
+        )?;
         ensure!(
             backend.failed_member_ios() > 0,
-            "outage did not reach any backend I/O"
+            "outage never reached storage"
         );
-        eprintln!(
-            "ztest mixed: {} actual member EIOs",
-            backend.failed_member_ios()
-        );
-        // Omit the failed member from the actual reopen, exercising a
-        // missing device rather than only a status flag.
-        ensure!(
-            images.contains(&victim.path),
-            "victim path outside active fixture"
-        );
-        std::fs::rename(&victim.path, dir.join(format!("retired-{round}.img")))?;
-        images.retain(|p| *p != victim.path);
+        // The decorator holds the original exclusive device lease.
+        drop(backend);
         fs = reopen_check(fs, &images, &sentinel, &state)?;
-        eprintln!("ztest mixed: round {round}, add replacement");
+        // Use the certified topology rounds for persistent departure,
+        // replacement, return, grow/shrink, snapshot and epoch interruption.
+        fs = crate::topology::exercise(
+            fs,
+            &mut images,
+            dir,
+            seed.wrapping_add(round as u64),
+            round,
+            (
+                Some(crate::topology::Mode::round(round)),
+                Some(2 + round as u64 % 4),
+            ),
+            verify,
+        )?;
         let state = race(&fs, seed, round * 4 + 1, &sentinel, None, || {
-            fs.add_block_device(replacement.clone(), 80 * 1024 * 1024, false)?;
-            Ok(())
-        })
-        .context("foreground versus member addition")?;
-        images.push(std::mem::take(&mut replacement));
-        fs = reopen_check(fs, &images, &sentinel, &state)?;
-        eprintln!("ztest mixed: round {round}, rebuild and remove");
-        let state = race(&fs, seed, round * 4 + 2, &sentinel, None, || {
-            let report = fs.repair_member_shards(&victim.id, |_, _, _| {})?;
-            ensure!(
-                report.unrecoverable_files == 0 && report.errors.is_empty(),
-                "rebuild failed: {:?}",
-                report.errors
-            );
-            fs.remove_disk(&victim.id)?;
-            Ok(())
-        })
-        .context("foreground versus member rebuild/removal")?;
-        fs = reopen_check(fs, &images, &sentinel, &state)?;
-        eprintln!("ztest mixed: round {round}, reshape and autopilot");
-        let state = race(&fs, seed, round * 4 + 3, &sentinel, None, || {
-            let (k, m) = if round % 2 == 0 { (2, 2) } else { (3, 2) };
-            fs.reshape_layout(k, m, Some(1))?;
-            fs.rebalance()?;
+            certified::rebalance(&fs, None, 16)?;
             autopilot(&fs)?;
             Ok(())
-        })
-        .context("foreground versus reshape, rebalance and autopilot")?;
+        })?;
         fs = reopen_check(fs, &images, &sentinel, &state)?;
-        let (k, m) = if round % 2 == 0 { (2, 2) } else { (3, 2) };
-        ensure!(
-            fs.reshape_layout(k, m, None)?.complete,
-            "layout conversion did not finish"
-        );
-        fs.sync()?;
-        ensure!(
-            fs.metadata_snapshot().disks[&victim.id].status == DiskStatus::Removed,
-            "failed member not removed"
-        );
-        ensure!(
-            fs.directory_quota("/quota")? == (Some(65536), 65536),
-            "quota lost across topology operations"
-        );
-        let mut expected_quota = bytes(seed, 32768);
-        expected_quota.resize(65536, 0);
-        ensure!(
-            fs.read_file("/quota/a", false)? == expected_quota,
-            "quota data changed across topology operations"
-        );
-        ensure!(
-            fs.read_file("/sentinel", false)? == sentinel,
-            "sentinel mismatch after reshape"
-        );
-        let report = fs.scrub()?;
-        ensure!(
-            report.errors.is_empty() && report.unrecoverable_files == 0,
-            "final scrub failed"
-        );
-        fs.sync()?;
-        verify_clean(&fs)?;
-        eprintln!("ztest mixed: round {round} verified, paged={paged}");
+        // Finish the active scrub before the next topology round.
+        fs.transact(|p| {
+            if p.fs.scrub_progress()?.is_some_and(|s| !s.complete) {
+                while !p.fs.scrub_step(32)?.0.complete {}
+            }
+            Ok(())
+        })?;
+        verify(&fs)?;
+        certified::collect(&fs)?;
+        certified::verify_clean(&fs)?;
     }
-    // Exercise encryption conversion in the already reshaped, replaced pool
-    // with populated L2 cache and a live quota. Doing every foreground I/O
-    // under Argon2 is prohibitively expensive in debug CI.
-    eprintln!("ztest mixed: encryption and cached-data conversion");
-    std::env::remove_var("ARGOSFS_KEY_FILE");
-    fs.enable_encryption(KEY)?;
-    std::env::set_var("ARGOSFS_KEY", KEY);
-    fs.rebalance()?;
-    fs.sync()?;
+    // Convert a populated certified pool, including the quota graph.
+    fs.transact(|p| {
+        let report =
+            p.fs.convert_plaintext(crate::combinations::TEST_KEY, p.layout.clone())?;
+        if report.failures != 0 {
+            return Err(ArgosError::Conflict(
+                "plaintext conversion incomplete".into(),
+            ));
+        }
+        p.fs.sync()
+    })?;
+    verify(&fs)?;
+    let ino = fs.resolve_path("/sentinel", true)?;
     ensure!(
-        fs.read_file("/sentinel", false)? == sentinel,
-        "encryption conversion changed content"
-    );
-    ensure!(
-        fs.directory_quota("/quota")? == (Some(65536), 65536),
-        "encryption changed quota"
-    );
-    let sentinel_ino = fs.resolve_path("/sentinel", true)?;
-    let meta = fs.metadata_snapshot();
-    ensure!(
-        meta.inodes[&sentinel_ino]
-            .blocks
-            .iter()
-            .all(|b| b.encrypted),
-        "unencrypted sentinel blocks"
-    );
-    drop(meta);
-    drop(fs);
-    std::env::remove_var("ARGOSFS_KEY");
-    let fs = ArgosFs::open_loop(&images, false)?;
-    ensure!(
-        fs.read_file("/sentinel", false)
-            .is_err_and(|e| e.errno() == libc::EACCES),
-        "encrypted data readable without key"
+        certified::blocks(&fs, ino)?.iter().all(|b| b.encrypted),
+        "plaintext placement after conversion"
     );
     drop(fs);
-    std::env::set_var("ARGOSFS_KEY", KEY);
-    let fs = ArgosFs::open_loop(&images, false)?;
+    let locked = Volume::open(BackendKind::LoopBlock, &images, false)?;
     ensure!(
-        fs.read_file("/sentinel", false)? == sentinel,
-        "encrypted data cannot be reopened"
+        locked.read_file("/sentinel", true).is_err(),
+        "encrypted payload readable without key"
     );
-    drop(fs);
-    std::env::remove_var("ARGOSFS_KEY");
+    drop(locked);
+    let fs = certified::open(&images)?;
+    verify(&fs)?;
+    certified::verify_clean(&fs)?;
     Ok(())
 }
 
 fn tiering(dir: &Path, seed: u64) -> Result<()> {
-    // Explicit heterogeneous tier labels are currently exposed by host pools.
-    let fs = ArgosFs::create(dir, config(2, 1), 3, false)?;
-    for _ in 0..3 {
-        fs.add_disk(None, Some(StorageTier::Hot), Some(1.0), Some(0), false)?;
-    }
-    fs.add_disk(None, Some(StorageTier::Cold), Some(1.0), Some(0), false)?;
+    let paths =
+        argosfs::storage::raw::managed_pool::host_member_paths(dir, 3, 2 * 1024 * 1024 * 1024)?;
+    let fs = Volume::format(BackendKind::Host, &paths, 2, 1, "ztest-tiering")?;
     let data = bytes(seed, 98304);
     fs.write_file("/hot", &data, 0o644)?;
     for _ in 0..12 {
         ensure!(
-            fs.read_file("/hot", false)? == data,
-            "cache returned stale data"
+            fs.read_file("/hot", true)? == data,
+            "read returned stale data"
         );
     }
-    fs.rebalance()?;
-    fs.sync()?;
-    let meta = fs.metadata_snapshot();
-    let inode = &meta.inodes[&fs.resolve_path("/hot", true)?];
+    let policy = argosfs::autopilot::TierPolicy {
+        policies: argosfs::autopilot::PlacementPolicy {
+            hot_max_bytes: Some(128 * 1024),
+            ..Default::default()
+        },
+        paths: Default::default(),
+    };
+    let report = fs.transact(|p| p.fs.apply_tier_policy(&policy, &p.layout))?;
+    ensure!(
+        report.migrated > 0 && report.skipped == 0,
+        "tier policy failed"
+    );
+    let inode = fs.attr_path("/hot", true)?;
     ensure!(
         inode.storage_class == StorageTier::Hot,
-        "hot file not classified"
+        "file tier not classified"
     );
     ensure!(
-        inode
-            .blocks
+        certified::blocks(&fs, inode.id)?
             .iter()
-            .flat_map(|b| &b.shards)
-            .any(|s| meta.disks[&s.disk_id].tier == StorageTier::Hot),
-        "hot file did not migrate to hot tier"
+            .all(|b| b.storage_class == StorageTier::Hot),
+        "physical placement record did not adopt the tier"
     );
-    drop(meta);
     let newer = bytes(seed ^ 33, 98304);
     fs.write_file("/hot", &newer, 0o644)?;
     ensure!(
-        fs.read_file("/hot", false)? == newer,
-        "cache served old data after overwrite"
+        fs.read_file("/hot", true)? == newer,
+        "overwrite returned old bytes"
     );
     fs.sync()?;
     drop(fs);
-    let fs = ArgosFs::open(dir)?;
+    let fs = Volume::open(BackendKind::Host, &paths, false)?;
     ensure!(
-        fs.read_file("/hot", false)? == newer,
-        "tiered file changed on reopen"
+        fs.read_file("/hot", true)? == newer,
+        "tiered file changed after reopen"
     );
-    ensure!(
-        fs.fsck(false, false)?.errors.is_empty(),
-        "host tier fsck failed"
-    );
+    certified::verify_clean(&fs)?;
     Ok(())
 }
 
-fn full(dir: &Path, paged: bool, seed: u64) -> Result<()> {
+fn full(dir: &Path, seed: u64) -> Result<()> {
     fs::create_dir(dir)?;
     let images: Vec<_> = (0..2).map(|i| dir.join(format!("disk{i}.img"))).collect();
     let mut cfg = config(1, 1);
     cfg.compression = Compression::None;
     cfg.chunk_size = 262144;
-    let fs = create(&images, cfg, paged, 32 * 1024 * 1024)?;
+    let fs = create(&images, cfg, 32 * 1024 * 1024)?;
     let payload = bytes(seed, 1024 * 1024);
     let mut count = 0;
     for i in 0..64 {
@@ -619,18 +507,19 @@ fn full(dir: &Path, paged: bool, seed: u64) -> Result<()> {
     ensure!(count > 0 && count < 64, "space exhaustion was not reached");
     for i in 0..count {
         ensure!(
-            fs.read_file(&format!("/fill-{i}"), false)? == payload,
+            fs.read_file(format!("/fill-{i}"), false)? == payload,
             "ENOSPC corrupted existing data"
         );
     }
     fs.unlink_path("/fill-0")?;
+    certified::collect(&fs)?;
     fs.write_file("/reuse", &payload, 0o644)?;
     fs.sync()?;
     ensure!(
         fs.read_file("/reuse", false)? == payload,
         "freed space not reusable"
     );
-    let report = fs.scrub()?;
+    let report = certified::scrub(&fs, true)?;
     ensure!(
         report.errors.is_empty(),
         "ENOSPC scrub errors: {:?}",
@@ -639,7 +528,7 @@ fn full(dir: &Path, paged: bool, seed: u64) -> Result<()> {
     fs.sync()?;
     verify_clean(&fs)?;
     drop(fs);
-    let fs = ArgosFs::open_loop(&images, false)?;
+    let fs = certified::open(&images)?;
     ensure!(
         fs.read_file("/reuse", false)? == payload,
         "reused space not durable"
@@ -647,7 +536,7 @@ fn full(dir: &Path, paged: bool, seed: u64) -> Result<()> {
     absent(&fs, "/fill-0")?;
     for i in 1..count {
         ensure!(
-            fs.read_file(&format!("/fill-{i}"), false)? == payload,
+            fs.read_file(format!("/fill-{i}"), false)? == payload,
             "ENOSPC damaged durable file"
         );
     }
@@ -655,14 +544,14 @@ fn full(dir: &Path, paged: bool, seed: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn run(dir: &Path, paged: bool, seed: u64, rounds: usize) -> Result<()> {
+pub fn run(dir: &Path, seed: u64, rounds: usize) -> Result<()> {
     ensure!(rounds > 0 && rounds <= 32, "rounds must be in 1..=32");
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
-    mixed_pool(&dir.join("mixed"), paged, seed, rounds)?;
+    mixed_pool(&dir.join("mixed"), seed, rounds)?;
     tiering(&dir.join("tiers"), seed)?;
-    full(&dir.join("full"), paged, seed)?;
-    println!("ztest mixed: {rounds} rounds, seed={seed}, paged={paged}");
+    full(&dir.join("full"), seed)?;
+    println!("ztest mixed: {rounds} rounds, seed={seed}");
     Ok(())
 }
 

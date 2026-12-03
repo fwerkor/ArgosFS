@@ -5,7 +5,7 @@ Example: python3 tests/fuse_request_starvation.py --binary target/release/argosf
 
 Four files issue concurrent writes and fsyncs, while a fifth thread measures
 statvfs responsiveness. Unlike a two-writer test this saturates the previous
-four-thread fuser event loop. No external Python packages or real disks needed.
+native FUSE event loop. No external Python packages or real disks needed.
 """
 
 import argparse
@@ -84,17 +84,24 @@ def exercise(mount: Path, args):
 
 
 
-def check_xattr_observation(mount: Path, url: str):
-    """Reading xattrs between writes must not force data-plane commits."""
+def check_xattr_observation(mount, url):
+    """Observe xattrs without causing additional certified write transactions."""
     def counters():
         for _ in range(100):
             try:
                 with urllib.request.urlopen(url, timeout=2) as response:
                     lines = response.read().decode().splitlines()
                 return {
-                    key.split('"')[1]: int(float(value))
-                    for line in lines if line.startswith("argosfs_writeback_flushes_total{")
+                    key: int(float(value))
+                    for line in lines if not line.startswith("#") and " " in line
                     for key, value in [line.split(" ", 1)]
+                    if key in {
+                        "argosfs_write_transactions_total",
+                        "argosfs_write_transaction_errors_total",
+                        "argosfs_sync_requests_total",
+                        "argosfs_sync_errors_total",
+                        "argosfs_kernel_writeback_enabled",
+                    }
                 }
             except OSError:
                 time.sleep(0.1)
@@ -108,38 +115,36 @@ def check_xattr_observation(mount: Path, url: str):
     name = "user.argosfs.writeback-test"
     os.setxattr(path, name, b"value")
     fd = os.open(path, os.O_RDWR)
+    writes = "argosfs_write_transactions_total"
+    sync = "argosfs_sync_requests_total"
+    errors = "argosfs_write_transaction_errors_total"
+    sync_errors = "argosfs_sync_errors_total"
     try:
         before = counters()
+        assert len(before) == 5, f"missing certified transaction counters: {before}"
+        # This fixture explicitly uses the daemon's certified write-through
+        # path; the separate kernel writeback suite covers dirty kernel pages.
+        assert before["argosfs_kernel_writeback_enabled"] == 0, before
         assert os.pwrite(fd, b"first", 0) == 5
+        first = counters()
+        assert first[writes] - before[writes] == 1, (before, first)
         assert os.getxattr(path, name) == b"value"
         assert name in os.listxattr(path)
+        assert counters() == first, "xattr observation caused a transaction or sync"
         assert os.pwrite(fd, b"second", 5) == 6
-        during = counters()
-        # Neither writes nor the intervening xattr observations should
-        # force an ArgosFS data-plane flush in this small-write workload.
-        assert during == before, (before, during)
+        second = counters()
+        assert second[writes] - first[writes] == 1, (first, second)
         assert os.pread(fd, 11, 0) == b"firstsecond"
-        assert counters() == before, "read unexpectedly flushed dirty data"
+        assert counters() == second, "read unexpectedly changed transaction counters"
         os.fsync(fd)
         after = counters()
-        delta = {reason: after[reason] - before[reason] for reason in before}
-        # Linux writeback-cache fsync may send SETATTR (mtime/ctime) after
-        # draining dirty kernel pages but before FUSE_FSYNC. That metadata
-        # barrier drains the same staged data; FUSE_FSYNC still calls sync.
-        # Without kernel writeback, retain the original exact sync assertion.
-        options = set(os.environ.get("ARGOSFS_COMPAT_MOUNT_OPTIONS", "").split(","))
-        kernel_writeback_possible = (
-            "default_permissions" in options
-            and not options.intersection({"no_kernel_writeback", "direct_io", "ro"})
-        )
-        allowed = {"sync", "metadata"} if kernel_writeback_possible else {"sync"}
-        assert sum(delta.values()) == 1, (before, after)
-        assert all(count == 0 or (reason in allowed and count == 1)
-                   for reason, count in delta.items()), (before, after)
+        assert after[writes] == second[writes], (second, after)
+        assert after[sync] - second[sync] == 1, (second, after)
+        assert after[errors] == before[errors] and after[sync_errors] == before[sync_errors]
     finally:
         os.close(fd)
     assert path.read_bytes() == b"firstsecond" + b"a" * (8192 - 11)
-    print("xattr observation preserves dirty writeback and fsync commits it once")
+    print("xattr observation preserves certified writes; fsync issues one barrier")
 
 def main():
     parser = argparse.ArgumentParser()
@@ -171,9 +176,9 @@ def main():
         with (root / "mount.log").open("w") as log:
             env = dict(os.environ)
             # Exhaust the I/O execution pool while preserving FUSE readers.
-            env.update(ARGOSFS_FUSE_REQUEST_THREADS="2", ARGOSFS_FUSE_IO_WORKERS="2")
+            env.update(ARGOSFS_FUSE_REQUEST_THREADS="2", ARGOSFS_FUSE_COMMIT_WORKERS="2")
             server = subprocess.Popen(
-                [str(binary), "mount", str(volume), str(mount), "--foreground"],
+                [str(binary), "mount", str(volume), str(mount), "--foreground", "-o", "no_kernel_writeback"],
                 env=env, stdout=log, stderr=subprocess.STDOUT,
             )
             try:

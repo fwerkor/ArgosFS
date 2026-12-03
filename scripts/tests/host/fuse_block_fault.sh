@@ -86,7 +86,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs --locked
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" debug
 argosfs="$repo/target/debug/argosfs"
 argosfs_sudo=(sudo env "ARGOSFS_BLOCK_CACHE_DIR=$work/cache" "$argosfs")
 run_tag="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}-$profile"
@@ -225,7 +225,20 @@ for source in sorted(left.rglob("*")):
     if not target.is_file():
         raise SystemExit(f"missing file: {relative}")
     expected = hashlib.sha256(source.read_bytes()).digest()
-    actual = hashlib.sha256(target.read_bytes()).digest()
+    # Distinguish data/read errors from an unrelated FUSE FLUSH error at close.
+    try:
+        stream = target.open("rb")
+    except OSError as error:
+        raise SystemExit(f"open failed: {relative}: {error}") from error
+    try:
+        actual = hashlib.sha256(stream.read()).digest()
+    except OSError as error:
+        raise SystemExit(f"read failed: {relative}: {error}") from error
+    finally:
+        try:
+            stream.close()
+        except OSError as error:
+            raise SystemExit(f"close failed: {relative}: {error}") from error
     if expected != actual:
         raise SystemExit(f"content mismatch: {relative}")
 print("all mounted files verified")
@@ -308,9 +321,9 @@ PY
 import json
 import sys
 report = json.load(open(sys.argv[1]))
-if report.get("damaged_files", 0) < 1 or report.get("repaired_files", 0) < 1:
+if report["damaged"] < 1 or report["repaired"] < 1:
     raise SystemExit(f"corruption was not detected and repaired: {report}")
-if report.get("unrecoverable_files", 0) != 0:
+if report["failed"] != 0 or not report["complete"]:
     raise SystemExit(f"single-device corruption became unrecoverable: {report}")
 PY
     start_mount "$devs" rw

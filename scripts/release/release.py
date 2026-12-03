@@ -95,8 +95,7 @@ def aur_shared(name: str, version: str) -> str:
         "arch=('x86_64' 'aarch64')\n"
         "url='https://argosfs.org'\n"
         "license=('Apache-2.0')\n"
-        "depends=('fuse3' 'glibc')\n"
-        "optdepends=('smartmontools: SMART disk telemetry')\n"
+        "depends=('fuse3' 'glibc' 'smartmontools')\n"
     )
 
 

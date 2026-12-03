@@ -78,6 +78,20 @@ parse_args() {
 }
 
 backend_args() {
+	# A boot loader names the root device, not the storage class. `argosfs.images`
+	# is the loop-image spelling, but a distribution or a test harness may put a
+	# block device there, and the engine refuses an image path that is not a
+	# regular file. Decide from the target itself so a block device reaches the
+	# raw backend regardless of which variable carried it.
+	local member
+	for member in $images $devices; do
+		case "$member" in
+		\/dev\/*)
+			printf '%s\n' "--backend raw --devices ${images:-$devices}"
+			return 0
+			;;
+		esac
+	done
 	if [ -n "$images" ]; then
 		printf '%s\n' "--backend loop --images $images"
 	elif [ -n "$devices" ]; then
@@ -465,7 +479,7 @@ require_new_root_mountpoint() {
 }
 
 prepare_switch_root_mounts() {
-	if [ "$mount_mode" = "ro" ]; then
+	if [ "$mount_mode" = "ro" ] || [ "$mount_mode" = "degraded-ro" ] || [ "$mount_mode" = "recovery" ]; then
 		require_new_root_mountpoint proc
 		require_new_root_mountpoint sys
 		require_new_root_mountpoint dev
@@ -476,6 +490,7 @@ prepare_switch_root_mounts() {
 	fi
 	prepare_new_root_dev || emergency "failed to prepare /dev"
 	prepare_new_root_run || emergency "failed to hand off writable /run"
+	[ -S "$sysroot/run/argosfs-control/root.sock" ] || emergency "root control socket was not handed off with /run"
 	mark_argosfs_root_active
 	move_mount_or_mount /sys "$sysroot/sys" sysfs sysfs || emergency "failed to hand off /sys"
 	move_mount_or_mount /proc "$sysroot/proc" proc proc || emergency "failed to hand off /proc"
@@ -544,6 +559,14 @@ main() {
 	discover_argosfs_devices
 	args="$(backend_args)"
 	pool_filter="$(pool_args)"
+	# Preserve the optional selector path as one argument. It can contain
+	# key-file references but never contains passphrases on the command line.
+	# shellcheck disable=SC2086
+	set -- $args $pool_filter
+	if [ -n "${ARGOSFS_ROOT_POOL_CONFIG:-}" ]; then
+		[ -r "$ARGOSFS_ROOT_POOL_CONFIG" ] || emergency "configured root pool selector is unreadable"
+		set -- "$@" --pool-config "$ARGOSFS_ROOT_POOL_CONFIG"
+	fi
 	log "scan $args pool=${pool:-auto} mode=$mode replay=$replay fsck=$fsck_mode"
 	scan_report="$run_dir/argosfs-scan.json"
 	# shellcheck disable=SC2086
@@ -563,7 +586,7 @@ main() {
 	esac
 	if [ "$run_replay" = "1" ]; then
 		# shellcheck disable=SC2086
-		"$argosfs_bin" replay-journal $args $pool_filter >"$run_dir/argosfs-replay.json" || {
+		"$argosfs_bin" replay-journal "$@" >"$run_dir/argosfs-replay.json" || {
 			[ "$mode" = "recovery" ] || emergency "journal replay failed"
 		}
 	else
@@ -580,31 +603,42 @@ main() {
 	esac
 	if [ "$run_fsck" = "1" ]; then
 		# shellcheck disable=SC2086
-		"$argosfs_bin" fsck $args $pool_filter $fsck_flags >"$run_dir/argosfs-fsck.json" || emergency "fsck failed"
+		"$argosfs_bin" fsck "$@" $fsck_flags >"$run_dir/argosfs-fsck.json" || emergency "fsck failed"
 	else
 		log "fsck skipped policy=$fsck_mode clean=$scan_clean"
 	fi
 	# shellcheck disable=SC2086
-	"$argosfs_bin" preflight-root $args $pool_filter --mode "$mode" >"$run_dir/argosfs-preflight.json"
+	"$argosfs_bin" preflight-root "$@" --mode "$mode" >"$run_dir/argosfs-preflight.json"
 	if [ "$dry_run" = "1" ]; then
 		log "dry-run complete"
 		return 0
 	fi
 	mount_mode="$mode"
-	[ "$mount_mode" = "recovery" ] && mount_mode="ro"
+	# Recovery is itself an explicit degraded-read-only policy. Do not translate it to ro.
+	# Bind before switch_root, on the /run tmpfs that will be moved into the new root.
+	control_dir=/run/argosfs-control
+	(umask 077; mkdir -p "$control_dir") || emergency "cannot create root control directory"
+	chmod 700 "$control_dir" || emergency "cannot protect root control directory"
+	control_socket="$control_dir/root.sock"
+	[ ! -e "$control_socket" ] || emergency "root control socket already exists"
+	# SMART tools and sysfs live in the real root after switch_root.
+	# Only the daemon's telemetry worker follows that root.
+	export ARGOSFS_SMART_FOLLOW_INIT_ROOT=1
 	mount_log="$run_dir/argosfs-mount.log"
 	rm -f "$mount_log"
 	if command -v setsid >/dev/null 2>&1; then
 		# shellcheck disable=SC2086
-		setsid "$argosfs_bin" mount-root $args $pool_filter --target "$sysroot" --mode "$mount_mode" --foreground -o allow_other >"$mount_log" 2>&1 &
+		setsid "$argosfs_bin" mount-root "$@" --target "$sysroot" --mode "$mount_mode" --foreground --control-socket "$control_socket" -o allow_other >"$mount_log" 2>&1 &
 	else
 		# shellcheck disable=SC2086
-		"$argosfs_bin" mount-root $args $pool_filter --target "$sysroot" --mode "$mount_mode" --foreground -o allow_other >"$mount_log" 2>&1 &
+		"$argosfs_bin" mount-root "$@" --target "$sysroot" --mode "$mount_mode" --foreground --control-socket "$control_socket" -o allow_other >"$mount_log" 2>&1 &
 	fi
 	mount_pid="$!"
 	tries=0
 	while [ "$tries" -lt 30 ]; do
-		[ -x "$sysroot/sbin/init" ] || [ -x "$sysroot/init" ] || [ -x "$sysroot/lib/systemd/systemd" ] && break
+		if is_mounted "$sysroot" && [ -S "$control_socket" ] && [ -x "$sysroot/sbin/init" ]; then
+			break
+		fi
 		if ! kill -0 "$mount_pid" 2>/dev/null; then
 			mount_status=0
 			wait "$mount_pid" || mount_status="$?"
@@ -620,7 +654,7 @@ main() {
 		tries=$((tries + 1))
 		sleep 1
 	done
-	if ! [ -x "$sysroot/sbin/init" ] && ! [ -x "$sysroot/init" ] && ! [ -x "$sysroot/lib/systemd/systemd" ]; then
+	if ! is_mounted "$sysroot" || ! [ -S "$control_socket" ] || ! [ -x "$sysroot/sbin/init" ]; then
 		log "mount-root did not expose init before timeout"
 		kill "$mount_pid" 2>/dev/null || true
 		wait "$mount_pid" 2>/dev/null || true
@@ -632,8 +666,9 @@ main() {
 		fi
 		emergency "no init found in $sysroot"
 	fi
+	"$argosfs_bin" managed control --socket "$control_socket" health >"$run_dir/argosfs-mounted-health.json" || emergency "mounted root health failed"
 	log "mounted ArgosFS root at $sysroot pid=$mount_pid"
-	if [ "$mount_mode" = "ro" ]; then
+	if [ "$mount_mode" = "ro" ] || [ "$mount_mode" = "degraded-ro" ] || [ "$mount_mode" = "recovery" ]; then
 		require_new_root_mountpoint run
 	elif ! mkdir -p "$sysroot/run"; then
 		if [ -s "$mount_log" ]; then

@@ -1,6 +1,5 @@
 use super::*;
 use crate::types::CapacitySource;
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use tempfile::tempdir;
@@ -32,41 +31,6 @@ fn disk() -> Disk {
         io_samples: 0,
         last_probe: DiskProbe::default(),
         created_at: 0.0,
-    }
-}
-
-fn inode(kind: NodeKind, size: u64) -> Inode {
-    Inode {
-        id: 2,
-        kind,
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        nlink: 1,
-        size,
-        rdev: 0,
-        atime: 0.0,
-        mtime: 0.0,
-        ctime: 0.0,
-        entries: Default::default(),
-        target: None,
-        inline_data: None,
-        inline_sha256: String::new(),
-        blocks: Default::default(),
-        xattrs: BTreeMap::new(),
-        quota_bytes: None,
-        posix_acl_access: None,
-        posix_acl_default: None,
-        nfs4_acl: None,
-        access_count: 0,
-        write_count: 0,
-        read_bytes: 0,
-        write_bytes: 0,
-        storage_class: StorageTier::Warm,
-        boot_critical: false,
-        workload_score: 0.0,
-        last_accessed_at: 0.0,
-        last_written_at: 0.0,
     }
 }
 
@@ -135,30 +99,6 @@ fn risk_report_keeps_a_recent_healthy_disk_low_risk() {
     assert_eq!(risk_report(&disk, Path::new("/unused")).risk_score, 1.0);
     disk.status = DiskStatus::Removed;
     assert_eq!(risk_report(&disk, Path::new("/unused")).risk_score, 0.0);
-}
-
-#[test]
-fn inode_classifier_covers_hot_warm_and_cold_paths() {
-    let mut directory = inode(NodeKind::Directory, 0);
-    assert_eq!(classify_inode(&mut directory), StorageTier::Warm);
-
-    let mut boot_file = inode(NodeKind::File, 16 * 1024 * 1024);
-    boot_file.boot_critical = true;
-    assert_eq!(classify_inode(&mut boot_file), StorageTier::Hot);
-
-    let mut active_file = inode(NodeKind::File, 1024);
-    active_file.access_count = 4;
-    active_file.write_count = 3;
-    active_file.last_accessed_at = now_f64();
-    active_file.last_written_at = now_f64();
-    assert_eq!(classify_inode(&mut active_file), StorageTier::Hot);
-
-    let mut cold_file = inode(NodeKind::File, 2 * 1024 * 1024);
-    assert_eq!(classify_inode(&mut cold_file), StorageTier::Cold);
-
-    let mut warm_file = inode(NodeKind::File, 1024);
-    warm_file.workload_score = 1.0;
-    assert_eq!(classify_inode(&mut warm_file), StorageTier::Warm);
 }
 
 #[test]
@@ -454,4 +394,39 @@ fn statvfs_and_linux_device_number_helpers_are_checked() {
     let dev = libc::makedev(259, 7) as u64;
     assert_eq!(linux_major(dev), 259);
     assert_eq!(linux_minor(dev), 7);
+}
+
+#[test]
+fn background_smart_command_skips_standby_and_accepts_health_failure() {
+    use std::process::{Command, Stdio};
+    let run = |script: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]).stdout(Stdio::piped());
+        poll_smart_command(cmd, || false).unwrap()
+    };
+    assert!(run("printf '%s' '{\"smart_status\":{\"passed\":true}}'; exit 3").is_none());
+    assert!(run("printf '%s' '{}'; exit 5").is_none());
+    assert!(run("printf '%s' '{}'; exit 0").is_none());
+    let output = run("printf '%s' '{\"smart_status\":{\"passed\":false}}'; exit 8").unwrap();
+    let health = parse_smart_health(
+        &HealthCounters::default(),
+        &serde_json::from_slice(&output).unwrap(),
+        100.0,
+    );
+    assert!(health.smart_status_failed);
+    assert_eq!(health.last_smart_refresh_at, 100.0);
+}
+
+#[test]
+fn background_smart_command_cancels_without_waiting_for_device() {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "exec sleep 30"]).stdout(Stdio::piped());
+    let start = std::time::Instant::now();
+    let result = poll_smart_command(cmd, || {
+        start.elapsed() >= std::time::Duration::from_millis(100)
+    })
+    .unwrap();
+    assert!(result.is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
 }

@@ -16,15 +16,11 @@ The CLI rejects mixed selectors instead of silently ignoring them. In particular
 When `--backend` is omitted, `--images` selects the loop backend and `--devices`
 selects the raw backend.
 
-## Metadata format selection at creation
+## Metadata format
 
-New raw/loop pools use authenticated paged metadata by default.
-`mkfs --paged-metadata` explicitly selects the same format;
-`mkfs --legacy-metadata` creates the original checkpoint/journal format.
-These options are mutually exclusive and are not supported by the host backend.
-Existing pools are opened according to their superblock features and are never
-silently converted. See [persistent metadata](persistent-metadata-tree.md)
-for the one-way offline migration and compatibility requirements.
+Host, raw and loop volumes use the same certified segmented metadata engine.
+There is no legacy format selection or migration. Back up data before
+reformatting an incompatible pool. See [metadata engine](metadata-engine.md).
 
 ## Reusable pool selector
 
@@ -116,19 +112,3 @@ Nested quotas are enforced independently. A hard-linked inode is counted once
 within each quota subtree that contains at least one link to it. Growth through
 writes or `truncate`, hard-link insertion, and rename/move operations that would
 exceed a quota fail with `EDQUOT`.
-
-## Offline raw/loop integrity upgrade
-
-For legacy raw/loop pools, a one-way opt-in to the raw journal's changed-record integrity chain:
-
-```sh
-# Unmount the pool in every process, supply all active members, and back up data first.
-argosfs upgrade-integrity --pool-config /etc/argosfs/root-pool.json --offline-confirmed
-```
-
-The command uses the mandatory superblock feature bit so pre-upgrade ArgosFS
-binaries reject the upgraded pool. It is idempotent across interrupted upgrades
-provided all original active members are accessible. **Never run while any
-other mount still uses these disks.** See
-[`incremental-journal-delta.md`](incremental-journal-delta.md) for recovery and
-compatibility details.

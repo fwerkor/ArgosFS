@@ -1,7 +1,6 @@
 use crate::error::{ArgosError, Result};
 use crate::types::{
-    Disk, DiskClass, DiskProbe, DiskStatus, HealthCounters, HealthDiskReport, Inode, NodeKind,
-    StorageTier,
+    Disk, DiskClass, DiskProbe, DiskStatus, HealthCounters, HealthDiskReport, StorageTier,
 };
 use crate::util::{ensure_dir, now_f64};
 use serde_json::Value;
@@ -22,6 +21,7 @@ pub(crate) struct SmartCounterObservations {
 }
 
 impl SmartCounterObservations {
+    #[cfg(test)]
     pub(crate) const fn all() -> Self {
         Self {
             reallocated_sectors: true,
@@ -248,33 +248,6 @@ pub fn risk_report(disk: &Disk, _disk_path: &Path) -> HealthDiskReport {
     }
 }
 
-pub fn classify_inode(inode: &mut Inode) -> StorageTier {
-    if inode.kind != NodeKind::File {
-        return StorageTier::Warm;
-    }
-    let now = now_f64();
-    let read_age_hours =
-        ((now - inode.last_accessed_at.max(inode.atime)).max(0.0) / 3600.0).min(720.0);
-    let write_age_hours =
-        ((now - inode.last_written_at.max(inode.mtime)).max(0.0) / 3600.0).min(720.0);
-    let read_decay = 0.5_f64.powf(read_age_hours / 24.0);
-    let write_decay = 0.5_f64.powf(write_age_hours / 24.0);
-    let score = inode.workload_score * 0.70
-        + inode.access_count as f64 * read_decay
-        + inode.write_count as f64 * 2.0 * write_decay;
-    inode.workload_score = score;
-    let class =
-        if inode.boot_critical || score >= 8.0 || (score >= 3.0 && inode.size <= 8 * 1024 * 1024) {
-            StorageTier::Hot
-        } else if score < 0.5 && inode.size >= 1024 * 1024 {
-            StorageTier::Cold
-        } else {
-            StorageTier::Warm
-        };
-    inode.storage_class = class;
-    class
-}
-
 pub fn probe_disk_path(path: &Path, benchmark_bytes: usize) -> DiskProbe {
     let mut probe = DiskProbe {
         recommended_weight: 1.0,
@@ -382,10 +355,121 @@ pub fn refresh_smart(disk: &Disk) -> Result<HealthCounters> {
     parse_smartctl_json(disk, &output.stdout)
 }
 
-fn parse_smartctl_json(disk: &Disk, output: &[u8]) -> Result<HealthCounters> {
+/// Read-only SMART probe for background use. The subprocess is never run
+/// while the mount owns its transaction lock. ATA power-mode failures are
+/// not retried with a potentially waking command.
+pub(crate) fn poll_smart(
+    probe: &DiskProbe,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<Vec<u8>>> {
+    use std::process::Stdio;
+    let Some(device) = &probe.backing_device else {
+        return Ok(None);
+    };
+    // Do not run smartctl against loop, device-mapper or unknown virtual
+    // devices. Direct physical members and resolved backing disks are OK.
+    let Some(block) = &probe.sysfs_block else {
+        return Ok(None);
+    };
+    if !Path::new("/sys/block").join(block).join("device").exists() {
+        return Ok(None);
+    }
+    let mut command = Command::new("smartctl");
+    command.args(["-j", "-a"]);
+    if probe.class != DiskClass::Nvme {
+        command.args(["-n", "standby,3,5"]);
+    }
+    command
+        .arg(device)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    poll_smart_command(command, cancelled)
+}
+
+fn poll_smart_command(
+    mut command: Command,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<Vec<u8>>> {
+    use std::time::Duration;
+    if cancelled() {
+        return Ok(None);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ArgosError::Unsupported("smartctl is not installed".into())
+        } else {
+            ArgosError::Io(e)
+        }
+    })?;
+    let stdout = child.stdout.take().expect("SMART stdout pipe");
+    // Drain concurrently so a large SMART log cannot block the child.
+    let reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        stdout.take(1024 * 1024).read_to_end(&mut output)?;
+        Ok::<_, std::io::Error>(output)
+    });
+    let started = Instant::now();
+    let status = loop {
+        if cancelled() || started.elapsed() >= Duration::from_secs(15) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Ok(None);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(e.into());
+            }
+        }
+    };
+    let output = reader
+        .join()
+        .map_err(|_| ArgosError::Message("SMART output reader failed".into()))??;
+    // Bits 0 and 1 indicate invocation/open errors. 3 and 5 are the
+    // explicitly requested standby / unsupported power-check exit codes.
+    // Other nonzero SMART health bits are important telemetry, not errors.
+    let Some(code) = status.code() else {
+        return Ok(None);
+    };
+    if code & 3 != 0 || code == 5 || output.is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_slice(&output)?;
+    if value
+        .pointer("/smart_status/passed")
+        .and_then(Value::as_bool)
+        .is_none()
+        && value
+            .pointer("/nvme_smart_health_information_log")
+            .is_none()
+        && value.pointer("/ata_smart_attributes/table").is_none()
+        && value
+            .pointer("/temperature/current")
+            .and_then(Value::as_f64)
+            .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(output))
+}
+
+pub(crate) fn parse_smartctl_json(disk: &Disk, output: &[u8]) -> Result<HealthCounters> {
     let value: Value = serde_json::from_slice(output)?;
-    let previous = disk.health.clone();
-    let mut health = disk.health.clone();
+    Ok(parse_smart_health(&disk.health, &value, now_f64()))
+}
+
+pub(crate) fn parse_smart_health(
+    previous: &HealthCounters,
+    value: &Value,
+    now: f64,
+) -> HealthCounters {
+    let mut health = previous.clone();
     let mut observed = std::collections::BTreeSet::new();
     let mut reallocated = None;
     let mut pending = None;
@@ -419,7 +503,7 @@ fn parse_smartctl_json(disk: &Disk, output: &[u8]) -> Result<HealthCounters> {
         .pointer("/nvme_smart_health_information_log/percentage_used")
         .and_then(Value::as_f64)
     {
-        health.wear_percent = used;
+        health.wear_percent = used.clamp(0.0, 100.0);
         observed.insert("wear_percent");
     }
     if let Some(errors) = value
@@ -483,9 +567,8 @@ fn parse_smartctl_json(disk: &Disk, output: &[u8]) -> Result<HealthCounters> {
         "pending_sectors",
         "crc_errors",
     ];
-    let now = now_f64();
     update_smart_evidence_for_observations(
-        &previous,
+        previous,
         &mut health,
         now,
         true,
@@ -503,7 +586,7 @@ fn parse_smartctl_json(disk: &Disk, output: &[u8]) -> Result<HealthCounters> {
         .filter(|field| !observed.contains(field))
         .map(ToString::to_string)
         .collect();
-    Ok(health)
+    health
 }
 
 #[derive(Clone, Copy)]

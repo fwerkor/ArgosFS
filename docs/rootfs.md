@@ -53,7 +53,12 @@ configuration file.
 
 `import-tree` preserves directories, regular files, symlinks, ownership,
 permissions, hardlinks, xattrs, and special nodes where the caller has the
-required privileges.
+required privileges. It holds the exclusive pool lease and batches namespace
+and payload work into bounded deferred groups. It is not a transaction across
+the whole tree: failure preserves previously certified groups, but does not
+intentionally publish the remaining overlay. Reopening recovers the certified
+state. Re-running adopts matching directories, hardlinks, regular files and
+symlinks; conflicting entries require manual resolution.
 
 ## Manual mount test
 
@@ -78,7 +83,7 @@ sudo chroot /mnt/argos-root /bin/sh
 
 An initramfs image must contain:
 
-- the `argosfs` binary and libfuse3 runtime libraries;
+- the `argosfs` binary;
 - `/dev/fuse` support in the kernel and initramfs device tree;
 - a stable way to discover all loop images or raw devices;
 - the encryption key source when encryption is enabled;

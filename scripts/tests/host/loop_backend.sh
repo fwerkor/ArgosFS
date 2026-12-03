@@ -6,7 +6,7 @@ artifacts="$repo/target/argosfs-test-artifacts/loop-backend"
 rm -rf "$artifacts"
 mkdir -p "$artifacts"
 
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" debug
 argosfs="$repo/target/debug/argosfs"
 
 src="$artifacts/source"

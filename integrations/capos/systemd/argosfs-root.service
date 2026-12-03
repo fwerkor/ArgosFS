@@ -4,14 +4,11 @@ DefaultDependencies=no
 After=initrd-switch-root.target
 Before=local-fs.target
 ConditionPathExists=/usr/sbin/argosfs
+ConditionPathExists=/run/argosfs-root-active
 
 [Service]
 Type=oneshot
-Environment=ARGOSFS_POOL_CONFIG=/etc/argosfs/root-pool.json
-Environment=ARGOSFS_BACKEND=raw
-Environment=ARGOSFS_MODE=ro
-Environment=ARGOSFS_DEVICES=
-ExecStart=/bin/sh -c 'if [ -r "$ARGOSFS_POOL_CONFIG" ]; then exec /usr/sbin/argosfs preflight-root --pool-config "$ARGOSFS_POOL_CONFIG" --mode "$ARGOSFS_MODE"; elif [ -n "$ARGOSFS_DEVICES" ]; then exec /usr/sbin/argosfs preflight-root --backend "$ARGOSFS_BACKEND" --devices "$ARGOSFS_DEVICES" --mode "$ARGOSFS_MODE"; else exit 0; fi'
+ExecStart=/usr/sbin/argosfs managed control --socket /run/argosfs-control/root.sock health
 RemainAfterExit=yes
 
 [Install]

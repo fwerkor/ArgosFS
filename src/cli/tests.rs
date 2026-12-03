@@ -1,5 +1,6 @@
 use super::*;
 use crate::autopilot::AutopilotMode;
+#[allow(unused_imports)]
 use clap::error::ErrorKind;
 use tempfile::TempDir;
 
@@ -284,45 +285,24 @@ fn backend_path_and_tree_argument_helpers_cover_all_syntaxes() {
 
 #[test]
 fn backend_open_pool_validation_and_root_options_cover_errors_and_defaults() {
-    let temp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(
-        temp.path(),
-        VolumeConfig {
-            k: 1,
-            m: 0,
-            ..VolumeConfig::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    validate_requested_pool(&fs, None).unwrap();
-    let meta = fs.metadata_snapshot();
-    validate_requested_pool(&fs, Some(&meta.uuid)).unwrap();
-    validate_requested_pool(&fs, Some(&meta.raw_pool.pool_name)).unwrap();
-    assert!(validate_requested_pool(&fs, Some("wrong")).is_err());
-    drop(fs);
-    assert!(open_backend(None, BackendKind::Host, vec![], vec![], false).is_err());
-    assert!(open_backend(None, BackendKind::LoopBlock, vec![], vec![], false).is_err());
-    assert!(open_backend(None, BackendKind::RawBlock, vec![], vec![], false).is_err());
-    let opened = open_backend(
-        Some(temp.path().to_path_buf()),
-        BackendKind::Host,
-        vec![],
-        vec![],
-        false,
-    )
-    .unwrap();
-    assert_eq!(opened.root(), temp.path());
-
-    assert_eq!(root_mount_options(vec![]), ["allow_other", "suid"]);
+    // The legacy helpers that validated a pool identity or opened a directory
+    // as the retired format are gone; every entry point now resolves through
+    // `production::open_location`. What remains worth asserting here is the
+    // root mount option policy.
+    let expected = |mut values: Vec<&str>| {
+        if unsafe { libc::geteuid() } == 0 {
+            values.push("suid");
+        }
+        values.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(root_mount_options(vec![]), expected(vec!["allow_other"]));
     assert_eq!(
-        root_mount_options(vec!["allow_root".to_string()]),
-        ["allow_root", "suid"]
+        root_mount_options(vec!["allow_root".into()]),
+        expected(vec!["allow_root"])
     );
     assert_eq!(
-        root_mount_options(vec!["allow_other".to_string(), "ro".to_string()]),
-        ["allow_other", "ro", "suid"]
+        root_mount_options(vec!["allow_other".into(), "ro".into()]),
+        expected(vec!["allow_other", "ro"])
     );
     assert_eq!(
         root_mount_options(vec!["nosuid".to_string()]),
@@ -365,10 +345,6 @@ fn policy_passphrase_inline_and_kind_helpers_cover_inputs_and_files() {
         "from-file"
     );
     assert!(load_inline_or_file("@/definitely/missing").is_err());
-    assert_eq!(kind_name(&NodeKind::File), "file");
-    assert_eq!(kind_name(&NodeKind::Directory), "dir");
-    assert_eq!(kind_name(&NodeKind::Symlink), "symlink");
-    assert_eq!(kind_name(&NodeKind::Special), "special");
 }
 
 #[test]
@@ -393,36 +369,6 @@ fn autopilot_action_summary_and_json_print_helpers_cover_missing_fields() {
     print_autopilot_report(&report, true).unwrap();
     assert!(structured_json_requested(true));
 
-    let temp = TempDir::new().unwrap();
-    let fs = ArgosFs::create(
-        temp.path(),
-        VolumeConfig {
-            k: 1,
-            m: 0,
-            ..VolumeConfig::default()
-        },
-        1,
-        false,
-    )
-    .unwrap();
-    print_health_report(&fs.health_report(), true, false).unwrap();
-    print_fsck_report(
-        &FsckReport {
-            errors: vec!["example".to_string()],
-            ..FsckReport::default()
-        },
-        true,
-    )
-    .unwrap();
-    print_transaction_report(
-        &TransactionReport {
-            raw_journal_quorum: Some(true),
-            errors: vec!["example".to_string()],
-            ..TransactionReport::default()
-        },
-        true,
-    )
-    .unwrap();
     print_preflight_report(
         &rootfs::RootPreflightReport {
             ok: false,
@@ -610,67 +556,21 @@ fn clap_parses_cache_info_clear_and_gc() {
 }
 
 #[test]
-fn mkfs_metadata_format_flags_are_explicit_and_conflicting() {
-    for (flag, expected) in [
-        (None, (false, false)),
-        (Some("--paged-metadata"), (true, false)),
-        (Some("--legacy-metadata"), (false, true)),
-    ] {
-        let mut args = vec![
-            "argosfs", "mkfs", "--images", "disk.img", "--k", "1", "--m", "0",
-        ];
-        args.extend(flag);
-        match Cli::try_parse_from(args).unwrap().command {
-            Command::Mkfs {
-                paged_metadata,
-                legacy_metadata,
-                ..
-            } => {
-                assert_eq!((paged_metadata, legacy_metadata), expected);
-            }
-            _ => panic!("expected mkfs"),
-        }
+fn mkfs_has_only_one_metadata_format() {
+    assert!(matches!(
+        Cli::try_parse_from(["argosfs", "mkfs", "--images", "disk.img", "--k", "1", "--m", "0"])
+            .unwrap()
+            .command,
+        Command::Mkfs { .. }
+    ));
+    for flag in ["--paged-metadata", "--legacy-metadata", "--arena-size"] {
+        assert!(
+            matches!(Cli::try_parse_from(["argosfs", "mkfs", "--images", "disk.img", flag]), Err(e) if e.kind() == ErrorKind::UnknownArgument)
+        );
     }
-    let result = Cli::try_parse_from([
-        "argosfs",
-        "mkfs",
-        "--images",
-        "disk.img",
-        "--paged-metadata",
-        "--legacy-metadata",
-    ]);
-    assert!(matches!(result, Err(e) if e.kind() == ErrorKind::ArgumentConflict));
-}
-
-#[test]
-fn mkfs_arena_size_parses_and_conflicts_with_legacy_metadata() {
-    let parsed = Cli::try_parse_from([
-        "argosfs",
-        "mkfs",
-        "--images",
-        "disk.img",
-        "--k",
-        "1",
-        "--m",
-        "0",
-        "--arena-size",
-        "6GiB",
-    ])
-    .unwrap();
-    match parsed.command {
-        Command::Mkfs { arena_size, .. } => {
-            assert_eq!(arena_size, Some(6 * 1024 * 1024 * 1024));
-        }
-        _ => panic!("expected mkfs"),
+    for name in ["upgrade-paged-metadata", "upgrade-integrity"] {
+        assert!(
+            matches!(Cli::try_parse_from(["argosfs", name]), Err(e) if e.kind() == ErrorKind::InvalidSubcommand)
+        );
     }
-    let conflict = Cli::try_parse_from([
-        "argosfs",
-        "mkfs",
-        "--images",
-        "disk.img",
-        "--arena-size",
-        "4GiB",
-        "--legacy-metadata",
-    ]);
-    assert!(matches!(conflict, Err(e) if e.kind() == ErrorKind::ArgumentConflict));
 }

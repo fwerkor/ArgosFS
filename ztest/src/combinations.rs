@@ -1,8 +1,9 @@
 //! Feature combinations with an external logical-state oracle. No failures are
 //! accepted merely because a maintenance operation happened concurrently.
-use anyhow::{ensure, Context, Result};
+use crate::certified;
+use anyhow::{ensure, Result};
 use argosfs::types::{Compression, PosixAcl, PosixAclEntry, PosixAclTag, VolumeConfig};
-use argosfs::{ArgosError, ArgosFs};
+use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -89,7 +90,7 @@ fn acl() -> PosixAcl {
 
 // Two writers compete for one quota reservation. Both files exist before
 // the race, so a rejected write must preserve the empty file and its inode.
-fn quota_race(fs: &ArgosFs, seed: u64) -> Result<()> {
+fn quota_race(fs: &Volume, seed: u64) -> Result<()> {
     let paths = ["/features/q0", "/features/q1"];
     for path in paths {
         fs.write_file(path, &[], 0o600)?;
@@ -136,7 +137,7 @@ fn quota_race(fs: &ArgosFs, seed: u64) -> Result<()> {
 
 /// Small, independent pool with real allocator exhaustion, not a quota error.
 /// Keep already committed files in the oracle through failure and remount.
-pub fn capacity(dir: &Path, paged: bool, seed: u64) -> Result<()> {
+pub fn capacity(dir: &Path, seed: u64) -> Result<()> {
     std::fs::create_dir(dir)?;
     let images: Vec<_> = (0..3).map(|i| dir.join(format!("disk-{i}.img"))).collect();
     let config = VolumeConfig {
@@ -147,16 +148,11 @@ pub fn capacity(dir: &Path, paged: bool, seed: u64) -> Result<()> {
         l2_cache_bytes: 256 * 1024,
         ..Default::default()
     };
-    let create = if paged {
-        ArgosFs::create_loop_paged
-    } else {
-        ArgosFs::create_loop_legacy
-    };
-    let fs = create(&images, config, 24 * 1024 * 1024, "ztest-capacity", false)?;
+    let fs = certified::create(&images, config, 32 * 1024 * 1024, "ztest-capacity")?;
     let payload = bytes(seed, 512 * 1024);
     let mut names = Vec::new();
     let mut full = false;
-    for i in 0..64 {
+    for i in 0..128 {
         let path = format!("/fill-{i:03}");
         fs.write_file(&path, &[], 0o600)?;
         match fs.write_file(&path, &payload, 0o600) {
@@ -182,7 +178,7 @@ pub fn capacity(dir: &Path, paged: bool, seed: u64) -> Result<()> {
     );
     fs.sync()?;
     drop(fs);
-    let fs = ArgosFs::open_loop(&images, true)?;
+    let fs = certified::open(&images)?;
     for path in &names {
         ensure!(
             fs.read_file(path, false)? == payload,
@@ -191,11 +187,12 @@ pub fn capacity(dir: &Path, paged: bool, seed: u64) -> Result<()> {
     }
     let first = names.remove(0);
     fs.unlink_path(&first)?;
+    certified::collect(&fs)?;
     fs.sync()?;
     fs.write_file("/reused", &payload, 0o600)?;
     fs.sync()?;
     drop(fs);
-    let fs = ArgosFs::open_loop(&images, false)?;
+    let fs = certified::open(&images)?;
     for path in &names {
         ensure!(
             fs.read_file(path, false)? == payload,
@@ -210,7 +207,7 @@ pub fn capacity(dir: &Path, paged: bool, seed: u64) -> Result<()> {
         matches!(fs.resolve_path(&first, false), Err(ArgosError::NotFound(_))),
         "deleted name reappeared"
     );
-    crate::invariants::verify_clean(&fs)?;
+    certified::verify_clean(&fs)?;
     eprintln!(
         "ztest capacity: {} committed files before ENOSPC, space reuse verified",
         names.len() + 1
@@ -228,7 +225,7 @@ pub struct Features {
 
 impl Features {
     pub fn create(
-        fs: &ArgosFs,
+        fs: &Volume,
         seed: u64,
         encrypted: bool,
         directory_entries: usize,
@@ -241,22 +238,15 @@ impl Features {
         fs.write_file(B, &b, 0o640)?;
         // Exercise the selected codec with highly compressible data as well
         // as random bytes; assert the physical encoding was actually used.
-        let meta = fs.metadata_snapshot();
         let ino = fs.resolve_path(A, false)?;
-        let blocks = &meta
-            .inodes
-            .get(&ino)
-            .context("missing feature inode")?
-            .blocks;
+        let blocks = certified::blocks(fs, ino)?;
+        let compression = certified::compression(fs)?;
+        ensure!(!blocks.is_empty(), "compressible file has no placements");
         ensure!(
-            !blocks.is_empty(),
-            "compressible file did not allocate data blocks"
+            blocks.iter().all(|b| b.codec == compression),
+            "configured codec was not used"
         );
-        ensure!(
-            blocks.iter().all(|b| b.codec == meta.config.compression),
-            "configured codec was not used for compressible blocks"
-        );
-        if meta.config.compression != Compression::None {
+        if compression != Compression::None {
             ensure!(
                 blocks.iter().all(|b| b.compressed_size < b.raw_size),
                 "compressible blocks did not shrink"
@@ -313,12 +303,12 @@ impl Features {
             for i in 0..directory_entries {
                 let name = format!("entry-{i:05}");
                 let value = seed.wrapping_add(i as u64) as u8;
-                fs.write_file(&format!("/features/tree/{name}"), &[value], 0o640)?;
+                fs.write_file(format!("/features/tree/{name}"), &[value], 0o640)?;
                 let name = if i % 5 == 0 {
                     let renamed = format!("moved-{i:05}");
                     fs.rename_path(
-                        &format!("/features/tree/{name}"),
-                        &format!("/features/tree/{renamed}"),
+                        format!("/features/tree/{name}"),
+                        format!("/features/tree/{renamed}"),
                     )?;
                     renamed
                 } else {
@@ -339,33 +329,23 @@ impl Features {
         Ok(model)
     }
 
-    pub fn verify(&self, fs: &ArgosFs) -> Result<()> {
+    pub fn verify(&self, fs: &Volume) -> Result<()> {
         let dir = fs.resolve_path(DIR, true)?;
-        let actual: BTreeSet<_> = fs
-            .readdir(dir)?
-            .into_iter()
-            .filter(|e| e.name != "." && e.name != "..")
-            .map(|e| e.name)
-            .collect();
+        let actual = certified::names(fs, dir)?;
         let mut expected: BTreeSet<_> = ["a", "b", "symbolic"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         if !self.tree.is_empty() {
             expected.insert("tree".into());
-            let names: BTreeSet<_> = fs
-                .readdir(fs.resolve_path("/features/tree", true)?)?
-                .into_iter()
-                .filter(|e| e.name != "." && e.name != "..")
-                .map(|e| e.name)
-                .collect();
+            let names = certified::names(fs, fs.resolve_path("/features/tree", true)?)?;
             ensure!(
                 names == self.tree.iter().map(|(name, _)| name.clone()).collect(),
                 "nested directory entries differ"
             );
             for (name, value) in &self.tree {
                 ensure!(
-                    fs.read_file(&format!("/features/tree/{name}"), false)? == [*value],
+                    fs.read_file(format!("/features/tree/{name}"), false)? == [*value],
                     "nested file mismatch: {name}"
                 );
             }
@@ -380,11 +360,11 @@ impl Features {
             "feature b content mismatch"
         );
         ensure!(
-            fs.read_file("/features/symbolic", false)? == self.a,
+            fs.read_file("/features/symbolic", true)? == self.a,
             "symlink content mismatch"
         );
         let ino = fs.resolve_path(A, false)?;
-        ensure!(fs.attr_inode(ino)?.nlink == 1, "feature hard-link count");
+        ensure!(fs.attr_inode(ino)?.nlink() == 1, "feature hard-link count");
         ensure!(
             fs.attr_inode(ino)?.mode & 0o777 == 0o600,
             "feature ACL mode mismatch"
@@ -409,13 +389,14 @@ impl Features {
             "feature quota mismatch: {limit:?}, {used}"
         );
         if self.encrypted {
-            let meta = fs.metadata_snapshot();
-            ensure!(meta.encryption.enabled, "encryption flag lost");
+            ensure!(
+                fs.inspect(|p| p.fs.active_key_epoch())?.is_some(),
+                "encryption epoch lost"
+            );
             for path in [A, B] {
-                let ino = fs.resolve_path(path, false)?;
-                let inode = &meta.inodes.get(&ino).unwrap();
+                let blocks = certified::blocks(fs, fs.resolve_path(path, false)?)?;
                 ensure!(
-                    !inode.blocks.is_empty() && inode.blocks.iter().all(|b| b.encrypted),
+                    !blocks.is_empty() && blocks.iter().all(|b| b.encrypted),
                     "unencrypted feature blocks"
                 );
             }
@@ -423,11 +404,11 @@ impl Features {
         Ok(())
     }
 
-    pub fn remove(self, fs: &ArgosFs) -> Result<()> {
+    pub fn remove(self, fs: &Volume) -> Result<()> {
         self.verify(fs)?;
         if !self.tree.is_empty() {
             for (name, _) in &self.tree {
-                fs.unlink_path(&format!("/features/tree/{name}"))?;
+                fs.unlink_path(format!("/features/tree/{name}"))?;
             }
             fs.rmdir_path("/features/tree")?;
         }

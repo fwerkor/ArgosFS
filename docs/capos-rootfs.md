@@ -18,33 +18,43 @@ and makes it the default rootfs image type, selecting `argosfs`, `kmod-fuse`,
 `libfuse3`, and `fuse3-utils`.
 The package source URL is the GitHub repository, not a local relative checkout.
 
-The image builder creates a loop-backed ArgosFS pool and imports the prepared
-CapOS root tree with build-time batching enabled by default:
+The image builder creates a loop-backed segmented pool and imports the
+prepared CapOS root tree:
 
 ```bash
-argosfs mkfs --backend loop --images disk0.img --k 1 --m 0 \
-  --deferred-commit-interval-ms 5000 \
-  --deferred-commit-max-transactions 128
+argosfs mkfs --backend loop --images disk0.img --k 1 --m 0
 argosfs import-tree --backend loop --images disk0.img ROOT /
 ```
 
-Bulk import commits once after the prepared tree has been copied. At runtime,
-the same volume uses bounded group commit rather than an unbounded in-memory
-batch: the FUSE frontend commits at least every five seconds or 128 metadata
-transactions, whichever comes first. Application `fsync`/`fdatasync` and
-synchronous opens remain immediate durability boundaries. Replaced extents are
-not reused until their replacement metadata is durable.
+Metadata commits are certified synchronously: a transaction is durable only
+after the quorum root and certificate are confirmed. There is no deferred
+commit window to configure and no in-memory batch whose size an operator has
+to tune. Writable FUSE mounts still group independent payload writes (at most
+eight inodes, 4 MiB, 500 microseconds of gathering) and independent creates
+(up to eight requests) into one certified transaction, so a bulk import is
+fast without weakening durability.
 
 The resulting rootfs still goes through the normal preflight/fsck boundary
 before it is mounted.
 
-The single-device image can evolve online into redundant layouts as devices are
-added:
+The single-device image can evolve into a redundant layout as devices are
+added. Membership changes use the joint-quorum protocol; data is evacuated
+from an outgoing member before it is removed:
 
 ```bash
-argosfs add-device --backend loop --images disk0.img --device disk1.img
-argosfs reshape --backend loop --images disk0.img,disk1.img --k 1 --m 1
+# Add a blank device as parity.
+argosfs managed reconfigure --images disk0.img,disk1.img \
+  --add disk1.img --data-shards 1 --parity-shards 1
+# Move every object off disk-0000, then retire it.
+argosfs drain-device --images disk0.img,disk1.img --device disk-0000
+argosfs managed reconfigure --images disk0.img,disk1.img \
+  --remove disk-0000 --data-shards 1 --parity-shards 0
 ```
+
+All current members and added devices must be present and exclusively leased
+for a configuration change, and a removed member must be fully evacuated first.
+The segmented engine has no `reshape` command; a joint-quorum epoch replaces
+the old in-place arena pair.
 
 ## initramfs Flow
 

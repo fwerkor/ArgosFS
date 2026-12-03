@@ -1,8 +1,10 @@
+use super::physical::{AllocationMap, AllocatorRoot, PreparedAllocation};
 use super::wire::*;
-use super::{Arena, Changes, CommitIo};
+use super::{Arena, CommitIo, TreeChanges};
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -19,6 +21,13 @@ type Graph = BTreeMap<u64, GraphPage>;
 /// path; without this reserve a totally full arena can never be made smaller.
 fn reclaim_reserve_pages(pages: u64) -> u64 {
     (pages / 64).clamp(16, 8192)
+}
+
+/// Bytes of the reclamation reserve for an arena with `backed_bytes` of
+/// backed metadata. Configuration staging must leave this much free space in
+/// the new bank so the subsequent committed edit can publish its root.
+pub(in crate::storage::raw) fn reclaim_reserve_bytes(backed_bytes: u64) -> u64 {
+    reclaim_reserve_pages(backed_bytes / PAGE_SIZE as u64) * PAGE_SIZE as u64
 }
 
 /// Leave enough pages for at least a header-only follow-up commit. A
@@ -49,6 +58,43 @@ impl Arena {
         Ok(())
     }
 
+    /// certified reserves a deterministic tail for its self-contained physical
+    /// allocation map. Existing numeric-key arenas retain their exact layout.
+    pub(super) fn views<K: TreeKey>(
+        &self,
+        backend: &dyn StorageBackend,
+    ) -> Result<(Arena, Option<AllocationMap>)> {
+        self.validate(backend)?;
+        if !K::PERSISTENT_ALLOCATOR {
+            return Ok((self.clone(), None));
+        }
+        let total = self.pages();
+        let mut low = 1u64;
+        let mut high = total;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            let needed = AllocationMap::required_bytes(mid)? / PAGE_SIZE as u64;
+            if mid <= total.saturating_sub(needed) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        if low < RESERVED_PAGES + 2 {
+            return Err(ArgosError::Invalid(
+                "certified arena too small for physical allocator".into(),
+            ));
+        }
+        let mut data = self.clone();
+        data.length = low * PAGE_SIZE as u64;
+        let allocator = Arena {
+            disk_id: self.disk_id.clone(),
+            offset: self.offset + data.length,
+            length: self.length - data.length,
+        };
+        Ok((data, Some(AllocationMap::new(backend, allocator, low)?)))
+    }
+
     fn offset_of(&self, page: u64) -> Result<u64> {
         if page >= self.pages() {
             return Err(corrupt("metadata page outside arena"));
@@ -71,8 +117,262 @@ impl Arena {
         backend.write_at(&self.disk_id, self.offset_of(page)?, bytes)
     }
 
-    fn read_node(&self, backend: &dyn StorageBackend, ptr: Ptr) -> Result<Node> {
+    fn read_node<K: TreeKey>(&self, backend: &dyn StorageBackend, ptr: Ptr) -> Result<Node<K>> {
         Node::decode(&self.read(backend, ptr.page)?, ptr.hash)
+    }
+    fn read_value<K: TreeKey>(
+        &self,
+        backend: &dyn StorageBackend,
+        value: Value,
+    ) -> Result<Vec<u8>> {
+        self.read_value_with(value, |ptr| self.read_node::<K>(backend, ptr))
+    }
+    fn read_value_with<K: TreeKey>(
+        &self,
+        value: Value,
+        mut read_node: impl FnMut(Ptr) -> Result<Node<K>>,
+    ) -> Result<Vec<u8>> {
+        match value {
+            Value::Inline(bytes) => Ok(bytes),
+            Value::Snapshot { txid, root } => {
+                let mut out = txid.to_le_bytes().to_vec();
+                out.extend_from_slice(&root.hash);
+                Ok(out)
+            }
+            Value::Blob { len, first } => {
+                // Never allocate more than the arena could physically hold.
+                if len as u64 > self.length {
+                    return Err(corrupt("metadata blob exceeds arena size"));
+                }
+                let mut out = Vec::new();
+                let mut next = Some(first);
+                while let Some(ptr) = next {
+                    let Node::Blob {
+                        next: following,
+                        data,
+                    } = read_node(ptr)?
+                    else {
+                        return Err(corrupt("metadata overflow points to tree page"));
+                    };
+                    if out.len() + data.len() > len {
+                        return Err(corrupt("metadata overflow length mismatch"));
+                    }
+                    out.extend_from_slice(&data);
+                    next = following;
+                }
+                if out.len() != len {
+                    return Err(corrupt("metadata overflow length mismatch"));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub(super) fn validate_tree_head<K: TreeKey>(
+        &self,
+        backend: &dyn StorageBackend,
+        root: Root,
+    ) -> Result<()> {
+        if let Some(ptr) = root.tree {
+            let node = self.read_node::<K>(backend, ptr)?;
+            if if K::PERSISTENT_ALLOCATOR {
+                !matches!(node, Node::Catalog(_))
+            } else {
+                node.level().is_none()
+            } {
+                return Err(corrupt("metadata root points to an overflow page"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn scan_window<K: TreeKey>(
+        &self,
+        backend: &dyn StorageBackend,
+        root: Root,
+        window: &super::ScanWindow<K>,
+    ) -> Result<super::ScanPage<K>> {
+        self.scan_window_with(root, window, false, |ptr| self.read_node::<K>(backend, ptr))
+    }
+
+    fn scan_window_with<K: TreeKey>(
+        &self,
+        root: Root,
+        window: &super::ScanWindow<K>,
+        first_only: bool,
+        mut read_node: impl FnMut(Ptr) -> Result<Node<K>>,
+    ) -> Result<super::ScanPage<K>> {
+        struct Task<K> {
+            ptr: Ptr,
+            level: Option<u8>,
+            lower: Option<K>,
+            upper: Option<K>,
+            domain: Option<u16>,
+            catalog: bool,
+        }
+        let below_start = |key: &K| match &window.start {
+            Bound::Included(start) => key < start,
+            Bound::Excluded(start) => key <= start,
+            Bound::Unbounded => false,
+        };
+        let past_end = |key: &K| match &window.end {
+            Bound::Included(end) => key > end,
+            Bound::Excluded(end) => key >= end,
+            Bound::Unbounded => false,
+        };
+        let descending = window.order == super::ScanOrder::Descending;
+        let mut result = super::ScanPage {
+            records: Vec::new(),
+            more: false,
+        };
+        let mut bytes = 0usize;
+        let mut pending = root
+            .tree
+            .into_iter()
+            .map(|ptr| Task {
+                ptr,
+                level: None,
+                lower: None,
+                upper: None,
+                domain: None,
+                catalog: K::PERSISTENT_ALLOCATOR,
+            })
+            .collect::<Vec<_>>();
+        while let Some(task) = pending.pop() {
+            let node = read_node(task.ptr)?;
+            if task.catalog != matches!(node, Node::Catalog(_))
+                || (!task.catalog
+                    && (node.level().is_none()
+                        || task.level.is_some_and(|level| node.level() != Some(level))
+                        || task
+                            .upper
+                            .as_ref()
+                            .is_some_and(|upper| node.max_key().as_ref() != Some(upper))))
+            {
+                return Err(corrupt("metadata scan path height or upper key mismatch"));
+            }
+            match node {
+                Node::Catalog(roots) => {
+                    let domain_start = match &window.start {
+                        Bound::Included(key) | Bound::Excluded(key) => key.domain_id(),
+                        Bound::Unbounded => None,
+                    };
+                    let domain_end = match &window.end {
+                        Bound::Included(key) | Bound::Excluded(key) => key.domain_id(),
+                        Bound::Unbounded => None,
+                    };
+                    let next = roots
+                        .into_iter()
+                        .filter(|(domain, _)| {
+                            domain_start.is_none_or(|min| *domain >= min)
+                                && domain_end.is_none_or(|max| *domain <= max)
+                        })
+                        .map(|(domain, ptr)| Task {
+                            ptr,
+                            level: None,
+                            lower: None,
+                            upper: None,
+                            domain: Some(domain),
+                            catalog: false,
+                        })
+                        .collect::<Vec<_>>();
+                    if descending {
+                        pending.extend(next);
+                    } else {
+                        pending.extend(next.into_iter().rev());
+                    }
+                }
+                Node::Branch { level, children } => {
+                    let mut lower = task.lower;
+                    let mut next = Vec::new();
+                    for (max, ptr) in children {
+                        if task.domain.is_some() && max.domain_id() != task.domain {
+                            return Err(corrupt("metadata branch outside catalog domain"));
+                        }
+                        if lower.as_ref().is_some_and(|key| key >= &max) {
+                            return Err(corrupt("metadata scan overlapping branch range"));
+                        }
+                        if !below_start(&max) && !lower.as_ref().is_some_and(&past_end) {
+                            next.push(Task {
+                                ptr,
+                                level: Some(level - 1),
+                                lower: lower.clone(),
+                                upper: Some(max.clone()),
+                                domain: task.domain,
+                                catalog: false,
+                            });
+                        }
+                        lower = Some(max);
+                    }
+                    if descending {
+                        pending.extend(next);
+                    } else {
+                        pending.extend(next.into_iter().rev());
+                    }
+                }
+                Node::Leaf(mut entries) => {
+                    if task.domain.is_some()
+                        && entries
+                            .iter()
+                            .any(|(key, _)| key.domain_id() != task.domain)
+                    {
+                        return Err(corrupt("metadata leaf outside catalog domain"));
+                    }
+                    if task
+                        .lower
+                        .as_ref()
+                        .is_some_and(|lower| &entries[0].0 <= lower)
+                    {
+                        return Err(corrupt("metadata scan overlapping leaf range"));
+                    }
+                    if descending {
+                        entries.reverse();
+                    }
+                    for (key, value) in entries {
+                        if below_start(&key) {
+                            if descending {
+                                return Ok(result);
+                            }
+                            continue;
+                        }
+                        if past_end(&key) {
+                            if descending {
+                                continue;
+                            }
+                            return Ok(result);
+                        }
+                        let len = match &value {
+                            Value::Inline(value) => value.len(),
+                            Value::Blob { len, .. } => *len,
+                            Value::Snapshot { .. } => 40,
+                        };
+                        let cost = key
+                            .encoded_len()
+                            .checked_add(len)
+                            .ok_or_else(|| corrupt("metadata scan record size overflow"))?;
+                        if result.records.len() == window.max_records
+                            || cost > window.max_bytes.saturating_sub(bytes)
+                        {
+                            if result.records.is_empty() {
+                                return Err(ArgosError::Invalid(
+                                    "metadata scan byte budget smaller than next record".into(),
+                                ));
+                            }
+                            result.more = true;
+                            return Ok(result);
+                        }
+                        let value = self.read_value_with(value, &mut read_node)?;
+                        bytes += cost;
+                        result.records.push((key, value));
+                        if first_only {
+                            return Ok(result);
+                        }
+                    }
+                }
+                Node::Blob { .. } => unreachable!("validated tree node"),
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -80,14 +380,16 @@ impl Arena {
 // Consecutive COW roots share most physical pages. Reusing their verified
 // descriptors avoids a second device read and hash without treating an
 // unverified pointer as evidence or retaining full metadata images in RAM.
-enum ScanNode {
+enum ScanNode<K: TreeKey> {
+    Catalog(Vec<(u16, Ptr)>),
     Leaf {
-        range: (u64, u64),
+        range: (K, K),
         blobs: Vec<(Ptr, usize)>,
+        snapshots: Vec<Ptr>,
     },
     Branch {
         level: u8,
-        children: Vec<(u64, Ptr)>,
+        children: Vec<(K, Ptr)>,
     },
     Blob {
         next: Option<Ptr>,
@@ -95,21 +397,31 @@ enum ScanNode {
     },
 }
 
-impl ScanNode {
-    fn from_node(node: Node) -> Self {
+impl<K: TreeKey> ScanNode<K> {
+    fn from_node(node: Node<K>) -> Self {
         match node {
             Node::Leaf(entries) => {
-                let range = (entries.first().unwrap().0, entries.last().unwrap().0);
-                let blobs = entries
-                    .into_iter()
-                    .filter_map(|(_, value)| match value {
-                        Value::Blob { first, len } => Some((first, len)),
-                        Value::Inline(_) => None,
-                    })
-                    .collect();
-                Self::Leaf { range, blobs }
+                let range = (
+                    entries.first().unwrap().0.clone(),
+                    entries.last().unwrap().0.clone(),
+                );
+                let mut blobs = Vec::new();
+                let mut snapshots = Vec::new();
+                for (_, value) in entries {
+                    match value {
+                        Value::Blob { first, len } => blobs.push((first, len)),
+                        Value::Snapshot { root, .. } => snapshots.push(root),
+                        Value::Inline(_) => {}
+                    }
+                }
+                Self::Leaf {
+                    range,
+                    blobs,
+                    snapshots,
+                }
             }
             Node::Branch { level, children } => Self::Branch { level, children },
+            Node::Catalog(roots) => Self::Catalog(roots),
             Node::Blob { next, data } => Self::Blob {
                 next,
                 len: data.len(),
@@ -119,8 +431,15 @@ impl ScanNode {
 
     fn children(&self) -> Vec<Ptr> {
         match self {
-            Self::Leaf { blobs, .. } => blobs.iter().map(|(ptr, _)| *ptr).collect(),
+            Self::Leaf {
+                blobs, snapshots, ..
+            } => blobs
+                .iter()
+                .map(|(ptr, _)| *ptr)
+                .chain(snapshots.iter().copied())
+                .collect(),
             Self::Branch { children, .. } => children.iter().map(|(_, ptr)| *ptr).collect(),
+            Self::Catalog(roots) => roots.iter().map(|(_, ptr)| *ptr).collect(),
             Self::Blob { next, .. } => next.iter().copied().collect(),
         }
     }
@@ -129,22 +448,22 @@ impl ScanNode {
         match self {
             Self::Leaf { .. } => Some(0),
             Self::Branch { level, .. } => Some(*level),
-            Self::Blob { .. } => None,
+            Self::Blob { .. } | Self::Catalog(_) => None,
         }
     }
 }
 
-type VerifiedPages = BTreeMap<u64, (Ptr, Arc<ScanNode>)>;
+type VerifiedPages<K> = BTreeMap<u64, (Ptr, Arc<ScanNode<K>>)>;
 
-struct Scanner<'a> {
+struct Scanner<'a, K: TreeKey> {
     arena: &'a Arena,
     backend: &'a dyn StorageBackend,
-    verified: &'a mut VerifiedPages,
+    verified: &'a mut VerifiedPages<K>,
     graph: Graph,
 }
 
-impl Scanner<'_> {
-    fn visit(&mut self, ptr: Ptr) -> Result<Arc<ScanNode>> {
+impl<K: TreeKey> Scanner<'_, K> {
+    fn visit(&mut self, ptr: Ptr) -> Result<Arc<ScanNode<K>>> {
         if self.graph.contains_key(&ptr.page) {
             return Err(corrupt("metadata root contains a cycle or duplicate page"));
         }
@@ -241,27 +560,86 @@ impl Scanner<'_> {
         }
     }
 
+    fn root(&mut self, ptr: Ptr) -> Result<()> {
+        if !K::PERSISTENT_ALLOCATOR {
+            self.tree(ptr, None)?;
+            return Ok(());
+        }
+        self.catalog(ptr, true)?;
+        // Each historical catalog is independently validated as a tree.
+        // Shared pages across different catalogs form a DAG, not cycles.
+        // Historical catalogs may never contain a snapshot index.
+        let snapshots = self
+            .graph
+            .keys()
+            .filter_map(|id| self.verified.get(id))
+            .flat_map(|(_, node)| match &**node {
+                ScanNode::Leaf { snapshots, .. } => snapshots.clone(),
+                _ => Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        for ptr in snapshots {
+            let mut scan = Scanner {
+                arena: self.arena,
+                backend: self.backend,
+                verified: self.verified,
+                graph: Graph::new(),
+            };
+            scan.catalog(ptr, false)?;
+            for (id, entry) in scan.graph {
+                if let Some(old) = self.graph.get(&id) {
+                    if old.ptr != entry.ptr {
+                        return Err(corrupt("snapshot page identity mismatch"));
+                    }
+                } else {
+                    self.graph.insert(id, entry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn catalog(&mut self, ptr: Ptr, allow_snapshots: bool) -> Result<()> {
+        let node = self.visit(ptr)?;
+        let ScanNode::Catalog(roots) = &*node else {
+            return Err(corrupt("certified root is not a catalog"));
+        };
+        self.prefetch(roots.iter().map(|(_, ptr)| *ptr));
+        for (domain, ptr) in roots {
+            if !allow_snapshots
+                && matches!(*domain, super::SNAPSHOT_DOMAIN | super::SNAPSHOT_PIN_DOMAIN)
+            {
+                return Err(corrupt("historical catalog contains snapshot index"));
+            }
+            let (min, max) = self.tree(*ptr, None)?;
+            if min.domain_id() != Some(*domain) || max.domain_id() != Some(*domain) {
+                return Err(corrupt("metadata tree outside catalog domain"));
+            }
+        }
+        Ok(())
+    }
+
     // Every root still has independent cycle, key-range and overflow checks.
-    fn tree(&mut self, ptr: Ptr, expected_level: Option<u8>) -> Result<(u64, u64)> {
+    fn tree(&mut self, ptr: Ptr, expected_level: Option<u8>) -> Result<(K, K)> {
         let node = self.visit(ptr)?;
         if expected_level.is_some() && node.level() != expected_level {
             return Err(corrupt("metadata tree height mismatch"));
         }
         match &*node {
-            ScanNode::Leaf { range, blobs } => {
+            ScanNode::Leaf { range, blobs, .. } => {
                 self.prefetch(blobs.iter().map(|(ptr, _)| *ptr));
                 for &(first, len) in blobs {
                     self.blob(first, len)?;
                 }
-                Ok(*range)
+                Ok(range.clone())
             }
             ScanNode::Branch { level, children } => {
                 self.prefetch(children.iter().map(|(_, ptr)| *ptr));
                 let mut first = None;
                 let mut last = None;
-                for &(key, child) in children {
-                    let (min, max) = self.tree(child, Some(level - 1))?;
-                    if max != key || last.is_some_and(|previous| previous >= min) {
+                for (key, child) in children {
+                    let (min, max) = self.tree(*child, Some(level - 1))?;
+                    if &max != key || last.as_ref().is_some_and(|previous| previous >= &min) {
                         return Err(corrupt("metadata branch key range mismatch"));
                     }
                     first.get_or_insert(min);
@@ -269,7 +647,7 @@ impl Scanner<'_> {
                 }
                 Ok((first.unwrap(), last.unwrap()))
             }
-            ScanNode::Blob { .. } => Err(corrupt("metadata tree points to an overflow page")),
+            ScanNode::Blob { .. } | ScanNode::Catalog(_) => Err(corrupt("invalid child tree node")),
         }
     }
 }
@@ -341,43 +719,157 @@ impl FreePages {
     }
 }
 
-pub(super) struct Member {
+type PlanCache<K> = BTreeMap<u64, (Ptr, Node<K>)>;
+
+pub(super) struct Member<K: TreeKey> {
     pub(super) arena: Arena,
+    data: Arena,
+    allocation: Option<AllocationMap>,
+    allocator_heads_valid: [bool; 2],
+    pub(super) headers_complete: bool,
+    headers: [Option<Root>; 2],
     pub(super) roots: [Option<Root>; 2],
     pub(super) certificates: [Option<Root>; 2],
     graph: Graph,
     free: FreePages,
+    key: std::marker::PhantomData<K>,
+    plan_cache: parking_lot::Mutex<Option<PlanCache<K>>>,
+    /// Highest page this handle has staged. Every plan restarts its next-fit
+    /// cursor at `RESERVED_PAGES`, so without a floor each transaction walks
+    /// the whole packed prefix of the allocator before reaching fresh space.
+    /// The value is only a search hint: `free_window` still verifies each
+    /// candidate against the authenticated allocator, so a stale or reused
+    /// floor can never hand out an allocated page. It is reset whenever the
+    /// certified base changes identity underneath it.
+    alloc_hint: std::sync::atomic::AtomicU64,
+    alloc_hint_base: parking_lot::Mutex<Option<(u64, u64, u64)>>,
 }
 
-impl Member {
+impl<K: TreeKey> Member<K> {
+    pub(super) fn set_plan_cache(&mut self, enabled: bool) {
+        *self.plan_cache.get_mut() = enabled.then(BTreeMap::new);
+        if let Some(map) = self.allocation.as_mut() {
+            map.set_plan_cache(enabled);
+        }
+    }
+
+    // The cache is only used by COW planning. Recovery, audit and post-write
+    // verification always read the actual device. A logical digest is not a
+    // physical address identity; evict every page before it can be overwritten.
+    fn read_plan_node(&self, backend: &dyn StorageBackend, ptr: Ptr) -> Result<(Node<K>, usize)> {
+        {
+            let cache = self.plan_cache.lock();
+            if let Some((identity, node)) = cache.as_ref().and_then(|c| c.get(&ptr.page)) {
+                if *identity == ptr {
+                    return Ok((node.clone(), 0));
+                }
+            }
+        }
+        let node = self.data.read_node(backend, ptr)?;
+        if let Some(cache) = self.plan_cache.lock().as_mut() {
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(ptr.page, (ptr, node.clone()));
+        }
+        Ok((node, 1))
+    }
+
     pub(super) fn open(
         backend: &dyn StorageBackend,
         arena: Arena,
         namespace: Hash,
+        full: bool,
     ) -> Result<Self> {
-        arena.validate(backend)?;
-        let mut roots = [None; 2];
+        let (data, allocation) = arena.views::<K>(backend)?;
+        let mut headers = [None; 2];
         let mut certificates = [None; 2];
+        let mut headers_complete = true;
+        let identity = super::member_identity(namespace, &arena.disk_id);
+        let decode = |bytes: &Bytes, certificate| -> Result<Option<Root>> {
+            match Root::decode::<K>(bytes, identity, arena.pages(), certificate) {
+                Ok(root) => Ok(Some(root)),
+                Err(err @ ArgosError::IncompatibleFormat(_)) => Err(err),
+                Err(_) => Ok(None),
+            }
+        };
+        for slot in 0..2 {
+            match arena.read(backend, slot as u64 + 2) {
+                Ok(bytes) => certificates[slot] = decode(&bytes, true)?,
+                Err(_) => headers_complete = false,
+            }
+            match arena.read(backend, slot as u64) {
+                Ok(bytes) => headers[slot] = decode(&bytes, false)?,
+                Err(_) => headers_complete = false,
+            }
+        }
+        let mut allocator_heads_valid = [true; 2];
+        if let Some(map) = &allocation {
+            for (slot, root) in headers.iter().enumerate() {
+                if let Some(root) = root {
+                    allocator_heads_valid[slot] = root
+                        .physical
+                        .is_some_and(|state| map.open_root(backend, state.allocator).is_ok());
+                }
+            }
+        }
+        let mut member = Self {
+            arena,
+            data,
+            allocation,
+            allocator_heads_valid,
+            headers_complete,
+            headers,
+            roots: [None; 2],
+            certificates,
+            graph: Graph::new(),
+            free: FreePages::default(),
+            key: std::marker::PhantomData,
+            plan_cache: parking_lot::Mutex::new(None),
+            alloc_hint: std::sync::atomic::AtomicU64::new(RESERVED_PAGES),
+            alloc_hint_base: parking_lot::Mutex::new(None),
+        };
+        if full {
+            match member.scan_graph(backend) {
+                Ok((roots, graph)) => {
+                    member.roots = roots;
+                    member.free = FreePages::from_graph(member.data.pages(), &graph);
+                    member.graph = graph;
+                }
+                Err(_) => {
+                    // Keep certificate evidence even when the body is
+                    // unreadable, but never recycle a partially read graph.
+                    member.headers_complete = false;
+                }
+            }
+        } else {
+            for (slot, root) in member.headers.iter().enumerate() {
+                if let Some(root) = root {
+                    if member.data.validate_tree_head::<K>(backend, *root).is_ok() {
+                        member.roots[slot] = Some(*root);
+                    }
+                }
+            }
+        }
+        Ok(member)
+    }
+
+    fn scan_graph(&self, backend: &dyn StorageBackend) -> Result<([Option<Root>; 2], Graph)> {
+        let mut roots = [None; 2];
         let mut graph = Graph::new();
-        let mut verified = VerifiedPages::new();
-        for (slot, root) in roots.iter_mut().enumerate() {
-            // A read error is not proof that a root is invalid. Exclude the
-            // whole member rather than recycling potentially live pages.
-            let certificate = arena.read(backend, slot as u64 + 2)?;
-            let identity = super::member_identity(namespace, &arena.disk_id);
-            certificates[slot] = Root::decode(&certificate, identity, arena.pages(), true).ok();
-            let bytes = arena.read(backend, slot as u64)?;
-            let Ok(candidate) = Root::decode(&bytes, identity, arena.pages(), false) else {
+        let mut verified = VerifiedPages::<K>::new();
+        for (slot, candidate) in self.headers.iter().copied().enumerate() {
+            let Some(candidate) = candidate else {
                 continue;
             };
             let mut scanner = Scanner {
-                arena: &arena,
+                arena: &self.data,
                 backend,
                 verified: &mut verified,
                 graph: Graph::new(),
             };
             if let Some(ptr) = candidate.tree {
-                match scanner.tree(ptr, None) {
+                match scanner.root(ptr) {
                     Ok(_) => {}
                     Err(ArgosError::Checksum(_) | ArgosError::CorruptedMetadata(_)) => continue,
                     Err(err) => return Err(err),
@@ -392,10 +884,8 @@ impl Member {
                     graph.insert(id, entry);
                 }
             }
-            *root = Some(candidate);
+            roots[slot] = Some(candidate);
         }
-        // Each physical page contributes its outgoing references exactly
-        // once even when both roots share it.
         let edges = graph
             .values()
             .flat_map(|entry| entry.children.iter().copied())
@@ -410,14 +900,127 @@ impl Member {
             }
             page.refs += 1;
         }
-        let free = FreePages::from_graph(arena.pages(), &graph);
-        Ok(Self {
-            arena,
-            roots,
-            certificates,
-            graph,
-            free,
-        })
+        Ok((roots, graph))
+    }
+
+    // Fast open validates tree heads only. Before replica repair, distinguish
+    // fully readable roots from headers whose descendants are damaged.
+    pub(super) fn has_member_evidence(&self) -> bool {
+        self.headers_complete
+            && (self.headers.iter().any(Option::is_some)
+                || self.certificates.iter().any(Option::is_some))
+    }
+
+    pub(super) fn refresh_recovery_roots(&mut self, backend: &dyn StorageBackend) -> Result<()> {
+        // Do not leave unchecked shallow roots eligible after a failed scan.
+        self.roots = [None; 2];
+        let (roots, _) = self.scan_graph(backend)?;
+        self.roots = roots;
+        Ok(())
+    }
+
+    fn allocator_root(&self, slot: usize) -> AllocatorRoot {
+        self.headers[slot]
+            .and_then(|root| root.physical)
+            .map_or_else(AllocatorRoot::default, |state| state.allocator)
+    }
+
+    pub(super) fn backed_free(
+        &self,
+        backend: &dyn StorageBackend,
+        identity: (u64, Hash),
+    ) -> Result<Option<u64>> {
+        let Some(map) = &self.allocation else {
+            return Ok(None);
+        };
+        let Some(slot) = self.root_slot(identity) else {
+            return Ok(None);
+        };
+        if !self.paired(slot) {
+            return Ok(None);
+        }
+        Ok(Some(map.backed_free(backend, self.allocator_root(slot))?))
+    }
+
+    pub(super) fn highest_referenced(
+        &self,
+        backend: &dyn StorageBackend,
+        identity: (u64, Hash),
+    ) -> Result<u64> {
+        let map = self
+            .allocation
+            .as_ref()
+            .ok_or_else(|| corrupt("missing persistent allocator"))?;
+        let slot = self
+            .root_slot(identity)
+            .ok_or_else(|| corrupt("member lacks selected root"))?;
+        if !self.paired(slot) {
+            return Err(corrupt("allocator must be paired before metadata reclaim"));
+        }
+        // The selected allocation map covers both retained logical roots.
+        Ok(map
+            .highest_referenced(backend, self.allocator_root(slot))?
+            .unwrap_or(3)
+            .max(3))
+    }
+
+    pub(super) fn paired(&self, keep: usize) -> bool {
+        if !self.headers_complete || self.roots != self.headers {
+            return false;
+        }
+        let Some(base) = self.roots[keep] else {
+            return false;
+        };
+        let Some(physical) = base.physical else {
+            return false;
+        };
+        let other = self.roots[1 - keep];
+        if base.txid == 0 && base.tree.is_none() && other == Some(base) {
+            return physical == PhysicalState::default();
+        }
+        // An old selected root may have lost its expected alternate during
+        // an interrupted newer publication. Never allocate from that stale
+        // union; reconstruct the exact live graph before attempting writes.
+        physical.retained == other.map_or([0; 32], Root::local_identity)
+    }
+
+    /// Exhaustive offline invariant check, intentionally separate from the
+    /// mount path. Confirms physical counts exactly match both retained roots.
+    pub(super) fn audit_allocator(
+        &self,
+        backend: &dyn StorageBackend,
+        current: (u64, Hash),
+    ) -> Result<()> {
+        let map = self
+            .allocation
+            .as_ref()
+            .ok_or_else(|| corrupt("missing certified allocator"))?;
+        let slot = self
+            .root_slot(current)
+            .ok_or_else(|| corrupt("member has no current certified root"))?;
+        if !self.paired(slot) {
+            return Err(corrupt(
+                "certified allocator/alternate root pairing needs recovery",
+            ));
+        }
+        let (roots, graph) = self.scan_graph(backend)?;
+        if roots != self.headers {
+            return Err(corrupt("certified retained logical root is damaged"));
+        }
+        let mut expected = BTreeMap::new();
+        for (page, entry) in graph {
+            expected.insert(
+                page,
+                u32::try_from(entry.refs)
+                    .map_err(|_| corrupt("physical reference count overflow"))?,
+            );
+        }
+        if map.allocated_entries(backend, self.allocator_root(slot))? != expected {
+            return Err(corrupt(
+                "certified physical allocator differs from reachable root graph",
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -425,8 +1028,15 @@ impl Member {
         (self.graph.len(), self.free_pages())
     }
 
+    #[cfg(test)]
     pub(super) fn free_pages(&self) -> u64 {
         self.free.0.values().copied().sum::<u64>() - self.free.0.keys().sum::<u64>()
+    }
+
+    pub(super) fn has_verified_certificate(&self, slot: usize) -> bool {
+        self.is_certified(slot)
+            && self.paired(slot)
+            && self.allocator_heads_valid.iter().all(|valid| *valid)
     }
 
     pub(super) fn is_certified(&self, slot: usize) -> bool {
@@ -435,49 +1045,65 @@ impl Member {
 
     pub(super) fn root_slot(&self, identity: (u64, Hash)) -> Option<usize> {
         let matches = |slot: usize| self.roots[slot].is_some_and(|r| r.identity() == identity);
-        (0..2)
-            .find(|&slot| matches(slot) && self.is_certified(slot))
-            .or_else(|| (0..2).find(|&slot| matches(slot)))
+        // A local recovery may publish the same logical identity in both
+        // slots. The new paired allocator is authoritative for allocation;
+        // prefer it even if its certificate still needs to be restored.
+        (0..2).filter(|&slot| matches(slot)).max_by_key(|&slot| {
+            (
+                K::PERSISTENT_ALLOCATOR && self.paired(slot),
+                self.is_certified(slot),
+            )
+        })
     }
 
     pub(super) fn prepare_repair(
         &self,
         backend: &dyn StorageBackend,
-        source: &Member,
+        source: &Member<K>,
         source_slot: usize,
     ) -> Result<Prepared> {
         let root = source.roots[source_slot].ok_or_else(|| corrupt("missing repair source"))?;
-        // Keep the best verified local root while the new graph is copied.
+        // Verify the source graph before copying. Recovery is allowed to
+        // perform full scans; the ordinary commit path is not.
+        let source_full = if source.allocation.is_some() {
+            let (roots, graph) = source.scan_graph(backend)?;
+            if roots[source_slot] != Some(root) {
+                return Err(corrupt("repair source root is not fully readable"));
+            }
+            Some(graph)
+        } else {
+            None
+        };
+        let graph = source_full.as_ref().unwrap_or(&source.graph);
+        // A stale replica normally shares most of its authenticated graph
+        // with the selected root. Reuse verified local subtrees by logical
+        // digest instead of allocating a second copy of the entire tree.
+        // Both retained roots remain protected until publication.
+        let (_, target_graph) = self.scan_graph(backend)?;
+        let mut local = BTreeMap::<Hash, Vec<&GraphPage>>::new();
+        for entry in target_graph.values() {
+            local.entry(entry.ptr.hash).or_default().push(entry);
+        }
         let keep = (0..2)
             .filter(|&slot| self.roots[slot].is_some())
             .max_by_key(|&slot| (self.is_certified(slot), self.roots[slot].unwrap().txid))
             .unwrap_or(1);
-        let mut plan = Plan {
-            member: self,
+        let prepared = self.prepare_with(
             backend,
-            free: Box::new(self.free.iter()),
-            recycled: Vec::new(),
-            pages: BTreeMap::new(),
-            reads: 0,
-        };
-        let tree = root
-            .tree
-            .map(|ptr| plan.copy_tree(source, ptr))
-            .transpose()?;
-        let repaired = Root {
-            txid: root.txid,
-            tree,
-        };
-        if repaired.identity() != root.identity() {
+            keep,
+            root.txid,
+            root.physical.map(|p| p.features),
+            // A repair publishes in place and must be able to use the reserve.
+            true,
+            |plan| {
+                root.tree
+                    .map(|ptr| plan.copy_tree(source, graph, &local, ptr))
+                    .transpose()
+            },
+        )?;
+        if prepared.root.identity() != root.identity() {
             return Err(corrupt("repair changed the logical metadata root"));
         }
-        let prepared = Prepared {
-            slot: 1 - keep,
-            root: repaired,
-            pages: plan.pages,
-            reads: plan.reads,
-        };
-        self.validate_plan(&prepared)?;
         Ok(prepared)
     }
 
@@ -486,60 +1112,393 @@ impl Member {
         backend: &dyn StorageBackend,
         slot: usize,
         txid: u64,
-        changes: &Changes,
+        changes: &TreeChanges<K>,
+        snapshot: Option<&super::SnapshotEdit<K>>,
         allow_reserve: bool,
     ) -> Result<Prepared> {
         let root = self.roots[slot].ok_or_else(|| corrupt("missing base root"))?;
-        let reserve = reclaim_reserve_pages(self.arena.pages());
-        let free = self.free_pages();
+        self.prepare_with(
+            backend,
+            slot,
+            txid,
+            root.physical.map(|p| p.features),
+            allow_reserve,
+            |plan| {
+                if K::PERSISTENT_ALLOCATOR {
+                    plan.update_catalog(root.tree, changes, snapshot, root.txid)
+                } else if root.tree.is_none() {
+                    plan.build_empty(changes)
+                } else {
+                    let mut tree = root.tree;
+                    for (key, value) in changes {
+                        tree = plan.update_root(
+                            tree,
+                            key.clone(),
+                            value.as_deref().map(EditValue::Bytes),
+                        )?;
+                    }
+                    Ok(tree)
+                }
+            },
+        )
+    }
+
+    pub(super) fn prepare_feature_upgrade(
+        &self,
+        backend: &dyn StorageBackend,
+        slot: usize,
+        txid: u64,
+        features: MetadataFeatures,
+    ) -> Result<Prepared> {
+        let root = self.roots[slot].ok_or_else(|| corrupt("missing feature upgrade base"))?;
+        // No existing page is rewritten. The next ordinary COW transaction
+        // can use the new algorithm only after the feature root is certified.
+        self.prepare_with(
+            backend,
+            slot,
+            txid,
+            Some(features),
+            false,
+            |_| Ok(root.tree),
+        )
+    }
+
+    fn prepare_with(
+        &self,
+        backend: &dyn StorageBackend,
+        keep: usize,
+        txid: u64,
+        features: Option<MetadataFeatures>,
+        allow_reserve: bool,
+        build: impl FnOnce(&mut Plan<'_, K>) -> Result<Option<Ptr>>,
+    ) -> Result<Prepared> {
+        if !self.headers_complete {
+            return Err(corrupt("metadata member has incomplete recovery evidence"));
+        }
+        if !self.allocator_heads_valid.iter().all(|valid| *valid) {
+            return Err(corrupt("member physical allocator head is damaged"));
+        }
+        let reads_before = self
+            .allocation
+            .as_ref()
+            .map_or(0, AllocationMap::read_calls);
+        let fast = self.allocation.is_some() && self.paired(keep);
+        let rebuilt = if self.allocation.is_some() && !fast {
+            let (roots, graph) = self.scan_graph(backend)?;
+            if roots[keep] != self.roots[keep] {
+                return Err(corrupt("base metadata graph failed recovery validation"));
+            }
+            Some((roots, graph))
+        } else {
+            None
+        };
+        let fallback_free = rebuilt.as_ref().map(|(_, graph)| {
+            let backed = backend
+                .metadata_page_limit(&self.data.disk_id, self.data.offset + self.data.length)
+                .unwrap_or(self.data.pages())
+                .min(self.data.pages());
+            FreePages::from_graph(backed, graph)
+        });
+        // Resume next-fit at the highest page this handle already staged.
+        // The allocator root changes on every commit, so the floor is keyed on
+        // the arena geometry instead: reclaim or compaction can retire the
+        // address space and reset the hint. It is only a search floor, never
+        // an authority -- every candidate still comes from the authenticated
+        // allocator, so a stale value cannot hand out an allocated page.
+        let geometry = fast.then(|| {
+            let arena = self
+                .allocation
+                .as_ref()
+                .map(|map| map.arena_identity())
+                .unwrap_or_default();
+            arena
+        });
+        let resume = match geometry {
+            Some(geometry) => {
+                let mut known = self.alloc_hint_base.lock();
+                let same = *known == Some(geometry);
+                *known = Some(geometry);
+                same
+            }
+            None => false,
+        };
+        let floor = if resume {
+            self.alloc_hint.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            RESERVED_PAGES
+        };
+        let free = if fast {
+            FreeCursor::Persistent {
+                map: self.allocation.as_ref().unwrap(),
+                root: self.allocator_root(keep),
+                next: floor,
+                buffer: VecDeque::new(),
+                wrapped: false,
+            }
+        } else {
+            FreeCursor::Resident(Box::new(
+                fallback_free.as_ref().unwrap_or(&self.free).iter(),
+            ))
+        };
         let mut plan = Plan {
             member: self,
             backend,
-            free: Box::new(self.free.iter()),
+            free,
             recycled: Vec::new(),
             pages: BTreeMap::new(),
+            decoded: BTreeMap::new(),
             reads: 0,
+            high_water: floor,
+            digest: features.map_or(PageDigest::Blake3, MetadataFeatures::page_digest),
         };
-        let tree = if root.tree.is_none() {
-            plan.build_empty(changes)?
-        } else {
-            let mut tree = root.tree;
-            for (&key, value) in changes {
-                tree = plan.update_root(tree, key, value.as_deref())?;
-            }
-            tree
-        };
-        let prepared = Prepared {
-            slot: 1 - slot,
-            root: Root { txid, tree },
+        let tree = build(&mut plan)?;
+        self.alloc_hint
+            .fetch_max(plan.high_water, std::sync::atomic::Ordering::Relaxed);
+        let pages_staged = plan.pages.len();
+        let mut prepared = Prepared {
+            slot: 1 - keep,
+            root: Root {
+                txid,
+                tree,
+                physical: features.map(|features| PhysicalState {
+                    features,
+                    ..Default::default()
+                }),
+            },
             pages: plan.pages,
+            pages_staged,
             reads: plan.reads,
+            allocation: None,
+            body_written: false,
         };
-        self.validate_plan(&prepared)?;
-        // Keep a reclamation reserve that ordinary growth cannot consume.
-        // A low-space transaction may still proceed when replacing the older
-        // root releases at least as many pages as it stages: that is exactly
-        // the commit that repays a preceding deletion.
-        let remaining = free.saturating_sub(prepared.pages.len() as u64);
-        if remaining < RECLAIM_FLOOR_PAGES
-            || (!allow_reserve
-                && remaining < reserve
-                && self.releasing_by_replacing(1 - slot, slot) <= prepared.pages.len() as u64)
-        {
-            return Err(ArgosError::DiskFull {
-                disk_id: self.arena.disk_id.clone(),
-                required: PAGE_SIZE as u64,
-                available: remaining.saturating_mul(PAGE_SIZE as u64),
-            });
+        if let Some(map) = &self.allocation {
+            self.prepare_allocator(backend, map, keep, rebuilt.as_ref(), &mut prepared)?;
+            prepared.reads += map.read_calls().saturating_sub(reads_before);
+        } else {
+            self.validate_plan(&prepared)?;
+        }
+        // Keep a reclamation reserve that ordinary growth cannot consume. A
+        // transaction that replaces the retained root may still proceed when
+        // it releases at least as many pages as it stages: that is exactly the
+        // commit that repays a preceding deletion.
+        let (reserve, free) = self.reclaim_budget(backend, keep)?;
+        let staged_free = free.saturating_sub(prepared.pages.len() as u64);
+        if staged_free < reserve {
+            // The new authenticated allocator aggregate includes the pages
+            // released by replacing the older root. No extra graph walk is
+            // needed on the production path, even at the space boundary.
+            let remaining = match (&self.allocation, &prepared.allocation) {
+                (Some(map), Some(allocation)) => map.backed_free(backend, allocation.root())?,
+                _ => staged_free.saturating_add(self.releasing_by_replacing(1 - keep, keep)),
+            };
+            if remaining < RECLAIM_FLOOR_PAGES
+                || (!allow_reserve && remaining < reserve && remaining < free)
+            {
+                return Err(ArgosError::DiskFull {
+                    disk_id: self.arena.disk_id.clone(),
+                    required: PAGE_SIZE as u64,
+                    available: remaining.saturating_mul(PAGE_SIZE as u64),
+                });
+            }
         }
         Ok(prepared)
     }
 
-    /// Pages reachable from the root that this commit replaces but not from
-    /// the retained current root. Publishing a new root releases exactly this
+    /// Free pages left after staging this commit, plus the reserve that must be
+    /// kept for reclamation. A fast (allocator-backed) member answers from the
+    /// authenticated free aggregate; the resident cursor counts its own free
+    /// list.
+    fn reclamation_reserve(&self, backend: &dyn StorageBackend) -> u64 {
+        // The allocator starts after the *data* arena, not after the
+        // enclosing virtual arena (which also contains the allocator map).
+        let backed = backend
+            .metadata_page_limit(&self.data.disk_id, self.data.offset + self.data.length)
+            .unwrap_or(self.data.pages())
+            .min(self.data.pages());
+        reclaim_reserve_pages(backed)
+    }
+
+    pub(super) fn growth_free(
+        &self,
+        backend: &dyn StorageBackend,
+        identity: (u64, Hash),
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .backed_free(backend, identity)?
+            .map(|free| free.saturating_sub(self.reclamation_reserve(backend))))
+    }
+
+    fn reclaim_budget(&self, backend: &dyn StorageBackend, keep: usize) -> Result<(u64, u64)> {
+        let remaining = match &self.allocation {
+            Some(map) => map.backed_free(backend, self.allocator_root(keep))?,
+            None => self.free.iter().count() as u64,
+        };
+        Ok((self.reclamation_reserve(backend), remaining))
+    }
+
+    fn prepare_allocator(
+        &self,
+        backend: &dyn StorageBackend,
+        map: &AllocationMap,
+        keep: usize,
+        rebuilt: Option<&([Option<Root>; 2], Graph)>,
+        plan: &mut Prepared,
+    ) -> Result<()> {
+        let base = self.allocator_root(keep);
+        let retained = self.allocator_root(1 - keep);
+        map.open_root(backend, base)?;
+        map.open_root(backend, retained)?;
+        let roots = rebuilt.map_or(&self.roots, |(roots, _)| roots);
+        let mut counts = BTreeMap::<u64, u32>::new();
+        if let Some((_, graph)) = rebuilt {
+            // An interrupted root publication can invalidate the exact
+            // allocator/alternate pairing. Rebuild counts conservatively
+            // from both actually intact logical roots, clearing stale
+            // entries only after scanning those graphs successfully.
+            for page in map.allocated_entries(backend, base)?.into_keys() {
+                counts.insert(page, 0);
+            }
+            for (&page, entry) in graph {
+                counts.insert(
+                    page,
+                    u32::try_from(entry.refs)
+                        .map_err(|_| corrupt("physical reference count overflow"))?,
+                );
+            }
+        }
+        if rebuilt.is_none() {
+            let pages: BTreeSet<_> = plan
+                .pages
+                .keys()
+                .copied()
+                .chain(
+                    plan.pages
+                        .values()
+                        .flat_map(|page| page.children.iter().map(|ptr| ptr.page)),
+                )
+                .chain(plan.root.tree.map(|ptr| ptr.page))
+                .chain(
+                    roots[plan.slot]
+                        .and_then(|root| root.tree)
+                        .map(|ptr| ptr.page),
+                )
+                .collect();
+            counts = map.reference_counts(backend, base, &pages)?;
+        }
+        let load = |counts: &mut BTreeMap<u64, u32>, page: u64| -> Result<u32> {
+            if page < RESERVED_PAGES || page >= self.data.pages() {
+                return Err(corrupt("logical pointer outside certified data arena"));
+            }
+            if let Some(&count) = counts.get(&page) {
+                return Ok(count);
+            }
+            let count = if rebuilt.is_some() {
+                0
+            } else {
+                map.reference_count(backend, base, page)?
+            };
+            counts.insert(page, count);
+            Ok(count)
+        };
+        let mut identities = BTreeMap::new();
+        for (&page, staged) in &plan.pages {
+            if staged.ptr.page != page || load(&mut counts, page)? != 0 {
+                return Err(corrupt(
+                    "certified plan attempted to overwrite referenced page",
+                ));
+            }
+            identities.insert(page, staged.ptr.hash);
+        }
+        // A staged page contributes outgoing references once. The root adds
+        // one additional incoming reference. Existing nodes already own their
+        // outgoing references, so untouched subtrees are never traversed.
+        for ptr in plan
+            .pages
+            .values()
+            .flat_map(|page| page.children.iter().copied())
+            .chain(plan.root.tree)
+        {
+            if identities
+                .insert(ptr.page, ptr.hash)
+                .is_some_and(|hash| hash != ptr.hash)
+            {
+                return Err(corrupt(
+                    "certified plan has conflicting physical page identities",
+                ));
+            }
+            let count = load(&mut counts, ptr.page)?;
+            if let Some(staged) = plan.pages.get(&ptr.page) {
+                if staged.ptr != ptr {
+                    return Err(corrupt("certified staged reference mismatch"));
+                }
+            } else if count == 0 {
+                return Err(corrupt("certified plan references an unallocated page"));
+            }
+            counts.insert(
+                ptr.page,
+                count
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("physical reference count overflow"))?,
+            );
+        }
+        if plan
+            .pages
+            .keys()
+            .any(|page| counts.get(page).copied().unwrap_or(0) == 0)
+        {
+            return Err(corrupt("certified plan has unreachable staged page"));
+        }
+        // Release only the overwritten root after adding the new edges.
+        // A zero transition is the only reason to read/release descendants.
+        let mut pending: Vec<_> = roots[plan.slot]
+            .and_then(|root| root.tree)
+            .into_iter()
+            .collect();
+        while let Some(ptr) = pending.pop() {
+            if identities
+                .insert(ptr.page, ptr.hash)
+                .is_some_and(|hash| hash != ptr.hash)
+            {
+                return Err(corrupt("certified retired page identity mismatch"));
+            }
+            let count = load(&mut counts, ptr.page)?
+                .checked_sub(1)
+                .ok_or_else(|| corrupt("physical reference count underflow"))?;
+            counts.insert(ptr.page, count);
+            if count == 0 {
+                let (node, reads) = self.read_plan_node(backend, ptr)?;
+                plan.reads += reads;
+                let children = node.children();
+                if rebuilt.is_none() {
+                    let missing = children
+                        .iter()
+                        .map(|ptr| ptr.page)
+                        .filter(|page| !counts.contains_key(page))
+                        .collect();
+                    counts.extend(map.reference_counts(backend, base, &missing)?);
+                }
+                pending.extend(children);
+            }
+        }
+        let allocation = map.prepare(backend, base, retained, &counts)?;
+        plan.root.physical = Some(PhysicalState {
+            allocator: allocation.root(),
+            retained: roots[keep].map_or([0; 32], Root::local_identity),
+            features: plan
+                .root
+                .physical
+                .ok_or_else(|| corrupt("missing certified feature set"))?
+                .features,
+        });
+        plan.allocation = Some(allocation);
+        Ok(())
+    }
+
+    /// Pages reachable from the root this commit replaces but not from the
+    /// retained current root. Publishing a new root releases exactly this
     /// set once it is durable.
     fn releasing_by_replacing(&self, old_slot: usize, current_slot: usize) -> u64 {
-        fn reachable(member: &Member, slot: usize) -> BTreeSet<u64> {
+        fn reachable<K: TreeKey>(member: &Member<K>, slot: usize) -> BTreeSet<u64> {
             let mut seen = BTreeSet::new();
             let mut pending = member.roots[slot]
                 .and_then(|root| root.tree)
@@ -600,61 +1559,88 @@ impl Member {
     }
 
     pub(super) fn write_body(&self, backend: &dyn StorageBackend, plan: &Prepared) -> Result<()> {
-        // Write neighboring new pages together, never covering a live page.
-        const MAX_BATCH: usize = 256 * PAGE_SIZE;
+        if plan.body_written {
+            return Ok(());
+        }
+        // Logical pages and physical allocator pages are disjoint COW regions.
+        // Neither can be referenced by a new root until both have passed the
+        // same durability barrier and independent readback verification.
+        const MAX_BATCH: usize = 256;
+        let writes = plan
+            .pages
+            .iter()
+            .map(|(&id, page)| Ok((self.arena.offset_of(id)?, page.bytes.as_slice())))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(cache) = self.plan_cache.lock().as_mut() {
+            for id in plan.pages.keys() {
+                cache.remove(id);
+            }
+        }
+        backend.write_batch(&self.arena.disk_id, &writes)?;
+        let allocation = plan
+            .allocation
+            .as_ref()
+            .map(|allocation| {
+                let map = self
+                    .allocation
+                    .as_ref()
+                    .ok_or_else(|| corrupt("missing certified allocation map"))?;
+                map.stage_prepared(backend, allocation)?;
+                Ok::<_, ArgosError>((map, allocation))
+            })
+            .transpose()?;
+        if !writes.is_empty()
+            || allocation
+                .as_ref()
+                .is_some_and(|(_, p)| p.pages_written() != 0)
+        {
+            backend.flush_device(&self.arena.disk_id)?;
+        }
+        let mut actual = Vec::new();
         let mut start = 0;
-        let mut batch = Vec::new();
-        for (&id, page) in &plan.pages {
-            if !batch.is_empty()
-                && (id != start + (batch.len() / PAGE_SIZE) as u64 || batch.len() == MAX_BATCH)
+        while start < writes.len() {
+            let offset = writes[start].0;
+            let mut end = start + 1;
+            while end < writes.len()
+                && end - start < MAX_BATCH
+                && writes[end].0 == offset + ((end - start) * PAGE_SIZE) as u64
             {
-                backend.write_at(&self.arena.disk_id, self.arena.offset_of(start)?, &batch)?;
-                batch.clear();
+                end += 1;
             }
-            if batch.is_empty() {
-                start = id;
-            }
-            batch.extend_from_slice(&page.bytes);
-        }
-        if !batch.is_empty() {
-            backend.write_at(&self.arena.disk_id, self.arena.offset_of(start)?, &batch)?;
-        }
-        backend.flush_device(&self.arena.disk_id)?;
-        // Verify only the newly written pages, coalesced in the same
-        // contiguous batches. This catches silent discarded/corrupted
-        // writes before they can become part of a certified root.
-        let mut batch = Vec::with_capacity(MAX_BATCH);
-        let mut start = 0;
-        let verify = |start: u64, expected: &[u8]| -> Result<()> {
-            let mut actual = vec![0; expected.len()];
-            backend.read_at(
-                &self.arena.disk_id,
-                self.arena.offset_of(start)?,
-                &mut actual,
-            )?;
-            if actual != expected {
+            actual.resize((end - start) * PAGE_SIZE, 0);
+            backend.read_at(&self.arena.disk_id, offset, &mut actual)?;
+            if actual
+                .as_chunks::<PAGE_SIZE>()
+                .0
+                .iter()
+                .zip(&writes[start..end])
+                .any(|(got, (_, expected))| got != *expected)
+            {
                 return Err(ArgosError::Checksum(format!(
                     "metadata body readback mismatch on {}",
                     self.arena.disk_id
                 )));
             }
-            Ok(())
-        };
-        for (&id, page) in &plan.pages {
-            if !batch.is_empty()
-                && (id != start + (batch.len() / PAGE_SIZE) as u64 || batch.len() == MAX_BATCH)
-            {
-                verify(start, &batch)?;
-                batch.clear();
-            }
-            if batch.is_empty() {
-                start = id;
-            }
-            batch.extend_from_slice(&page.bytes);
+            start = end;
         }
-        if !batch.is_empty() {
-            verify(start, &batch)?;
+        if let Some((map, allocation)) = allocation {
+            map.verify_prepared(backend, allocation)?;
         }
+        Ok(())
+    }
+
+    /// Stage and verify the body before publishing any replica root.
+    /// Allocator-backed publication no longer needs the logical page bytes.
+    pub(super) fn stage_body(
+        &self,
+        backend: &dyn StorageBackend,
+        plan: &mut Prepared,
+    ) -> Result<()> {
+        self.write_body(backend, plan)?;
+        if self.allocation.is_some() {
+            plan.pages.clear();
+        }
+        plan.body_written = true;
         Ok(())
     }
 
@@ -664,7 +1650,7 @@ impl Member {
         namespace: Hash,
         plan: Prepared,
     ) -> Result<CommitIo> {
-        let bytes = plan.root.encode(
+        let bytes = plan.root.encode::<K>(
             super::member_identity(namespace, &self.arena.disk_id),
             self.arena.pages(),
             false,
@@ -677,10 +1663,22 @@ impl Member {
                 self.arena.disk_id
             )));
         }
+        let allocator_pages = plan
+            .allocation
+            .as_ref()
+            .map_or(0, PreparedAllocation::pages_written);
         let io = CommitIo {
-            pages_read: plan.reads + plan.pages.len() + 1,
-            pages_written: plan.pages.len() + 1,
+            pages_read: plan.reads + plan.pages_staged + allocator_pages + 1,
+            pages_written: plan.pages_staged + allocator_pages + 1,
         };
+        self.headers[plan.slot] = Some(plan.root);
+        if self.allocation.is_some() {
+            self.roots[plan.slot] = Some(plan.root);
+            self.allocator_heads_valid[plan.slot] = true;
+            self.graph.clear();
+            self.free = FreePages::default();
+            return Ok(io);
+        }
         // Only after the replacement root is durable can the retired root
         // release references. All pages reachable from the other root remain
         // allocated, including those shared by both trees.
@@ -735,11 +1733,14 @@ impl Member {
         namespace: Hash,
         identity: (u64, Hash),
     ) -> Result<()> {
+        if !self.headers_complete || !self.allocator_heads_valid.iter().all(|valid| *valid) {
+            return Err(corrupt("member recovery evidence is incomplete"));
+        }
         let slot = self
             .root_slot(identity)
             .ok_or_else(|| corrupt("cannot certify missing root"))?;
         let root = self.roots[slot].unwrap();
-        let bytes = root.encode(
+        let bytes = root.encode::<K>(
             super::member_identity(namespace, &self.arena.disk_id),
             self.arena.pages(),
             true,
@@ -756,85 +1757,165 @@ impl Member {
         Ok(())
     }
 
-    fn read_value(&self, backend: &dyn StorageBackend, value: Value) -> Result<Vec<u8>> {
-        match value {
-            Value::Inline(bytes) => Ok(bytes),
-            Value::Blob { len, first } => {
-                // Never allocate more than the arena could physically hold.
-                if len as u64 > self.arena.length {
-                    return Err(corrupt("metadata blob exceeds arena size"));
-                }
-                let mut out = Vec::new();
-                let mut next = Some(first);
-                while let Some(ptr) = next {
-                    let Node::Blob {
-                        next: following,
-                        data,
-                    } = self.arena.read_node(backend, ptr)?
-                    else {
-                        return Err(corrupt("metadata overflow points to tree page"));
-                    };
-                    if out.len() + data.len() > len {
-                        return Err(corrupt("metadata overflow length mismatch"));
-                    }
-                    out.extend_from_slice(&data);
-                    next = following;
-                }
-                if out.len() != len {
-                    return Err(corrupt("metadata overflow length mismatch"));
-                }
-                Ok(out)
-            }
-        }
-    }
-
     pub(super) fn get(
         &self,
         backend: &dyn StorageBackend,
         slot: usize,
-        key: u64,
+        key: &K,
     ) -> Result<Option<Vec<u8>>> {
         let mut next = self.roots[slot].and_then(|root| root.tree);
         while let Some(ptr) = next {
-            match self.arena.read_node(backend, ptr)? {
+            match self.data.read_node::<K>(backend, ptr)? {
                 Node::Branch { children, .. } => {
                     next = children
-                        .get(children.partition_point(|(max, _)| *max < key))
+                        .get(children.partition_point(|(max, _)| max < key))
                         .map(|(_, ptr)| *ptr);
                 }
                 Node::Leaf(mut entries) => {
                     return entries
-                        .binary_search_by_key(&key, |(key, _)| *key)
+                        .binary_search_by(|(candidate, _)| candidate.cmp(key))
                         .ok()
-                        .map(|index| self.read_value(backend, entries.swap_remove(index).1))
+                        .map(|index| {
+                            self.arena
+                                .read_value::<K>(backend, entries.swap_remove(index).1)
+                        })
                         .transpose();
                 }
-                Node::Blob { .. } => {
-                    return Err(corrupt("metadata lookup encountered overflow page"))
+                Node::Blob { .. } | Node::Catalog(_) => {
+                    return Err(corrupt("metadata lookup encountered invalid page"))
                 }
             }
         }
         Ok(None)
     }
 
+    pub(super) fn scan(
+        &self,
+        backend: &dyn StorageBackend,
+        slot: usize,
+        window: &super::ScanWindow<K>,
+    ) -> Result<super::ScanPage<K>> {
+        let root = self.roots[slot].ok_or_else(|| corrupt("missing scan root"))?;
+        self.data.scan_window_with(root, window, false, |ptr| {
+            self.read_plan_node(backend, ptr).map(|(node, _)| node)
+        })
+    }
+
+    pub(super) fn seek_first(
+        &self,
+        backend: &dyn StorageBackend,
+        slot: usize,
+        window: &super::ScanWindow<K>,
+    ) -> Result<Option<(K, Vec<u8>)>> {
+        let root = self.roots[slot].ok_or_else(|| corrupt("missing seek root"))?;
+        Ok(self
+            .data
+            .scan_window_with(root, window, true, |ptr| {
+                self.read_plan_node(backend, ptr).map(|(node, _)| node)
+            })?
+            .records
+            .pop())
+    }
+
+    pub(super) fn scan_snapshot(
+        &self,
+        backend: &dyn StorageBackend,
+        slot: usize,
+        key: &K,
+        window: &super::ScanWindow<K>,
+    ) -> Result<super::ScanPage<K>> {
+        let current =
+            self.roots[slot].ok_or_else(|| corrupt("missing current snapshot catalog"))?;
+        let Some(ptr) = current.tree else {
+            return Err(ArgosError::NotFound("snapshot".into()));
+        };
+        let Node::Catalog(roots) = self.data.read_node::<K>(backend, ptr)? else {
+            return Err(corrupt("missing certified catalog"));
+        };
+        let mut next = roots
+            .into_iter()
+            .find(|(domain, _)| *domain == super::SNAPSHOT_DOMAIN)
+            .map(|(_, ptr)| ptr);
+        let mut expected_level = None;
+        let mut upper = None;
+        while let Some(ptr) = next {
+            let node = self.data.read_node::<K>(backend, ptr)?;
+            if expected_level.is_some() && node.level() != expected_level
+                || upper
+                    .as_ref()
+                    .is_some_and(|key| node.max_key().as_ref() != Some(key))
+            {
+                return Err(corrupt("invalid snapshot index path"));
+            }
+            match node {
+                Node::Branch { level, children } => {
+                    if children
+                        .iter()
+                        .any(|(key, _)| key.domain_id() != Some(super::SNAPSHOT_DOMAIN))
+                    {
+                        return Err(corrupt("invalid snapshot index domain"));
+                    }
+                    let child = children.get(children.partition_point(|(max, _)| max < key));
+                    next = child.map(|(_, ptr)| *ptr);
+                    upper = child.map(|(key, _)| key.clone());
+                    expected_level = Some(level - 1);
+                }
+                Node::Leaf(mut entries) => {
+                    let index = entries
+                        .binary_search_by(|(candidate, _)| candidate.cmp(key))
+                        .map_err(|_| ArgosError::NotFound("snapshot".into()))?;
+                    let Value::Snapshot { txid, root } = entries.swap_remove(index).1 else {
+                        return Err(corrupt("invalid snapshot record"));
+                    };
+                    if txid >= current.txid {
+                        return Err(corrupt("snapshot references future generation"));
+                    }
+                    let Node::Catalog(catalog) = self.data.read_node::<K>(backend, root)? else {
+                        return Err(corrupt("missing historical catalog"));
+                    };
+                    if catalog.iter().any(|(domain, _)| {
+                        matches!(*domain, super::SNAPSHOT_DOMAIN | super::SNAPSHOT_PIN_DOMAIN)
+                    }) {
+                        return Err(corrupt("historical catalog contains snapshots"));
+                    }
+                    return self.data.scan_window(
+                        backend,
+                        Root {
+                            txid,
+                            tree: Some(root),
+                            physical: None,
+                        },
+                        window,
+                    );
+                }
+                _ => return Err(corrupt("invalid snapshot index node")),
+            }
+        }
+        Err(ArgosError::NotFound("snapshot".into()))
+    }
+
     pub(super) fn records(
         &self,
         backend: &dyn StorageBackend,
         slot: usize,
-    ) -> Result<BTreeMap<u64, Vec<u8>>> {
+    ) -> Result<BTreeMap<K, Vec<u8>>> {
         let mut out = BTreeMap::new();
         let mut pending = self.roots[slot]
             .and_then(|root| root.tree)
             .into_iter()
             .collect::<Vec<_>>();
         while let Some(ptr) = pending.pop() {
-            match self.arena.read_node(backend, ptr)? {
+            match self.data.read_node::<K>(backend, ptr)? {
                 Node::Branch { children, .. } => {
                     pending.extend(children.into_iter().rev().map(|(_, ptr)| ptr))
                 }
+                Node::Catalog(roots) => pending.extend(roots.into_iter().rev().map(|(_, ptr)| ptr)),
                 Node::Leaf(entries) => {
                     for (key, value) in entries {
-                        if out.insert(key, self.read_value(backend, value)?).is_some() {
+                        if out
+                            .insert(key, self.data.read_value::<K>(backend, value)?)
+                            .is_some()
+                        {
                             return Err(corrupt("duplicate metadata key"));
                         }
                     }
@@ -847,7 +1928,6 @@ impl Member {
         Ok(out)
     }
 }
-
 struct Staged {
     ptr: Ptr,
     bytes: Bytes,
@@ -858,51 +1938,164 @@ pub(super) struct Prepared {
     slot: usize,
     pub(super) root: Root,
     pages: BTreeMap<u64, Staged>,
+    /// Number of logical pages staged, retained after the body is written and
+    /// the page bytes are released so commit accounting stays accurate.
+    pages_staged: usize,
     reads: usize,
+    allocation: Option<PreparedAllocation>,
+    /// True once `write_body` has durably staged this plan. A staged
+    /// configuration can write each replica as soon as it is prepared instead
+    /// of retaining every replica's pages until publication.
+    body_written: bool,
 }
 
-struct Plan<'a> {
-    member: &'a Member,
+enum FreeCursor<'a> {
+    Resident(Box<dyn Iterator<Item = u64> + 'a>),
+    Persistent {
+        map: &'a AllocationMap,
+        root: AllocatorRoot,
+        next: u64,
+        buffer: VecDeque<u64>,
+        /// A monotonic next-fit only ever moves forward, so a wrapped search
+        /// must not restart indefinitely when the arena really is full.
+        wrapped: bool,
+    },
+}
+
+struct Plan<'a, K: TreeKey> {
+    member: &'a Member<K>,
     backend: &'a dyn StorageBackend,
-    free: Box<dyn Iterator<Item = u64> + 'a>,
+    free: FreeCursor<'a>,
     recycled: Vec<u64>,
     pages: BTreeMap<u64, Staged>,
+    decoded: BTreeMap<u64, Node<K>>,
     reads: usize,
+    /// Highest page this plan staged; persisted back by the caller.
+    high_water: u64,
+    digest: PageDigest,
 }
 
-impl Plan<'_> {
-    fn read(&mut self, ptr: Ptr) -> Result<Node> {
+#[derive(Clone, Copy)]
+enum EditValue<'a> {
+    Bytes(&'a [u8]),
+    Snapshot { txid: u64, root: Ptr },
+}
+
+impl<K: TreeKey> Plan<'_, K> {
+    fn read(&mut self, ptr: Ptr) -> Result<Node<K>> {
         if let Some(page) = self.pages.get(&ptr.page) {
-            return Node::decode(&page.bytes, ptr.hash);
+            if page.ptr != ptr {
+                return Err(corrupt("stale staged metadata reference"));
+            }
+            return self
+                .decoded
+                .get(&ptr.page)
+                .cloned()
+                .ok_or_else(|| corrupt("missing decoded staged page"));
         }
-        self.reads += 1;
-        self.member.arena.read_node(self.backend, ptr)
+        let (node, reads) = self.member.read_plan_node(self.backend, ptr)?;
+        self.reads += reads;
+        Ok(node)
     }
 
     fn alloc(&mut self) -> Result<u64> {
-        self.recycled
-            .pop()
-            .or_else(|| self.free.next())
-            .ok_or_else(|| {
-                eprintln!(
-                    "DIAG alloc exhausted staged={} recycled={} changes_done",
-                    self.pages.len(),
-                    self.recycled.len()
-                );
-                ArgosError::DiskFull {
-                    disk_id: self.member.arena.disk_id.clone(),
-                    required: PAGE_SIZE as u64,
-                    available: 0,
-                }
-            })
+        if let Some(page) = self.recycled.pop() {
+            return Ok(page);
+        }
+        if let FreeCursor::Resident(iter) = &mut self.free {
+            return iter.next().ok_or_else(|| self.disk_full());
+        }
+        if let FreeCursor::Persistent { buffer, .. } = &mut self.free {
+            if let Some(page) = buffer.pop_front() {
+                self.observe_high_water(page);
+                return Ok(page);
+            }
+        }
+        // Copies of the cursor state, so the staged set can be consulted
+        // without holding a mutable borrow of the cursor.
+        let (map, root, next, wrapped) = match &self.free {
+            FreeCursor::Persistent {
+                map,
+                root,
+                next,
+                wrapped,
+                ..
+            } => (*map, *root, *next, *wrapped),
+            FreeCursor::Resident(_) => return Err(self.disk_full()),
+        };
+        let mut search = next;
+        let mut pages = map.free_window(self.backend, root, search, 128)?;
+        let mut did_wrap = false;
+        if pages.is_empty() && !wrapped && search > RESERVED_PAGES {
+            // Reuse below the waterline before declaring the arena full:
+            // freed pages can sit anywhere in the packed prefix and one
+            // forward sweep from `RESERVED_PAGES` reaches them. Pages this
+            // plan already staged are still unreferenced in the certified
+            // base, so they have to be filtered out or the plan would stage
+            // two nodes into one page.
+            search = RESERVED_PAGES;
+            did_wrap = true;
+            pages = map
+                .free_window(self.backend, root, search, 512)?
+                .into_iter()
+                .filter(|page| !self.pages.contains_key(page))
+                .take(128)
+                .collect();
+        }
+        if let Some(last) = pages.last() {
+            search = *last + 1;
+        }
+        let page = {
+            let FreeCursor::Persistent {
+                next,
+                wrapped: wrapped_flag,
+                buffer,
+                ..
+            } = &mut self.free
+            else {
+                return Err(self.disk_full());
+            };
+            *next = search;
+            *wrapped_flag |= did_wrap;
+            buffer.extend(pages);
+            buffer.pop_front()
+        };
+        let Some(page) = page else {
+            return Err(self.disk_full());
+        };
+        self.observe_high_water(page);
+        Ok(page)
     }
 
-    fn store(&mut self, node: Node, replace: Option<Ptr>) -> Result<Ptr> {
+    fn observe_high_water(&mut self, page: u64) {
+        if page > self.high_water {
+            self.high_water = page;
+        }
+    }
+
+    fn disk_full(&self) -> ArgosError {
+        ArgosError::DiskFull {
+            disk_id: self.member.arena.disk_id.clone(),
+            required: PAGE_SIZE as u64,
+            available: 0,
+        }
+    }
+
+    fn store(&mut self, node: Node<K>, replace: Option<Ptr>) -> Result<Ptr> {
+        self.store_with_digest(node, replace, self.digest)
+    }
+
+    fn store_with_digest(
+        &mut self,
+        node: Node<K>,
+        replace: Option<Ptr>,
+        digest: PageDigest,
+    ) -> Result<Ptr> {
         let id = match replace.filter(|ptr| self.pages.contains_key(&ptr.page)) {
             Some(ptr) => ptr.page,
             None => self.alloc()?,
         };
-        let (bytes, hash) = node.encode()?;
+        let (bytes, hash) = node.encode(digest)?;
         let ptr = Ptr { page: id, hash };
         self.pages.insert(
             id,
@@ -912,16 +2105,22 @@ impl Plan<'_> {
                 children: node.children(),
             },
         );
+        self.decoded.insert(id, node);
         Ok(ptr)
     }
 
     fn release_staged(&mut self, ptr: Ptr) {
         if self.pages.remove(&ptr.page).is_some() {
+            self.decoded.remove(&ptr.page);
             self.recycled.push(ptr.page);
         }
     }
 
-    fn value(&mut self, bytes: &[u8]) -> Result<Value> {
+    fn value(&mut self, value: EditValue<'_>) -> Result<Value> {
+        let bytes = match value {
+            EditValue::Bytes(bytes) => bytes,
+            EditValue::Snapshot { txid, root } => return Ok(Value::Snapshot { txid, root }),
+        };
         if bytes.len() <= INLINE_MAX {
             return Ok(Value::Inline(bytes.to_vec()));
         }
@@ -944,7 +2143,7 @@ impl Plan<'_> {
         })
     }
 
-    fn store_tree(&mut self, node: Node, old: Option<Ptr>) -> Result<Vec<(u64, Ptr)>> {
+    fn store_tree(&mut self, node: Node<K>, old: Option<Ptr>) -> Result<Vec<(K, Ptr)>> {
         if node.max_key().is_none() {
             if let Some(old) = old {
                 self.release_staged(old);
@@ -961,9 +2160,153 @@ impl Plan<'_> {
         ])
     }
 
+    fn store_tree_batch(&mut self, node: Node<K>, old: Option<Ptr>) -> Result<Vec<(K, Ptr)>> {
+        if node.fits() {
+            return self.store_tree(node, old);
+        }
+        let (left, right) = node.split()?;
+        let mut result = self.store_tree_batch(left, old)?;
+        result.extend(self.store_tree_batch(right, None)?);
+        Ok(result)
+    }
+
+    /// Apply sorted, unique records to each affected leaf and ancestor once.
+    /// Unmodified subtrees keep their exact authenticated pointers.
+    fn update_batch(
+        &mut self,
+        ptr: Ptr,
+        changes: &[(&K, &Option<Vec<u8>>)],
+    ) -> Result<Vec<(K, Ptr)>> {
+        let node = self.read(ptr)?;
+        if changes.is_empty() {
+            return Ok(vec![(
+                node.max_key()
+                    .ok_or_else(|| corrupt("missing metadata key"))?,
+                ptr,
+            )]);
+        }
+        match node {
+            Node::Leaf(entries) => {
+                let mut merged = entries.into_iter().collect::<BTreeMap<_, _>>();
+                let mut modified = false;
+                for &(key, value) in changes {
+                    match value {
+                        Some(bytes) => {
+                            if matches!(merged.get(key), Some(Value::Inline(old)) if old == bytes) {
+                                continue;
+                            }
+                            merged.insert(key.clone(), self.value(EditValue::Bytes(bytes))?);
+                            modified = true;
+                        }
+                        None => {
+                            modified |= merged.remove(key).is_some();
+                        }
+                    }
+                }
+                if !modified {
+                    return Ok(vec![(
+                        merged
+                            .last_key_value()
+                            .ok_or_else(|| corrupt("empty metadata leaf"))?
+                            .0
+                            .clone(),
+                        ptr,
+                    )]);
+                }
+                self.store_tree_batch(Node::Leaf(merged.into_iter().collect()), Some(ptr))
+            }
+            Node::Branch { level, children } => {
+                let mut output = Vec::with_capacity(children.len());
+                let mut remaining = changes;
+                let mut modified = false;
+                let mut rebalances = Vec::new();
+                let count = children.len();
+                for (i, (max, child)) in children.into_iter().enumerate() {
+                    let n = if i + 1 == count {
+                        remaining.len()
+                    } else {
+                        remaining.partition_point(|(key, _)| *key <= &max)
+                    };
+                    if n == 0 {
+                        output.push((max, child));
+                        continue;
+                    }
+                    let updates = &remaining[..n];
+                    let replacement = self.update_batch(child, updates)?;
+                    if replacement.as_slice() != [(max.clone(), child)] {
+                        modified = true;
+                        if updates.iter().any(|(_, v)| v.is_none()) && !replacement.is_empty() {
+                            rebalances.push(output.len());
+                        }
+                    }
+                    output.extend(replacement);
+                    remaining = &remaining[n..];
+                }
+                if !modified {
+                    return Ok(vec![(
+                        output
+                            .last()
+                            .ok_or_else(|| corrupt("empty metadata branch"))?
+                            .0
+                            .clone(),
+                        ptr,
+                    )]);
+                }
+                // Descending positions keep earlier changed siblings stable.
+                for index in rebalances.into_iter().rev() {
+                    self.rebalance(&mut output, index)?;
+                }
+                self.store_tree_batch(
+                    Node::Branch {
+                        level,
+                        children: output,
+                    },
+                    Some(ptr),
+                )
+            }
+            _ => Err(corrupt("metadata batch encountered invalid page")),
+        }
+    }
+
+    fn update_root_batch(
+        &mut self,
+        root: Ptr,
+        changes: &[(&K, &Option<Vec<u8>>)],
+    ) -> Result<Option<Ptr>> {
+        let level = self
+            .read(root)?
+            .level()
+            .ok_or_else(|| corrupt("invalid metadata tree root"))?;
+        let mut updated = self.update_batch(root, changes)?;
+        let mut level = level;
+        while updated.len() > 1 {
+            level = level
+                .checked_add(1)
+                .ok_or_else(|| corrupt("metadata tree height overflow"))?;
+            updated = self.store_tree_batch(
+                Node::Branch {
+                    level,
+                    children: updated,
+                },
+                None,
+            )?;
+        }
+        let Some((_, mut ptr)) = updated.pop() else {
+            return Ok(None);
+        };
+        while let Node::Branch { children, .. } = self.read(ptr)? {
+            if children.len() != 1 {
+                break;
+            }
+            self.release_staged(ptr);
+            ptr = children[0].1;
+        }
+        Ok(Some(ptr))
+    }
+
     // Merge or redistribute underfull siblings on deletion. Only the local
     // neighbors of a changed path are touched; no global compaction pass.
-    fn rebalance(&mut self, children: &mut Vec<(u64, Ptr)>, index: usize) -> Result<()> {
+    fn rebalance(&mut self, children: &mut Vec<(K, Ptr)>, index: usize) -> Result<()> {
         if children.len() < 2 {
             return Ok(());
         }
@@ -986,15 +2329,19 @@ impl Plan<'_> {
         Ok(())
     }
 
-    fn update(&mut self, ptr: Ptr, key: u64, value: Option<&[u8]>) -> Result<Vec<(u64, Ptr)>> {
+    fn update(&mut self, ptr: Ptr, key: K, value: Option<EditValue<'_>>) -> Result<Vec<(K, Ptr)>> {
         match self.read(ptr)? {
             Node::Leaf(mut entries) => {
-                match (entries.binary_search_by_key(&key, |(key, _)| *key), value) {
+                match (
+                    entries.binary_search_by(|(candidate, _)| candidate.cmp(&key)),
+                    value,
+                ) {
                     (Ok(index), Some(bytes)) => {
                         // Changes are unique per transaction, so no replaced
                         // overflow chain can have been allocated by this plan.
-                        if matches!(&entries[index].1, Value::Inline(old) if old == bytes) {
-                            return Ok(vec![(entries.last().unwrap().0, ptr)]);
+                        if matches!((&entries[index].1,bytes), (Value::Inline(old),EditValue::Bytes(bytes)) if old == bytes)
+                        {
+                            return Ok(vec![(entries.last().unwrap().0.clone(), ptr)]);
                         }
                         entries[index].1 = self.value(bytes)?;
                     }
@@ -1002,7 +2349,7 @@ impl Plan<'_> {
                         entries.remove(index);
                     }
                     (Err(index), Some(bytes)) => entries.insert(index, (key, self.value(bytes)?)),
-                    (Err(_), None) => return Ok(vec![(entries.last().unwrap().0, ptr)]),
+                    (Err(_), None) => return Ok(vec![(entries.last().unwrap().0.clone(), ptr)]),
                 }
                 self.store_tree(Node::Leaf(entries), Some(ptr))
             }
@@ -1011,12 +2358,12 @@ impl Plan<'_> {
                 mut children,
             } => {
                 let index = children
-                    .partition_point(|(max, _)| *max < key)
+                    .partition_point(|(max, _)| max < &key)
                     .min(children.len() - 1);
-                let old = children[index];
+                let old = children[index].clone();
                 let replacement = self.update(old.1, key, value)?;
                 if replacement.as_slice() == [old] {
-                    return Ok(vec![(children.last().unwrap().0, ptr)]);
+                    return Ok(vec![(children.last().unwrap().0.clone(), ptr)]);
                 }
                 children.splice(index..index + 1, replacement);
                 if value.is_none() {
@@ -1024,28 +2371,71 @@ impl Plan<'_> {
                 }
                 self.store_tree(Node::Branch { level, children }, Some(ptr))
             }
-            Node::Blob { .. } => Err(corrupt("metadata update encountered overflow page")),
+            Node::Blob { .. } | Node::Catalog(_) => {
+                Err(corrupt("metadata update encountered invalid page"))
+            }
         }
     }
 
     // Copy the exact authenticated tree shape rather than rebuilding from
     // keys (which could change the logical digest). An explicit postorder
     // stack also handles long overflow chains without recursive stack use.
-    fn copy_tree(&mut self, source: &Member, root: Ptr) -> Result<Ptr> {
+    fn copy_tree(
+        &mut self,
+        source: &Member<K>,
+        graph: &Graph,
+        local: &BTreeMap<Hash, Vec<&GraphPage>>,
+        root: Ptr,
+    ) -> Result<Ptr> {
         let mut pending = vec![(root, false)];
         let mut translated = BTreeMap::<u64, Ptr>::new();
+        let mut reused = BTreeSet::new();
         while let Some((ptr, expanded)) = pending.pop() {
+            if let Some(existing) = translated.get(&ptr.page) {
+                if existing.hash != ptr.hash {
+                    return Err(corrupt("repair shared page identity mismatch"));
+                }
+                continue;
+            }
+            let entry = graph
+                .get(&ptr.page)
+                .filter(|entry| entry.ptr == ptr)
+                .ok_or_else(|| corrupt("repair source graph changed"))?;
             if !expanded {
-                let entry = source
-                    .graph
-                    .get(&ptr.page)
-                    .filter(|entry| entry.ptr == ptr)
-                    .ok_or_else(|| corrupt("repair source graph changed"))?;
                 pending.push((ptr, true));
                 pending.extend(entry.children.iter().rev().map(|&child| (child, false)));
                 continue;
             }
-            let mut node = source.arena.read_node(self.backend, ptr)?;
+            // Equal digests do not imply the same physical node: separate
+            // overflow chains can contain identical bytes. Preserve the
+            // source graph's sharing exactly, and only reuse a local node
+            // whose outgoing references match the translated children.
+            let children = entry
+                .children
+                .iter()
+                .map(|child| {
+                    translated
+                        .get(&child.page)
+                        .copied()
+                        .filter(|new| new.hash == child.hash)
+                        .ok_or_else(|| corrupt("repair child translation missing"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(existing) = local.get(&ptr.hash).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .filter(|candidate| {
+                        !reused.contains(&candidate.ptr.page) && candidate.children == children
+                    })
+                    .max_by_key(|candidate| candidate.ptr.page == ptr.page)
+            }) {
+                reused.insert(existing.ptr.page);
+                translated.insert(ptr.page, existing.ptr);
+                continue;
+            }
+            let bytes = source.data.read(self.backend, ptr.page)?;
+            let digest = PageDigest::from_page::<K>(&bytes)?;
+            let mut node = Node::<K>::decode(&bytes, ptr.hash)?;
             self.reads += 1;
             let replace = |child: &mut Ptr| -> Result<()> {
                 *child = translated
@@ -1061,10 +2451,17 @@ impl Plan<'_> {
                         replace(child)?;
                     }
                 }
+                Node::Catalog(roots) => {
+                    for (_, child) in roots {
+                        replace(child)?;
+                    }
+                }
                 Node::Leaf(entries) => {
                     for (_, value) in entries {
-                        if let Value::Blob { first, .. } = value {
-                            replace(first)?;
+                        match value {
+                            Value::Blob { first, .. } => replace(first)?,
+                            Value::Snapshot { root, .. } => replace(root)?,
+                            Value::Inline(_) => {}
                         }
                     }
                 }
@@ -1074,7 +2471,7 @@ impl Plan<'_> {
                     }
                 }
             }
-            let new = self.store(node, None)?;
+            let new = self.store_with_digest(node, None, digest)?;
             if new.hash != ptr.hash {
                 return Err(corrupt("repair changed a logical page digest"));
             }
@@ -1086,21 +2483,128 @@ impl Plan<'_> {
             .ok_or_else(|| corrupt("repair did not copy root"))
     }
 
+    fn update_catalog(
+        &mut self,
+        root: Option<Ptr>,
+        changes: &TreeChanges<K>,
+        snapshot: Option<&super::SnapshotEdit<K>>,
+        base_txid: u64,
+    ) -> Result<Option<Ptr>> {
+        let mut roots = match root {
+            Some(ptr) => match self.read(ptr)? {
+                Node::Catalog(roots) => roots.into_iter().collect::<BTreeMap<_, _>>(),
+                _ => return Err(corrupt("certified transaction root is not a catalog")),
+            },
+            None => BTreeMap::new(),
+        };
+        let before = roots.clone();
+        let mut grouped = BTreeMap::<u16, Vec<(&K, &Option<Vec<u8>>)>>::new();
+        for (key, value) in changes {
+            let domain = key
+                .domain_id()
+                .ok_or_else(|| corrupt("certified key missing domain"))?;
+            grouped.entry(domain).or_default().push((key, value));
+        }
+        for (domain, changes) in grouped {
+            let mut subtree = roots.get(&domain).copied();
+            if let Some(root) = subtree {
+                if changes.len() == 1 {
+                    let (key, value) = changes[0];
+                    subtree = self.update_root(
+                        Some(root),
+                        key.clone(),
+                        value.as_deref().map(EditValue::Bytes),
+                    )?;
+                } else {
+                    subtree = self.update_root_batch(root, &changes)?;
+                }
+            } else {
+                subtree = self.build_empty(changes)?;
+            }
+            if let Some(ptr) = subtree {
+                roots.insert(domain, ptr);
+            } else {
+                roots.remove(&domain);
+            }
+        }
+        if let Some(edit) = snapshot {
+            let (key, value) = match edit {
+                super::SnapshotEdit::Create(key) => {
+                    let captured = before
+                        .iter()
+                        .filter(|(domain, _)| {
+                            !matches!(
+                                **domain,
+                                super::SNAPSHOT_DOMAIN | super::SNAPSHOT_PIN_DOMAIN
+                            )
+                        })
+                        .map(|(&domain, &ptr)| (domain, ptr))
+                        .collect::<Vec<_>>();
+                    if captured.is_empty() {
+                        return Err(ArgosError::Invalid(
+                            "cannot snapshot an empty metadata catalog".into(),
+                        ));
+                    }
+                    let historical = if !before.contains_key(&super::SNAPSHOT_DOMAIN)
+                        && !before.contains_key(&super::SNAPSHOT_PIN_DOMAIN)
+                    {
+                        root.ok_or_else(|| corrupt("snapshot base missing"))?
+                    } else {
+                        self.store(Node::Catalog(captured), None)?
+                    };
+                    (
+                        key,
+                        Some(EditValue::Snapshot {
+                            txid: base_txid,
+                            root: historical,
+                        }),
+                    )
+                }
+                super::SnapshotEdit::Delete(key) => (key, None),
+            };
+            let snapshot_root = roots.get(&super::SNAPSHOT_DOMAIN).copied();
+            if let Some(ptr) = self.update_root(snapshot_root, key.clone(), value)? {
+                roots.insert(super::SNAPSHOT_DOMAIN, ptr);
+            } else {
+                roots.remove(&super::SNAPSHOT_DOMAIN);
+            }
+        }
+        if roots == before {
+            return Ok(root);
+        }
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        if roots.len() > NODE_CAPACITY / 42 {
+            return Err(ArgosError::FileTooLarge(
+                "certified root catalog capacity".into(),
+            ));
+        }
+        self.store(Node::Catalog(roots.into_iter().collect()), root)
+            .map(Some)
+    }
+
     // Initial import is a bottom-up packed build, not N repeated COW path
     // rewrites. Later transactions retain the ordinary bounded path update.
-    fn build_empty(&mut self, changes: &Changes) -> Result<Option<Ptr>> {
+    fn build_empty<'b>(
+        &mut self,
+        changes: impl IntoIterator<Item = (&'b K, &'b Option<Vec<u8>>)>,
+    ) -> Result<Option<Ptr>>
+    where
+        K: 'b,
+    {
         let mut leaves = Vec::new();
         let mut entries = Vec::new();
         let mut used = 0;
-        for (&key, value) in changes {
+        for (key, value) in changes {
             let Some(bytes) = value else { continue };
-            let value = self.value(bytes)?;
-            let len = value.encoded_len();
+            let value = self.value(EditValue::Bytes(bytes))?;
+            let len = key.encoded_len() + value.encoded_len();
             if used + len > NODE_CAPACITY {
                 leaves.extend(self.store_tree(Node::Leaf(std::mem::take(&mut entries)), None)?);
                 used = 0;
             }
-            entries.push((key, value));
+            entries.push((key.clone(), value));
             used += len;
         }
         if !entries.is_empty() {
@@ -1109,14 +2613,25 @@ impl Plan<'_> {
         let mut level = 1;
         while leaves.len() > 1 {
             let mut parents = Vec::new();
-            for children in leaves.chunks(NODE_CAPACITY / 48) {
-                parents.extend(self.store_tree(
-                    Node::Branch {
-                        level,
-                        children: children.to_vec(),
-                    },
-                    None,
-                )?);
+            let mut children = Vec::new();
+            let mut used = 0;
+            for (key, ptr) in leaves {
+                let len = key.encoded_len() + 40;
+                if used + len > NODE_CAPACITY {
+                    parents.extend(self.store_tree(
+                        Node::Branch {
+                            level,
+                            children: std::mem::take(&mut children),
+                        },
+                        None,
+                    )?);
+                    used = 0;
+                }
+                children.push((key, ptr));
+                used += len;
+            }
+            if !children.is_empty() {
+                parents.extend(self.store_tree(Node::Branch { level, children }, None)?);
             }
             leaves = parents;
             level += 1;
@@ -1127,8 +2642,8 @@ impl Plan<'_> {
     fn update_root(
         &mut self,
         root: Option<Ptr>,
-        key: u64,
-        value: Option<&[u8]>,
+        key: K,
+        value: Option<EditValue<'_>>,
     ) -> Result<Option<Ptr>> {
         let Some(root) = root else {
             return match value {

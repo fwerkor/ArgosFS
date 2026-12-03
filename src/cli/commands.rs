@@ -28,6 +28,9 @@ pub(super) struct BackendArgs {
     /// Load backend, device paths, and optional pool identity from a JSON file.
     #[arg(long, value_name = "FILE")]
     pub(super) pool_config: Option<PathBuf>,
+    /// Unlock a registered payload key from an EPOCH=PATH file (repeatable).
+    #[arg(long = "epoch-key-file", value_name = "EPOCH=PATH")]
+    pub(super) epoch_key_files: Vec<String>,
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -46,6 +49,7 @@ pub(super) struct ResolvedBackendArgs {
     pub(super) images: Vec<PathBuf>,
     pub(super) devices: Vec<PathBuf>,
     pub(super) pool: Option<String>,
+    pub(super) key_files: BTreeMap<u64, PathBuf>,
 }
 
 #[derive(Subcommand, Clone, Debug)]
@@ -99,6 +103,8 @@ struct PoolConfigFile {
     devices: Vec<PathBuf>,
     #[serde(default)]
     pool: Option<String>,
+    #[serde(default)]
+    key_files: BTreeMap<u64, PathBuf>,
 }
 
 impl BackendArgs {
@@ -111,6 +117,29 @@ impl BackendArgs {
         if let Some(path) = config_path.as_deref() {
             resolve_config_paths(path, &mut config.images);
             resolve_config_paths(path, &mut config.devices);
+            for key in config.key_files.values_mut() {
+                resolve_config_paths(path, std::slice::from_mut(key));
+            }
+        }
+        for entry in self.epoch_key_files {
+            let (epoch, path) = entry
+                .split_once('=')
+                .context("epoch key file must be EPOCH=PATH")?;
+            let epoch: u64 = epoch.parse().context("invalid key epoch")?;
+            if epoch == 0
+                || path.is_empty()
+                || config
+                    .key_files
+                    .insert(epoch, PathBuf::from(path))
+                    .is_some()
+            {
+                bail!("invalid or duplicate key epoch {epoch}");
+            }
+        }
+        if config.key_files.contains_key(&0)
+            || config.key_files.values().any(|p| p.as_os_str().is_empty())
+        {
+            bail!("invalid key epoch or key file path");
         }
 
         if !self.images.is_empty() && !self.devices.is_empty() {
@@ -168,16 +197,40 @@ impl BackendArgs {
             .unwrap_or(default_backend);
 
         validate_backend_selector(backend, &images, &devices)?;
+
         Ok(ResolvedBackendArgs {
             backend,
             images,
             devices,
             pool: config.pool,
+            key_files: config.key_files,
         })
     }
 }
 
 impl PoolArgs {
+    /// A positional regular file is the canonical pool selector used by
+    /// the file commands. Reject a conflicting explicit selector.
+    pub(super) fn resolve_location(
+        mut self,
+        root: &mut Option<PathBuf>,
+    ) -> Result<ResolvedBackendArgs> {
+        if root.as_ref().is_some_and(|p| p.is_file()) {
+            if self.storage.pool_config.is_some()
+                || self.storage.backend.is_some()
+                || !self.storage.images.is_empty()
+                || !self.storage.devices.is_empty()
+            {
+                bail!("positional pool selector conflicts with explicit storage selector");
+            }
+            self.storage.pool_config = root.take();
+        }
+        self.resolve(if root.is_some() {
+            BackendKind::Host
+        } else {
+            BackendKind::LoopBlock
+        })
+    }
     pub(super) fn resolve(self, default_backend: BackendKind) -> Result<ResolvedBackendArgs> {
         let requested_pool = self.pool;
         let mut resolved = self.storage.resolve(default_backend)?;
@@ -212,8 +265,10 @@ fn validate_backend_selector(
     devices: &[PathBuf],
 ) -> Result<()> {
     match backend {
-        BackendKind::Host if !images.is_empty() || !devices.is_empty() => {
-            bail!("host backend uses ROOT and cannot be combined with --images or --devices")
+        // A host selector carries the volume root instead of member images;
+        // a bare `--devices` list would be meaningless and is still refused.
+        BackendKind::Host if images.len() > 1 || !devices.is_empty() => {
+            bail!("host backend takes one volume root and cannot be combined with --devices")
         }
         BackendKind::LoopBlock if !devices.is_empty() => {
             bail!("loop backend requires --images and cannot be combined with --devices")
@@ -227,6 +282,11 @@ fn validate_backend_selector(
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Segmented metadata pool administration.
+    Managed {
+        #[command(subcommand)]
+        command: super::managed::ManagedCommand,
+    },
     #[command(about = "Create a new host, loop-image, or raw-device ArgosFS volume")]
     Mkfs {
         /// Host-backend volume directory. Omit for loop/raw pools.
@@ -248,8 +308,8 @@ pub(super) enum Command {
         /// Number of parity shards available for failure tolerance.
         #[arg(long, default_value_t = 2)]
         m: usize,
-        /// Logical stripe chunk size (for example 256KiB or 1MiB).
-        #[arg(long, default_value = "256KiB", value_name = "SIZE", value_parser = parse_byte_size_usize)]
+        /// Logical data block size (power of two, 4 KiB through 1 MiB).
+        #[arg(long, default_value = "64KiB", value_name = "SIZE", value_parser = parse_byte_size_usize)]
         chunk_size: usize,
         /// Per-stripe compression codec: none, lz4, or zstd.
         #[arg(long, default_value = "zstd")]
@@ -282,46 +342,9 @@ pub(super) enum Command {
         /// Maximum metadata transactions in one deferred group.
         #[arg(long, default_value_t = DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS)]
         deferred_commit_max_transactions: u64,
-        /// Explicitly select the default paged metadata format for raw/loop pools.
-        #[arg(long, conflicts_with = "legacy_metadata")]
-        paged_metadata: bool,
-        /// Per-member paged metadata arena size (for example 4GiB or 6GiB).
-        /// Default: capacity/12, bounded to 8MiB..4GiB.
-        #[arg(
-            long,
-            value_name = "SIZE",
-            value_parser = parse_byte_size_u64,
-            conflicts_with = "legacy_metadata"
-        )]
-        arena_size: Option<u64>,
-        /// Create a raw/loop pool in the original checkpoint/journal format.
-        #[arg(long)]
-        legacy_metadata: bool,
         /// Permit destructive replacement of recognized signatures or existing images.
         #[arg(long)]
         force: bool,
-    },
-    #[command(
-        about = "One-way offline upgrade: enable O(changed) raw journal integrity with downgrade protection"
-    )]
-    UpgradeIntegrity {
-        #[command(flatten)]
-        storage: BackendArgs,
-        /// Acknowledge that ALL other mounts/processes using these raw members
-        /// are stopped, and all active members are supplied.
-        #[arg(long)]
-        offline_confirmed: bool,
-    },
-    #[command(about = "Offline one-way conversion to persistent paged metadata")]
-    UpgradePagedMetadata {
-        #[command(flatten)]
-        storage: BackendArgs,
-        /// Confirm that all active members are supplied and all other writers are stopped.
-        #[arg(long)]
-        offline_confirmed: bool,
-        /// Reserve this much never-allocated space at the end of each member (default: existing metadata region size).
-        #[arg(long, value_parser = parse_byte_size_u64)]
-        arena_size: Option<u64>,
     },
     #[command(about = "Scan loop images or raw devices for ArgosFS signatures")]
     Scan {
@@ -431,6 +454,9 @@ pub(super) enum Command {
         /// Expose live mount metrics via HTTP (recommend binding to loopback).
         #[arg(long, value_name = "ADDR")]
         metrics_listen: Option<String>,
+        /// Owner-only local socket for mounted root status and metadata audit.
+        #[arg(long)]
+        control_socket: Option<PathBuf>,
     },
     #[command(about = "Validate whether a loop/raw pool is safe to mount as root")]
     PreflightRoot {
@@ -442,6 +468,8 @@ pub(super) enum Command {
     },
     #[command(about = "Replay and synchronize a loop/raw pool journal")]
     ReplayJournal {
+        /// Pool selector JSON file or a segmented host volume directory.
+        root: Option<PathBuf>,
         #[command(flatten)]
         storage: PoolArgs,
     },
@@ -453,21 +481,21 @@ pub(super) enum Command {
         #[arg(long)]
         target: PathBuf,
     },
-    #[command(about = "Copy a local file into a host-backend volume")]
+    #[command(about = "Copy a local file into a volume (ROOT or pool selector JSON)")]
     Put {
         root: PathBuf,
         local: PathBuf,
         path: String,
     },
-    #[command(about = "Copy a file from a host-backend volume to the host")]
+    #[command(about = "Copy a file from a volume (ROOT or pool selector JSON) to the host")]
     Get {
         root: PathBuf,
         path: String,
         local: PathBuf,
     },
-    #[command(about = "Write a file from a host-backend volume to stdout")]
+    #[command(about = "Write a file from a volume (ROOT or pool selector JSON) to stdout")]
     Cat { root: PathBuf, path: String },
-    #[command(about = "List a directory in a host-backend volume")]
+    #[command(about = "List a directory in a volume (ROOT or pool selector JSON)")]
     Ls {
         root: PathBuf,
         #[arg(default_value = "/")]
@@ -557,6 +585,15 @@ pub(super) enum Command {
         capacity_bytes: Option<u64>,
         #[arg(long)]
         rebalance: bool,
+    },
+    #[command(about = "Configure a member's physical placement tier or weight")]
+    SetDiskPlacement {
+        root: PathBuf,
+        disk_id: String,
+        #[arg(long)]
+        tier: Option<StorageTier>,
+        #[arg(long)]
+        weight: Option<f64>,
     },
     #[command(about = "Refresh host-backend device class and capacity observations")]
     ProbeDisks {

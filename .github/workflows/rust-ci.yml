@@ -15,6 +15,11 @@ on:
         description: Run CapOS target package compile matrix
         required: false
         default: "true"
+      full_native_fuse_uring:
+        description: Require actual FUSE-over-io_uring on a capable hosted runner
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -93,7 +98,7 @@ jobs:
             "argosfs-${version}-aarch64-unknown-linux-gnu.tar.gz"; do
             printf 'fixture: %s\n' "${name}" > "dist/${name}"
           done
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
           python3 scripts/release/release.py aur --version "${version}" --dist dist --out aur
           for package in argosfs argosfs-bin; do
             bash -n "aur/${package}/PKGBUILD"
@@ -141,6 +146,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify shared build artifact round trip
+        run: scripts/ci/test-host-build-artifact.sh
+
       - name: Check ArgosFS formatting
         run: cargo fmt --package argosfs -- --check
 
@@ -158,8 +166,8 @@ jobs:
           cargo fmt --manifest-path ztest/Cargo.toml -- --check
           cargo clippy --manifest-path ztest/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path ztest/Cargo.toml --locked
-          cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 356 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
-          cargo run --manifest-path ztest/Cargo.toml --locked -- run --legacy-metadata --seed 356 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
+          cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 356 --cycles 2 --duration-secs 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
+          cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 357 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
 
       - name: Check strict ztest model and interrupted recovery
         run: |
@@ -167,19 +175,19 @@ jobs:
           bin="$(cargo metadata --manifest-path ztest/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/argosfs-ztest"
           root="$RUNNER_TEMP/ztest-extended"
           mkdir -p "$root"
-          "$bin" model --work-dir "$root/legacy-model" --seed 356 --operations 32 --legacy-metadata --topology
-          "$bin" model --work-dir "$root/paged-model" --seed 356 --operations 32 --paged-metadata --topology
-          "$bin" model --work-dir "$root/replay" --replay "$root/paged-model/trace.json"
-          "$bin" mixed --work-dir "$root/mixed-legacy" --legacy-metadata --seed 356 --rounds 1
-          "$bin" mixed --work-dir "$root/mixed-paged" --seed 356 --rounds 1
-          "$bin" sweep --work-dir "$root/sweep-legacy" --legacy-metadata --operations rename,range
-          "$bin" sweep --work-dir "$root/sweep-paged" --operations rename,range
-          for format in --legacy-metadata --paged-metadata; do
-            "$bin" model --work-dir "$root/combined-$format" "$format" --seed 356 --operations 72 --topology --profile zstd-deferred --directory-entries 12
+          "$bin" model --work-dir "$root/model-357" --seed 357 --operations 32 --topology
+          "$bin" model --work-dir "$root/model-356" --seed 356 --operations 32 --topology
+          "$bin" model --work-dir "$root/replay" --replay "$root/model-356/trace.json"
+          "$bin" mixed --work-dir "$root/mixed-357" --seed 357 --rounds 1
+          "$bin" mixed --work-dir "$root/mixed-356" --seed 356 --rounds 1
+          "$bin" sweep --work-dir "$root/sweep-other" --operations delete,overwrite
+          "$bin" sweep --work-dir "$root/sweep" --operations rename,range
+          for seed in 356 357; do
+            "$bin" model --work-dir "$root/combined-$seed" --seed "$seed" --operations 72 --topology --profile zstd-deferred --directory-entries 12
           done
-          "$bin" model --work-dir "$root/capacity" --paged-metadata --seed 356 --operations 0 --profile uncompressed
-          for format in --legacy-metadata --paged-metadata; do
-            "$bin" run --work-dir "$root/recovery-$format" "$format" --seed 356 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0 --reorder-pending --recovery-cuts 2 --recovery-eios 1
+          "$bin" model --work-dir "$root/capacity" --seed 356 --operations 0 --profile uncompressed
+          for seed in 356 357; do
+            "$bin" run --work-dir "$root/recovery-$seed" --seed "$seed" --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0 --reorder-pending --recovery-cuts 2 --recovery-eios 1
           done
 
       - name: Upload extended ztest failure artifacts
@@ -212,6 +220,12 @@ jobs:
       - name: Check locked dependency compilation
         run: cargo check --locked --bin argosfs
 
+      - name: Check CapOS musl compilation
+        run: |
+          scripts/ci/install-deps.sh --musl
+          rustup target add x86_64-unknown-linux-musl
+          cargo check --locked --bin argosfs --target x86_64-unknown-linux-musl
+
   rust-unit:
     name: Rust tests (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -239,6 +253,13 @@ jobs:
         with:
           key: rust-unit-${{ matrix.arch }}
 
+      - name: Prepare required root mount fixture
+        run: |
+          sudo modprobe fuse || true
+          test -c /dev/fuse
+          sudo chmod a+rw /dev/fuse
+          sudo sh -c 'grep -qxF user_allow_other /etc/fuse.conf 2>/dev/null || printf "%s\n" user_allow_other >>/etc/fuse.conf'
+
       - name: Run tests
         env:
           RS_REQUIRE_KERNELS: ${{ matrix.arch == 'arm64' && 'neon,scalar' || 'ssse3,avx2,scalar' }}
@@ -254,8 +275,25 @@ jobs:
       - name: Build release binary
         run: cargo build --release --all-targets --all-features
 
+      - name: Certified namespace and fault recovery smoke
+        if: matrix.arch == 'x86_64'
+        env:
+          ARGOSFS_MANAGED_NAMESPACE_FILES: '10000'
+          ARGOSFS_MANAGED_ZTEST_STEPS: '512'
+          ARGOSFS_MANAGED_ZTEST_SEED: '12345'
+        run: |
+          cargo test --release --locked --test managed_pool managed_large_actual_namespace_cold_open_and_snapshot -- --ignored --exact --nocapture
+          cargo test --release --locked --lib managed_randomized_snapshot_fault_recovery_workload -- --ignored --nocapture
+
+  shared-host-build:
+    name: Shared host builds
+    uses: ./.github/workflows/ci-build-host.yml
+    with:
+      matrix: '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04","profile":"debug","lib_tests":true},{"arch":"arm64","runner":"ubuntu-24.04-arm","profile":"debug","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"release","lib_tests":true}]}'
+
   cli-feature-matrix:
     name: CLI feature matrix (${{ matrix.arch }})
+    needs: shared-host-build
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -266,6 +304,9 @@ jobs:
             runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
+    env:
+      ARGOSFS_CI_PREBUILT: "1"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -273,13 +314,11 @@ jobs:
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
 
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Restore shared debug executables
+        uses: ./.github/actions/restore-host-build
         with:
-          key: cli-feature-${{ matrix.arch }}
+          arch: ${{ matrix.arch }}
+          profile: debug
 
       - name: Run host feature checks
         env:
@@ -296,6 +335,7 @@ jobs:
 
   block-lifecycle-matrix:
     name: Block lifecycle matrix (${{ matrix.arch }})
+    needs: shared-host-build
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -306,6 +346,9 @@ jobs:
             runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
+    env:
+      ARGOSFS_CI_PREBUILT: "1"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -313,13 +356,11 @@ jobs:
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
 
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Restore shared debug executables
+        uses: ./.github/actions/restore-host-build
         with:
-          key: block-lifecycle-${{ matrix.arch }}
+          arch: ${{ matrix.arch }}
+          profile: debug
 
       - name: Run loop block lifecycle checks
         env:
@@ -336,8 +377,9 @@ jobs:
 
   compatibility:
     name: Compatibility and rootfs checks (${{ matrix.suite }})
+    needs: shared-host-build
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: ${{ matrix.suite == 'mounted-fuse' && 90 || 55 }}
     strategy:
       fail-fast: false
       matrix:
@@ -375,21 +417,95 @@ jobs:
         run: scripts/ci/install-deps.sh
 
       - name: Install Rust toolchain
+        if: matrix.suite == 'crash-consistency'
         run: scripts/ci/install-rust.sh stable
 
       - name: Cache Cargo
+        if: matrix.suite == 'crash-consistency'
         uses: Swatinem/rust-cache@v2
         with:
           key: compat-${{ matrix.suite }}
 
+      - name: Restore shared debug executables
+        if: matrix.suite != 'crash-consistency' && !contains(fromJSON('["mounted-fuse","mounted-permissions","pjdfstest"]'), matrix.suite)
+        uses: ./.github/actions/restore-host-build
+        with:
+          arch: x86_64
+          profile: debug
+
+      - name: Restore shared release executables
+        if: contains(fromJSON('["mounted-fuse","mounted-permissions","pjdfstest"]'), matrix.suite)
+        uses: ./.github/actions/restore-host-build
+        with:
+          arch: x86_64
+          profile: release
+          lib-tests: ${{ matrix.suite == 'mounted-fuse' }}
+
+      - name: Require real FUSE and loop devices
+        if: matrix.suite == 'mounted-fuse'
+        run: |
+          sudo modprobe fuse
+          sudo modprobe loop
+          test -c /dev/fuse
+          sudo chmod a+rw /dev/fuse
+          sudo sh -c 'grep -qxF user_allow_other /etc/fuse.conf 2>/dev/null || printf "%s\n" user_allow_other >>/etc/fuse.conf'
+          sudo apt-get install -y rsync
+
       - name: Run compatibility suite
         env:
+          ARGOSFS_CI_PREBUILT: ${{ matrix.suite != 'crash-consistency' && '1' || '0' }}
           PJDFSTEST_ROOT: ${{ github.workspace }}/external/pjdfstest
         run: ${{ matrix.command }}
 
       - name: Kernel writeback cache regressions
         if: matrix.suite == 'mounted-permissions'
         run: sudo python3 tests/fuse_kernel_writeback.py --binary "$PWD/target/release/argosfs"
+
+      - name: Ordered ACL regressions
+        if: matrix.suite == 'mounted-permissions'
+        run: sudo python3 tests/fuse_ordered_acl.py --binary "$PWD/target/release/argosfs"
+
+      - name: Certified FUSE snapshot, unlink and topology regressions
+        if: matrix.suite == 'mounted-fuse'
+        run: |
+          set -euo pipefail
+          binary="$PWD/target/release/ci-lib-tests"
+          test -x "$binary"
+          for test in managed_namespace_readonly_fuse_snapshot_mount managed_namespace_writable_fuse_open_unlink_and_reopen mounted_configuration_preserves_open_handles_and_history native_fuse_precise_cache_invalidation; do
+            "$binary" --list | grep -E "::${test}: test$"
+            sudo env RUST_MIN_STACK=8388608 "$binary" "$test" --ignored --nocapture
+          done
+
+      - name: Production mount crash recovery
+        if: matrix.suite == 'mounted-fuse'
+        run: sudo python3 scripts/qualification/mounted_crash_recovery.py --binary target/release/argosfs --cycles 12
+
+      - name: Require native FUSE io_uring transport (manual qualification)
+        if: matrix.suite == 'mounted-fuse' && inputs.full_native_fuse_uring
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test -f /sys/module/fuse/parameters/enable_uring
+          previous=$(cat /sys/module/fuse/parameters/enable_uring)
+          trap 'printf "%s\n" "$previous" | sudo tee /sys/module/fuse/parameters/enable_uring >/dev/null' EXIT
+          printf 'Y\n' | sudo tee /sys/module/fuse/parameters/enable_uring >/dev/null
+          binary="$PWD/target/release/ci-lib-tests"
+          test -x "$binary"
+          for test in managed_namespace_readonly_fuse_snapshot_mount managed_namespace_writable_fuse_open_unlink_and_reopen mounted_configuration_preserves_open_handles_and_history native_fuse_precise_cache_invalidation; do
+            "$binary" --list | grep -E "::${test}: test$"
+            sudo env RUST_MIN_STACK=8388608 ARGOSFS_FUSE_URING=required timeout 180 "$binary" "$test" --ignored --nocapture
+          done
+          sudo env ARGOSFS_FUSE_URING=required timeout 180 python3 tests/fuse_kernel_writeback.py --binary target/release/argosfs
+          sudo env ARGOSFS_FUSE_URING=required timeout 180 python3 tests/fuse_ordered_acl.py --binary target/release/argosfs
+          sudo env ARGOSFS_FUSE_URING=required timeout 300 python3 scripts/qualification/mounted_crash_recovery.py --binary target/release/argosfs --cycles 12
+
+      - name: Mounted namespace rsync regression (issue 390)
+        if: matrix.suite == 'mounted-fuse'
+        run: |
+          sudo python3 scripts/qualification/large_mounted_namespace.py \
+            --binary target/release/argosfs \
+            --artifacts "$RUNNER_TEMP/argosfs-390" \
+            --entries 2048 --control-entries 256 --min-bytes 80000000
 
       - name: Upload compatibility artifacts
         if: always()
@@ -401,13 +517,18 @@ jobs:
             ${{ runner.temp }}/pjdfstest.log
             ${{ runner.temp }}/pjdfstest.build.log
             target/argosfs-test-artifacts
+            ${{ runner.temp }}/argosfs-390
           if-no-files-found: ignore
 
   retained-validation:
     name: Retained end-to-end validation
+    needs: shared-host-build
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     if: github.event_name != 'workflow_dispatch' || inputs.run_retained_validation == 'true'
+    env:
+      ARGOSFS_CI_PREBUILT: "1"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -415,13 +536,12 @@ jobs:
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
 
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Restore shared debug executables
+        uses: ./.github/actions/restore-host-build
         with:
-          key: retained-validation
+          arch: x86_64
+          profile: debug
+          lib-tests: "true"
 
       - name: Check validation script syntax
         run: python3 -m py_compile scripts/validation/run_full_validation.py scripts/compat/mounted_fuse_ops.py
@@ -540,7 +660,7 @@ jobs:
           ARGOSFS_FUZZ_MAX_LEN: "4096"
           ARGOSFS_FUZZ_RSS_MB: "4096"
         run: |
-          for target in raw_format journal_record metadata_delta paged_metadata journal_recovery erasure_codec; do
+          for target in raw_format metadata_record metadata_tree namespace_transactions metadata_recovery erasure_codec; do
             echo "::group::fuzz $target"
             scripts/ci/run-fuzz.sh "$target" 10 1
             echo "::endgroup::"
@@ -558,8 +678,10 @@ jobs:
 
   performance-validation:
     name: Performance validation
+    needs: shared-host-build
     uses: ./.github/workflows/performance-report.yml
     with:
+      reuse_host_build: true
       mode: quick
       iterations: "3"
 

@@ -3,7 +3,6 @@ use crate::types::EncryptionConfig;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use sha2::{Digest, Sha256};
 use std::fs;
 
 #[cfg(test)]
@@ -133,10 +132,8 @@ fn derive_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32]> {
     argon2
         .hash_password_into(passphrase.as_bytes(), salt, &mut out)
         .map_err(|err| ArgosError::Invalid(format!("key derivation failed: {err}")))?;
-    let mut hasher = Sha256::new();
-    hasher.update(out);
-    hasher.update(b"argosfs-encryption-v1");
-    out.copy_from_slice(&hasher.finalize()[..32]);
+    let key = crate::util::digest_parts(&[&out[..], b"argosfs-encryption-v1"]);
+    out.copy_from_slice(&key);
     Ok(out)
 }
 

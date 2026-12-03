@@ -28,6 +28,12 @@ def rng_for(label: str) -> random.Random:
 
 
 def binary() -> Path:
+    override = os.environ.get("ARGOSFS_EXPERIMENT_BINARY")
+    if override:
+        path = Path(override).resolve()
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f"benchmark binary is not executable: {path}")
+        return path
     release = REPO / "target" / "release" / "argosfs"
     debug = REPO / "target" / "debug" / "argosfs"
     if release.exists():

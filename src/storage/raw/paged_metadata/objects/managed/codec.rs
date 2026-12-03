@@ -1,0 +1,775 @@
+//! Native Reed-Solomon whole-object encoding. The layout descriptor travels
+//! with the current placement, independent of the namespace or old encoding.
+use super::keys::{encoding_epoch, ObjectCipher};
+use super::*;
+use crate::data::crypto;
+use crate::data::erasure::RsCodec;
+use crate::types::{Compression, Shard, StorageTier};
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObjectLayout {
+    pub data_shards: usize,
+    pub parity_shards: usize,
+    pub devices: Vec<String>,
+    pub compression: Compression,
+    pub compression_level: i32,
+    pub tier: StorageTier,
+}
+
+fn layout_id(k: usize, m: usize) -> String {
+    format!("managed-rs-v1:{k}:{m}")
+}
+
+pub(super) fn geometry(encoding: &FileBlock) -> Result<(usize, usize)> {
+    let Some(tail) = encoding.layout_id.strip_prefix("managed-rs-v1:") else {
+        return Err(ArgosError::IncompatibleFormat(
+            "unknown managed object encoding".into(),
+        ));
+    };
+    let (k, m) = tail
+        .split_once(':')
+        .ok_or_else(|| corrupt("invalid managed RS layout"))?;
+    let k: usize = k
+        .parse()
+        .map_err(|_| corrupt("invalid managed RS data count"))?;
+    let m: usize = m
+        .parse()
+        .map_err(|_| corrupt("invalid managed RS parity count"))?;
+    let count = k
+        .checked_add(m)
+        .filter(|n| *n <= MAX_SHARDS)
+        .ok_or_else(|| corrupt("managed RS shard count overflow"))?;
+    if k == 0
+        || count != encoding.shards.len()
+        || layout_id(k, m) != encoding.layout_id
+        || encoding.raw_size == 0
+        || encoding.raw_size > MAX_PAYLOAD
+        || encoding.shard_size == 0
+        || encoding
+            .shard_size
+            .checked_mul(count)
+            .is_none_or(|n| n > MAX_PAYLOAD)
+        || encoding.compressed_size == 0
+        || encoding.compressed_size > encoding.shard_size * k
+        || encoding
+            .shards
+            .iter()
+            .enumerate()
+            .any(|(i, s)| s.slot != i || s.size != encoding.shard_size)
+    {
+        return Err(corrupt("invalid managed RS geometry"));
+    }
+    encoding_epoch(encoding)?;
+    if !encoding.encrypted
+        && (!encoding.nonce_hex.is_empty() || encoding.stripe_id != "managed-rs-v1")
+    {
+        return Err(corrupt("invalid native plaintext encoding identity"));
+    }
+    if encoding.encrypted && encoding.compressed_size <= 16 {
+        return Err(corrupt("truncated encrypted payload"));
+    }
+    Ok((k, m))
+}
+
+pub(super) fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+    encode_with(data, layout, None, ContentDigest::Blake3)
+}
+
+/// Encode one plaintext block. Free-standing so the worker pool needs no
+/// handle to the graph: a plaintext encoding does not depend on the object id,
+/// which is why batched encoding is restricted to plaintext pools. The
+/// placeholder id only feeds the record's field layout, never the bytes.
+fn encode_plaintext(
+    data: &[u8],
+    layout: &ObjectLayout,
+    algorithm: ContentDigest,
+) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+    encode_with(data, layout, None, algorithm)
+}
+fn encode_with(
+    data: &[u8],
+    layout: &ObjectLayout,
+    cipher: Option<&ObjectCipher<'_>>,
+    algorithm: ContentDigest,
+) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+    let k = layout.data_shards;
+    let m = layout.parity_shards;
+    let count = k
+        .checked_add(m)
+        .filter(|n| *n <= MAX_SHARDS)
+        .ok_or_else(|| invalid("invalid managed RS shard count"))?;
+    if data.is_empty()
+        || data.len() > MAX_PAYLOAD
+        || k == 0
+        || layout.devices.len() != count
+        || layout.devices.iter().collect::<BTreeSet<_>>().len() != count
+    {
+        return Err(invalid(
+            "managed RS requires distinct devices and bounded nonempty data",
+        ));
+    }
+    let mut compressed =
+        crate::data::compression::compress(data, layout.compression, layout.compression_level)?;
+    let digest = algorithm.encode(data);
+    let (stripe_id, nonce_hex, encrypted) = if let Some(cipher) = cipher {
+        let (nonce, ciphertext) = crypto::encrypt_with_key(
+            cipher.key,
+            &compressed,
+            &cipher.aad(data.len(), layout.compression, &digest),
+        )?;
+        compressed = ciphertext;
+        (
+            format!("managed-rs-enc-v1:{}", cipher.epoch),
+            hex::encode(nonce),
+            true,
+        )
+    } else {
+        ("managed-rs-v1".into(), String::new(), false)
+    };
+    let shard_size = compressed.len().div_ceil(k);
+    if shard_size
+        .checked_mul(count)
+        .is_none_or(|n| n > MAX_PAYLOAD)
+    {
+        return Err(invalid("encoded object exceeds payload budget"));
+    }
+    let compressed_size = compressed.len();
+    let shards = if k == 1 && m == 0 {
+        // Single-shard objects need neither padding nor a Reed-Solomon copy.
+        vec![compressed]
+    } else {
+        compressed.resize(shard_size * k, 0);
+        let data_shards = compressed
+            .chunks_exact(shard_size)
+            .map(<[u8]>::to_vec)
+            .collect::<Vec<_>>();
+        RsCodec::new(k, m)?.encode(&data_shards)?
+    };
+    // With a single uncompressed plaintext shard the raw and shard
+    // digests cover exactly the same bytes. The allocator independently
+    // verifies the shard hash before staging any ownership.
+    let identity_payload =
+        k == 1 && m == 0 && !encrypted && layout.compression == Compression::None;
+    let encoding = FileBlock {
+        layout_id: layout_id(k, m),
+        stripe_id,
+        raw_offset: 0,
+        raw_size: data.len(),
+        raw_sha256: digest.clone(),
+        codec: layout.compression,
+        encrypted,
+        nonce_hex,
+        compressed_size,
+        shard_size,
+        shards: shards
+            .iter()
+            .enumerate()
+            .map(|(slot, bytes)| Shard {
+                slot,
+                disk_id: layout.devices[slot].clone(),
+                location: None,
+                relpath: Default::default(),
+                sha256: if identity_payload {
+                    digest.clone()
+                } else {
+                    algorithm.encode(bytes)
+                },
+                checksum_block_size: 0,
+                subblock_sha256: Vec::new(),
+                size: bytes.len(),
+            })
+            .collect(),
+        storage_class: layout.tier,
+    };
+    geometry(&encoding)?;
+    Ok((encoding, shards))
+}
+
+fn decode_with(
+    encoding: &FileBlock,
+    shards: Vec<Option<Vec<u8>>>,
+    cipher: Option<&ObjectCipher<'_>>,
+) -> Result<Vec<u8>> {
+    let (k, m) = geometry(encoding)?;
+    if shards.len() != k + m {
+        return Err(corrupt("managed RS shard count mismatch"));
+    }
+    let recovered = RsCodec::reconstruct_cached(k, m, shards)?;
+    for (i, bytes) in recovered.iter().enumerate() {
+        if bytes.len() != encoding.shard_size
+            || !ContentDigest::matches(bytes, &encoding.shards[i].sha256)
+        {
+            return Err(ArgosError::Checksum(
+                "managed RS reconstructed shard mismatch".into(),
+            ));
+        }
+    }
+    decode_data(encoding, recovered.into_iter().take(k).collect(), cipher)
+}
+
+fn decode_data(
+    encoding: &FileBlock,
+    mut shards: Vec<Vec<u8>>,
+    cipher: Option<&ObjectCipher<'_>>,
+) -> Result<Vec<u8>> {
+    let mut compressed = if shards.len() == 1 {
+        shards.pop().unwrap()
+    } else {
+        shards.into_iter().flatten().collect::<Vec<_>>()
+    };
+    compressed.truncate(encoding.compressed_size);
+    if let Some(epoch) = encoding_epoch(encoding)? {
+        let cipher = cipher
+            .filter(|c| c.epoch == epoch)
+            .ok_or_else(|| ArgosError::PermissionDenied("object key epoch is locked".into()))?;
+        let nonce =
+            hex::decode(&encoding.nonce_hex).map_err(|_| corrupt("invalid object nonce"))?;
+        compressed = crypto::decrypt_with_key(
+            cipher.key,
+            &nonce,
+            &compressed,
+            &cipher.aad(encoding.raw_size, encoding.codec, &encoding.raw_sha256),
+        )?;
+    }
+    // Limit decompression by authenticated logical size (including malformed
+    // compressed streams). No unbounded decode_all or size-prefixed LZ4.
+    let data = match encoding.codec {
+        Compression::None => compressed,
+        Compression::Lz4 => {
+            if compressed.len() < 4
+                || u32::from_le_bytes(compressed[..4].try_into().unwrap()) as usize
+                    != encoding.raw_size
+            {
+                return Err(corrupt("managed LZ4 size mismatch"));
+            }
+            lz4_flex::block::decompress(&compressed[4..], encoding.raw_size)
+                .map_err(|_| corrupt("managed LZ4 decode failed"))?
+        }
+        Compression::Zstd => zstd::bulk::decompress(&compressed, encoding.raw_size)
+            .map_err(|_| corrupt("managed Zstd decode failed"))?,
+    };
+    if data.len() != encoding.raw_size || !ContentDigest::matches(&data, &encoding.raw_sha256) {
+        return Err(ArgosError::Checksum(
+            "managed RS object content mismatch".into(),
+        ));
+    }
+    Ok(data)
+}
+
+type EncodeOutcome = Result<(FileBlock, Vec<Vec<u8>>)>;
+
+/// One worker's inbox. A batch is one message, so the per-batch cost is a
+/// single wakeup per worker instead of a lock plus a wakeup per block, which
+/// is what made encode coordination show up as futex waits.
+struct EncodePool {
+    inboxes: Vec<std::sync::mpsc::SyncSender<PoolWork>>,
+    workers: usize,
+}
+
+/// One unit of work: a batch of block bytes plus the shared result table.
+///
+/// The batch owns its input bytes and its layout, and carries no borrowed
+/// pointer. A worker that is still running therefore cannot observe freed
+/// memory regardless of how the submitter returns: dropping the last queued
+/// message or the last `Arc` only releases data the batch itself owns. The
+/// deadline and channel-error paths rely on exactly that, so this must stay
+/// owned even if it costs one copy per block.
+struct PoolWork {
+    /// Each job is (result slot, object id, owned block bytes).
+    jobs: std::sync::Arc<[(usize, u64, Vec<u8>)]>,
+    layout: ObjectLayout,
+    algorithm: ContentDigest,
+    results: std::sync::Arc<std::sync::Mutex<Vec<Option<EncodeOutcome>>>>,
+    next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Counts finished jobs, not workers. A worker that never dequeues its
+    /// batch contributes nothing and cannot satisfy the barrier.
+    completed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl EncodePool {
+    fn new(workers: usize) -> Self {
+        let mut inboxes = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<PoolWork>(4);
+            std::thread::Builder::new()
+                .name("argosfs-encode".into())
+                .spawn(move || {
+                    while let Ok(work) = rx.recv() {
+                        let mut done = 0usize;
+                        loop {
+                            let index =
+                                work.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if index >= work.jobs.len() {
+                                break;
+                            }
+                            let (slot, _id, data) = &work.jobs[index];
+                            let encoded = encode_plaintext(data, &work.layout, work.algorithm);
+                            // Each slot is written exactly once and only read
+                            // after the batch completes, so the lock is held for
+                            // one store, never across hashing.
+                            work.results.lock().expect("encode results")[*slot] = Some(encoded);
+                            done += 1;
+                        }
+                        // Count what this worker actually finished, not the
+                        // batch size, or several workers would each claim the
+                        // whole batch and the submitter would stop early.
+                        work.completed
+                            .fetch_add(done, std::sync::atomic::Ordering::Release);
+                    }
+                })
+                .expect("spawn encode worker");
+            inboxes.push(tx);
+        }
+        Self { inboxes, workers }
+    }
+
+    fn encode(
+        &self,
+        layout: &ObjectLayout,
+        blocks: &[&[u8]],
+        id_seed: u64,
+        encrypted: bool,
+        algorithm: ContentDigest,
+    ) -> Result<Vec<(FileBlock, Vec<Vec<u8>>)>> {
+        let total = blocks.len();
+        // The batch owns a copy of every block. Encoding already produces the
+        // payload copy it returns, so the extra copy here is bounded by the
+        // group size and it buys a hard guarantee: no worker can hold a
+        // pointer into caller memory after this function returns, on the
+        // deadline path or the channel-error path.
+        let work_jobs: std::sync::Arc<[_]> = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, data)| (index, id_seed + index as u64, data.to_vec()))
+            .collect();
+        let results = std::sync::Arc::new(std::sync::Mutex::new(
+            (0..total)
+                .map(|_| None::<EncodeOutcome>)
+                .collect::<Vec<_>>(),
+        ));
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers = self.workers.min(total);
+        let _ = encrypted;
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for sender in self.inboxes.iter().take(workers) {
+            let work = PoolWork {
+                jobs: std::sync::Arc::clone(&work_jobs),
+                layout: layout.clone(),
+                algorithm,
+                results: results.clone(),
+                next: next.clone(),
+                completed: completed.clone(),
+            };
+            sender
+                .send(work)
+                .map_err(|_| ArgosError::Message("encode worker unavailable".into()))?;
+        }
+        // The submitter encodes too. Waiting would put this thread to sleep on
+        // a futex for exactly as long as the batch takes, which showed up as the
+        // largest single item in a write; joining the work removes that wait and
+        // gives the batch one more core on the same batch data.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if index >= total {
+                break;
+            }
+            let (slot, _id, data) = &work_jobs[index];
+            let encoded = encode_plaintext(data, layout, algorithm);
+            results.lock().expect("encode results")[*slot] = Some(encoded);
+            completed.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        while completed.load(std::sync::atomic::Ordering::Acquire) < total {
+            if std::time::Instant::now() > deadline {
+                return Err(ArgosError::Message(
+                    "payload encode workers did not complete".into(),
+                ));
+            }
+            std::thread::yield_now();
+        }
+        let collected = results
+            .lock()
+            .expect("encode results")
+            .drain(..)
+            .map(|slot| slot.expect("encode slot"))
+            .collect();
+        collected
+    }
+}
+
+fn encode_pool() -> &'static EncodePool {
+    static POOL: std::sync::OnceLock<EncodePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        // Sixteen is enough to saturate the hash pipeline for the batch sizes
+        // the write queue forms, and it bounds the resident threads a mount
+        // keeps alive. Above this the extra workers only add idle threads.
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 16);
+        EncodePool::new(workers)
+    })
+}
+
+impl ManagedObjectGraph {
+    pub(super) fn encode_object(
+        &self,
+        id: u64,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+        let cipher = self.write_cipher(id)?;
+        encode_with(
+            data,
+            layout,
+            cipher.as_ref(),
+            ContentDigest::preferred(&self.graph.tree)?,
+        )
+    }
+    pub(super) fn decode_object(
+        &self,
+        id: u64,
+        encoding: &FileBlock,
+        shards: Vec<Option<Vec<u8>>>,
+    ) -> Result<Vec<u8>> {
+        self.decode_object_mode(id, encoding, shards, false)
+    }
+    /// `converting` accepts a plaintext object even though the graph already
+    /// has an active epoch. Only the conversion sweep may do that: it is
+    /// rewriting exactly those objects, and refusing them would make a
+    /// populated pool impossible to encrypt.
+    pub(super) fn decode_object_mode(
+        &self,
+        id: u64,
+        encoding: &FileBlock,
+        shards: Vec<Option<Vec<u8>>>,
+        converting: bool,
+    ) -> Result<Vec<u8>> {
+        let epoch = encoding_epoch(encoding)?;
+        if epoch.is_none() && !converting && self.active_key_epoch()?.is_some() {
+            return Err(corrupt("plaintext object in encrypted graph"));
+        }
+        let cipher = epoch.map(|epoch| self.cipher(id, epoch)).transpose()?;
+        decode_with(encoding, shards, cipher.as_ref())
+    }
+    pub(super) fn stage_native(
+        &self,
+        tx: &mut edit::Edit<'_>,
+        view: &str,
+        key: BlockKey,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<(Object, Vec<Vec<u8>>)> {
+        let (object, payloads) = self.stage_native_record(tx, data, layout)?;
+        tx.replace_mapping(
+            view,
+            key,
+            Some(Mapping {
+                object: object.id,
+                length: object.length,
+            }),
+        )?;
+        Ok((object, payloads))
+    }
+    /// Encode one block without touching the transaction. Pure with respect
+    /// to `&self` apart from the key registry, so independent blocks can be
+    /// encoded concurrently; the caller assigns object IDs afterwards.
+    pub(super) fn preencode(
+        &self,
+        placeholder_id: u64,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+        self.encode_object(placeholder_id, data, layout)
+    }
+
+    /// Encode independent blocks on several threads.
+    ///
+    /// Per-block integrity work is CPU bound and dominated by hashing: on a
+    /// CPU without SHA extensions a single core hashes at roughly 300 MiB/s,
+    /// so a sequential write spends longer in hashing than in the device.
+    /// Encoding is pure with respect to the graph, so the blocks can be
+    /// encoded in parallel and only the transaction-dependent allocation
+    /// stays serial. Results are returned in input order, and a failure is
+    /// reported rather than silently dropped.
+    pub(super) fn preencode_batch(
+        &self,
+        blocks: &[&[u8]],
+        layout: &ObjectLayout,
+        id_seed: u64,
+        encrypted: bool,
+    ) -> Result<Vec<(FileBlock, Vec<Vec<u8>>)>> {
+        if blocks.len() < 2 || encrypted {
+            return blocks
+                .iter()
+                .enumerate()
+                .map(|(index, data)| self.preencode(id_seed + index as u64, data, layout))
+                .collect();
+        }
+        // Scoped threads cost a stack reservation and a wakeup per batch, and
+        // a streaming writer issues many batches. The pool is created once and
+        // reused; each batch is broadcast to the workers and collected by
+        // index, so results stay in input order.
+        let pool = encode_pool();
+        pool.encode(
+            layout,
+            blocks,
+            id_seed,
+            encrypted,
+            ContentDigest::preferred(&self.graph.tree)?,
+        )
+    }
+
+    /// Move an already encoded plaintext block onto its final object ID.
+    ///
+    /// Only the AEAD associated data binds an object ID, so a plaintext
+    /// encoding contains nothing ID-dependent and needs no recomputation. An
+    /// encrypted one binds the ID in its nonce and AAD and must be re-encoded
+    /// by the caller, which is why batched encoding of encrypted pools stays
+    /// on the ordered path.
+    fn rebind_id(&self, encoding: FileBlock, _id: u64) -> Result<FileBlock> {
+        if encoding.encrypted {
+            return Err(ArgosError::Invalid(
+                "encrypted encodings must bind the final object ID".into(),
+            ));
+        }
+        Ok(encoding)
+    }
+
+    /// Stage a block that was already encoded by `preencode_batch`. Assigns
+    /// the real object ID, allocates the extent and records ownership.
+    pub(super) fn stage_preencoded_record(
+        &self,
+        tx: &mut edit::Edit<'_>,
+        data: &[u8],
+        mut encoding: FileBlock,
+        payloads: Vec<Vec<u8>>,
+    ) -> Result<(Object, Vec<Vec<u8>>)> {
+        let id = tx.id()?;
+        // The placeholder ID only fed the cipher nonce/AAD; rewrite it so the
+        // published record matches the assigned object.
+        encoding = self.rebind_id(encoding, id)?;
+        self.ensure_layout_available(&encoding)?;
+        let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads, Some(data))?;
+        self.verify_native_source(id, &encoding, &payloads, data)?;
+        let object = Self::record_verified_placement(tx, id, encoding)?;
+        Ok((object, payloads))
+    }
+
+    pub(super) fn stage_native_record(
+        &self,
+        tx: &mut edit::Edit<'_>,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<(Object, Vec<Vec<u8>>)> {
+        let id = tx.id()?;
+        let (encoding, payloads) = self.encode_object(id, data, layout)?;
+        self.ensure_layout_available(&encoding)?;
+        // prepare_encoding verifies every exact payload buffer and
+        // allocates its extent. The native encoder already has all shards;
+        // invoking the recovery decoder would rehash them and copy them all.
+        let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads, Some(data))?;
+        self.verify_native_source(id, &encoding, &payloads, data)?;
+        let object = Self::record_verified_placement(tx, id, encoding)?;
+        Ok((object, payloads))
+    }
+    /// Verify the native encoding against the exact caller bytes after
+    /// prepare_encoding has verified every shard. This is strictly a
+    /// private construction path; external encodings and degraded reads
+    /// continue to use the full recovery verifier.
+    fn verify_native_source(
+        &self,
+        id: u64,
+        encoding: &FileBlock,
+        payloads: &[Vec<u8>],
+        source: &[u8],
+    ) -> Result<()> {
+        let (k, m) = geometry(encoding)?;
+        verify_placement(encoding)?;
+        if payloads.len() != k + m || encoding.raw_size != source.len() {
+            return Err(corrupt("native encoding source geometry mismatch"));
+        }
+        let epoch = encoding_epoch(encoding)?;
+        if epoch.is_none() && self.active_key_epoch()?.is_some() {
+            return Err(corrupt("plaintext object in encrypted graph"));
+        }
+        if k == 1 && m == 0 && epoch.is_none() && encoding.codec == Compression::None {
+            // The native encoder hashed the source, and prepare_encoding
+            // checked byte equality. The disk readback independently checks
+            // the persisted payload before certification.
+            if payloads[0] != source
+                || encoding.compressed_size != source.len()
+                || encoding.shards[0].sha256 != encoding.raw_sha256
+            {
+                return Err(ArgosError::Checksum(
+                    "native plaintext source mismatch".into(),
+                ));
+            }
+        } else {
+            let cipher = epoch.map(|epoch| self.cipher(id, epoch)).transpose()?;
+            // All encoded shard hashes have already been independently
+            // verified. No shard is missing, so recovery is unnecessary.
+            // Decode the data shards, authenticate the raw digest/AEAD, and
+            // compare exact bytes to the input.
+            let decoded = decode_data(encoding, payloads[..k].to_vec(), cipher.as_ref())?;
+            if decoded != source {
+                return Err(ArgosError::Checksum(
+                    "native decoded source mismatch".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn write_native_with_edit(
+        &mut self,
+        view: &str,
+        key: BlockKey,
+        data: &[u8],
+        layout: &ObjectLayout,
+        namespace_edit: impl FnOnce(&mut edit::Edit<'_>) -> Result<()>,
+    ) -> Result<u64> {
+        self.ensure_data_barrier()?;
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let (object, payloads) = self.stage_native(&mut tx, view, key, data, layout)?;
+        namespace_edit(&mut tx)?;
+        let changes = tx.finish_foreground()?;
+        self.commit_foreground_payloads(
+            changes,
+            std::iter::once((&object.placement.encoding, payloads)),
+        )?;
+        Ok(object.id)
+    }
+    pub fn write_plain(
+        &mut self,
+        view: &str,
+        key: BlockKey,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<u64> {
+        self.write_native_with_edit(view, key, data, layout, |_| Ok(()))
+    }
+    pub fn read_plain(&self, view: &str, key: BlockKey) -> Result<Option<Vec<u8>>> {
+        let Some(object) = self.resolve(view, key)? else {
+            return Ok(None);
+        };
+        let encoding = &object.placement.encoding;
+        let (k, _) = geometry(encoding)?;
+        if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
+            return Err(corrupt("object identity mismatch"));
+        }
+        let mut shards = self.read_shards_mode(encoding, Some(k))?;
+        if shards[..k].iter().all(Option::is_some) {
+            // read_shards_mode has already authenticated the data shard hashes.
+            // Still verify the complete decoded object's digest and AEAD tag.
+            let epoch = encoding_epoch(encoding)?;
+            if epoch.is_none() && self.active_key_epoch()?.is_some() {
+                return Err(corrupt("plaintext object in encrypted graph"));
+            }
+            let cipher = epoch
+                .map(|epoch| self.cipher(object.id, epoch))
+                .transpose()?;
+            if k == 1 && encoding.codec == Compression::None && epoch.is_none() {
+                let data = shards
+                    .swap_remove(0)
+                    .ok_or_else(|| corrupt("missing verified data shard"))?;
+                if encoding.shards[0].sha256 != encoding.raw_sha256
+                    || data.len() != encoding.raw_size
+                    || data.len() != encoding.compressed_size
+                {
+                    return Err(ArgosError::Checksum(
+                        "identity payload digest or size mismatch".into(),
+                    ));
+                }
+                return Ok(Some(data));
+            }
+            shards.truncate(k);
+            return decode_data(
+                encoding,
+                shards.into_iter().map(Option::unwrap).collect(),
+                cipher.as_ref(),
+            )
+            .map(Some);
+        }
+        self.decode_object(object.id, encoding, shards).map(Some)
+    }
+    pub(super) fn reencode_data(
+        &mut self,
+        object: &Object,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<()> {
+        let cipher = self.write_cipher(object.id)?;
+        let (encoding, shards) = encode_with(
+            data,
+            layout,
+            cipher.as_ref(),
+            ContentDigest::parse(&object.digest)?,
+        )?;
+        // The native codec authenticates the staged data before handing
+        // it to the private placement publisher. Allocation modifies only
+        // physical addresses, which are intentionally outside object AAD.
+        let verified = self.decode_object(
+            object.id,
+            &encoding,
+            shards.iter().cloned().map(Some).collect(),
+        )?;
+        self.relocate_inner(
+            object.id,
+            object.placement.revision,
+            encoding,
+            &shards,
+            |_, _| Ok(verified),
+        )
+    }
+    pub fn reencode(&mut self, view: &str, key: BlockKey, layout: &ObjectLayout) -> Result<()> {
+        let object = self
+            .resolve(view, key)?
+            .ok_or_else(|| ArgosError::NotFound("object mapping".into()))?;
+        let data = self
+            .read_plain(view, key)?
+            .ok_or_else(|| corrupt("object mapping disappeared"))?;
+        self.reencode_data(&object, &data, layout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn encrypted_object_aad_rejects_cross_object_and_cross_pool_replay() {
+        let key = [37; 32];
+        let layout = ObjectLayout {
+            data_shards: 1,
+            parity_shards: 1,
+            devices: vec!["a".into(), "b".into()],
+            compression: Compression::Lz4,
+            compression_level: 0,
+            tier: StorageTier::Warm,
+        };
+        let cipher = ObjectCipher {
+            pool: [1; 16],
+            id: 9,
+            epoch: 1,
+            key: &key,
+        };
+        let data = b"content authenticated to immutable object identity";
+        let (encoding, shards) =
+            encode_with(data, &layout, Some(&cipher), ContentDigest::Blake3).unwrap();
+        let shards = || shards.iter().cloned().map(Some).collect();
+        assert_eq!(
+            decode_with(&encoding, shards(), Some(&cipher)).unwrap(),
+            data
+        );
+        for wrong in [
+            ObjectCipher {
+                pool: [2; 16],
+                ..cipher
+            },
+            ObjectCipher { id: 10, ..cipher },
+            ObjectCipher { epoch: 2, ..cipher },
+        ] {
+            assert!(decode_with(&encoding, shards(), Some(&wrong)).is_err());
+        }
+        assert!(decode_with(&encoding, shards(), None).is_err());
+    }
+}

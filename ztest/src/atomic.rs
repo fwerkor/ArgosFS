@@ -1,11 +1,11 @@
 //! Crash consistency of mutable namespace transactions. A rename replacing
 //! an existing destination or an unlink has precisely two legal pre-sync
 //! states; once sync returns the new state is mandatory.
+use crate::certified::{self, verify_clean};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats, RecoveryFault};
-use crate::invariants::verify_clean;
 use anyhow::{ensure, Context, Result};
 use argosfs::storage::backend::StorageBackend;
-use argosfs::{ArgosError, ArgosFs};
+use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -90,7 +90,7 @@ pub fn worker(config: MutationConfig) -> Result<()> {
         }),
     );
     let handle = backend.clone();
-    let fs = ArgosFs::open_loop_with_backend(&config.images, true, move |inner| {
+    let fs = certified::open_with_backend(&config.images, move |inner| {
         handle.set_inner(inner);
         handle.clone() as Arc<dyn StorageBackend>
     })?;
@@ -123,10 +123,10 @@ pub fn worker(config: MutationConfig) -> Result<()> {
                 fs.setxattr_inode(fs.resolve_path(SOURCE, true)?, "user.atomic", REPLACEMENT)?
             }
             WorkerAction::Reshape { k, m } => {
-                fs.reshape_layout(k, m, Some(1))?;
+                certified::reshape(&fs, k, m)?;
             }
             WorkerAction::RebalanceMember { id } => {
-                fs.rebalance_member(&id, 8)?;
+                certified::rebalance(&fs, Some(&id), 8)?;
             }
         }
         fs.sync()?;
@@ -157,7 +157,7 @@ pub fn worker(config: MutationConfig) -> Result<()> {
     let tmp = config.synced.with_extension("sync-tmp");
     let boundaries = backend.finish_boundary();
     let ack = SyncAck {
-        txid: fs.metadata_snapshot().txid,
+        txid: fs.txid(),
         boundaries,
     };
     let mut file = File::create(&tmp)?;
@@ -254,7 +254,7 @@ fn run_observed(
     Ok((injected, synced))
 }
 
-fn present(fs: &ArgosFs, path: &str) -> Result<Option<(u64, Vec<u8>)>> {
+fn present(fs: &Volume, path: &str) -> Result<Option<(u64, Vec<u8>)>> {
     match fs.resolve_path(path, false) {
         Ok(ino) => Ok(Some((ino, fs.read_file(path, false)?))),
         Err(ArgosError::NotFound(_)) => Ok(None),
@@ -263,24 +263,24 @@ fn present(fs: &ArgosFs, path: &str) -> Result<Option<(u64, Vec<u8>)>> {
 }
 
 struct Observation {
-    fs: ArgosFs,
+    fs: Volume,
     interrupted: bool,
     boundaries: Option<u64>,
 }
 
 pub fn exercise(
-    fs: ArgosFs,
+    fs: Volume,
     images: &[PathBuf],
     dir: &Path,
     index: usize,
     operation: Mutation,
     cut: u64,
-) -> Result<ArgosFs> {
+) -> Result<Volume> {
     Ok(exercise_observed(fs, images, dir, index, operation, cut)?.fs)
 }
 
 fn exercise_observed(
-    fs: ArgosFs,
+    fs: Volume,
     images: &[PathBuf],
     dir: &Path,
     index: usize,
@@ -299,7 +299,7 @@ struct Prepared {
     clock_seconds: u64,
 }
 
-fn prepare(fs: ArgosFs, operation: Mutation) -> Result<Prepared> {
+fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
     let initial = if matches!(operation, Mutation::Range | Mutation::Truncate) {
         payload()
     } else {
@@ -317,9 +317,8 @@ fn prepare(fs: ArgosFs, operation: Mutation) -> Result<Prepared> {
         OsStr::new("atomic-anchor"),
     )?;
     fs.sync()?;
-    let meta = fs.metadata_snapshot();
-    let before_txid = meta.txid;
-    let clock_seconds = (meta.updated_at as u64).saturating_add(1);
+    let before_txid = fs.txid();
+    let clock_seconds = (argosfs::util::now_f64() as u64).saturating_add(1);
     drop(fs);
     Ok(Prepared {
         initial,
@@ -358,7 +357,7 @@ fn exercise_prepared(
     )?;
     let synced = ack.map(|a| a.txid);
     let boundaries = ack.map(|a| a.boundaries);
-    let fs = ArgosFs::open_loop(images, true)?;
+    let fs = certified::open(images)?;
     let old_source = Some((source, initial.clone()));
     let old_target = Some((target, OLD.to_vec()));
     let mut new_source = old_source.clone();
@@ -391,7 +390,7 @@ fn exercise_prepared(
         Mutation::Quota => new_quota = Some(65536),
         Mutation::Xattr => new_xattr = REPLACEMENT.to_vec(),
     }
-    let observe = |fs: &ArgosFs| -> Result<_> {
+    let observe = |fs: &Volume| -> Result<_> {
         Ok((
             present(fs, SOURCE)?,
             present(fs, TARGET)?,
@@ -420,13 +419,13 @@ fn exercise_prepared(
         "mixed or rolled-back transaction: {operation:?} cut {cut}"
     );
     ensure!(
-        fs.metadata_snapshot().txid >= synced.unwrap_or(before_txid).max(before_txid),
+        fs.txid() >= synced.unwrap_or(before_txid).max(before_txid),
         "durable transaction ID regressed"
     );
 
     // A crash can leave reclaimable allocations, but must not lose any
     // reachable state or leave corrupt structure after repair.
-    let scrub = fs.scrub()?;
+    let scrub = certified::scrub(&fs, true)?;
     ensure!(
         scrub.errors.is_empty() && scrub.unrecoverable_files == 0,
         "mutation recovery scrub: {:?}",
@@ -437,7 +436,7 @@ fn exercise_prepared(
     ensure!(observe(&fs)? == found, "scrub changed transaction state");
     drop(fs);
 
-    let fs = ArgosFs::open_loop(images, true).context("reopen after mutation recovery")?;
+    let fs = certified::open(images).context("reopen after mutation recovery")?;
     ensure!(observe(&fs)? == found, "recovery was not durable");
     if found.0.is_some() {
         fs.unlink_path(SOURCE)?;
@@ -458,7 +457,7 @@ fn exercise_prepared(
 
 /// Each trial restores the same synchronized image fixture, avoiding state
 /// left by earlier cuts and irrelevant changes in serialized metadata layout.
-pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutation]) -> Result<()> {
+pub fn sweep(dir: &Path, max_boundaries: u64, operations: &[Mutation]) -> Result<()> {
     use argosfs::types::{Compression, VolumeConfig};
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -486,12 +485,7 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
             l2_cache_bytes: 0,
             ..VolumeConfig::default()
         };
-        let create = if paged {
-            ArgosFs::create_loop_paged
-        } else {
-            ArgosFs::create_loop_legacy
-        };
-        let fs = create(&images, config, 64 * 1024 * 1024, "ztest-sweep", false)?;
+        let fs = certified::create(&images, config, 128 * 1024 * 1024, "ztest-sweep")?;
         let prepared = prepare(fs, operation)?;
         fs::rename(&active, &template)?;
         let trial = |cut: u64, name: &str| -> Result<(bool, Option<u64>)> {
@@ -573,6 +567,6 @@ pub fn sweep(dir: &Path, paged: bool, max_boundaries: u64, operations: &[Mutatio
         fs::remove_dir_all(&template)?;
         eprintln!("ztest sweep: {operation:?}: {count} cut points passed");
     }
-    println!("ztest sweep: {total} observed cuts, paged={paged}");
+    println!("ztest sweep: {total} observed certified cuts");
     Ok(())
 }

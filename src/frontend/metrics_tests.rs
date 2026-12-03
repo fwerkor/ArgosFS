@@ -1,52 +1,102 @@
 use super::*;
-use crate::types::VolumeConfig;
-use std::net::Shutdown;
+use crate::BackendKind;
 use tempfile::tempdir;
 
-fn volume() -> ArgosFs {
+fn fixture() -> (tempfile::TempDir, Vec<std::path::PathBuf>, Volume) {
     let dir = tempdir().unwrap();
-    let path = dir.keep();
-    ArgosFs::create(
-        &path,
-        VolumeConfig {
-            k: 1,
-            m: 0,
-            ..VolumeConfig::default()
-        },
-        1,
-        false,
-    )
-    .unwrap()
+    let paths = (0..3)
+        .map(|i| {
+            let p = dir.path().join(format!("{i}.img"));
+            std::fs::File::create(&p)
+                .unwrap()
+                .set_len(128 * 1024 * 1024)
+                .unwrap();
+            p
+        })
+        .collect::<Vec<_>>();
+    let fs = Volume::format(BackendKind::LoopBlock, &paths, 2, 1, "metrics").unwrap();
+    (dir, paths, fs)
 }
-
-fn request(volume: &ArgosFs, request: &[u8]) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let request = request.to_vec();
-    let client = thread::spawn(move || {
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream.write_all(&request).unwrap();
-        stream.shutdown(Shutdown::Write).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        response
-    });
-    let (mut server, _) = listener.accept().unwrap();
-    handle_client(volume, &mut server).unwrap();
-    drop(server);
-    client.join().unwrap()
+fn request(address: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut body = String::new();
+    stream.read_to_string(&mut body).unwrap();
+    body
 }
-
 #[test]
-fn rendered_metrics_include_help_types_and_disk_series_once() {
-    let volume = volume();
-    let output = render(&volume);
-    assert!(output.contains("# HELP argosfs_txid"));
-    assert!(output.contains("# TYPE argosfs_txid gauge"));
-    assert!(output.contains("argosfs_files"));
-    assert!(output.contains("argosfs_encryption_enabled 0"));
-    assert!(output.contains("argosfs_disk_used_bytes{disk=\"disk-"));
-    assert_eq!(output.matches("# HELP argosfs_disk_used_bytes").count(), 1);
+fn certified_metrics_have_live_authenticated_health_and_capacity() {
+    let (_dir, _paths, fs) = fixture();
+    fs.write_file("/payload", b"payload", 0o600).unwrap();
+    fs.transact(|p| {
+        p.set_member_health("disk-0000", |h| {
+            h.io_errors = 7;
+            h.pending_sectors = 9;
+        })
+    })
+    .unwrap();
+    let text = render(&fs).unwrap();
+    assert!(text.contains(&format!("argosfs_txid {}\n", fs.txid())));
+    assert!(text.contains("argosfs_encryption_enabled 0"));
+    assert!(text.contains("argosfs_disk_io_errors{disk=\"disk-0000\"} 7"));
+    assert!(text.contains("argosfs_disk_pending_sectors{disk=\"disk-0000\"} 9"));
+    assert_eq!(text.matches("# HELP argosfs_disk_used_bytes").count(), 1);
+}
+#[test]
+fn certified_server_http_bind_conflict_and_lease_lifetime() {
+    let (_dir, paths, fs) = fixture();
+    let server = MountedMetricsServer::start(&fs, "127.0.0.1:0").unwrap();
+    let addr = server.local_addr();
+    assert!(MountedMetricsServer::start(&fs, &addr.to_string()).is_err());
+    for path in ["/", "/metrics"] {
+        let response = request(addr, path);
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.contains("argosfs_txid"));
+    }
+    assert!(request(addr, "/not-found").starts_with("HTTP/1.1 404"));
+    // The default scrape must not run the exhaustive tier/namespace audit.
+    assert!(!request(addr, "/metrics").contains("argosfs_tier_inodes"));
+    let full = request(addr, "/metrics/full");
+    assert!(full.starts_with("HTTP/1.1 200 OK"));
+    assert!(full.contains("argosfs_tier_inodes"));
+    fs.write_file("/next", b"data", 0o600).unwrap();
+    assert!(request(addr, "/metrics").contains(&format!("argosfs_txid {}\n", fs.txid())));
+    drop(fs);
+    assert!(Volume::open(BackendKind::LoopBlock, &paths, false).is_err());
+    drop(server);
+    assert!(TcpStream::connect(addr).is_err());
+    Volume::open(BackendKind::LoopBlock, &paths, false).unwrap();
+}
+#[test]
+fn mount_counters_export_independent_success_and_failure_totals() {
+    let text = render_managed_counters(ManagedMountCounters {
+        write_transactions: 4,
+        grouped_writes: 9,
+        write_errors: 2,
+        sync_requests: 5,
+        sync_errors: 1,
+        kernel_writeback: true,
+        deferred_metadata: true,
+        filesystem_wide_sync: false,
+        ..Default::default()
+    });
+    for expected in [
+        "argosfs_write_transactions_total 4",
+        "argosfs_grouped_writes_total 9",
+        "argosfs_write_transaction_errors_total 2",
+        "argosfs_sync_requests_total 5",
+        "argosfs_sync_errors_total 1",
+        "argosfs_kernel_writeback_enabled 1",
+        "argosfs_metadata_deferred_enabled 1",
+        "argosfs_filesystem_wide_sync_available 0",
+    ] {
+        assert!(text.contains(expected), "{expected}");
+    }
 }
 
 #[test]
@@ -63,253 +113,4 @@ fn metric_emitter_escapes_labels_and_deduplicates_metadata() {
     assert!(output.contains("sample_metric 2.5"));
     assert_eq!(escape_label_value("plain"), "plain");
     assert_eq!(escape_label_value("\\\"\n"), "\\\\\\\"\\n");
-}
-
-#[test]
-fn http_handler_serves_metrics_root_and_not_found() {
-    let volume = volume();
-    for path in ["/metrics", "/"] {
-        let response = request(
-            &volume,
-            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
-        );
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("Content-Type: text/plain; version=0.0.4"));
-        assert!(response.contains("argosfs_txid"));
-    }
-
-    let response = request(&volume, b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    assert!(response.starts_with("HTTP/1.1 404 Not Found"));
-    assert!(response.ends_with("# unsupported path\n"));
-
-    let response = request(&volume, b"\xff\xfe\r\n\r\n");
-    assert!(response.starts_with("HTTP/1.1 404 Not Found"));
-}
-
-#[test]
-fn metrics_server_reports_bind_errors() {
-    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = occupied.local_addr().unwrap();
-    let error = serve(volume(), &address.to_string()).unwrap_err();
-    assert!(matches!(error, crate::error::ArgosError::Io(_)));
-}
-
-#[test]
-fn commit_only_metrics_are_available_during_metadata_write_lock() {
-    let volume = volume();
-    let snapshot = volume.commit_metrics().snapshots().collect::<Vec<_>>();
-    assert!(snapshot.iter().all(|(_, counters)| counters.count == 0));
-    volume.test_with_metadata_write_lock(|| {
-        let output = render_commit_metrics(&volume);
-        assert!(output
-            .contains("argosfs_commit_phase_duration_seconds_count{phase=\"group_commit\"} 0"));
-        assert!(output.contains("# TYPE argosfs_commit_phase_duration_seconds_sum counter"));
-        assert!(!output.contains("argosfs_files"));
-        let response = request(
-            &volume,
-            b"GET /commit-metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
-        );
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("phase=\"sync_lock_hold\""));
-    });
-}
-
-#[test]
-fn commit_metrics_are_shared_across_cloned_handles() {
-    let volume = volume();
-    volume.commit_metrics().observe(
-        crate::commit_metrics::CommitPhase::GroupCommit,
-        Duration::from_millis(25),
-    );
-    let clone = volume.clone();
-    let output = render_commit_metrics(&clone);
-    assert!(
-        output.contains("argosfs_commit_phase_duration_seconds_count{phase=\"group_commit\"} 1")
-    );
-    assert!(
-        output.contains("argosfs_commit_phase_duration_seconds_sum{phase=\"group_commit\"} 0.025")
-    );
-}
-
-#[test]
-fn mounted_metrics_server_shares_live_counters_and_releases_listener() {
-    let volume = volume();
-    let server = MountedMetricsServer::start(&volume, "127.0.0.1:0").unwrap();
-    let address = server.local_addr();
-    volume.commit_metrics().observe(
-        crate::commit_metrics::CommitPhase::Journal,
-        Duration::from_millis(42),
-    );
-    volume.test_with_metadata_write_lock(|| {
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream
-            .write_all(b"GET /commit-metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
-        stream.shutdown(Shutdown::Write).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(
-            response.contains("argosfs_commit_phase_duration_seconds_count{phase=\"journal\"} 1")
-        );
-    });
-    drop(server);
-    assert!(TcpListener::bind(address).is_ok());
-}
-
-#[test]
-fn commit_metrics_expose_member_labels_during_global_writer_stalls() {
-    let volume = volume();
-    {
-        let _checkpoint = volume.commit_metrics().member_timer(
-            crate::commit_metrics::CommitPhase::CheckpointMemberIo,
-            "disk-0009",
-        );
-    }
-    volume.test_with_metadata_write_lock(|| {
-        let output = render_commit_metrics(&volume);
-        assert!(output.contains(
-            "argosfs_commit_phase_duration_seconds_count{phase=\"checkpoint_member_io\",disk=\"disk-0009\"} 1"
-        ));
-        assert!(output.contains(
-            "argosfs_commit_phase_duration_seconds_count{phase=\"checkpoint_member_io\"} 1"
-        ));
-        assert!(output.contains("phase=\"journal_quorum\""));
-        assert!(output.contains("phase=\"journal_flush\""));
-        assert!(output.contains("phase=\"journal_tip\""));
-        assert_eq!(output.matches("# HELP argosfs_commit_phase_duration_seconds_count").count(), 1);
-    });
-}
-
-#[test]
-fn mounted_server_drains_inflight_clients_before_unmount_returns() {
-    let volume = volume();
-    let server = MountedMetricsServer::start(&volume, "127.0.0.1:0").unwrap();
-    let address = server.local_addr();
-    let mut client = TcpStream::connect(address).unwrap();
-    // Leave a connected client blocked in its request read. The listener
-    // accepts independently and shutdown must wait for that worker.
-    thread::sleep(Duration::from_millis(100));
-    let (finished_tx, finished_rx) = mpsc::channel();
-    let shutdown = thread::spawn(move || {
-        drop(server);
-        finished_tx.send(()).unwrap();
-    });
-    assert!(matches!(
-        finished_rx.recv_timeout(Duration::from_millis(100)),
-        Err(RecvTimeoutError::Timeout)
-    ));
-    client
-        .write_all(b"GET /commit-metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .unwrap();
-    client.shutdown(Shutdown::Write).unwrap();
-    let mut response = String::new();
-    client.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200 OK"));
-    assert!(finished_rx.recv_timeout(Duration::from_secs(3)).is_ok());
-    shutdown.join().unwrap();
-    assert!(TcpListener::bind(address).is_ok());
-}
-
-#[test]
-fn data_plane_byte_counters_are_live_and_scrapable_without_metadata_lock() {
-    let volume = volume();
-    volume.commit_metrics().add_data_plane_bytes(
-        crate::commit_metrics::DataPlaneByteKind::RangeAccepted,
-        1024,
-    );
-    volume.commit_metrics().add_data_plane_bytes(
-        crate::commit_metrics::DataPlaneByteKind::ShardPayloadWritten,
-        2048,
-    );
-    volume.test_with_metadata_write_lock(|| {
-        let output = render_commit_metrics(&volume);
-        assert!(output.contains("argosfs_data_plane_bytes_total{kind=\"range_accepted\"} 1024"));
-        assert!(output.contains("argosfs_data_plane_bytes_total{kind=\"range_aligned_append\"} 0"));
-        assert!(
-            output.contains("argosfs_data_plane_bytes_total{kind=\"shard_payload_written\"} 2048")
-        );
-        assert_eq!(
-            output
-                .matches("# TYPE argosfs_data_plane_bytes_total counter")
-                .count(),
-            1
-        );
-        assert!(output.contains("argosfs_writeback_flushes_total{reason=\"read_fallback\"} 0"));
-        assert!(output.contains("argosfs_writeback_flush_errors_total{reason=\"sync\"} 0"));
-        assert!(output.contains(
-            "argosfs_writeback_flush_duration_seconds_bucket{reason=\"sync\",le=\"+Inf\"} 0"
-        ));
-        let clone = volume.clone();
-        assert!(render_commit_metrics(&clone).contains("kind=\"range_accepted\"} 1024"));
-    });
-}
-
-#[test]
-fn raw_checkpoint_causes_and_write_bytes_are_exposed_without_metadata_lock() {
-    use crate::commit_metrics::{CheckpointReason, RawWriteKind};
-    let volume = volume();
-    let metrics = volume.commit_metrics();
-    metrics.add_raw_write_bytes(RawWriteKind::Checkpoint, 8192);
-    metrics.add_raw_write_bytes(RawWriteKind::Journal, 1024);
-    metrics.record_checkpoint_reason(CheckpointReason::JournalRollover);
-    metrics.record_rollover_member_strategy(3, 1);
-    metrics.record_checkpoint_cow_bytes(8192, 4096);
-    volume.test_with_metadata_write_lock(|| {
-        let output = render_commit_metrics(&volume);
-        assert!(output.contains("argosfs_raw_metadata_write_bytes_total{kind=\"checkpoint\"} 8192"));
-        assert!(output.contains("argosfs_raw_metadata_write_bytes_total{kind=\"journal\"} 1024"));
-        assert!(output.contains("argosfs_raw_metadata_write_bytes_total{kind=\"clean_state\"} 0"));
-        assert!(output.contains("argosfs_checkpoint_reason_total{reason=\"journal_rollover\"} 1"));
-        assert!(output.contains("argosfs_checkpoint_cow_bytes_total{kind=\"target_bytes_read\"} 8192"));
-        assert!(output.contains("argosfs_checkpoint_cow_bytes_total{kind=\"reused_bytes\"} 4096"));
-        assert!(output.contains("argosfs_checkpoint_rollover_member_strategy_total{strategy=\"verified_single_slot\"} 3"));
-        assert!(output.contains("argosfs_checkpoint_rollover_member_strategy_total{strategy=\"conservative_dual_slot\"} 1"));
-        assert!(output.contains("argosfs_checkpoint_reason_total{reason=\"recovery_or_format\"} 0"));
-    });
-}
-
-#[test]
-fn writeback_flush_latency_histogram_is_cumulative_and_counts_failures() {
-    use crate::commit_metrics::{CommitMetrics, WritebackFlushReason};
-    let metrics = CommitMetrics::default();
-    metrics.record_writeback_flush(WritebackFlushReason::Sync, true, Duration::from_millis(1));
-    metrics.record_writeback_flush(WritebackFlushReason::Sync, false, Duration::from_millis(5));
-    metrics.record_writeback_flush(
-        WritebackFlushReason::Release,
-        true,
-        Duration::from_millis(9),
-    );
-    let (reason, buckets, ns) = metrics
-        .writeback_flush_duration_snapshots()
-        .find(|(name, _, _)| *name == "sync")
-        .unwrap();
-    assert_eq!(reason, "sync");
-    assert_eq!(buckets[0], 1); // <= 1 ms
-    assert_eq!(buckets[2], 1); // <= 4 ms
-    assert_eq!(buckets[3], 2); // <= 8 ms
-    assert_eq!(*buckets.last().unwrap(), 2); // +Inf
-    assert_eq!(ns, 6_000_000);
-    assert_eq!(
-        metrics
-            .writeback_flush_snapshots()
-            .find(|(name, _, _)| *name == "sync")
-            .unwrap(),
-        ("sync", 2, 1)
-    );
-}
-
-#[test]
-fn read_cache_counters_are_scrapable_with_metadata_write_lock_held() {
-    let volume = volume();
-    volume.test_with_metadata_write_lock(|| {
-        let output = render_commit_metrics(&volume);
-        assert!(output.contains("argosfs_read_cache_requests_total{result=\"memory_hit\"} 0"));
-        assert!(output.contains("argosfs_read_cache_requests_total{result=\"l2_hit\"} 0"));
-        assert!(output.contains("argosfs_read_cache_direct_copy_bytes_total 0"));
-        assert!(output.contains("argosfs_read_cache_l2_read_bytes_total 0"));
-    });
 }

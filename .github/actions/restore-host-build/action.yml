@@ -1,0 +1,41 @@
+name: Restore shared host executables
+description: Restore executable-only artifacts from the current workflow run
+inputs:
+  arch:
+    description: Architecture of the producer
+    required: true
+  profile:
+    description: Cargo profile or ztest
+    required: true
+  lib-tests:
+    description: Also restore the matching library test executable
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: ci-host-${{ inputs.arch }}-${{ inputs.profile }}
+        path: ${{ runner.temp }}/ci-host-${{ inputs.profile }}
+    - shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        tar -xzf "$RUNNER_TEMP/ci-host-$PROFILE/host-build.tar.gz" -C "$GITHUB_WORKSPACE"
+        if [[ "$PROFILE" == ztest ]]; then
+          test -x ztest/target/release/argosfs-ztest
+        else
+          test -x "target/$PROFILE/argosfs"
+        fi
+    - if: inputs.lib-tests == 'true'
+      uses: actions/download-artifact@v8
+      with:
+        name: ci-host-${{ inputs.arch }}-${{ inputs.profile }}-lib-tests
+        path: ${{ runner.temp }}/ci-host-${{ inputs.profile }}
+    - if: inputs.lib-tests == 'true'
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        tar -xzf "$RUNNER_TEMP/ci-host-$PROFILE/lib-tests.tar.gz" -C "$GITHUB_WORKSPACE"
+        test -x "target/$PROFILE/ci-lib-tests"

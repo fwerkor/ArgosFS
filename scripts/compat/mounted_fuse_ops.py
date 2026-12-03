@@ -316,18 +316,14 @@ def check_non_utf8(root):
     log("passed", "non-utf8-filenames")
 
 
-def renameat2_noreplace(src, dst):
-    if not sys.platform.startswith("linux"):
-        return errno.ENOSYS
+def renameat2(src, dst, flags):
     libc = ctypes.CDLL(None, use_errno=True)
-    syscall = libc.syscall
-    syscall.restype = ctypes.c_long
-    syscall.argtypes = [ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    SYS_renameat2 = 316 if ctypes.sizeof(ctypes.c_void_p) == 8 else 353
-    ret = syscall(SYS_renameat2, -100, src, -100, dst, 1)
-    if ret == 0:
-        return 0
-    return ctypes.get_errno()
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise AssertionError("renameat2 libc wrapper required for Linux qualification")
+    rename.restype = ctypes.c_int
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    return 0 if rename(-100, src, -100, dst, flags) == 0 else ctypes.get_errno()
 
 
 def check_rename(root):
@@ -347,16 +343,23 @@ def check_rename(root):
         f.write(b"src")
     with open(nr_dst, "wb") as f:
         f.write(b"dst")
-    err = renameat2_noreplace(nr_src, nr_dst)
-    if err == errno.EEXIST:
-        require(os.path.exists(nr_src), "RENAME_NOREPLACE removed source on EEXIST")
-        with open(nr_dst, "rb") as f:
-            require(f.read() == b"dst", "RENAME_NOREPLACE overwrote destination")
-        log("passed", "rename-noreplace")
-    elif err in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
-        log("skipped", "rename-noreplace", f"renameat2 unsupported errno={err}")
-    else:
-        raise AssertionError(f"unexpected RENAME_NOREPLACE errno={err}")
+    err = renameat2(nr_src, nr_dst, 1)
+    require(err == errno.EEXIST, f"RENAME_NOREPLACE returned {err}")
+    require(os.path.exists(nr_src), "RENAME_NOREPLACE removed source on EEXIST")
+    with open(nr_dst, "rb") as f:
+        require(f.read() == b"dst", "RENAME_NOREPLACE overwrote destination")
+    log("passed", "rename-noreplace")
+    left_ino = os.stat(nr_src).st_ino
+    right_ino = os.stat(nr_dst).st_ino
+    err = renameat2(nr_src, nr_dst, 2)
+    require(err == 0, f"RENAME_EXCHANGE returned {err}")
+    require(os.stat(nr_src).st_ino == right_ino and os.stat(nr_dst).st_ino == left_ino,
+            "RENAME_EXCHANGE did not preserve inode identities")
+    with open(nr_src, "rb") as f:
+        require(f.read() == b"dst", "RENAME_EXCHANGE lost right payload")
+    with open(nr_dst, "rb") as f:
+        require(f.read() == b"src", "RENAME_EXCHANGE lost left payload")
+    log("passed", "rename-exchange")
 
     log("passed", "rename-overwrite")
 
@@ -631,7 +634,7 @@ def check_statfs_during_concurrent_sync_writes(root):
         for tid in os.listdir(task_dir):
             with open(f"{task_dir}/{tid}/comm", encoding="utf-8") as comm:
                 name = comm.read().strip()
-            if name.startswith("fuser-"):
+            if name.startswith("argosfs-fuse-") and name.removeprefix("argosfs-fuse-").isdigit():
                 workers.add(name)
         require(
             len(workers) >= 4,
@@ -676,6 +679,35 @@ def check_statfs_during_concurrent_sync_writes(root):
     log("passed", "statfs-under-parallel-sync-write", f"max_latency_sec={max(latencies):.3f}")
 
 
+def check_negative_dentry_coherence(root):
+    # Populate negative dentries, then exercise the kernel's invalidation
+    # on every namespace operation that can replace them.
+    first = path(root, b"negative-cache-first")
+    second = path(root, b"negative-cache-second")
+    linked = path(root, b"negative-cache-link")
+    directory = path(root, b"negative-cache-dir")
+    for name in (first, second, linked, directory):
+        require(not os.path.lexists(name), "unexpected existing negative-cache fixture")
+        require(not os.path.lexists(name), "inconsistent cached miss")
+    with open(first, "wb") as f:
+        f.write(b"negative cache coherence")
+    require(os.path.isfile(first), "cached miss survived create")
+    os.rename(first, second)
+    require(not os.path.lexists(first) and os.path.isfile(second), "rename left stale dentry")
+    os.link(second, linked)
+    require(os.stat(second).st_ino == os.stat(linked).st_ino, "cached miss survived link")
+    os.mkdir(directory)
+    require(os.path.isdir(directory), "cached miss survived mkdir")
+    os.unlink(linked)
+    require(not os.path.lexists(linked), "unlink left stale positive dentry")
+    os.symlink(b"negative-cache-second", linked)
+    require(os.path.islink(linked), "cached miss survived symlink")
+    os.unlink(linked)
+    os.unlink(second)
+    os.rmdir(directory)
+    require(not os.path.lexists(directory), "rmdir left stale positive dentry")
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(f"usage: {sys.argv[0]} MOUNTPOINT")
@@ -685,6 +717,7 @@ def main():
 
     checks = [
         check_file_io,
+        check_negative_dentry_coherence,
         check_metadata,
         check_xattrs,
         check_xattr_lifecycle,

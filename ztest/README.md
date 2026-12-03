@@ -9,9 +9,7 @@ It is intentionally a separate, workspace-excluded package. Nothing outside the
 small `#[doc(hidden)]` backend-open hook in ArgosFS needs to know it exists, so
 the harness can move to its own repository or distribution package later.
 
-Fresh test pools use paged metadata by default. Pass `run --legacy-metadata`
-to exercise the original checkpoint/journal format; `--paged-metadata`
-remains an explicit selection of the default.
+All test pools use the production certified metadata engine. No alternate format is selected.
 
 ## What it injects
 
@@ -67,7 +65,7 @@ indeterminate EIO-after-write events are not counted, so a recovery failure
 within the parity budget still aborts the run.
 
 The oracle is an epoch manifest stored **outside** the pool. An epoch is
-published only after `ArgosFs::sync()` succeeds. A crash during the next epoch
+published only after `Volume::sync()` succeeds. A crash during the next epoch
 therefore leaves the previous oracle intact, and extra uncommitted files are
 allowed. Oracle publication happens before old-epoch deletion, so a crash in
 the cleanup window can leave extra files but never a missing committed file.
@@ -89,6 +87,17 @@ Fast smoke run:
 cargo run --release -- run --cycles 2 --min-faults 1 --no-parity-drill
 ```
 
+For a time-based stress campaign, add `--duration-secs 1800`. The same pool
+continues through crash/recovery cycles until both the elapsed time and the
+minimum `--cycles` count are reached. The current cycle and the final parity
+drill must complete successfully; hitting a deadline never counts as a pass.
+Use `--profile` to select the tested topology, compression and encryption.
+Weekly CI assigns independent 30-minute campaigns to each seed/profile for
+model and crash workloads, and to the mixed workload. Model and mixed
+campaigns complete whole iterations with fresh replayable seeds; crash
+campaigns retain the same pool throughout. Deterministic boundary sweeps
+remain separately exhaustive rather than time-limited.
+
 A typical nightly job can use a fixed seed for replay, or omit it to generate
 one. The seed and artifact directory are printed at startup, and the JSON summary prints fault counts. An explicit `--work-dir` must not already exist. Artifacts (images,
 per-cycle worker and fault event logs, oracle) are retained on failure and when
@@ -98,7 +107,10 @@ Useful fault-rate options are percentages: `--read-error-pct`,
 `--read-flip-pct`, `--bit-rot-pct`, `--write-error-pct`,
 `--write-eio-after-pct`, `--write-bit-rot-pct`, `--torn-write-pct`,
 `--lost-write-pct`, `--drop-flush-pct`. `--bit-rot-metadata` extends durable bit
-rot to metadata/journal regions; `--discard-pending-on-drop-flush` makes a
+rot to metadata/journal regions; by default only explicitly tagged payload
+shard I/O receives durable bit rot, even when dynamically grown metadata
+segments share the physical data address range. Transient errors still apply
+to all I/O; `--discard-pending-on-drop-flush` makes a
 dropped flush also discard volatile writes, modelling a cache that lies about
 what it persisted.
 
@@ -108,11 +120,9 @@ The default layout is a 3+2 pool on five 64 MiB loop images. `--devices`, `--k`,
 ## Why the core hook exists
 
 `StorageBackend` is already the natural seam for disk faults, but
-`ArgosFs::open_loop` constructs its own `FileBlockBackend`. The harness uses
-`ArgosFs::open_loop_with_backend` (and the raw equivalent), a `#[doc(hidden)]`
-test seam that installs a wrapper before journal/checkpoint recovery. Normal
-callers still use `open_loop`/`open_raw`; the wrapper cannot change on-disk
-format, metadata, or the public CLI.
+`Volume::open` opens the certified pool. The harness uses
+`Volume::open_with_backend`, a `#[doc(hidden)]` test seam that decorates leased
+physical I/O before recovery. Normal callers use `Volume::open`.
 
 ## Limits
 
@@ -143,7 +153,7 @@ before sync or the new state after sync, including hard-link identity.
 ```sh
 cargo run --release -- model --work-dir /tmp/model-356 --seed 356 --operations 256 --topology
 cargo run --release -- model --work-dir /tmp/model-replay --replay /tmp/model-356/trace.json --minimize
-cargo run --release -- model --work-dir /tmp/model-legacy --legacy-metadata --seed 356 --topology
+cargo run --release -- model --work-dir /tmp/model-second --seed 357 --topology
 ```
 
 The model saves a versioned operation trace before execution; failed runs
@@ -248,7 +258,7 @@ possible internal thread schedule or physical power-loss state.
 ```sh
 cargo run --release -- mixed --work-dir /tmp/mixed --seed 356 --rounds 4
 cargo run --release -- sweep --work-dir /tmp/sweep
-cargo run --release -- sweep --work-dir /tmp/sweep-legacy --legacy-metadata --operations rename,range
+cargo run --release -- sweep --work-dir /tmp/sweep-other --operations delete,overwrite
 ```
 
 The PR smoke exercises both metadata formats; the weekly gate additionally

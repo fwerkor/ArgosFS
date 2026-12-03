@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import random
 import json
 import os
 import platform
@@ -16,6 +18,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from common import REPO, binary, seed
+from perf_topologies import CASES, selected, optional as optional_case
+from run_multi_perf import measure
 
 
 CURRENT_ITERATION = 1
@@ -141,7 +145,7 @@ def workload(root: Path, *, file_mib: int, small_files: int) -> dict[str, Any]:
     read_sec = read_large(large)
     small_create_sec = create_small_files(root, small_files)
     stat_sec = stat_small_files(root)
-    return {
+    metrics = {
         "file_mib": file_mib,
         "large_pattern": pattern,
         "large_write_sec": write_sec,
@@ -156,6 +160,45 @@ def workload(root: Path, *, file_mib: int, small_files: int) -> dict[str, Any]:
         "small_stat_sec": stat_sec,
         "small_stat_files_s": small_files / stat_sec if stat_sec else 0.0,
     }
+    # Preserve the historical four measurements, then exercise additional paths.
+    # Random I/O is buffered; the write phase includes one final fsync.
+    count = small_files
+    rng = random.Random(seed())
+    offsets = [rng.randrange(file_mib * 256) * 4096 for _ in range(count)]
+    fd = os.open(large, os.O_RDWR)
+    try:
+        payload = bytes(range(256)) * 16
+        started = time.perf_counter()
+        for offset in offsets:
+            if os.pwrite(fd, payload, offset) != len(payload):
+                raise OSError("short random write")
+        os.fsync(fd)
+        metrics["random_write_iops"] = count / (time.perf_counter() - started)
+        started = time.perf_counter()
+        for offset in offsets:
+            if len(os.pread(fd, 4096, offset)) != 4096:
+                raise OSError("short random read")
+        metrics["random_read_iops"] = count / (time.perf_counter() - started)
+    finally:
+        os.close(fd)
+    parallel = root / "parallel"
+    parallel.mkdir()
+    for worker in range(4):
+        (parallel / str(worker)).mkdir()
+
+    def create(worker):
+        for index in range(worker, count, 4):
+            (parallel / str(worker) / str(index)).write_bytes(payload)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        started = time.perf_counter()
+        list(executor.map(create, range(4)))
+        metrics["parallel_create_files_s"] = count / (time.perf_counter() - started)
+    started = time.perf_counter()
+    for path in (root / "small").iterdir():
+        path.unlink()
+    metrics["small_delete_files_s"] = count / (time.perf_counter() - started)
+    return metrics
 
 
 def run_host_directory(
@@ -273,6 +316,9 @@ def run_argosfs_loop_variant(
         "none",
         "--force",
     ]
+    chunk_size = os.environ.get("ARGOSFS_EXPERIMENT_CHUNK_SIZE")
+    if chunk_size:
+        mkfs_cmd.extend(["--chunk-size", chunk_size])
     if not default_policy and not defer_flush and not batch_metadata:
         mkfs_cmd.append("--strict-durability")
     if defer_flush:
@@ -299,6 +345,7 @@ def run_argosfs_loop_variant(
         ]
     )
 
+    explicit_async = default_policy and os.environ.get("ARGOSFS_EXPERIMENT_FORCE_ASYNC") == "1"
     proc = subprocess.Popen(
         [
             str(bin_path),
@@ -310,7 +357,7 @@ def run_argosfs_loop_variant(
             "--target",
             str(mountpoint),
             "--foreground",
-        ],
+        ] + (["-o", "async"] if explicit_async else []),
         cwd=REPO,
         text=True,
         stdout=subprocess.PIPE,
@@ -328,10 +375,13 @@ def run_argosfs_loop_variant(
                 "scenario": scenario,
                 "status": "passed",
                 "elapsed_sec": time.perf_counter() - started,
+                "chunk_size_override": chunk_size,
                 "reason": (
                     "ArgosFS loop backend mounted through FUSE mount-root"
                     + (
-                        " with the default bounded group-commit policy"
+                        " with explicit async metadata policy"
+                        if explicit_async
+                        else " with the default mount policy"
                         if default_policy
                         else (
                             " with batched metadata commit and deferred data flush"
@@ -543,13 +593,15 @@ def main() -> int:
     )
     parser.add_argument(
         "--scenarios",
-        default="host-directory,argosfs-loop-default,ext4-loop,xfs-loop,btrfs-loop,f2fs-loop,zfs-pool",
+        default=None,
         help="comma-separated scenarios to run",
     )
     parser.add_argument(
         "--optional-scenarios", default="",
         help="comma-separated scenarios allowed to skip when --require-all is set; failures are never optional",
     )
+    parser.add_argument("--strict-support", action="store_true",
+                        help="do not automatically exempt unavailable optional filesystems")
     args = parser.parse_args()
     # Let timeout trigger Python finally blocks (pool/mount teardown).
     def terminate(_signum: int, _frame: Any) -> None:
@@ -562,8 +614,8 @@ def main() -> int:
     file_mib = 128 if args.mode == "full" else 16
     small_files = 2048 if args.mode == "full" else 256
     work = args.workdir or args.output.parent.parent / "work" / "rootfs-perf"
-    if work.exists() and not args.keep_workdir:
-        shutil.rmtree(work)
+    if work.exists() and any(work.iterdir()):
+        parser.error(f"workdir is not empty: {work}; use a fresh directory")
     work.mkdir(parents=True, exist_ok=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("", encoding="utf-8")
@@ -578,6 +630,10 @@ def main() -> int:
             "kernel": platform.release(),
             "python": sys.version.split()[0],
             "cpu_count": os.cpu_count(),
+            "cpu_model": next((line.split(":", 1)[1].strip()
+                               for line in Path("/proc/cpuinfo").read_text().splitlines()
+                               if line.startswith("model name") and ":" in line), "unknown")
+                         if Path("/proc/cpuinfo").exists() else platform.processor(),
             "iterations": args.iterations,
             "file_mib": file_mib,
             "small_files": small_files,
@@ -596,13 +652,20 @@ def main() -> int:
         "f2fs-loop": run_f2fs_loop,
         "zfs-pool": run_zfs_pool,
     }
-    scenarios = [name.strip() for name in args.scenarios.split(",") if name.strip()]
+    # Default profiles expand by workload mode; explicit scenario lists remain supported.
+    scenarios = ([name.strip() for name in args.scenarios.split(",") if name.strip()]
+                 if args.scenarios is not None else selected(args.mode))
+    for name, case in CASES.items():
+        scenario_map[name] = lambda out, mode, work, mib, count, case=case: measure(
+            sys.modules[__name__], case, out, mode, work, mib, count)
     if not scenarios:
         parser.error("at least one scenario is required")
     unknown = [name for name in scenarios if name not in scenario_map]
     if unknown:
         parser.error(f"unknown scenario(s): {','.join(unknown)}")
     optional = {name.strip() for name in args.optional_scenarios.split(",") if name.strip()}
+    if args.scenarios is None and not args.strict_support:
+        optional.update(name for name in scenarios if optional_case(name))
     if optional.difference(scenarios):
         parser.error("--optional-scenarios must be a subset of --scenarios")
     result_scenarios = {
@@ -617,6 +680,9 @@ def main() -> int:
         "f2fs-loop": "f2fs-loop",
         "zfs-pool": "zfs-pool",
     }
+    result_scenarios.update({name: name for name in CASES})
+    emit(args.output, {"scenario": "plan", "status": "info", "mode": args.mode,
+                       "iteration": 0, "requested": [result_scenarios[name] for name in scenarios]})
     for iteration in range(1, args.iterations + 1):
         CURRENT_ITERATION = iteration
         iteration_work = work / f"iteration-{iteration:02d}"
@@ -632,6 +698,12 @@ def main() -> int:
             if not args.keep_workdir:
                 # Reclaim loop images after each iteration instead of growing
                 # across all iterations on the 14-GiB hosted runner disk.
+                mounts = run(["findmnt", "-rn", "-o", "TARGET"], check=False)
+                prefix = str(iteration_work.resolve()) + "/"
+                loops = run(privileged(["losetup", "-l", "-n", "-O", "BACK-FILE"]), check=False) if command("losetup") else None
+                if (mounts.returncode or any(line.startswith(prefix) for line in mounts.stdout.splitlines())
+                        or loops and (loops.returncode or any(line.strip().startswith(prefix) for line in loops.stdout.splitlines()))):
+                    raise RuntimeError(f"cannot safely remove benchmark directory {iteration_work}")
                 shutil.rmtree(iteration_work)
 
     if args.require_all:

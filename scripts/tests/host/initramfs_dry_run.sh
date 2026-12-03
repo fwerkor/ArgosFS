@@ -9,7 +9,7 @@ mkdir -p "$artifacts/source/dev" "$artifacts/source/proc" "$artifacts/source/run
 	"$artifacts/run" "$artifacts/dev" "$artifacts/sys/class/block/vda2"
 
 sh -n "$repo/integrations/capos/initramfs/argosfs-root.sh"
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" debug
 argosfs="$repo/target/debug/argosfs"
 
 printf '#!/bin/sh\nexit 0\n' >"$artifacts/source/sbin/init"
