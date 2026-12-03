@@ -212,15 +212,27 @@ jobs:
           if-no-files-found: ignore
 
   ztest-matrix:
-    name: ztest (seed variant ${{ matrix.variant }}, ${{ matrix.profile }}, ${{ matrix.seed }})
+    name: ztest (${{ matrix.suite.mode }}, ${{ matrix.suite.profile }}, seed variant ${{ matrix.variant }}, ${{ matrix.seed }})
     needs: [prepare-matrix, shared-host-build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Each shard runs for at least 30 minutes, then finishes its current
+    # workload and verification. Allow time for setup and the final round.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         variant: [0, 1]
-        profile: [lz4-cache, zstd-deferred, uncompressed, encrypted]
+        suite:
+          - {mode: model, profile: baseline}
+          - {mode: model, profile: lz4-cache}
+          - {mode: model, profile: zstd-deferred}
+          - {mode: model, profile: uncompressed}
+          - {mode: model, profile: encrypted}
+          - {mode: mixed, profile: baseline}
+          - {mode: run, profile: lz4-cache}
+          - {mode: run, profile: zstd-deferred}
+          - {mode: run, profile: uncompressed}
+          - {mode: run, profile: encrypted}
         seed: ${{ fromJSON(needs.prepare-matrix.outputs.fault_seeds) }}
     steps:
       - uses: actions/checkout@v7
@@ -231,33 +243,23 @@ jobs:
         with:
           arch: x86_64
           profile: ztest
-      - name: Strict model and crash stress
+      - name: Thirty-minute verified stress campaign
         env:
           SEED: ${{ matrix.seed }}
           VARIANT: ${{ matrix.variant }}
-          PROFILE: ${{ matrix.profile }}
+          PROFILE: ${{ matrix.suite.profile }}
+          SUITE: ${{ matrix.suite.mode }}
         run: |
-          bin="$PWD/ztest/target/release/argosfs-ztest"
-          root="$RUNNER_TEMP/ztest"
-          mkdir -p "$root"
-          SEED=$(python3 -c 'import sys; print(int(sys.argv[1], 0) ^ (0x9e3779b97f4a7c15 if sys.argv[2] == "1" else 0))' "$SEED" "$VARIANT")
-          if [ "$PROFILE" = encrypted ]; then
-            # Key derivation is intentionally expensive; avoid multiplying it by
-            # hundreds of directory entries and unrelated generic operations.
-            "$bin" model --work-dir "$root/model" --seed "$SEED" --operations 0 --topology --profile "$PROFILE"
-          else
-            "$bin" model --work-dir "$root/model" --seed "$SEED" --operations 128 --topology --profile "$PROFILE" --directory-entries 128
-          fi
-          if [ "$PROFILE" = lz4-cache ]; then
-            "$bin" model --work-dir "$root/baseline" --seed "$SEED" --operations 256 --topology
-            "$bin" mixed --work-dir "$root/mixed" --seed "$SEED" --rounds 4
-            "$bin" run --work-dir "$root/crash" --seed "$SEED" --cycles 16 --kill-after-ms-min 500 --kill-after-ms-max 2500 --min-faults 1 --reorder-pending --recovery-cuts 3 --recovery-eios 1
-          fi
+          python3 scripts/ci/run-ztest-stress.py \
+            --bin "$PWD/ztest/target/release/argosfs-ztest" \
+            --work-dir "$RUNNER_TEMP/ztest" \
+            --seed "$SEED" --variant "$VARIANT" \
+            --suite "$SUITE" --profile "$PROFILE" --seconds 1800
       - name: Upload trace and recovery artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: weekly-ztest-${{ matrix.variant }}-${{ matrix.profile }}-${{ matrix.seed }}
+          name: weekly-ztest-${{ matrix.suite.mode }}-${{ matrix.suite.profile }}-${{ matrix.variant }}-${{ matrix.seed }}
           path: ${{ runner.temp }}/ztest
           if-no-files-found: ignore
 

@@ -87,6 +87,17 @@ Fast smoke run:
 cargo run --release -- run --cycles 2 --min-faults 1 --no-parity-drill
 ```
 
+For a time-based stress campaign, add `--duration-secs 1800`. The same pool
+continues through crash/recovery cycles until both the elapsed time and the
+minimum `--cycles` count are reached. The current cycle and the final parity
+drill must complete successfully; hitting a deadline never counts as a pass.
+Use `--profile` to select the tested topology, compression and encryption.
+Weekly CI assigns independent 30-minute campaigns to each seed/profile for
+model and crash workloads, and to the mixed workload. Model and mixed
+campaigns complete whole iterations with fresh replayable seeds; crash
+campaigns retain the same pool throughout. Deterministic boundary sweeps
+remain separately exhaustive rather than time-limited.
+
 A typical nightly job can use a fixed seed for replay, or omit it to generate
 one. The seed and artifact directory are printed at startup, and the JSON summary prints fault counts. An explicit `--work-dir` must not already exist. Artifacts (images,
 per-cycle worker and fault event logs, oracle) are retained on failure and when

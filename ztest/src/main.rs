@@ -44,9 +44,15 @@ struct RunArgs {
     work_dir: Option<PathBuf>,
     #[arg(long)]
     keep_work_dir: bool,
-    /// Number of crash/recover cycles.
+    /// Minimum number of crash/recover cycles.
     #[arg(long, default_value_t = 5)]
     cycles: usize,
+    /// Minimum elapsed stress time in seconds; finish the current recovery before stopping.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    duration_secs: Option<u64>,
+    /// Use a feature profile's topology, compression and encryption.
+    #[arg(long, value_enum, conflicts_with_all = ["devices", "k", "m", "chunk_size"])]
+    profile: Option<argosfs_ztest::combinations::Profile>,
     /// 64-bit seed. Zero chooses a random seed.
     #[arg(long, default_value_t = 0, value_parser = parse_seed)]
     seed: u64,
@@ -324,16 +330,33 @@ fn run_config(args: RunArgs) -> Result<RunConfig> {
         max_latency_us: args.max_latency_us,
         error_errno: libc::EIO,
     };
+    let mut geometry = argosfs::types::VolumeConfig {
+        k: args.k,
+        m: args.m,
+        chunk_size: args.chunk_size,
+        ..Default::default()
+    };
+    if let Some(profile) = args.profile {
+        geometry.k = 3;
+        geometry.m = 2;
+        profile.configure(&mut geometry);
+    }
     Ok(RunConfig {
         work_dir: args.work_dir,
         keep_work_dir: args.keep_work_dir,
         cycles: args.cycles,
+        duration: args.duration_secs.map(Duration::from_secs),
+        profile: args.profile,
         seed: args.seed,
-        devices: args.devices,
-        k: args.k,
-        m: args.m,
+        devices: if args.profile.is_some() {
+            geometry.k + geometry.m
+        } else {
+            args.devices
+        },
+        k: geometry.k,
+        m: geometry.m,
         image_size: args.image_size,
-        chunk_size: args.chunk_size,
+        chunk_size: geometry.chunk_size,
         threads: args.threads,
         max_file_bytes: args.max_file_bytes,
         files_per_epoch: args.files_per_epoch,

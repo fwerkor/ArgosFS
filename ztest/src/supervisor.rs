@@ -19,7 +19,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SENTINEL_SIGKILL: i32 = libc::SIGKILL;
 
@@ -27,6 +27,7 @@ const SENTINEL_SIGKILL: i32 = libc::SIGKILL;
 pub struct RunOutcome {
     pub seed: u64,
     pub cycles: usize,
+    pub elapsed_seconds: f64,
     pub work_dir: PathBuf,
     pub faults: BTreeMap<String, u64>,
     pub total_faults: u64,
@@ -57,6 +58,8 @@ pub struct RunConfig {
     pub work_dir: Option<PathBuf>,
     pub keep_work_dir: bool,
     pub cycles: usize,
+    pub duration: Option<Duration>,
+    pub profile: Option<crate::combinations::Profile>,
     pub seed: u64,
     pub devices: usize,
     pub k: usize,
@@ -131,7 +134,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     let oracle_path = work_dir.join("oracle.json");
     let worker_config_path = work_dir.join("worker.json");
 
-    let volume_config = VolumeConfig {
+    let mut volume_config = VolumeConfig {
         k: config.k,
         m: config.m,
         chunk_size: config.chunk_size,
@@ -141,9 +144,18 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
         fsname: "argosfs-ztest".to_string(),
         ..VolumeConfig::default()
     };
+    if let Some(profile) = config.profile {
+        profile.configure(&mut volume_config);
+    }
     {
         let fs = certified::create(&images, volume_config, config.image_size, "argosfs-ztest")
             .context("create certified ztest loop pool")?;
+        if config
+            .profile
+            .is_some_and(crate::combinations::Profile::encrypted)
+        {
+            fs.enable_encryption(crate::combinations::TEST_KEY)?;
+        }
         ensure_dir(&fs, "/committed")?;
         ensure_dir(&fs, "/scratch")?;
         fs.sync()?;
@@ -187,7 +199,13 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     let mut recovery_eios = 0;
     let mut expected_loss = Vec::new();
     let mut faults = BTreeMap::<String, u64>::new();
-    for cycle in 0..config.cycles {
+    let started = Instant::now();
+    while cycles_done < config.cycles
+        || config
+            .duration
+            .is_some_and(|duration| started.elapsed() < duration)
+    {
+        let cycle = cycles_done;
         worker_config.fault_log = work_dir.join(format!("cycle-{cycle:03}.faults.jsonl"));
         File::create(&worker_config.fault_log)?;
         worker_config.seed = seed.wrapping_add(cycle as u64);
@@ -315,6 +333,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     let outcome = RunOutcome {
         seed,
         cycles: cycles_done,
+        elapsed_seconds: started.elapsed().as_secs_f64(),
         work_dir: work_dir.clone(),
         faults,
         total_faults,
