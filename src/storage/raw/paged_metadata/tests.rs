@@ -285,6 +285,32 @@ fn torn_body_and_minority_root_preserve_previous_quorum() {
 }
 
 #[test]
+fn sampled_payload_verification_flushes_each_device_and_checks_first_extent() {
+    use std::sync::atomic::Ordering;
+    let (_dir, backend, arenas) = fixture(1, 32);
+    let disk = &arenas[0].disk_id;
+    let fault = FaultBackend::new(backend);
+    let data = vec![17; PAGE_SIZE];
+    let bad = vec![18; PAGE_SIZE];
+    fault.write_at(disk, 0, &data).unwrap();
+    fault.write_at(disk, PAGE_SIZE as u64, &bad).unwrap();
+    let batch = [
+        (0, PAGE_SIZE as u64, data.as_slice()),
+        (PAGE_SIZE as u64, PAGE_SIZE as u64, data.as_slice()),
+    ];
+    // The first extent is sampled; the second is deliberately not sampled.
+    payload::verify_batch_sampled(&fault, disk, &batch, 16).unwrap();
+    assert_eq!(fault.flush_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fault.read_calls.load(Ordering::Relaxed), 1);
+    fault.write_at(disk, 0, &bad).unwrap();
+    assert!(matches!(
+        payload::verify_batch_sampled(&fault, disk, &batch, 16),
+        Err(ArgosError::Checksum(_))
+    ));
+    assert_eq!(fault.flush_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn certified_body_and_allocator_share_one_durability_barrier() {
     use std::sync::atomic::Ordering;
     let (_dir, backend, arenas) = fixture(1, 1024);

@@ -1,10 +1,9 @@
 use super::super::objects::{BlockKey, ObjectGraph};
 use super::*;
 use crate::types::{Compression, FileBlock, PhysicalExtent, Shard, ShardLocation, StorageTier};
-use sha2::{Digest, Sha256};
 
 fn encoding(data: &[u8], disk: &str, offset: u64, generation: u64) -> FileBlock {
-    let digest = hex::encode(Sha256::digest(data));
+    let digest = crate::util::digest_hex(data);
     FileBlock {
         layout_id: "single".into(),
         stripe_id: format!("s{generation:016x}"),

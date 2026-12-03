@@ -15,7 +15,9 @@ for metadata, retained recovery roots and payload extents. Segment
 growth and reclamation are certified transactions, not changes to a
 fixed checkpoint region. Unknown or obsolete formats are rejected.
 Formatting must never implicitly overwrite a recognized or nonempty
-device.
+device. Raw format version 2 uses BLAKE3 and cannot open SHA-256 version 1
+pools. Back up files using the old software and restore into a newly formatted
+pool if data from the old format must be retained.
 
 The logical block size is selected at format time (default 64 KiB).
 Physical member growth is supported through the certified topology

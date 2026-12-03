@@ -14,7 +14,7 @@ existing stripe ID, layout, compression, encrypted payload, nonce and AAD.
 3. Require at least `k` verified distinct slots, reconstruct missing slots
    using the recorded stripe's Reed–Solomon layout, and validate the complete
    recovered plaintext against `raw_sha256`. For an existing damaged shard,
-   additionally compare the reconstructed shard against its recorded SHA-256.
+   additionally compare the reconstructed shard against its recorded digest.
 4. Allocate new COW extents or unique host paths only for slots requiring
    replacement, excluding devices already holding a live slot. For a damaged
    Online member, another allocation on the same member is safe because its

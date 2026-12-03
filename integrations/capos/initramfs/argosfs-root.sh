@@ -78,6 +78,20 @@ parse_args() {
 }
 
 backend_args() {
+	# A boot loader names the root device, not the storage class. `argosfs.images`
+	# is the loop-image spelling, but a distribution or a test harness may put a
+	# block device there, and the engine refuses an image path that is not a
+	# regular file. Decide from the target itself so a block device reaches the
+	# raw backend regardless of which variable carried it.
+	local member
+	for member in $images $devices; do
+		case "$member" in
+		\/dev\/*)
+			printf '%s\n' "--backend raw --devices ${images:-$devices}"
+			return 0
+			;;
+		esac
+	done
 	if [ -n "$images" ]; then
 		printf '%s\n' "--backend loop --images $images"
 	elif [ -n "$devices" ]; then

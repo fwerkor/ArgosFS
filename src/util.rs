@@ -1,5 +1,4 @@
 use crate::error::{ArgosError, Result};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -37,56 +36,39 @@ pub fn now_f64() -> f64 {
         .as_secs_f64()
 }
 
-/// SHA-256 with identical wire output on every architecture. The x86-64
-/// backend has runtime dispatch for both SHA extensions and older SIMD CPUs.
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-    #[cfg(target_arch = "x86_64")]
-    {
-        ring::digest::digest(&ring::digest::SHA256, data)
-            .as_ref()
-            .try_into()
-            .expect("fixed SHA-256 output")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        Sha256::digest(data).into()
-    }
+/// Content digest for payloads, metadata records and page identities.
+///
+/// BLAKE3 replaces SHA-256 here. On hardware without SHA extensions a single
+/// core computes SHA-256 at roughly 300 MiB/s, which made payload hashing the
+/// dominant cost of a sequential write and capped throughput well below the
+/// device; BLAKE3 runs at multiple GiB/s on the same core. The digest width is
+/// unchanged at 32 bytes, so page trailers, record envelopes and key material
+/// keep their layout.
+#[inline]
+pub(crate) fn digest(data: &[u8]) -> [u8; 32] {
+    *blake3::hash(data).as_bytes()
 }
 
-/// Hash a sequence without allocating a concatenated buffer. The same
-/// SHA-256 implementation is used for metadata domains and payloads.
-pub(crate) fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-        for part in parts {
-            ctx.update(part);
-        }
-        ctx.finish()
-            .as_ref()
-            .try_into()
-            .expect("fixed SHA-256 output")
+/// Hash a sequence without allocating a concatenated buffer.
+#[inline]
+pub(crate) fn digest_parts(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(part);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let mut ctx = Sha256::new();
-        for part in parts {
-            ctx.update(part);
-        }
-        ctx.finalize().into()
-    }
+    *hasher.finalize().as_bytes()
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(sha256(data))
+pub fn digest_hex(data: &[u8]) -> String {
+    hex::encode(digest(data))
 }
 
 pub fn content_hash_hex(data: &[u8]) -> String {
-    blake3::hash(data).to_hex().to_string()
+    digest_hex(data)
 }
 
 pub fn content_hash_matches(data: &[u8], expected: &str) -> bool {
-    content_hash_hex(data) == expected || sha256_hex(data) == expected
+    digest_hex(data) == expected
 }
 
 /// Maximum number of extra shard reads after a checksum/size mismatch.
@@ -339,14 +321,14 @@ pub fn parent_name(path: &str) -> Result<(String, String)> {
 }
 
 pub fn stable_u01(parts: &[&str]) -> f64 {
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     for part in parts {
         hasher.update(part.as_bytes());
-        hasher.update([0]);
+        hasher.update(&[0]);
     }
     let digest = hasher.finalize();
     let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&digest[..8]);
+    bytes.copy_from_slice(&digest.as_bytes()[..8]);
     let value = u64::from_be_bytes(bytes);
     (value as f64 + 1.0) / (u64::MAX as f64 + 2.0)
 }
@@ -377,16 +359,17 @@ pub fn relative_or_absolute(base: &Path, stored: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn dispatched_sha256_matches_portable_reference() {
-        use sha2::{Digest, Sha256};
+    fn digest_matches_the_portable_reference() {
         let data: Vec<u8> = (0..1024 * 1024).map(|n| (n % 251) as u8).collect();
         for n in [0, 1, 55, 56, 63, 64, 65, 4095, 4096, 65536, 262144, 1048576] {
-            let expected: [u8; 32] = Sha256::digest(&data[..n]).into();
-            assert_eq!(super::sha256(&data[..n]), expected);
+            let expected = *blake3::hash(&data[..n]).as_bytes();
+            assert_eq!(super::digest(&data[..n]), expected);
+            assert_eq!(super::digest(&data[..n]), expected);
         }
+        // BLAKE3 of "abc", as published by the reference implementation.
         assert_eq!(
-            super::sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            super::digest_hex(b"abc"),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
         );
     }
 

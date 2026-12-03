@@ -1,7 +1,6 @@
 use super::super::objects::{BlockKey, DataRegion, ManagedObjectGraph, ObjectGraph};
 use super::*;
 use crate::types::{Compression, FileBlock, Shard, ShardLocation, StorageTier};
-use sha2::{Digest, Sha256};
 
 const ARENA_LEN: u64 = 16 * 1024 * 1024;
 const BLOCK: u64 = 4096;
@@ -54,7 +53,7 @@ pub(super) fn key(index: u64) -> BlockKey {
 }
 
 pub(super) fn template(data: &[u8], disk: &str) -> FileBlock {
-    let digest = hex::encode(Sha256::digest(data));
+    let digest = crate::util::digest_hex(data);
     FileBlock {
         layout_id: "single".into(),
         stripe_id: "managed".into(),
@@ -3082,6 +3081,53 @@ fn managed_deferred_append_mapping_visibility_and_ownership() {
     assert_eq!(fs.stat("live", id).unwrap().size, 2 * b);
     assert_eq!(fs.read_at("live", id, b + 4, 3).unwrap(), b"XYZ");
     assert_eq!(fs.read_at("saved", id, 0, 8).unwrap(), vec![1; 8]);
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_parallel_encode_preserves_every_block_in_order() {
+    // A batch of blocks is encoded concurrently and then staged in order.
+    // Getting the completion accounting wrong would let the ordered pass run
+    // before every block is encoded, so this covers a large multi-block write
+    // and checks each block against the bytes that were written to it.
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 8192);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let block = fs.block_size() as usize;
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"parallel", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    // Enough blocks that the batch spans every encode worker.
+    let blocks = 40usize;
+    let payload: Vec<u8> = (0..blocks * block).map(|i| (i % 251) as u8).collect();
+    fs.write_at("live", ino, 0, &payload, &layout).unwrap();
+    assert_eq!(fs.read_at("live", ino, 0, payload.len()).unwrap(), payload);
+    // Every block must map to its own object, in offset order.
+    for index in 0..blocks {
+        let object = fs
+            .file_object("live", ino, (index * block) as u64)
+            .unwrap()
+            .expect("mapped block");
+        assert_eq!(object.length as usize, block);
+        let slice = &payload[index * block..(index + 1) * block];
+        assert_eq!(object.digest, crate::util::digest_hex(slice));
+    }
+    fs.sync().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("live", ino, 0, payload.len()).unwrap(), payload);
     fs.audit().unwrap();
 }
 

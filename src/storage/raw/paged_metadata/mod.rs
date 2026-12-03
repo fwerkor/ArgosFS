@@ -17,7 +17,6 @@ pub use wire::{MetadataFeatures, TreeKey, TypedKey};
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
 use member::{Member, Prepared};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -286,25 +285,25 @@ fn validate_members(arenas: &[Arena]) -> Result<usize> {
 fn namespace_identity(pool: [u8; 16], arenas: &[Arena]) -> Hash {
     let mut members = arenas.iter().collect::<Vec<_>>();
     members.sort_unstable_by(|a, b| a.disk_id.cmp(&b.disk_id));
-    let mut hash = Sha256::new();
-    hash.update(b"ArgosFS/paged-metadata/membership/v1\0");
-    hash.update(pool);
-    hash.update((members.len() as u64).to_le_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ArgosFS/paged-metadata/membership/v1\0");
+    hasher.update(&pool);
+    hasher.update(&(members.len() as u64).to_le_bytes());
     for member in members {
-        hash.update((member.disk_id.len() as u64).to_le_bytes());
-        hash.update(member.disk_id.as_bytes());
-        hash.update(member.offset.to_le_bytes());
-        hash.update(member.length.to_le_bytes());
+        hasher.update(&(member.disk_id.len() as u64).to_le_bytes());
+        hasher.update(member.disk_id.as_bytes());
+        hasher.update(&member.offset.to_le_bytes());
+        hasher.update(&member.length.to_le_bytes());
     }
-    hash.finalize().into()
+    *hasher.finalize().as_bytes()
 }
 
 fn member_identity(namespace: Hash, disk_id: &str) -> Hash {
-    let mut hash = Sha256::new();
-    hash.update(b"ArgosFS/paged-metadata/member/v1\0");
-    hash.update(namespace);
-    hash.update(disk_id.as_bytes());
-    hash.finalize().into()
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ArgosFS/paged-metadata/member/v1\0");
+    hasher.update(&namespace);
+    hasher.update(disk_id.as_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 fn unavailable(need: usize, have: usize) -> ArgosError {
@@ -700,16 +699,54 @@ impl<K: TreeKey> MetadataTree<K> {
             })
             .count()
             >= self.quorum;
+        // Group size decides how often a publication pays the root and
+        // certificate barriers, so the limits scale with the metadata space
+        // actually available instead of a fixed request count. A quota of a
+        // few dozen operations means a streaming write certifies every few
+        // MiB, which costs more than the data itself. The ceiling stays far
+        // below the reserve so a group can never exhaust the arena mid-commit,
+        // and a pool that is genuinely short on pages keeps the tight limits.
+        let headroom_pages = self
+            .members
+            .iter()
+            .filter_map(|member| {
+                member
+                    .growth_free(&*self.backend, self.current)
+                    .ok()
+                    .flatten()
+            })
+            .min()
+            .unwrap_or(0);
+        let pages_per_mapping = 2u64;
+        let capacity_ops = headroom_pages
+            .saturating_sub(pressure_pages)
+            .checked_div(pages_per_mapping)
+            .unwrap_or(0);
+        let op_limit = capacity_ops.clamp(31, 4096) as usize;
+        let bytes_per_op = 256 * 1024usize;
+        let record_limit = capacity_ops.saturating_mul(16).clamp(8192, 1 << 20) as usize;
+        // A group's payload needs its mappings plus one record per block, so
+        // the page budget bounds it directly rather than through a fixed
+        // constant that kept every group at the same small size regardless of
+        // how much metadata space the pool actually has.
+        // Each 256 KiB block costs a mapping record plus its share of the
+        // block tree and ledgers, which measured at roughly one metadata page
+        // per block. Reserving the other half of the headroom keeps a group
+        // from consuming the pages a concurrent publish needs.
+        let payload_limit = headroom_pages
+            .saturating_sub(pressure_pages)
+            .saturating_mul(128 * 1024)
+            .clamp(32 * 1024 * 1024u64, 1024 * 1024 * 1024u64) as usize;
         let publish = !roomy
-            || self.pending_ops >= 31
-            || bytes >= 2 * 1024 * 1024
-            || records >= 8192
-            || payload_bytes >= 16 * 1024 * 1024
-            || inode_bytes >= 2 * 1024 * 1024
-            || inodes >= 1024
-            || mappings >= 4096
-            || entries >= 1024
-            || entry_bytes >= 512 * 1024;
+            || self.pending_ops >= op_limit
+            || bytes >= op_limit.saturating_mul(bytes_per_op)
+            || records >= record_limit
+            || payload_bytes >= payload_limit
+            || inode_bytes >= 8 * 1024 * 1024
+            || inodes >= 8192
+            || mappings >= record_limit
+            || entries >= 8192
+            || entry_bytes >= 4 * 1024 * 1024;
         if !publish {
             return self.stage_foreground(edit, payloads);
         }

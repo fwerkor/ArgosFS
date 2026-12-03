@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn sha256_format_is_rejected_before_digest_verification() {
+    let sb = sample_superblock();
+    let mut superblock = sb.encode();
+    assert_eq!(get_u32(&superblock, 16).unwrap(), RAW_FORMAT_VERSION);
+    assert_eq!(get_u32(&superblock, 20).unwrap(), RAW_FORMAT_VERSION);
+    put_u32(&mut superblock, 16, 1);
+    put_u32(&mut superblock, 20, 1);
+    assert!(matches!(
+        RawSuperblock::decode(&superblock),
+        Err(ArgosError::IncompatibleFormat(_))
+    ));
+
+    let mut label = sb.device_label().encode();
+    assert_eq!(get_u32(&label, 16).unwrap(), RAW_FORMAT_VERSION);
+    put_u32(&mut label, 16, 1);
+    assert!(matches!(
+        RawDeviceLabel::decode(&label),
+        Err(ArgosError::IncompatibleFormat(_))
+    ));
+}
+
+#[test]
 fn superblock_round_trips_and_detects_corruption() {
     let sb = RawSuperblock::new(
         Uuid::new_v4(),

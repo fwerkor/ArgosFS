@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const FORMAT_VERSION: &str = "argosfs-rust-v1";
-pub const RAW_FORMAT_VERSION: u32 = 1;
+// Version 2 switches all persisted integrity digests from SHA-256 to BLAKE3.
+pub const RAW_FORMAT_VERSION: u32 = 2;
 pub const DEFAULT_DEFERRED_COMMIT_INTERVAL_MS: u64 = 5_000;
 pub const DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS: u64 = 128;
 pub type InodeId = u64;
