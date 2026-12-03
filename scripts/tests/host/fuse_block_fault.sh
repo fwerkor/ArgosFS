@@ -86,7 +86,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs --locked
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" debug
 argosfs="$repo/target/debug/argosfs"
 argosfs_sudo=(sudo env "ARGOSFS_BLOCK_CACHE_DIR=$work/cache" "$argosfs")
 run_tag="${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}-$profile"

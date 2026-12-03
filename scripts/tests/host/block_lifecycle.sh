@@ -6,7 +6,7 @@ artifacts="${ARGOSFS_TEST_ARTIFACTS:-$repo/target/argosfs-test-artifacts/block-l
 rm -rf "$artifacts"
 mkdir -p "$artifacts"/{src,out,logs}
 
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs --locked
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" debug
 argosfs="$repo/target/debug/argosfs"
 images="$artifacts/disk0.img,$artifacts/disk1.img,$artifacts/disk2.img"
 all_images="$images"

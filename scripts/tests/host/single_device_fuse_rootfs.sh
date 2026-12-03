@@ -19,7 +19,7 @@ fi
 
 rm -rf "$artifacts"
 mkdir -p "$artifacts/source/sbin" "$artifacts/mnt"
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs >/dev/null
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" debug
 argosfs="$repo/target/debug/argosfs"
 image="$artifacts/disk0.img"
 

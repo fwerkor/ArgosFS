@@ -25,7 +25,7 @@ sudo modprobe dm_mod 2>/dev/null || true
 [ -e /dev/mapper/control ] || fail_or_skip "/dev/mapper/control is unavailable"
 sudo dmsetup version >"$artifacts/logs/dmsetup-version.txt" 2>&1 || fail_or_skip "device-mapper control is unavailable"
 
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs --locked
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" debug
 argosfs="$repo/target/debug/argosfs"
 work="$(mktemp -d "${TMPDIR:-/tmp}/argosfs-block-fault.XXXXXX")"
 mkdir -p \

@@ -7,19 +7,7 @@ rm -rf "$artifacts_root"
 mkdir -p "$artifacts_root"
 
 profile="${ARGOSFS_CARGO_PROFILE:-debug}"
-case "$profile" in
-  debug)
-    profile_args=()
-    ;;
-  release)
-    profile_args=(--release)
-    ;;
-  *)
-    echo "ERROR: ARGOSFS_CARGO_PROFILE must be debug or release, got: $profile" >&2
-    exit 2
-    ;;
-esac
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs --locked "${profile_args[@]}"
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" "$profile"
 argosfs="$repo/target/$profile/argosfs"
 
 ops="${ARGOSFS_RANDOM_MODEL_OPS:-250}"

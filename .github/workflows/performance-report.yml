@@ -3,6 +3,10 @@ name: Performance report
 on:
   workflow_call:
     inputs:
+      reuse_host_build:
+        description: Use the calling workflow's shared release artifact
+        type: boolean
+        default: false
       mode:
         required: false
         type: string
@@ -53,9 +57,11 @@ jobs:
         run: scripts/ci/install-deps.sh --benchmark
 
       - name: Install Rust toolchain
+        if: "!inputs.reuse_host_build"
         run: scripts/ci/install-rust.sh stable
 
       - name: Cache Cargo
+        if: "!inputs.reuse_host_build"
         uses: Swatinem/rust-cache@v2
         with:
           key: rootfs-performance
@@ -84,7 +90,15 @@ jobs:
       - name: Unit-test benchmark harness
         run: python3 -m unittest discover -s scripts/experiments -p 'test_*.py' -v
 
+      - name: Restore shared release executables
+        if: inputs.reuse_host_build
+        uses: ./.github/actions/restore-host-build
+        with:
+          arch: x86_64
+          profile: release
+
       - name: Build release binary
+        if: "!inputs.reuse_host_build"
         run: cargo build --release
 
       - name: Run repeated rootfs benchmarks

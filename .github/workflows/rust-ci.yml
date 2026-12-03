@@ -103,7 +103,7 @@ jobs:
             "argosfs-${version}-aarch64-unknown-linux-gnu.tar.gz"; do
             printf 'fixture: %s\n' "${name}" > "dist/${name}"
           done
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
           python3 scripts/release/release.py aur --version "${version}" --dist dist --out aur
           for package in argosfs argosfs-bin; do
             bash -n "aur/${package}/PKGBUILD"
@@ -150,6 +150,9 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Verify shared build artifact round trip
+        run: scripts/ci/test-host-build-artifact.sh
 
       - name: Check ArgosFS formatting
         run: cargo fmt --package argosfs -- --check
@@ -287,8 +290,15 @@ jobs:
           cargo test --release --locked --test managed_pool managed_large_actual_namespace_cold_open_and_snapshot -- --ignored --exact --nocapture
           cargo test --release --locked --lib managed_randomized_snapshot_fault_recovery_workload -- --ignored --nocapture
 
+  shared-host-build:
+    name: Shared host builds
+    uses: ./.github/workflows/ci-build-host.yml
+    with:
+      matrix: '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04","profile":"debug","lib_tests":true},{"arch":"arm64","runner":"ubuntu-24.04-arm","profile":"debug","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"release","lib_tests":true}]}'
+
   cli-feature-matrix:
     name: CLI feature matrix (${{ matrix.arch }})
+    needs: shared-host-build
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -299,6 +309,9 @@ jobs:
             runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
+    env:
+      ARGOSFS_CI_PREBUILT: "1"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -306,13 +319,11 @@ jobs:
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
 
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Restore shared debug executables
+        uses: ./.github/actions/restore-host-build
         with:
-          key: cli-feature-${{ matrix.arch }}
+          arch: ${{ matrix.arch }}
+          profile: debug
 
       - name: Run host feature checks
         env:
@@ -329,6 +340,7 @@ jobs:
 
   block-lifecycle-matrix:
     name: Block lifecycle matrix (${{ matrix.arch }})
+    needs: shared-host-build
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -339,6 +351,9 @@ jobs:
             runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
+    env:
+      ARGOSFS_CI_PREBUILT: "1"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -346,13 +361,11 @@ jobs:
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
 
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Restore shared debug executables
+        uses: ./.github/actions/restore-host-build
         with:
-          key: block-lifecycle-${{ matrix.arch }}
+          arch: ${{ matrix.arch }}
+          profile: debug
 
       - name: Run loop block lifecycle checks
         env:
@@ -369,6 +382,7 @@ jobs:
 
   compatibility:
     name: Compatibility and rootfs checks (${{ matrix.suite }})
+    needs: shared-host-build
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.suite == 'mounted-fuse' && (inputs.full_mounted_namespace && 360 || 90) || 55 }}
     strategy:
@@ -408,12 +422,29 @@ jobs:
         run: scripts/ci/install-deps.sh
 
       - name: Install Rust toolchain
+        if: matrix.suite == 'crash-consistency'
         run: scripts/ci/install-rust.sh stable
 
       - name: Cache Cargo
+        if: matrix.suite == 'crash-consistency'
         uses: Swatinem/rust-cache@v2
         with:
           key: compat-${{ matrix.suite }}
+
+      - name: Restore shared debug executables
+        if: matrix.suite != 'crash-consistency' && !contains(fromJSON('["mounted-fuse","mounted-permissions","pjdfstest"]'), matrix.suite)
+        uses: ./.github/actions/restore-host-build
+        with:
+          arch: x86_64
+          profile: debug
+
+      - name: Restore shared release executables
+        if: contains(fromJSON('["mounted-fuse","mounted-permissions","pjdfstest"]'), matrix.suite)
+        uses: ./.github/actions/restore-host-build
+        with:
+          arch: x86_64
+          profile: release
+          lib-tests: ${{ matrix.suite == 'mounted-fuse' }}
 
       - name: Require real FUSE and loop devices
         if: matrix.suite == 'mounted-fuse'
@@ -427,6 +458,7 @@ jobs:
 
       - name: Run compatibility suite
         env:
+          ARGOSFS_CI_PREBUILT: ${{ matrix.suite != 'crash-consistency' && '1' || '0' }}
           PJDFSTEST_ROOT: ${{ github.workspace }}/external/pjdfstest
         run: ${{ matrix.command }}
 
@@ -442,11 +474,11 @@ jobs:
         if: matrix.suite == 'mounted-fuse'
         run: |
           set -euo pipefail
-          binary=$(cargo test --release --locked --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' | tail -n 1)
+          binary="$PWD/target/release/ci-lib-tests"
           test -x "$binary"
           for test in managed_namespace_readonly_fuse_snapshot_mount managed_namespace_writable_fuse_open_unlink_and_reopen mounted_configuration_preserves_open_handles_and_history native_fuse_precise_cache_invalidation; do
             "$binary" --list | grep -E "::${test}: test$"
-            sudo "$binary" "$test" --ignored --nocapture
+            sudo env RUST_MIN_STACK=8388608 "$binary" "$test" --ignored --nocapture
           done
 
       - name: Production mount crash recovery
@@ -462,11 +494,11 @@ jobs:
           previous=$(cat /sys/module/fuse/parameters/enable_uring)
           trap 'printf "%s\n" "$previous" | sudo tee /sys/module/fuse/parameters/enable_uring >/dev/null' EXIT
           printf 'Y\n' | sudo tee /sys/module/fuse/parameters/enable_uring >/dev/null
-          binary=$(cargo test --release --locked --lib --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' | tail -n 1)
+          binary="$PWD/target/release/ci-lib-tests"
           test -x "$binary"
           for test in managed_namespace_readonly_fuse_snapshot_mount managed_namespace_writable_fuse_open_unlink_and_reopen mounted_configuration_preserves_open_handles_and_history native_fuse_precise_cache_invalidation; do
             "$binary" --list | grep -E "::${test}: test$"
-            sudo env ARGOSFS_FUSE_URING=required timeout 180 "$binary" "$test" --ignored --nocapture
+            sudo env RUST_MIN_STACK=8388608 ARGOSFS_FUSE_URING=required timeout 180 "$binary" "$test" --ignored --nocapture
           done
           sudo env ARGOSFS_FUSE_URING=required timeout 180 python3 tests/fuse_kernel_writeback.py --binary target/release/argosfs
           sudo env ARGOSFS_FUSE_URING=required timeout 180 python3 tests/fuse_ordered_acl.py --binary target/release/argosfs
@@ -500,9 +532,13 @@ jobs:
 
   retained-validation:
     name: Retained end-to-end validation
+    needs: shared-host-build
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     if: github.event_name != 'workflow_dispatch' || inputs.run_retained_validation == 'true'
+    env:
+      ARGOSFS_CI_PREBUILT: "1"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -510,13 +546,12 @@ jobs:
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
 
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Restore shared debug executables
+        uses: ./.github/actions/restore-host-build
         with:
-          key: retained-validation
+          arch: x86_64
+          profile: debug
+          lib-tests: "true"
 
       - name: Check validation script syntax
         run: python3 -m py_compile scripts/validation/run_full_validation.py scripts/compat/mounted_fuse_ops.py
@@ -653,8 +688,10 @@ jobs:
 
   performance-validation:
     name: Performance validation
+    needs: shared-host-build
     uses: ./.github/workflows/performance-report.yml
     with:
+      reuse_host_build: true
       mode: quick
       iterations: "3"
 

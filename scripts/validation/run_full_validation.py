@@ -168,7 +168,14 @@ def main() -> int:
 
     cargo = Path.home() / ".cargo" / "bin" / "cargo"
     cargo_cmd = str(cargo) if cargo.exists() else "cargo"
-    manifest["steps"].append(run([cargo_cmd, "build"], repo, out / "logs"))
+    prebuilt = os.environ.get("ARGOSFS_CI_PREBUILT") == "1"
+    if prebuilt:
+        for executable in ("argosfs", "ci-lib-tests"):
+            path = repo / "target" / "debug" / executable
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise RuntimeError(f"missing prebuilt executable: {path}")
+    else:
+        manifest["steps"].append(run([cargo_cmd, "build"], repo, out / "logs"))
     binary = repo / "target" / "debug" / "argosfs"
     dataset_rows = make_dataset(dataset)
     (metrics / "datasets.json").write_text(json.dumps(dataset_rows, indent=2) + "\n", encoding="utf-8")
@@ -303,8 +310,10 @@ def main() -> int:
         "managed_member_evacuation_persists_exclusion_and_moves_historical_data",
     ):
         step = run(
-            [cargo_cmd, "test", "--locked", "--lib", test_name, "--", "--nocapture"],
+            [str(repo / "target" / "debug" / "ci-lib-tests"), test_name, "--nocapture"]
+            if prebuilt else [cargo_cmd, "test", "--locked", "--lib", test_name, "--", "--nocapture"],
             repo, out / "logs",
+            {"RUST_MIN_STACK": os.environ.get("RUST_MIN_STACK", "8388608")} if prebuilt else None,
         )
         if "1 passed; 0 failed" not in step["stdout"]:
             raise RuntimeError(f"required fault fixture did not pass: {test_name}")

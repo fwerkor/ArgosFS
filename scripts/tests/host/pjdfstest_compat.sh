@@ -86,7 +86,7 @@ fi
 
 # Warm the release build before starting mounts. Otherwise all workers run
 # cargo build simultaneously and contend on Cargo's target directory lock.
-cargo build --release >/dev/null
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" release >/dev/null
 
 work="${ARGOSFS_COMPAT_WORKDIR:-${out%.jsonl}-work}"
 mkdir -p "$work"

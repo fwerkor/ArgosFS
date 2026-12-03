@@ -120,9 +120,15 @@ jobs:
           path: ${{ runner.temp }}/weekly-random-seeds.json
           if-no-files-found: error
 
+  shared-host-build:
+    name: Shared host builds
+    uses: ./.github/workflows/ci-build-host.yml
+    with:
+      matrix: '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04","profile":"release","lib_tests":true},{"arch":"arm64","runner":"ubuntu-24.04-arm","profile":"release","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"debug","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"ztest","lib_tests":false}]}'
+
   core-randomized-matrix:
     name: Core model (${{ matrix.arch }}, ${{ matrix.seed }})
-    needs: prepare-matrix
+    needs: [prepare-matrix, shared-host-build]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.job_timeout }}
     strategy:
@@ -141,6 +147,9 @@ jobs:
             arch: arm64
             default_ops: "800"
             job_timeout: 240
+    env:
+      ARGOSFS_CI_PREBUILT: "1"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -148,13 +157,12 @@ jobs:
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
 
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Restore shared release executables
+        uses: ./.github/actions/restore-host-build
         with:
-          key: weekly-core-random-${{ matrix.arch }}-release
+          arch: ${{ matrix.arch }}
+          profile: release
+          lib-tests: ${{ matrix.arch == 'x86_64' && (matrix.seed == fromJSON(needs.prepare-matrix.outputs.seeds)[0] || matrix.seed == fromJSON(needs.prepare-matrix.outputs.seeds)[1] || matrix.seed == fromJSON(needs.prepare-matrix.outputs.seeds)[2]) }}
 
       - name: Run high-intensity core reference model
         env:
@@ -177,8 +185,10 @@ jobs:
           WEEKLY_SEED: ${{ matrix.seed }}
         run: |
           # The managed workload uses a nonzero decimal u64; weekly manifests use hex.
-          export ARGOSFS_MANAGED_ZTEST_SEED=$(python3 -c 'import os; print(int(os.environ["WEEKLY_SEED"], 16) or 1)')
-          cargo test --release --locked --lib managed_randomized_snapshot_fault_recovery_workload -- --ignored --nocapture
+          ARGOSFS_MANAGED_ZTEST_SEED=$(python3 -c 'import os; print(int(os.environ["WEEKLY_SEED"], 16) or 1)')
+          export ARGOSFS_MANAGED_ZTEST_SEED
+          target/release/ci-lib-tests --list | grep -E "::managed_randomized_snapshot_fault_recovery_workload: test$"
+          target/release/ci-lib-tests managed_randomized_snapshot_fault_recovery_workload --ignored --nocapture
 
       - name: Upload core-model artifacts
         if: always()
@@ -190,7 +200,7 @@ jobs:
 
   ztest-matrix:
     name: ztest (seed variant ${{ matrix.variant }}, ${{ matrix.profile }}, ${{ matrix.seed }})
-    needs: prepare-matrix
+    needs: [prepare-matrix, shared-host-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -203,21 +213,18 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Restore shared ztest executables
+        uses: ./.github/actions/restore-host-build
         with:
-          workspaces: ztest
-          key: weekly-ztest-release
-      - name: Build harness
-        run: cargo build --manifest-path ztest/Cargo.toml --locked --release
+          arch: x86_64
+          profile: ztest
       - name: Strict model and crash stress
         env:
           SEED: ${{ matrix.seed }}
           VARIANT: ${{ matrix.variant }}
           PROFILE: ${{ matrix.profile }}
         run: |
-          bin="$(cargo metadata --manifest-path ztest/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/argosfs-ztest"
+          bin="$PWD/ztest/target/release/argosfs-ztest"
           root="$RUNNER_TEMP/ztest"
           mkdir -p "$root"
           SEED=$(python3 -c 'import sys; print(int(sys.argv[1], 0) ^ (0x9e3779b97f4a7c15 if sys.argv[2] == "1" else 0))' "$SEED" "$VARIANT")
@@ -243,7 +250,7 @@ jobs:
 
   ztest-crash-sweep:
     name: ztest exhaustive observed crash boundaries (${{ matrix.operations }})
-    needs: prepare-matrix
+    needs: [prepare-matrix, shared-host-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -254,19 +261,16 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Restore shared ztest executables
+        uses: ./.github/actions/restore-host-build
         with:
-          workspaces: ztest
-          key: weekly-ztest-release
-      - name: Build harness
-        run: cargo build --manifest-path ztest/Cargo.toml --locked --release
+          arch: x86_64
+          profile: ztest
       - name: Enumerate crash boundaries
         env:
           OPERATIONS: ${{ matrix.operations }}
         run: |
-          bin="$(cargo metadata --manifest-path ztest/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/release/argosfs-ztest"
+          bin="$PWD/ztest/target/release/argosfs-ztest"
           "$bin" sweep --work-dir "$RUNNER_TEMP/ztest-sweep" --operations "$OPERATIONS"
       - name: Upload crash boundary logs
         if: always()
@@ -278,7 +282,7 @@ jobs:
 
   fuse-posix-matrix:
     name: FUSE POSIX (${{ matrix.mode }}, ${{ matrix.arch }}, ${{ matrix.seed }})
-    needs: prepare-matrix
+    needs: [prepare-matrix, shared-host-build]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     strategy:
@@ -299,6 +303,9 @@ jobs:
             arch: x86_64
             mode: standards-baseline
             seed: baseline
+    env:
+      ARGOSFS_CI_PREBUILT: "1"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout ArgosFS
         uses: actions/checkout@v7
@@ -314,19 +321,17 @@ jobs:
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
 
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
-
       - name: Prepare FUSE access
         run: |
           sudo modprobe fuse 2>/dev/null || true
           if [ -e /dev/fuse ]; then sudo chmod 0666 /dev/fuse; fi
           ls -l /dev/fuse
 
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Restore shared release executables
+        uses: ./.github/actions/restore-host-build
         with:
-          key: weekly-fuse-${{ matrix.mode }}-${{ matrix.arch }}-release
+          arch: ${{ matrix.arch }}
+          profile: release
 
       - name: Run mounted randomized POSIX model
         if: matrix.mode == 'randomized'
@@ -374,7 +379,7 @@ jobs:
 
   fuse-block-fault-matrix:
     name: FUSE/storage fault (${{ matrix.profile }}, ${{ matrix.seed }})
-    needs: prepare-matrix
+    needs: [prepare-matrix, shared-host-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 210
     strategy:
@@ -389,15 +394,15 @@ jobs:
         include:
           - profile: raw-cli-baseline
             seed: baseline
+    env:
+      ARGOSFS_CI_PREBUILT: "1"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
-
-      - name: Install Rust toolchain
-        run: scripts/ci/install-rust.sh stable
 
       - name: Prepare privileged storage test devices
         run: |
@@ -410,10 +415,11 @@ jobs:
           test -e /dev/mapper/control
           sudo dmsetup version
 
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Restore shared debug executables
+        uses: ./.github/actions/restore-host-build
         with:
-          key: weekly-fuse-block-${{ matrix.profile }}
+          arch: x86_64
+          profile: debug
 
       - name: Run FUSE block-fault profile
         if: matrix.profile != 'raw-cli-baseline'

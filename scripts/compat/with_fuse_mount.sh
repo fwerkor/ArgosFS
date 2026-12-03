@@ -94,8 +94,8 @@ if ! command -v python3 >/dev/null 2>&1; then
   skip capability "python3 unavailable"
 fi
 
-log info build "building release argosfs binary"
-cargo build --release >/dev/null
+log info build "preparing release argosfs binary"
+"$repo_root/scripts/ci/ensure-host-binary.sh" "$repo_root" release >/dev/null
 
 log info prepare "$work"
 rm -rf "$root" "$mountpoint"

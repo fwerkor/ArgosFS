@@ -13,7 +13,7 @@ artifacts="${ARGOSFS_TEST_ARTIFACTS:-$repo/target/argosfs-test-artifacts/cli-fea
 rm -rf "$artifacts"
 mkdir -p "$artifacts"/{src,out,keys,logs}
 
-cargo build --manifest-path "$repo/Cargo.toml" --bin argosfs --locked
+"$repo/scripts/ci/ensure-host-binary.sh" "$repo" debug
 argosfs="$repo/target/debug/argosfs"
 volume="$artifacts/volume"
 key_file="$artifacts/keys/argosfs.key"
