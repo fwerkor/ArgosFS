@@ -20,11 +20,14 @@ path = "src/bin/argosfs.rs"
 [features]
 # Explicit opt-in for the standalone crash-sweep harness only.
 ztest-clock = []
+# Optional second algorithm for exercising certified digest evolution.
+sha256-checksums = ["dep:sha2"]
 
 [dependencies]
 anyhow = "1.0"
 argon2 = "0.6"
 blake3 = "1.5"
+sha2 = { version = "0.11", optional = true }
 chacha20poly1305 = "0.11"
 zeroize = "1.8"
 clap = { version = "4.5", features = ["derive"] }

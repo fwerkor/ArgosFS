@@ -72,20 +72,25 @@ pub(super) fn geometry(encoding: &FileBlock) -> Result<(usize, usize)> {
 }
 
 pub(super) fn encode(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, Vec<Vec<u8>>)> {
-    encode_with(data, layout, None)
+    encode_with(data, layout, None, ContentDigest::Blake3)
 }
 
 /// Encode one plaintext block. Free-standing so the worker pool needs no
 /// handle to the graph: a plaintext encoding does not depend on the object id,
 /// which is why batched encoding is restricted to plaintext pools. The
 /// placeholder id only feeds the record's field layout, never the bytes.
-fn encode_plaintext(data: &[u8], layout: &ObjectLayout) -> Result<(FileBlock, Vec<Vec<u8>>)> {
-    encode_with(data, layout, None)
+fn encode_plaintext(
+    data: &[u8],
+    layout: &ObjectLayout,
+    algorithm: ContentDigest,
+) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+    encode_with(data, layout, None, algorithm)
 }
 fn encode_with(
     data: &[u8],
     layout: &ObjectLayout,
     cipher: Option<&ObjectCipher<'_>>,
+    algorithm: ContentDigest,
 ) -> Result<(FileBlock, Vec<Vec<u8>>)> {
     let k = layout.data_shards;
     let m = layout.parity_shards;
@@ -105,7 +110,7 @@ fn encode_with(
     }
     let mut compressed =
         crate::data::compression::compress(data, layout.compression, layout.compression_level)?;
-    let digest = crate::util::digest_hex(data);
+    let digest = algorithm.encode(data);
     let (stripe_id, nonce_hex, encrypted) = if let Some(cipher) = cipher {
         let (nonce, ciphertext) = crypto::encrypt_with_key(
             cipher.key,
@@ -167,7 +172,7 @@ fn encode_with(
                 sha256: if identity_payload {
                     digest.clone()
                 } else {
-                    crate::util::digest_hex(bytes)
+                    algorithm.encode(bytes)
                 },
                 checksum_block_size: 0,
                 subblock_sha256: Vec::new(),
@@ -192,7 +197,7 @@ fn decode_with(
     let recovered = RsCodec::reconstruct_cached(k, m, shards)?;
     for (i, bytes) in recovered.iter().enumerate() {
         if bytes.len() != encoding.shard_size
-            || crate::util::digest_hex(bytes) != encoding.shards[i].sha256
+            || !ContentDigest::matches(bytes, &encoding.shards[i].sha256)
         {
             return Err(ArgosError::Checksum(
                 "managed RS reconstructed shard mismatch".into(),
@@ -243,7 +248,7 @@ fn decode_data(
         Compression::Zstd => zstd::bulk::decompress(&compressed, encoding.raw_size)
             .map_err(|_| corrupt("managed Zstd decode failed"))?,
     };
-    if data.len() != encoding.raw_size || crate::util::digest_hex(&data) != encoding.raw_sha256 {
+    if data.len() != encoding.raw_size || !ContentDigest::matches(&data, &encoding.raw_sha256) {
         return Err(ArgosError::Checksum(
             "managed RS object content mismatch".into(),
         ));
@@ -273,6 +278,7 @@ struct PoolWork {
     /// Each job is (result slot, object id, owned block bytes).
     jobs: std::sync::Arc<[(usize, u64, Vec<u8>)]>,
     layout: ObjectLayout,
+    algorithm: ContentDigest,
     results: std::sync::Arc<std::sync::Mutex<Vec<Option<EncodeOutcome>>>>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Counts finished jobs, not workers. A worker that never dequeues its
@@ -297,7 +303,7 @@ impl EncodePool {
                                 break;
                             }
                             let (slot, _id, data) = &work.jobs[index];
-                            let encoded = encode_plaintext(data, &work.layout);
+                            let encoded = encode_plaintext(data, &work.layout, work.algorithm);
                             // Each slot is written exactly once and only read
                             // after the batch completes, so the lock is held for
                             // one store, never across hashing.
@@ -323,6 +329,7 @@ impl EncodePool {
         blocks: &[&[u8]],
         id_seed: u64,
         encrypted: bool,
+        algorithm: ContentDigest,
     ) -> Result<Vec<(FileBlock, Vec<Vec<u8>>)>> {
         let total = blocks.len();
         // The batch owns a copy of every block. Encoding already produces the
@@ -348,6 +355,7 @@ impl EncodePool {
             let work = PoolWork {
                 jobs: std::sync::Arc::clone(&work_jobs),
                 layout: layout.clone(),
+                algorithm,
                 results: results.clone(),
                 next: next.clone(),
                 completed: completed.clone(),
@@ -367,7 +375,7 @@ impl EncodePool {
                 break;
             }
             let (slot, _id, data) = &work_jobs[index];
-            let encoded = encode_plaintext(data, layout);
+            let encoded = encode_plaintext(data, layout, algorithm);
             results.lock().expect("encode results")[*slot] = Some(encoded);
             completed.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -411,7 +419,12 @@ impl ManagedObjectGraph {
         layout: &ObjectLayout,
     ) -> Result<(FileBlock, Vec<Vec<u8>>)> {
         let cipher = self.write_cipher(id)?;
-        encode_with(data, layout, cipher.as_ref())
+        encode_with(
+            data,
+            layout,
+            cipher.as_ref(),
+            ContentDigest::preferred(&self.graph.tree)?,
+        )
     }
     pub(super) fn decode_object(
         &self,
@@ -498,7 +511,13 @@ impl ManagedObjectGraph {
         // reused; each batch is broadcast to the workers and collected by
         // index, so results stay in input order.
         let pool = encode_pool();
-        pool.encode(layout, blocks, id_seed, encrypted)
+        pool.encode(
+            layout,
+            blocks,
+            id_seed,
+            encrypted,
+            ContentDigest::preferred(&self.graph.tree)?,
+        )
     }
 
     /// Move an already encoded plaintext block onto its final object ID.
@@ -679,7 +698,13 @@ impl ManagedObjectGraph {
         data: &[u8],
         layout: &ObjectLayout,
     ) -> Result<()> {
-        let (encoding, shards) = self.encode_object(object.id, data, layout)?;
+        let cipher = self.write_cipher(object.id)?;
+        let (encoding, shards) = encode_with(
+            data,
+            layout,
+            cipher.as_ref(),
+            ContentDigest::parse(&object.digest)?,
+        )?;
         // The native codec authenticates the staged data before handing
         // it to the private placement publisher. Allocation modifies only
         // physical addresses, which are intentionally outside object AAD.
@@ -728,7 +753,8 @@ mod tests {
             key: &key,
         };
         let data = b"content authenticated to immutable object identity";
-        let (encoding, shards) = encode_with(data, &layout, Some(&cipher)).unwrap();
+        let (encoding, shards) =
+            encode_with(data, &layout, Some(&cipher), ContentDigest::Blake3).unwrap();
         let shards = || shards.iter().cloned().map(Some).collect();
         assert_eq!(
             decode_with(&encoding, shards(), Some(&cipher)).unwrap(),

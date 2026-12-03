@@ -1111,6 +1111,26 @@ impl<K: TreeKey> Member<K> {
         )
     }
 
+    pub(super) fn prepare_feature_upgrade(
+        &self,
+        backend: &dyn StorageBackend,
+        slot: usize,
+        txid: u64,
+        features: MetadataFeatures,
+    ) -> Result<Prepared> {
+        let root = self.roots[slot].ok_or_else(|| corrupt("missing feature upgrade base"))?;
+        // No existing page is rewritten. The next ordinary COW transaction
+        // can use the new algorithm only after the feature root is certified.
+        self.prepare_with(
+            backend,
+            slot,
+            txid,
+            Some(features),
+            false,
+            |_| Ok(root.tree),
+        )
+    }
+
     fn prepare_with(
         &self,
         backend: &dyn StorageBackend,
@@ -1193,6 +1213,7 @@ impl<K: TreeKey> Member<K> {
             decoded: BTreeMap::new(),
             reads: 0,
             high_water: floor,
+            digest: features.map_or(PageDigest::Blake3, MetadataFeatures::page_digest),
         };
         let tree = build(&mut plan)?;
         self.alloc_hint
@@ -1887,6 +1908,7 @@ struct Plan<'a, K: TreeKey> {
     reads: usize,
     /// Highest page this plan staged; persisted back by the caller.
     high_water: u64,
+    digest: PageDigest,
 }
 
 #[derive(Clone, Copy)]
@@ -1996,11 +2018,20 @@ impl<K: TreeKey> Plan<'_, K> {
     }
 
     fn store(&mut self, node: Node<K>, replace: Option<Ptr>) -> Result<Ptr> {
+        self.store_with_digest(node, replace, self.digest)
+    }
+
+    fn store_with_digest(
+        &mut self,
+        node: Node<K>,
+        replace: Option<Ptr>,
+        digest: PageDigest,
+    ) -> Result<Ptr> {
         let id = match replace.filter(|ptr| self.pages.contains_key(&ptr.page)) {
             Some(ptr) => ptr.page,
             None => self.alloc()?,
         };
-        let (bytes, hash) = node.encode()?;
+        let (bytes, hash) = node.encode(digest)?;
         let ptr = Ptr { page: id, hash };
         self.pages.insert(
             id,
@@ -2304,7 +2335,9 @@ impl<K: TreeKey> Plan<'_, K> {
                 pending.extend(entry.children.iter().rev().map(|&child| (child, false)));
                 continue;
             }
-            let mut node = source.data.read_node(self.backend, ptr)?;
+            let bytes = source.data.read(self.backend, ptr.page)?;
+            let digest = PageDigest::from_page::<K>(&bytes)?;
+            let mut node = Node::<K>::decode(&bytes, ptr.hash)?;
             self.reads += 1;
             let replace = |child: &mut Ptr| -> Result<()> {
                 *child = translated
@@ -2340,7 +2373,7 @@ impl<K: TreeKey> Plan<'_, K> {
                     }
                 }
             }
-            let new = self.store(node, None)?;
+            let new = self.store_with_digest(node, None, digest)?;
             if new.hash != ptr.hash {
                 return Err(corrupt("repair changed a logical page digest"));
             }

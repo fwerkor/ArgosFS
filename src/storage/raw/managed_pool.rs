@@ -32,6 +32,10 @@ const MAGIC: &[u8; 8] = b"ARGMGT01";
 const LIMIT: usize = 256;
 const CATALOG_BYTES: usize = 4096 * (LIMIT + 1);
 
+// These are the immutable bootstrap geometry requirements of the sole
+// production format, not the evolving pool feature set. Optional features
+// belong to the certified root (MetadataFeatures), which can be changed
+// transactionally without rewriting genesis headers or membership catalogs.
 fn valid_flags(flags: u64) -> bool {
     flags == epochs::FLAGS | segmented::FLAG
 }

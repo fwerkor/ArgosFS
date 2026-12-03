@@ -158,10 +158,56 @@ pub(super) fn corrupt(message: impl Into<String>) -> ArgosError {
     ArgosError::CorruptedMetadata(message.into())
 }
 
+// Root/certificate/bootstrap hashing is deliberately fixed for this envelope.
+// Tree pages are self-describing: the magic selects their digest algorithm.
 fn hash(bytes: &[u8]) -> Hash {
     crate::util::digest(bytes)
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum PageDigest {
+    #[default]
+    Blake3,
+    #[cfg(feature = "sha256-checksums")]
+    Sha256,
+}
+
+impl PageDigest {
+    fn magic<K: TreeKey>(self) -> [u8; 8] {
+        match self {
+            // The established v2 page magic unambiguously denotes BLAKE3.
+            Self::Blake3 => *K::PAGE_MAGIC,
+            #[cfg(feature = "sha256-checksums")]
+            Self::Sha256 => {
+                let mut magic = *K::PAGE_MAGIC;
+                magic[0] = b'S';
+                magic
+            }
+        }
+    }
+
+    pub(super) fn from_page<K: TreeKey>(bytes: &Bytes) -> Result<Self> {
+        if bytes[..8] == Self::Blake3.magic::<K>() {
+            return Ok(Self::Blake3);
+        }
+        #[cfg(feature = "sha256-checksums")]
+        if K::PERSISTENT_ALLOCATOR && bytes[..8] == Self::Sha256.magic::<K>() {
+            return Ok(Self::Sha256);
+        }
+        Err(corrupt("unknown metadata page format or digest algorithm"))
+    }
+
+    fn digest(self, bytes: &[u8]) -> Hash {
+        match self {
+            Self::Blake3 => hash(bytes),
+            #[cfg(feature = "sha256-checksums")]
+            Self::Sha256 => {
+                use sha2::Digest;
+                sha2::Sha256::digest(bytes).into()
+            }
+        }
+    }
+}
 fn write_ptr(out: &mut Vec<u8>, ptr: Option<Ptr>, logical: bool) {
     let (page, digest) = ptr.map(|p| (p.page, p.hash)).unwrap_or_default();
     out.extend_from_slice(&if logical { 0 } else { page }.to_le_bytes());
@@ -336,7 +382,7 @@ impl<K: TreeKey> Node<K> {
             _ => Err(corrupt("unsplittable metadata page")),
         }
     }
-    fn encode_body(&self, logical: bool) -> Result<Bytes> {
+    fn encode_body(&self, logical: bool, algorithm: PageDigest) -> Result<Bytes> {
         if !self.fits() {
             return Err(corrupt("metadata page exceeds capacity"));
         }
@@ -414,7 +460,7 @@ impl<K: TreeKey> Node<K> {
             }
         };
         let mut out = [0; PAGE_SIZE];
-        out[..8].copy_from_slice(K::PAGE_MAGIC);
+        out[..8].copy_from_slice(&algorithm.magic::<K>());
         out[8] = kind;
         out[9] = level;
         out[10..12].copy_from_slice(&(count as u16).to_le_bytes());
@@ -432,20 +478,21 @@ impl<K: TreeKey> Node<K> {
         }
     }
 
-    pub(super) fn encode(&self) -> Result<(Bytes, Hash)> {
-        let mut out = self.encode_body(false)?;
-        let physical = hash(&out[..TRAILER]);
+    pub(super) fn encode(&self, algorithm: PageDigest) -> Result<(Bytes, Hash)> {
+        let mut out = self.encode_body(false, algorithm)?;
+        let physical = algorithm.digest(&out[..TRAILER]);
         out[TRAILER..].copy_from_slice(&physical);
         let logical = if self.address_independent() {
             physical
         } else {
-            hash(&self.encode_body(true)?[..TRAILER])
+            algorithm.digest(&self.encode_body(true, algorithm)?[..TRAILER])
         };
         Ok((out, logical))
     }
     pub(super) fn decode(bytes: &Bytes, expected: Hash) -> Result<Self> {
-        let physical = hash(&bytes[..TRAILER]);
-        if &bytes[..8] != K::PAGE_MAGIC || physical != bytes[TRAILER..] {
+        let algorithm = PageDigest::from_page::<K>(bytes)?;
+        let physical = algorithm.digest(&bytes[..TRAILER]);
+        if physical != bytes[TRAILER..] {
             return Err(ArgosError::Checksum(
                 "metadata page physical checksum mismatch".into(),
             ));
@@ -510,11 +557,11 @@ impl<K: TreeKey> Node<K> {
         // Still run the canonical encoder to validate key order, limits,
         // and padding. Reuse the physical digest only when the canonical
         // bytes are exactly the bytes already hashed.
-        let canonical = node.encode_body(true)?;
+        let canonical = node.encode_body(true, algorithm)?;
         let logical = if node.address_independent() && canonical[..TRAILER] == bytes[..TRAILER] {
             physical
         } else {
-            hash(&canonical[..TRAILER])
+            algorithm.digest(&canonical[..TRAILER])
         };
         if !input.0.is_empty() || logical != expected {
             return Err(ArgosError::Checksum(
@@ -548,13 +595,41 @@ impl Default for MetadataFeatures {
 impl MetadataFeatures {
     // Keep the established authenticated feature bitmap unchanged.
     const REQUIRED: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 63);
+    /// Once set, SHA-256-tagged pages and objects may exist. Never clear these
+    /// incompatibility bits merely because new writes return to BLAKE3.
+    pub const SHA256_PAGES: u64 = 1 << 3;
+    pub const SHA256_OBJECTS: u64 = 1 << 4;
+    pub const SHA256_CAPABILITY: u64 = Self::SHA256_PAGES | Self::SHA256_OBJECTS;
+    /// Preference affects new writes only. Existing digest identities persist.
+    pub const PREFER_SHA256: u64 = 1 << 0;
+    const SUPPORTED_INCOMPAT: u64 = Self::REQUIRED
+        | if cfg!(feature = "sha256-checksums") {
+            Self::SHA256_CAPABILITY
+        } else {
+            0
+        };
+
+    pub(super) fn page_digest(self) -> PageDigest {
+        #[cfg(feature = "sha256-checksums")]
+        if self.compat & Self::PREFER_SHA256 != 0 {
+            return PageDigest::Sha256;
+        }
+        PageDigest::Blake3
+    }
 
     pub fn validate(self, writable: bool) -> Result<()> {
-        if self.incompat != Self::REQUIRED {
+        if self.incompat & Self::REQUIRED != Self::REQUIRED
+            || self.incompat & !Self::SUPPORTED_INCOMPAT != 0
+        {
             return Err(ArgosError::IncompatibleFormat(format!(
                 "unsupported certified incompatible features: {:#x}",
                 self.incompat
             )));
+        }
+        if self.compat & Self::PREFER_SHA256 != 0
+            && self.incompat & Self::SHA256_CAPABILITY != Self::SHA256_CAPABILITY
+        {
+            return Err(corrupt("digest preference lacks required capabilities"));
         }
         if writable && self.ro_compat != 0 {
             return Err(ArgosError::ReadonlyRequired(format!(

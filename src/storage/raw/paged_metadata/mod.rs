@@ -437,6 +437,96 @@ fn member_phase<T: Send, R: Send>(jobs: Vec<T>, run: impl Fn(T) -> R + Sync) -> 
     })
 }
 
+impl MetadataTree<TypedKey> {
+    /// Change the digest used for newly written tree pages and objects.
+    /// The BLAKE3 bootstrap, existing pages and immutable objects are not rewritten.
+    pub fn set_digest_algorithm(&mut self, algorithm: &str) -> Result<()> {
+        let sha256 = match algorithm {
+            "blake3" => false,
+            "sha256" if cfg!(feature = "sha256-checksums") => true,
+            _ => {
+                return Err(ArgosError::IncompatibleFormat(format!(
+                    "unsupported digest algorithm {algorithm}"
+                )))
+            }
+        };
+        self.set_digest_preference(sha256)
+    }
+
+    pub fn features(&self) -> Result<MetadataFeatures> {
+        self.members
+            .iter()
+            .find_map(|member| {
+                member
+                    .root_slot(self.current)
+                    .and_then(|slot| member.roots[slot])
+                    .and_then(|root| root.physical)
+                    .map(|physical| physical.features)
+            })
+            .ok_or_else(|| wire::corrupt("missing certified features"))
+    }
+
+    fn set_digest_preference(&mut self, sha256: bool) -> Result<()> {
+        if self.has_pending() || self.fenced {
+            return Err(ArgosError::Conflict(
+                "feature activation requires a healthy drained writer".into(),
+            ));
+        }
+        self.ensure_certified_base(None)?;
+        self.confirm_all(self.configured_members)?;
+        let old = self.features()?;
+        let mut features = old;
+        if sha256 {
+            features.incompat |= MetadataFeatures::SHA256_CAPABILITY;
+            features.compat |= MetadataFeatures::PREFER_SHA256;
+        } else {
+            features.compat &= !MetadataFeatures::PREFER_SHA256;
+        }
+        if old == features {
+            return Ok(());
+        }
+        features.validate(true)?;
+        let txid = self
+            .current
+            .0
+            .checked_add(1)
+            .ok_or_else(|| ArgosError::Invalid("metadata transaction ID exhausted".into()))?;
+        let mut plans = Vec::with_capacity(self.members.len());
+        for (index, member) in self.members.iter().enumerate() {
+            let slot = member
+                .root_slot(self.current)
+                .ok_or_else(|| wire::corrupt("missing feature activation member root"))?;
+            plans.push((
+                index,
+                member.prepare_feature_upgrade(&*self.backend, slot, txid, features)?,
+            ));
+        }
+        self.publish_plans(plans, BTreeMap::new(), None, None, None)?;
+        self.visible_revision = self.visible_revision.wrapping_add(1);
+        // A successful quorum is authoritative even if a member fails after
+        // publication. Report the committed state and require repair before
+        // claiming all members have been fenced against old software.
+        if let Err(err) = self.confirm_all(self.configured_members) {
+            self.fenced = true;
+            return Err(ArgosError::CommittedDurabilityLoss(format!(
+                "feature activation certified but not confirmed on every member: {err}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Format a new empty metadata arena with explicitly negotiated features.
+    /// Existing pools must use a certified upgrade transaction instead.
+    pub fn format_with_features(
+        backend: Arc<dyn StorageBackend>,
+        pool: [u8; 16],
+        arenas: Vec<Arena>,
+        features: MetadataFeatures,
+    ) -> Result<Self> {
+        Self::format_selected_with_features(backend, pool, arenas, None, features)
+    }
+}
+
 impl<K: TreeKey> MetadataTree<K> {
     /// Initialize previously unused, zero-rooted regions. All members must
     /// be accessible. This is intentionally not an in-place legacy migration.
@@ -454,6 +544,23 @@ impl<K: TreeKey> MetadataTree<K> {
         arenas: Vec<Arena>,
         selected: Option<&BTreeSet<String>>,
     ) -> Result<Self> {
+        Self::format_selected_with_features(
+            backend,
+            pool,
+            arenas,
+            selected,
+            MetadataFeatures::default(),
+        )
+    }
+
+    fn format_selected_with_features(
+        backend: Arc<dyn StorageBackend>,
+        pool: [u8; 16],
+        arenas: Vec<Arena>,
+        selected: Option<&BTreeSet<String>>,
+        features: MetadataFeatures,
+    ) -> Result<Self> {
+        features.validate(true)?;
         let quorum = validate_members(&arenas)?;
         let chosen = arenas
             .iter()
@@ -478,7 +585,10 @@ impl<K: TreeKey> MetadataTree<K> {
         let empty = Root {
             txid: 0,
             tree: None,
-            physical: K::PERSISTENT_ALLOCATOR.then(wire::PhysicalState::default),
+            physical: K::PERSISTENT_ALLOCATOR.then_some(wire::PhysicalState {
+                features,
+                ..Default::default()
+            }),
         };
         for arena in &chosen {
             for slot in 0..2 {

@@ -141,6 +141,13 @@ pub(super) enum ManagedCommand {
         #[command(flatten)]
         storage: Selector,
     },
+    /// Select the digest for new metadata pages and objects without rewriting old objects.
+    SetDigestAlgorithm {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long, value_parser = ["blake3", "sha256"])]
+        algorithm: String,
+    },
     /// Pack live metadata into a disjoint bank and reclaim eligible reserves.
     CompactMetadata {
         #[command(flatten)]
@@ -415,6 +422,11 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"address_metadata_bytes":pool.metadata_address_bytes(),"capacity":pool.fs.capacity_usage()?})
             );
+        }
+        ManagedCommand::SetDigestAlgorithm { storage, algorithm } => {
+            let mut pool = storage.open()?;
+            pool.fs.set_digest_algorithm(&algorithm)?;
+            println!("{}", json!({"digest_algorithm":algorithm}));
         }
         ManagedCommand::CompactMetadata { storage } => {
             let pool = storage.open()?.compact_metadata()?;

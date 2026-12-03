@@ -3712,3 +3712,82 @@ fn managed_online_dedup_resumes_in_small_steps_after_foreground_change() {
     assert_eq!(fs.read_at("live", a, block, 3).unwrap(), vec![7; 3]);
     fs.audit().unwrap();
 }
+
+#[cfg(feature = "sha256-checksums")]
+#[test]
+fn managed_digest_upgrade_preserves_old_objects_and_encrypted_recovery() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into()],
+        compression: Compression::Lz4,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    fs.add_key_epoch("mixed-digest-test").unwrap();
+    let old = fs
+        .create("live", 1, b"old", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", old, 0, b"old object", &layout).unwrap();
+    fs.fork_view("live", "saved", false).unwrap();
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    let old_object = objects[0].clone();
+    assert_eq!(old_object.digest, crate::util::digest_hex(b"old object"));
+    fs.set_digest_algorithm("sha256").unwrap();
+    let new = fs
+        .create("live", 1, b"new", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", new, 0, b"new object", &layout).unwrap();
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    let new_object = objects
+        .iter()
+        .find(|o| o.digest.starts_with("sha256:"))
+        .unwrap()
+        .clone();
+    assert_eq!(new_object.digest, {
+        use sha2::Digest;
+        format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(b"new object"))
+        )
+    });
+    assert!(new_object
+        .placement
+        .encoding
+        .shards
+        .iter()
+        .all(|s| s.sha256.starts_with("sha256:")));
+    let Some(ShardLocation::RawExtent(extent)) = &new_object.placement.encoding.shards[0].location
+    else {
+        panic!("missing shard")
+    };
+    backend
+        .write_at(&extent.disk_id, extent.offset, &[0xff])
+        .unwrap();
+    backend.flush_device(&extent.disk_id).unwrap();
+    assert_eq!(fs.read_at("live", new, 0, 128).unwrap(), b"new object");
+    fs.reencode_object(new_object.id, &layout).unwrap();
+    fs.reencode_object(old_object.id, &layout).unwrap();
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    assert!(objects
+        .iter()
+        .any(|o| o.id == old_object.id && o.digest == old_object.digest));
+    assert!(objects
+        .iter()
+        .any(|o| o.id == new_object.id && o.digest == new_object.digest));
+    fs.audit().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    fs.unlock_epoch(1, "mixed-digest-test").unwrap();
+    assert_eq!(fs.read_at("saved", old, 0, 128).unwrap(), b"old object");
+    assert_eq!(fs.read_at("live", new, 0, 128).unwrap(), b"new object");
+    fs.audit().unwrap();
+}

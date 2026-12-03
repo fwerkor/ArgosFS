@@ -46,8 +46,7 @@ fn expected_placement(
     if placement.revision == 0
         || placement.encoding.raw_offset != 0
         || placement.encoding.raw_size == 0
-        || placement.encoding.raw_sha256.len() != 64
-        || hex::decode(&placement.encoding.raw_sha256).is_err()
+        || ContentDigest::parse(&placement.encoding.raw_sha256).is_err()
         || placement.encoding.shards.is_empty()
     {
         return Err(corrupt("invalid object placement descriptor"));
@@ -58,6 +57,7 @@ fn expected_placement(
             return Err(corrupt("missing raw placement"));
         };
         if !slots.insert(shard.slot)
+            || ContentDigest::parse(&shard.sha256).is_err()
             || extent.disk_id != shard.disk_id
             || extent.length == 0
             || extent.length < shard.size as u64

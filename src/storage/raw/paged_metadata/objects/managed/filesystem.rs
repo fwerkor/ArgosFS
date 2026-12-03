@@ -1009,6 +1009,13 @@ impl ManagedFilesystem {
         // into an earlier stage without making fsync weaker than it claims.
         self.inner.graph.tree.backend.flush_all()
     }
+    /// Certified digest preference for new metadata pages and objects. Drain
+    /// the foreground overlay before certifying the new feature root.
+    pub fn set_digest_algorithm(&mut self, algorithm: &str) -> Result<()> {
+        self.sync()?;
+        self.inner.graph.tree.set_digest_algorithm(algorithm)
+    }
+
     /// The on-disk mount policy affects writable FUSE mounts, not explicit
     /// offline transactions, which remain synchronous.
     pub fn strict_durability(&self) -> Result<bool> {

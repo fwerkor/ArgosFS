@@ -1129,3 +1129,181 @@ fn deferred_entry_workset_undo_restores_accepted_names() {
     assert_eq!(tree.pending_entry_bytes, bytes);
     assert_eq!(tree.pending_ops, ops);
 }
+
+#[test]
+fn record_schema_evolves_independently_and_keeps_golden_bytes() {
+    use super::typed::{
+        decode_record, decode_record_schema, encode_binary_record, encode_binary_record_schema,
+        encode_record_schema, record_schema,
+    };
+    let old = encode_binary_record(&(7u64, true)).unwrap();
+    assert_eq!(&old, b"ARV3\x02\x00\x02\x00\x02\x00\x00\x00\x07\x01");
+    let new = encode_binary_record_schema(3, &(7u64, true, 99u64)).unwrap();
+    let convert = |bytes: &[u8]| -> crate::error::Result<(u64, bool, u64)> {
+        match record_schema(bytes)? {
+            2 => {
+                let (a, b) = decode_record_schema::<(u64, bool)>(2, bytes)?;
+                Ok((a, b, 0))
+            }
+            3 => decode_record_schema(3, bytes),
+            version => Err(ArgosError::IncompatibleFormat(format!(
+                "unsupported test schema {version}"
+            ))),
+        }
+    };
+    assert_eq!(convert(&old).unwrap(), (7, true, 0));
+    assert_eq!(convert(&new).unwrap(), (7, true, 99));
+    assert!(decode_record::<(u64, bool)>(&new).is_err());
+    assert_eq!(
+        decode_record_schema::<u64>(4, &encode_record_schema(4, &42u64).unwrap()).unwrap(),
+        42
+    );
+    assert!(convert(&encode_binary_record_schema(4, &0u64).unwrap()).is_err());
+}
+
+#[cfg(feature = "sha256-checksums")]
+#[test]
+fn metadata_digest_upgrade_preserves_snapshots_and_mixed_pages() {
+    use super::wire::PageDigest;
+    let (_dir, backend, arenas) = fixture(3, 2048);
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    let a = TypedKey::new(1, b"a").unwrap();
+    let b = TypedKey::new(2, b"b").unwrap();
+    tree.commit(&TypedChanges::from([(a.clone(), Some(vec![7; 8192]))]))
+        .unwrap();
+    tree.create_snapshot("before").unwrap();
+    let old = tree.root_hash();
+    tree.set_digest_algorithm("sha256").unwrap();
+    assert_ne!(old, tree.root_hash());
+    let upgraded = tree.txid();
+    tree.set_digest_algorithm("sha256").unwrap();
+    assert_eq!(upgraded, tree.txid());
+    tree.commit(&TypedChanges::from([(b.clone(), Some(vec![8; 8192]))]))
+        .unwrap();
+    let member = &tree.members[0];
+    let root = member.roots[member.root_slot(tree.current).unwrap()].unwrap();
+    let page = member
+        .arena
+        .read(&*backend, root.tree.unwrap().page)
+        .unwrap();
+    assert_eq!(
+        PageDigest::from_page::<TypedKey>(&page).unwrap(),
+        PageDigest::Sha256
+    );
+    let capabilities = tree.features().unwrap().incompat;
+    tree.set_digest_algorithm("blake3").unwrap();
+    assert_eq!(tree.features().unwrap().incompat, capabilities);
+    let c = TypedKey::new(3, b"back").unwrap();
+    tree.commit(&TypedChanges::from([(c.clone(), Some(vec![9; 8192]))]))
+        .unwrap();
+    let member = &tree.members[0];
+    let root = member.roots[member.root_slot(tree.current).unwrap()].unwrap();
+    let page = member
+        .arena
+        .read(&*backend, root.tree.unwrap().page)
+        .unwrap();
+    assert_eq!(
+        PageDigest::from_page::<TypedKey>(&page).unwrap(),
+        PageDigest::Blake3
+    );
+    let digest = tree.root_hash();
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    drop(tree);
+    let reader = CertifiedReader::<TypedKey>::open(backend.clone(), POOL, arenas.clone()).unwrap();
+    assert_eq!(reader.get(a.clone()).unwrap().unwrap(), vec![7; 8192]);
+    assert_eq!(reader.get(b.clone()).unwrap().unwrap(), vec![8; 8192]);
+    drop(reader);
+    let mut tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    assert_eq!(tree.root_hash(), digest);
+    assert_eq!(tree.get(a).unwrap().unwrap(), vec![7; 8192]);
+    assert_eq!(tree.get(b).unwrap().unwrap(), vec![8; 8192]);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    tree.delete_snapshot("before").unwrap();
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[cfg(feature = "sha256-checksums")]
+#[test]
+fn metadata_digest_upgrade_transfers_mixed_graph_and_features() {
+    let (_dir, backend, all) = fixture(3, 4096);
+    let source_arenas: Vec<_> = all
+        .iter()
+        .map(|a| Arena {
+            length: a.length / 2,
+            ..a.clone()
+        })
+        .collect();
+    let target_arenas: Vec<_> = all
+        .iter()
+        .map(|a| Arena {
+            offset: a.length / 2,
+            length: a.length / 2,
+            ..a.clone()
+        })
+        .collect();
+    let mut source = TypedMetadata::format(backend.clone(), POOL, source_arenas).unwrap();
+    let a = TypedKey::new(1, b"old").unwrap();
+    let b = TypedKey::new(2, b"new").unwrap();
+    source
+        .commit(&TypedChanges::from([(a.clone(), Some(vec![1; 8192]))]))
+        .unwrap();
+    let snapshot = source.create_snapshot("old").unwrap();
+    source.set_digest_algorithm("sha256").unwrap();
+    source
+        .commit(&TypedChanges::from([(b.clone(), Some(vec![2; 8192]))]))
+        .unwrap();
+    let identity = source.root_hash();
+    let mut target = TypedMetadata::format(backend.clone(), POOL, target_arenas.clone()).unwrap();
+    target.transfer_from(&mut source).unwrap();
+    assert_eq!(target.root_hash(), identity);
+    assert_eq!(target.features().unwrap(), source.features().unwrap());
+    assert_eq!(target.snapshot_info("old").unwrap(), Some(snapshot));
+    assert_eq!(target.get(a.clone()).unwrap(), Some(vec![1; 8192]));
+    assert_eq!(target.get(b.clone()).unwrap(), Some(vec![2; 8192]));
+    assert!(target.audit_allocators().values().all(Result::is_ok));
+    drop(target);
+    let target = TypedMetadata::open(backend, POOL, target_arenas).unwrap();
+    assert_eq!(target.root_hash(), identity);
+    assert_eq!(target.features().unwrap(), source.features().unwrap());
+}
+
+#[cfg(feature = "sha256-checksums")]
+#[test]
+fn metadata_digest_upgrade_failure_preserves_certified_state() {
+    let (_dir, backend, arenas) = fixture(3, 1024);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut tree = TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap();
+    let key = TypedKey::new(1, b"value").unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![3; 8192]))]))
+        .unwrap();
+    let old = tree.features().unwrap();
+    let old_hash = tree.root_hash();
+    *faults.failures.lock() = BTreeMap::from([
+        ("disk-0001".into(), Phase::Root),
+        ("disk-0002".into(), Phase::Root),
+    ]);
+    assert!(tree.set_digest_algorithm("sha256").is_err());
+    faults.failures.lock().clear();
+    drop(tree);
+    let mut tree = TypedMetadata::open(faults.clone(), POOL, arenas).unwrap();
+    assert_eq!(tree.features().unwrap(), old);
+    assert_eq!(tree.root_hash(), old_hash);
+    assert_eq!(tree.get(key.clone()).unwrap(), Some(vec![3; 8192]));
+    tree.set_digest_algorithm("sha256").unwrap();
+    assert_eq!(tree.get(key).unwrap(), Some(vec![3; 8192]));
+}
+
+#[cfg(not(feature = "sha256-checksums"))]
+#[test]
+fn default_build_rejects_alternate_digest_capability() {
+    let mut features = MetadataFeatures::default();
+    features.incompat |= MetadataFeatures::SHA256_CAPABILITY;
+    assert!(matches!(
+        features.validate(true),
+        Err(ArgosError::IncompatibleFormat(_))
+    ));
+    assert!(matches!(
+        features.validate(false),
+        Err(ArgosError::IncompatibleFormat(_))
+    ));
+}

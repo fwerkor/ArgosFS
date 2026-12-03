@@ -31,6 +31,54 @@ recovery or exhaustive audit. Unpublished exclusive logical nodes can
 reuse their identifiers and unchanged outgoing references; certified or
 shared nodes cannot.
 
+## Persistent format evolution
+
+The immutable member superblock and genesis catalog describe the bootstrap
+geometry; their required bits identify the one supported segmented format.
+Do not add optional filesystem features to this equality check. The
+certified root instead contains independent compatible, read-only-compatible
+and incompatible bitmaps, all bound to the quorum identity. Unknown COMPAT
+bits are preserved; unknown RO_COMPAT bits reject writable opens; unknown
+INCOMPAT bits reject both. A feature activation is a certified transaction,
+not an edit to a raw header. Older implementations cannot elect an older
+root merely because they do not understand the newest certified feature set.
+
+Record envelopes retain their 12-byte header and per-record schema number.
+Schema 2 is the frozen existing schema, including the positional Postcard
+field and enum order. A revision of one record type must introduce its own
+schema number, explicit old/new decoder and conversion; it must not change
+unrelated records or silently reinterpret schema 2. The `record_schema`,
+`decode_record_schema`, `encode_record_schema` and
+`encode_binary_record_schema` APIs support mixed schema records. Persisted
+structs and enum ordinals are wire contracts; incompatible additions must
+use a new revision rather than changing existing positional fields. Authenticated
+logical node descriptors must continue to verify against the exact original
+canonical schema bytes. A future incompatible record revision must also be
+fenced by a certified feature before writing it. This is an evolution contract,
+not a migration from the removed pre-segmented engine.
+
+The raw format version 2 establishes BLAKE3 as the bootstrap and default
+content algorithm. Version 1 (SHA-256 bootstrap) is deliberately not supported.
+The fixed bootstrap envelopes, radix allocator, and logical DAG descriptor
+versions retain BLAKE3; their format/domain identifiers define the algorithms.
+The COW page magic `ARGPG003` denotes BLAKE3, and an unprefixed canonical
+64-digit object or shard digest denotes BLAKE3. Future algorithms get disjoint
+page magics and digest tags. The default build contains only BLAKE3.
+
+For exercising genuine algorithm evolution, the optional build capability
+`sha256-checksums` supports the `SRGPG003` page magic and `sha256:` digest tag.
+`argosfs managed set-digest-algorithm --algorithm sha256` (with the normal
+storage selector) drains and certifies an algorithm preference under an
+exclusive lease. All current metadata members must be available. Switching
+back to `blake3` changes only the preference; capability bits remain set so
+binaries lacking the alternate decoder fail closed. Existing pages and object
+identities remain valid, including snapshot and retained-root references.
+Relocation/compaction preserves each page's algorithm and logical hash; payload
+relocation and rekey preserve each object's digest and encryption AAD. No hash
+fallback is permitted. Deduplication may miss identical objects hashed with
+different algorithms. Changing a fixed bootstrap algorithm would require a
+separate future protocol revision; selecting a new content algorithm does not.
+
 ## Deferred transactions
 
 Writable mounts defer metadata publication by default, which is the bounded

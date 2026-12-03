@@ -15,7 +15,9 @@ use std::{
 };
 
 mod audit;
+mod digest;
 mod edit;
+use digest::ContentDigest;
 mod file_block_wire;
 mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
@@ -356,7 +358,7 @@ pub struct PlacementOwner {
 
 fn verify_encoding(encoding: &FileBlock, plaintext: &[u8]) -> Result<()> {
     if encoding.raw_size != plaintext.len()
-        || encoding.raw_sha256 != crate::util::digest_hex(plaintext)
+        || !ContentDigest::matches(plaintext, &encoding.raw_sha256)
     {
         return Err(invalid("encoding does not match verified object bytes"));
     }
@@ -805,7 +807,7 @@ impl ObjectGraph {
             return Ok(None);
         };
         let data = decode(&object.placement.encoding)?;
-        if data.len() as u64 != object.length || crate::util::digest_hex(&data) != object.digest {
+        if data.len() as u64 != object.length || !ContentDigest::matches(&data, &object.digest) {
             return Err(ArgosError::Checksum(
                 "logical object content verification failed".into(),
             ));
@@ -933,6 +935,7 @@ impl ObjectGraph {
         mut encoding: FileBlock,
         verify: impl FnOnce(&FileBlock) -> Result<Vec<u8>>,
     ) -> Result<u64> {
+        ContentDigest::validate_encoding(&self.tree, &encoding)?;
         verify_encoding(&encoding, &verify(&encoding)?)?;
         encoding.raw_offset = 0;
         let mut tx = edit::Edit::new(&self.tree)?;
@@ -998,6 +1001,7 @@ impl ObjectGraph {
         mut encoding: FileBlock,
         verify: impl FnOnce(&FileBlock) -> Result<Vec<u8>>,
     ) -> Result<()> {
+        ContentDigest::validate_encoding(&self.tree, &encoding)?;
         verify_encoding(&encoding, &verify(&encoding)?)?;
         encoding.raw_offset = 0;
         let mut tx = edit::Edit::new(&self.tree)?;
@@ -1142,4 +1146,32 @@ fn materialize_inodes(tree: &TypedMetadata) -> Result<super::ForegroundChanges<T
         edit.materialize_mappings(&view)?;
     }
     edit.finish_foreground()
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_lifecycle_and_view_schema_bytes() {
+    let lifecycle = Lifecycle {
+        next_id: 7,
+        managed: true,
+        block_aggregate_version: 1,
+        namespace_block_size: Some(65536),
+        strict_durability: false,
+    };
+    let wire = encode_binary_record(&lifecycle).unwrap();
+    assert_eq!(
+        hex::encode(&wire),
+        "4152563302000200080000000701010180800400"
+    );
+    assert_eq!(decode_record::<Lifecycle>(&wire).unwrap(), lifecycle);
+    let view = View {
+        id: 9,
+        writable: true,
+        root: None,
+        namespace: None,
+    };
+    assert_eq!(
+        hex::encode(encode_binary_record(&view).unwrap()),
+        "41525633020002000400000009010000"
+    );
 }

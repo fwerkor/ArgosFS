@@ -678,6 +678,7 @@ impl ManagedObjectGraph {
         {
             return Err(invalid("unsupported managed encoding geometry"));
         }
+        ContentDigest::validate_encoding(tx.tree, &encoding)?;
         // Only our own native encoder may supply its original source.
         // For the identity layout, raw and shard hashes cover the same
         // bytes, and exact comparison proves the generated payload matches.
@@ -705,7 +706,7 @@ impl ManagedObjectGraph {
                 || shard.size != payload.len()
                 || match identity_source {
                     Some(source) => payload.as_slice() != source,
-                    None => shard.sha256 != crate::util::digest_hex(payload),
+                    None => !ContentDigest::matches(payload, &shard.sha256),
                 }
             {
                 return Err(invalid("managed shard template or checksum mismatch"));
@@ -1144,7 +1145,7 @@ impl ManagedObjectGraph {
                     .tree
                     .backend
                     .read_shard_at(&extent.disk_id, extent.offset, &mut data);
-            if read.is_ok() && crate::util::digest_hex(&data) == shard.sha256 {
+            if read.is_ok() && ContentDigest::matches(&data, &shard.sha256) {
                 payloads.push(Some(data));
             } else {
                 payloads.push(None);

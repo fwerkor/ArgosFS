@@ -4,7 +4,9 @@ use crate::error::{ArgosError, Result};
 use serde::{de::DeserializeOwned, Serialize};
 
 const MAGIC: &[u8; 4] = b"ARV3";
-const VERSION: u16 = 2;
+/// Frozen schema of the currently deployed record types. A new revision of
+/// one record type does not change the versions of other types.
+pub const BASE_RECORD_SCHEMA: u16 = 2;
 const MAX_RECORD: usize = 128 * 1024 * 1024;
 const HEADER: usize = 12;
 
@@ -21,16 +23,24 @@ pub(super) fn canonical_binary(value: &impl Serialize) -> Result<Vec<u8>> {
 }
 
 pub(super) fn encode_binary_record(value: &impl Serialize) -> Result<Vec<u8>> {
-    encode_binary_payload(canonical_binary(value)?)
+    encode_binary_record_schema(BASE_RECORD_SCHEMA, value)
+}
+
+pub fn encode_binary_record_schema(schema: u16, value: &impl Serialize) -> Result<Vec<u8>> {
+    encode_binary_payload_schema(schema, canonical_binary(value)?)
 }
 
 pub(super) fn encode_binary_payload(payload: Vec<u8>) -> Result<Vec<u8>> {
+    encode_binary_payload_schema(BASE_RECORD_SCHEMA, payload)
+}
+
+fn encode_binary_payload_schema(schema: u16, payload: Vec<u8>) -> Result<Vec<u8>> {
     if payload.len() > MAX_RECORD {
         return Err(ArgosError::FileTooLarge("certified metadata record".into()));
     }
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&schema.to_le_bytes());
     out.extend_from_slice(&2u16.to_le_bytes());
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(&payload);
@@ -40,6 +50,10 @@ pub(super) fn encode_binary_payload(payload: Vec<u8>) -> Result<Vec<u8>> {
 /// A record envelope separates the schema version from page format. Unknown
 /// versions/codecs fail closed. Length is authenticated by the containing tree.
 pub fn encode_record(value: &impl Serialize) -> Result<Vec<u8>> {
+    encode_record_schema(BASE_RECORD_SCHEMA, value)
+}
+
+pub fn encode_record_schema(schema: u16, value: &impl Serialize) -> Result<Vec<u8>> {
     let json = serde_json::to_vec(value)?;
     if json.len() > MAX_RECORD {
         return Err(ArgosError::FileTooLarge("certified metadata record".into()));
@@ -57,21 +71,33 @@ pub fn encode_record(value: &impl Serialize) -> Result<Vec<u8>> {
     };
     let mut out = Vec::with_capacity(HEADER + payload.len());
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&schema.to_le_bytes());
     out.extend_from_slice(&codec.to_le_bytes());
     out.extend_from_slice(&(size as u32).to_le_bytes());
     out.extend_from_slice(&payload);
     Ok(out)
 }
 
+/// Inspect the authenticated envelope before selecting a record-specific decoder.
+/// Callers must dispatch explicitly and must not guess at unknown schemas.
+pub fn record_schema(bytes: &[u8]) -> Result<u16> {
+    if bytes.len() < HEADER || &bytes[..4] != MAGIC {
+        return Err(ArgosError::CorruptedMetadata(
+            "invalid certified metadata record envelope".into(),
+        ));
+    }
+    Ok(u16::from_le_bytes(bytes[4..6].try_into().unwrap()))
+}
+
 pub fn decode_record<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    decode_record_schema(BASE_RECORD_SCHEMA, bytes)
+}
+
+pub fn decode_record_schema<T: DeserializeOwned>(schema: u16, bytes: &[u8]) -> Result<T> {
     let corrupt =
         || ArgosError::CorruptedMetadata("invalid certified metadata record envelope".into());
-    if bytes.len() < HEADER || &bytes[..4] != MAGIC {
-        return Err(corrupt());
-    }
-    let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-    if version != VERSION {
+    let version = record_schema(bytes)?;
+    if version != schema {
         return Err(ArgosError::IncompatibleFormat(format!(
             "certified record version {version}"
         )));
