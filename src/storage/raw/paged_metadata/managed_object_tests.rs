@@ -45,6 +45,14 @@ pub(super) fn fixture_managed(
     (dir, backend, arenas, regions)
 }
 
+// Fault injection must change the stored byte, including random ciphertext.
+fn flip_stored_bit(backend: &dyn StorageBackend, disk_id: &DeviceId, offset: u64) {
+    let mut byte = [0u8; 1];
+    backend.read_at(disk_id, offset, &mut byte).unwrap();
+    byte[0] ^= 1;
+    backend.write_at(disk_id, offset, &byte).unwrap();
+}
+
 pub(super) fn key(index: u64) -> BlockKey {
     BlockKey {
         inode: 1,
@@ -1671,7 +1679,7 @@ fn managed_scrub_cursor_resumes_and_excludes_new_objects() {
     else {
         panic!("missing extent");
     };
-    backend.write_at(&bad.disk_id, bad.offset, b"X").unwrap();
+    flip_stored_bit(backend.as_ref(), &bad.disk_id, bad.offset);
     backend.flush_device(&bad.disk_id).unwrap();
     let healthy = objects[0].placement.clone();
     fs.start_scrub_original().unwrap();
@@ -1765,7 +1773,7 @@ fn managed_scrub_damage_limit_persists_and_manual_step_resumes() {
         else {
             panic!("missing extent");
         };
-        backend.write_at(&bad.disk_id, bad.offset, b"X").unwrap();
+        flip_stored_bit(backend.as_ref(), &bad.disk_id, bad.offset);
         backend.flush_device(&bad.disk_id).unwrap();
     }
     fs.start_scrub_original().unwrap();
@@ -1924,9 +1932,7 @@ fn managed_encrypted_snapshot_epochs_and_rekey_survive_reopen() {
     assert_eq!(fs.read_at("saved", id, 0, 128).unwrap(), old);
     // Corrupt one old ciphertext shard. Reconstruct and rekey the
     // historical object with the new epoch and a different codec/layout.
-    backend
-        .write_at(&extent.disk_id, extent.offset, b"X")
-        .unwrap();
+    flip_stored_bit(backend.as_ref(), &extent.disk_id, extent.offset);
     backend.flush_device(&extent.disk_id).unwrap();
     let new_layout = ObjectLayout {
         devices: vec!["disk-0001".into(), "disk-0002".into()],
@@ -2815,9 +2821,7 @@ fn managed_deferred_payload_corruption_fences_before_metadata_publication() {
     else {
         panic!("missing extent")
     };
-    backend
-        .write_at(&extent.disk_id, extent.offset, b"X")
-        .unwrap();
+    flip_stored_bit(backend.as_ref(), &extent.disk_id, extent.offset);
     assert!(matches!(fs.sync(), Err(ArgosError::Checksum(_))));
     assert_eq!(fs.txid(), before);
     assert!(fs.configuration_fenced());
