@@ -14,82 +14,88 @@ Ubuntu runner. It also measures a regular directory on the runner filesystem.
 | `zfs-pool` | Single file vdev | OpenZFS pool, `compression=off`, `ashift=12` |
 | `host-directory` | Runner's filesystem | Regular directory, no loop image |
 
-The runner supports additional ArgosFS durability scenarios via
-`--scenarios argosfs-loop-strict,argosfs-loop-deferred,argosfs-loop-batched`.
-The normal CI job benchmarks the default policy.
+## Topology matrix
 
-The benchmarks measure sequential write throughput including a final
-`fsync`, sequential cached read throughput, small-file creation rate, and
-small-file `stat` rate. Small-file creation does **not** fsync each file.
+Quick CI covers the single-device baseline plus two-device stripe and mirror.
+The weekly scheduled **Performance report** workflow and manual full runs add
+the remaining groups below. Each multi-device member is a fresh sparse 1 GiB
+image. The four-disk two-copy group is not equivalent to ArgosFS 2+2 parity.
 
-PRs and main use the quick workload with three iterations. Weekly scheduled
-runs use the full workload with five iterations. Only the checked-out ArgosFS
-revision is built; PRs do not build or benchmark their base revision. Scenario
-order rotates between iterations, and loop images are removed after each
-iteration to bound disk use.
-The recorded old-engine results remain the performance acceptance baseline
-for the metadata transition (see [metadata performance plan](metadata-performance-plan.md));
-this is assessed separately from the CI report.
+| Group | ArgosFS | OpenZFS | Btrfs | bcachefs | ext4/XFS + md |
+|---|---|---|---|---|---|
+| Single | 1+0 | Single | Single | 1 copy | Native single |
+| 2 devices, no redundancy | 2+0 | Stripe | RAID0 | 1 copy | RAID0 |
+| 2 devices, one loss | 1+1 | Mirror | RAID1 | 2 copies | RAID1 |
+| 4 devices, no redundancy | 4+0 | Stripe | RAID0 | 1 copy | RAID0 |
+| 4 devices, any three losses | 1+3 | Mirror | RAID1C4 | 4 copies | RAID1 |
+| 4 devices, two copies | — | Two mirrors | RAID10 | 2 copies | RAID10 |
+| 4 devices, one loss | 3+1 | RAIDZ1 | RAID5 | — | RAID5 |
+| 4 devices, two losses | 2+2 | RAIDZ2 | RAID6 | — | RAID6 |
+| 6 devices, two losses | 4+2 | RAIDZ2 | RAID6 | — | RAID6 |
 
-Each run writes a table to the Actions job summary and uploads:
+The replication/allocation policy of bcachefs is not fixed striping. Its
+experimental erasure coding is not used as a production-equivalent baseline.
+Btrfs RAID5/6 uses RAID1/RAID1C3 metadata, respectively. Parity modes are
+benchmarked for performance only; this is not a claim of equal crash safety.
+All devices share the runner's underlying storage.
 
-- `rootfs-perf.jsonl`: every raw measurement and any failures or skips.
-- `performance-summary.csv`: status, sample counts, medians, ratios to ext4,
-  and coefficients of variation.
-- `performance-report.md`: table, variability, skipped scenarios, limits.
-- `environment.txt`: runner, filesystem and ZFS module details.
+The benchmark preserves the historical four metrics: sequential write
+(including final fsync), warm sequential read, small-file create and stat.
+It also measures buffered 4 KiB random write/read IOPS (queue depth 1,
+final fsync on writes), concurrent small-file creation with four workers,
+and small-file deletion. Neither small-file phase fsyncs every file.
+Quick runs use 16 MiB and 256 small files, full runs use 128 MiB and 2048.
+Scenario order rotates between repetitions.
 
-## Environment and failure policy
+PRs and main use quick with three repetitions; the independent Sunday
+scheduled workflow uses full with five. Only the checked-out ArgosFS
+revision is benchmarked. The retained historical acceptance baseline is
+assessed separately (see [metadata performance plan](metadata-performance-plan.md)).
 
-The benchmark requires loop-device access, mount privileges, kernel filesystem
-support, and the corresponding `mkfs` tools. OpenZFS additionally needs a
-loadable `zfs` kernel module. Installing `zfsutils-linux` alone does not
-provide the module on every runner kernel.
+## Report and artifacts
 
-CI requires ArgosFS, ext4, XFS, Btrfs, F2FS, and host-directory measurements
-to complete. **ZFS may be skipped only if its tools or kernel module are
-unavailable**; the report contains an explicit `skipped` status and the
-workflow emits a warning. Once ZFS is available, pool creation, benchmark
-execution and teardown failures are treated as failures, not as skips.
-All successful ZFS pools are destroyed in the cleanup path.
+The Actions summary starts with an ArgosFS overview, followed by one table
+per protection class. Absolute rates and same-topology ext4/md ratios are
+shown together; unavailable baselines produce no ratio. Additional metrics
+and sample variability are collapsible. Missing/failed/skipped samples
+remain visible, including partially completed runs.
 
-If strict coverage of ZFS is needed, run on a machine with OpenZFS kernel
-support and omit `--optional-scenarios zfs-pool`.
+- `rootfs-perf.jsonl`: requested matrix, all samples, failures and skips.
+- `performance-summary.csv`: topology, baseline, medians, ratios and CV.
+  Legacy `vs_ext4` columns are populated only for single-device results.
+- `performance-report.md`: readable GitHub job summary.
+- `environment.txt`: runner, kernel and filesystem tool versions.
 
-## Interpretation
+## Requirements and interpretation
 
-All measurements use the **same runner** and an image file (or ZFS file vdev)
-on the runner's storage. These are not standalone physical disks, RAID setups,
-or cold-cache tests. ext4, XFS, Btrfs, and F2FS use kernel drivers; ArgosFS
-uses FUSE; OpenZFS uses its kernel module. The results show end-to-end behavior,
-not the isolated cost of a filesystem algorithm. Caching, copy-on-write,
-journaling and metadata durability policies differ. In particular, ZFS
-performance is sensitive to its ARC cache and vdev setup.
+Mount privileges, loop devices, FUSE and filesystem tools are required.
+OpenZFS, bcachefs and md RAID may be skipped only when their tools or
+kernel support are missing; failures after setup is attempted remain
+failures. ArgosFS and the native single-device/Btrfs cases are required.
+Use `--strict-support` with `--require-all` to require every default case.
+For targeted runs use `--scenarios` and optionally `--optional-scenarios`.
 
-The output is diagnostic, **not** a performance-regression gate; hosted runner
-hardware and load vary. Stable regression gating needs dedicated hardware and
-a historical baseline distribution.
+The loop-backed comparisons measure software overhead, not real physical
+multi-disk scaling. FUSE and native drivers differ in caching, COW,
+journaling and durability. This is diagnostic, not a performance gate.
+Fixed physical hardware is needed for regression gating and true scaling,
+degraded operation and rebuild throughput.
 
-Run locally with supported filesystems installed:
+Run locally on a disposable test host with the relevant tools and kernel modules:
 
 ```bash
 cargo build --release
-python3 scripts/experiments/run_rootfs_perf.py \
-  --mode quick \
-  --iterations 3 \
-  --require-all \
-  --optional-scenarios zfs-pool \
-  --output target/rootfs-perf/rootfs-perf.jsonl
+python3 scripts/experiments/run_rootfs_perf.py --mode full --iterations 3 \
+  --require-all --strict-support --output target/rootfs-perf/rootfs-perf.jsonl
 python3 scripts/experiments/render_rootfs_perf_report.py \
   target/rootfs-perf/rootfs-perf.jsonl \
   --markdown target/rootfs-perf/performance-report.md \
-  --csv target/rootfs-perf/performance-summary.csv \
-  --commit "$(git rev-parse HEAD)"
+  --csv target/rootfs-perf/performance-summary.csv --commit "$(git rev-parse HEAD)"
 ```
 
-Run as root or with passwordless `sudo` for mounts, ownership transfer,
-ZFS pool creation, and teardown. The script only creates disposable image
-files and its own uniquely named ZFS pool; it never formats physical devices.
+Use a fresh work directory and root or passwordless sudo. The script formats
+only newly created images and their own loop devices, and destroys only its
+uniquely named pools/arrays.
 
 ### Fair cold ArgosFS / ZFS reads
 

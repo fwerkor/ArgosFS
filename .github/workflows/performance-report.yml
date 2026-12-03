@@ -23,7 +23,7 @@ on:
       mode:
         description: Benchmark workload size
         required: false
-        default: quick
+        default: full
         type: choice
         options:
           - quick
@@ -42,9 +42,9 @@ env:
 
 jobs:
   rootfs-performance:
-    name: ArgosFS vs ext4/XFS/Btrfs/F2FS/ZFS
+    name: Single & multi-device filesystem comparison
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       PERF_MODE: ${{ github.event_name == 'schedule' && 'full' || inputs.mode || 'quick' }}
       PERF_ITERATIONS: ${{ github.event_name == 'schedule' && '5' || inputs.iterations || '3' }}
@@ -79,6 +79,9 @@ jobs:
           mkfs.xfs -V
           mkfs.btrfs --version
           mkfs.f2fs -V
+          mdadm --version
+          if command -v bcachefs >/dev/null; then bcachefs version || true; fi
+          sudo modprobe bcachefs 2>/dev/null || true
           # The OpenZFS module is supplied by the runner kernel, not zfsutils-linux.
           # Some hosted kernels do not expose it: record the absence as a skip.
           if sudo modprobe zfs; then
@@ -106,18 +109,17 @@ jobs:
         run: |
           mkdir -p "$PERF_OUTPUT"
           set +e
-          timeout --signal=TERM --kill-after=30s 30m \
+          timeout --signal=TERM --kill-after=30s 60m \
             python3 scripts/experiments/run_rootfs_perf.py \
               --mode "$PERF_MODE" \
               --iterations "$PERF_ITERATIONS" \
               --require-all \
-              --optional-scenarios zfs-pool \
               --workdir "$RUNNER_TEMP/argosfs-perf-work" \
               --output "$PERF_OUTPUT/rootfs-perf.jsonl"
           status=$?
           set -e
           if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
-            echo "::error::Rootfs performance benchmark exceeded the 30-minute limit"
+            echo "::error::Rootfs performance benchmark exceeded the 60-minute limit"
             exit 1
           fi
           exit "$status"
@@ -143,8 +145,8 @@ jobs:
           if path.exists():
               for line in path.read_text().splitlines():
                   item = json.loads(line)
-                  if item.get("scenario") == "zfs-pool" and item.get("status") == "skipped":
-                      print(f"::warning::ZFS benchmark skipped: {item.get('reason')}")
+                  if item.get("status") == "skipped":
+                      print(f"::warning::{item.get('scenario')} skipped: {item.get('reason')}")
           PY
 
       - name: Record runner details
@@ -160,6 +162,8 @@ jobs:
             echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
             echo "memory_kib=$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
             echo "filesystem=$(findmnt -no FSTYPE -T "$RUNNER_TEMP")"
+            echo "bcachefs_version=$(bcachefs version 2>&1 | head -1 || true)"
+            echo "mdadm_version=$(mdadm --version 2>&1 | head -1 || true)"
             echo "zfs_module=$(lsmod | awk '$1 == "zfs" {print $1}' | head -1)"
             zfs_info="$(zpool version 2>&1 || true)"
             echo "zfs_version=$(printf '%s\n' "$zfs_info" | head -2 | tr '\n' ' ')"
