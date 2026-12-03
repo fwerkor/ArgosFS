@@ -55,9 +55,16 @@ impl ManagedPool {
             .into_iter()
             .max()
             .ok_or_else(|| bad("missing metadata layout"))?;
+        // Size the staging bank for the live graph plus the reclamation
+        // reserve. The reserve grows with the arena (up to 32 MiB); a fixed
+        // 4 MiB margin is not enough for a large namespace, and the committed
+        // edit that publishes the staged bank then fails with ENOSPC even
+        // though the copy itself succeeded.
+        let reserve = crate::storage::raw::paged_metadata::reclaim_reserve_bytes(backed);
         let needed = backed
             .saturating_sub(free.saturating_mul(4096))
-            .saturating_add(1024 * 4096)
+            .saturating_add(reserve)
+            .saturating_add(4 * 1024 * 1024)
             .max(2 * 1024 * 1024);
         self.reconfigure_inner(&[], &[], self.epoch.k, self.epoch.m, Some(needed), true)?;
         self.reclaim_metadata_mounted()

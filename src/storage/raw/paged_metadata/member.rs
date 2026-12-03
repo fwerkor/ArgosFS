@@ -23,6 +23,13 @@ fn reclaim_reserve_pages(pages: u64) -> u64 {
     (pages / 64).clamp(16, 8192)
 }
 
+/// Bytes of the reclamation reserve for an arena with `backed_bytes` of
+/// backed metadata. Configuration staging must leave this much free space in
+/// the new bank so the subsequent committed edit can publish its root.
+pub(in crate::storage::raw) fn reclaim_reserve_bytes(backed_bytes: u64) -> u64 {
+    reclaim_reserve_pages(backed_bytes / PAGE_SIZE as u64) * PAGE_SIZE as u64
+}
+
 /// Leave enough pages for at least a header-only follow-up commit. A
 /// reclamation commit may consume the rest of the reserve, but never the
 /// pages needed to publish the root that actually releases its records.

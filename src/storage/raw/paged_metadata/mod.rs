@@ -3,6 +3,7 @@
 //! persistent allocator are the sole production format. Publication
 //! flushes unreachable pages before certifying a new logical root.
 mod member;
+pub(in crate::storage::raw) use member::reclaim_reserve_bytes;
 pub mod objects;
 mod payload;
 pub mod physical;
