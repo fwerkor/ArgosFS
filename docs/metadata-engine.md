@@ -69,14 +69,55 @@ Recoverable capacity rejection restores the accepted overlay; ambiguous
 I/O or certification failure fences the writer. A crash can lose changes
 not covered by a successful durability barrier.
 
+### Parallel payload encoding
+
+Per-block integrity hashing dominated a sequential write. The engine digests
+payloads, metadata records, page identities and root certificates with BLAKE3,
+which runs at multiple GiB/s per core here against roughly 300 MiB/s for the
+SHA-256 it replaced on the same host; the digest width is still 32 bytes, so
+page trailers, record envelopes and key material keep their layout. SHA-256 and
+its assembly dependency are gone from the dependency graph. Raw format version 2
+identifies the BLAKE3 format; SHA-256 format version 1 is incompatible and
+rejected before digest verification. There is no in-place migration.
+
+Encoding a block is pure with respect to the graph, so independent blocks are
+encoded on a persistent worker pool and only extent allocation stays ordered.
+The pool is created once rather than per batch, because a scoped thread per
+group cost a stack reservation and a wakeup for every few blocks. The thread
+that submits a batch also encodes from the same cursor instead of waiting:
+waiting was a futex sleep lasting exactly as long as the batch, which measured
+as the largest single item in a write. Completion is a counted barrier, so the
+ordered pass cannot start on a slot that was never filled, and the wait is
+bounded so a failed worker fences the write instead of stalling it.
+
+The write queue gives the next request a short rendezvous window once a group
+already holds enough data to be worth growing, so one writer's back-to-back
+writes share one allocation pass instead of paying a transaction per FUSE
+request. The window is the tolerated gap between arrivals, not a cap from the
+first request, so a faster writer forms larger groups.
+
+A group's size also follows the metadata space the pool reports rather than a
+fixed request count or payload ceiling. Every publication pays the root and
+certificate barriers, so a fixed quota certified a streaming write every few
+MiB no matter how much room the pool had. The limits now stop a group at a
+slice of the available pages, which keeps a roomy pool committing rarely and a
+nearly exhausted one on the tight limits.
+
+An encrypted pool binds the object ID into the AEAD nonce and associated data,
+and IDs are assigned inside the ordered pass, so encrypted writes keep the
+single-pass encoder rather than re-encrypting a second time. The on-disk
+format, digests and verification levels are unchanged.
+
 ### Payload readback policy
 
 Every staged shard is hashed when it is encoded and that digest is part of the
 certified record, so a later read or scrub detects corruption regardless of
 what was re-read at write time. What remains is how much of a fresh write is
-read back through the page cache before the referencing metadata is published.
+read back from the device before the referencing metadata is published.
 Deferred mounts by default sample one extent in sixteen, including the first
-extent of each device in a batch. This is deterministic sampling, not a
+extent of each device in a batch. The sampled comparison flushes the member
+and requests eviction of sampled ranges before reading them back, so dirty
+cached data cannot mask a failed write. This is deterministic sampling, not a
 guarantee that every bad write is detected before publication.
 `-o verify_write=full` requests complete readback. Strict mounts always
 verify every extent; offline handles also default to full verification.

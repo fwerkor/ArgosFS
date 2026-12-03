@@ -66,7 +66,7 @@ reuse. The data plane uses mature crates rather than hand-rolled primitives:
   XChaCha20-Poly1305. Missing or invalid keys fail reads/writes with `EACCES`.
 - Reed-Solomon erasure coding with configurable `k+m` redundancy; layouts such
   as `4+2` tolerate two failed shards/disks per stripe.
-- Per-shard SHA-256 verification and raw-stripe SHA-256 validation.
+- Per-shard BLAKE3 verification and raw-stripe BLAKE3 validation.
 - Automatic read reconstruction, deferred self-heal when replacement capacity is
   unavailable, and `fsck`/`scrub` repair when enough online disks exist.
 - Dynamic add-disk, drain/remove-disk, and weighted rebalance for host volumes;

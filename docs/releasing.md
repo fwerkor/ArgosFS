@@ -77,7 +77,7 @@ Release verification runs compatibility tests against the packaged source.
    **argosfs** and **argosfs-bin**.
 
 The source package downloads the immutable release source archive, checks
-its SHA-256, uses locked Cargo dependencies, and installs the actual binary.
+its content digest, uses locked Cargo dependencies, and installs the actual binary.
 The binary package downloads the native Linux release tarballs with
 architecture-specific hashes; the two packages conflict so users choose one.
 The workflow generates .SRCINFO with makepkg in an Arch Linux container.

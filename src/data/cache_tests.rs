@@ -39,7 +39,7 @@ fn checksum_mismatch_removes_memory_and_l2_entries() {
     cache.put("key", b"value").unwrap();
     let l2_path = cache.l2_path("key");
     assert!(l2_path.exists());
-    assert!(cache.get("key", Some(&sha256_hex(b"wrong"))).is_none());
+    assert!(cache.get("key", Some(&digest_hex(b"wrong"))).is_none());
     assert!(!l2_path.exists());
     let stats = cache.stats();
     assert_eq!(stats["memory_items"], 0);
@@ -239,7 +239,7 @@ fn range_hit_legacy_sha256_and_digest_mismatch_are_checked() {
     let dir = tempdir().unwrap();
     let cache = BlockCache::new(dir.path(), 4096, 0);
     cache.put("key", b"trusted-data").unwrap();
-    let sha = sha256_hex(b"trusted-data");
+    let sha = digest_hex(b"trusted-data");
     assert_eq!(
         cache.get_range("key", Some(&sha), 12, 1, 5).unwrap(),
         b"rust"
@@ -249,7 +249,7 @@ fn range_hit_legacy_sha256_and_digest_mismatch_are_checked() {
         b"rust"
     );
     assert!(cache
-        .get_range("key", Some(&sha256_hex(b"wrong")), 12, 0, 1)
+        .get_range("key", Some(&digest_hex(b"wrong")), 12, 0, 1)
         .is_none());
     assert_eq!(cache.stats()["memory_items"], 0);
 }
@@ -485,7 +485,7 @@ fn direct_copy_checks_checksum_bounds_and_l1_eviction() {
     cache.put("stripe", payload).unwrap();
     assert!(!cache.copy_range(
         "stripe",
-        Some(&sha256_hex(b"tampered")),
+        Some(&digest_hex(b"tampered")),
         payload.len(),
         0,
         &mut destination
@@ -775,13 +775,13 @@ fn volatile_l2_publication_replaces_complete_blocks_and_ignores_interrupted_writ
     assert_eq!(cache.stats()["l2_items"], 1);
     assert_eq!(
         cache
-            .get("entry", Some(&sha256_hex(b"new content")))
+            .get("entry", Some(&digest_hex(b"new content")))
             .unwrap(),
         b"new content"
     );
     std::fs::write(&path, b"truncated").unwrap();
     assert!(cache
-        .get("entry", Some(&sha256_hex(b"new content")))
+        .get("entry", Some(&digest_hex(b"new content")))
         .is_none());
     assert!(!path.exists());
 }
@@ -805,7 +805,7 @@ fn async_l2_drains_on_shutdown_and_removed_keys_do_not_reappear() {
     let reopened = BlockCache::new(dir.path(), 0, 1024 * 1024);
     assert_eq!(
         reopened
-            .get("retained", Some(&sha256_hex(b"current")))
+            .get("retained", Some(&digest_hex(b"current")))
             .unwrap(),
         b"current"
     );

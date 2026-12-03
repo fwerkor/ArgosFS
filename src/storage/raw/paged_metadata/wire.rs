@@ -159,7 +159,7 @@ pub(super) fn corrupt(message: impl Into<String>) -> ArgosError {
 }
 
 fn hash(bytes: &[u8]) -> Hash {
-    crate::util::sha256(bytes)
+    crate::util::digest(bytes)
 }
 
 fn write_ptr(out: &mut Vec<u8>, ptr: Option<Ptr>, logical: bool) {

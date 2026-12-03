@@ -614,15 +614,19 @@ impl Filesystem for ManagedWritable {
             eprintln!("argosfs: kernel writeback enabled");
         }
         let _ = cfg.set_max_write(1024 * 1024);
-        // A small `max_background` makes the kernel throttle submissions as
-        // soon as a few writes are in flight, which serializes unrelated
-        // readers behind them. The legacy frontend tuned this to 64; do the
-        // same so a commit burst does not starve statfs/getattr.
+        // How many requests the kernel may keep in flight. This bounds the
+        // writeback burst a streaming writer can hand over: with a small value
+        // the kernel releases dirty pages a few at a time, so a later fsync
+        // still has most of the file to submit and the write phase looks fast
+        // while the barrier does the work. The ceiling is the u16 maximum the
+        // INIT reply can express. A burst does not starve statfs/getattr: those
+        // requests come from unrelated senders and are answered by pool threads
+        // that never wait for a commit.
         let background = std::env::var("ARGOSFS_FUSE_MAX_BACKGROUND")
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|n| (8..=256).contains(n))
-            .unwrap_or(64);
+            .unwrap_or(256);
         let _ = cfg.set_max_background(background);
         let _ = cfg.set_congestion_threshold(background * 3 / 4);
         let _ = cfg.set_max_readahead(1024 * 1024);

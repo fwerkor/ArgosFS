@@ -31,6 +31,9 @@ pub(super) fn verify_batch_sampled(
     if every == 1 {
         return verify_batch(backend, disk, batch);
     }
+    // Dirty buffered pages cannot reliably be evicted. Flush before the
+    // sampled readback, just as for full verification, so the comparison
+    // checks persisted data before publishing its referencing metadata.
     backend.flush_device(disk)?;
     let mut sorted = batch
         .iter()

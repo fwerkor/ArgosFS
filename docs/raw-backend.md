@@ -19,7 +19,9 @@ bounded to 8 MiB–1 GiB, with additional space for the full-address allocation
 map when needed. This leaves small members room for a disjoint staging bank;
 metadata can grow later through certified segments.
 Formatting must never implicitly overwrite a recognized or nonempty
-device.
+device. Raw format version 2 uses BLAKE3 and cannot open SHA-256 version 1
+pools. Back up files using the old software and restore into a newly formatted
+pool if data from the old format must be retained.
 
 The logical block size is selected at format time (default 64 KiB).
 Physical member growth is supported through the certified topology

@@ -161,7 +161,7 @@ fn preferred_layout(
         return result;
     }
     let score = |id: &String| {
-        let hash = crate::util::sha256_parts(&[&inode.to_le_bytes(), id.as_bytes()]);
+        let hash = crate::util::digest_parts(&[&inode.to_le_bytes(), id.as_bytes()]);
         let bits = u64::from_le_bytes(hash[..8].try_into().unwrap()) >> 11;
         let uniform = (bits as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
         let weight = observations.get(id).and_then(|o| o.weight).unwrap_or(1.0);
@@ -256,6 +256,11 @@ pub struct ManagedFilesystem {
 }
 
 impl ManagedFilesystem {
+    /// Shared request budget for the write queue and compound transaction.
+    pub(crate) const MAX_COMPOUND_WRITES: usize = 128;
+    /// Shared payload budget for the write queue and compound transaction.
+    pub(crate) const MAX_COMPOUND_WRITE_BYTES: usize = 32 * 1024 * 1024;
+
     pub fn initialize(tree: TypedMetadata, regions: Vec<DataRegion>) -> Result<Self> {
         Self::initialize_with_block_size(tree, regions, BLOCK_SIZE)
     }
@@ -997,6 +1002,11 @@ impl ManagedFilesystem {
     pub fn sync(&mut self) -> Result<()> {
         self.flush_pending_metadata()?;
         self.finish_committed()?;
+        // Deferred payload writes are deliberately left unflushed until a
+        // barrier, and the commit above flushes only the metadata arena. This
+        // is therefore the one flush that guarantees the payload bytes of the
+        // generation the commit just certified; it cannot be skipped or folded
+        // into an earlier stage without making fsync weaker than it claims.
         self.inner.graph.tree.backend.flush_all()
     }
     /// The on-disk mount policy affects writable FUSE mounts, not explicit
@@ -2241,11 +2251,12 @@ impl ManagedFilesystem {
         if writes.is_empty() {
             return Ok(());
         }
-        if writes.len() > 16
+        if writes.len() > Self::MAX_COMPOUND_WRITES
             || writes
                 .iter()
-                .any(|(_, _, data)| data.len() > 4 * 1024 * 1024)
-            || writes.iter().map(|(_, _, data)| data.len()).sum::<usize>() > 4 * 1024 * 1024
+                .any(|(_, _, data)| data.len() > Self::MAX_COMPOUND_WRITE_BYTES)
+            || writes.iter().map(|(_, _, data)| data.len()).sum::<usize>()
+                > Self::MAX_COMPOUND_WRITE_BYTES
             || writes
                 .iter()
                 .map(|(ino, _, _)| ino)
@@ -2273,6 +2284,12 @@ impl ManagedFilesystem {
         let mut append_only = true;
         let mut inodes = Vec::new();
         let mut total_payload = 0usize;
+        // Pass 1: resolve every block's exact bytes and encode it. Encoding is
+        // pure with respect to the graph and is where the per-block integrity
+        // hashing happens, so this pass runs on several threads. Extent
+        // allocation stays in the ordered pass below because it mutates the
+        // transaction.
+        let mut plan: Vec<(BlockKey, std::borrow::Cow<'_, [u8]>, ObjectLayout)> = Vec::new();
         for &(ino, offset, data) in writes {
             let mut node = ns::inode(&tx, view, ino)?;
             if node.kind != NamespaceKind::File {
@@ -2298,38 +2315,22 @@ impl ManagedFilesystem {
                     offset: start,
                 };
                 let input = &data[done..done + amount];
-                let mut partial;
                 let bytes =
                     if within == 0 && (amount == self.block_size as usize || start >= node.size) {
                         // A new block beginning at or beyond EOF contains no
                         // old suffix to preserve, even for a short write.
-                        input
+                        std::borrow::Cow::Borrowed(input)
                     } else {
-                        partial = if start >= node.size {
+                        let mut partial = if start >= node.size {
                             Vec::new()
                         } else {
                             self.inner.read_plain(view, key)?.unwrap_or_default()
                         };
                         partial.resize(partial.len().max(within + amount), 0);
                         partial[within..within + amount].copy_from_slice(input);
-                        &partial
+                        std::borrow::Cow::Owned(partial)
                     };
-                let (object, payloads) =
-                    self.inner.stage_native_record(&mut tx, bytes, &placement)?;
-                mappings.insert(
-                    key,
-                    Mapping {
-                        object: object.id,
-                        length: object.length,
-                    },
-                );
-                for payload in &payloads {
-                    total_payload = total_payload
-                        .checked_add(payload.len())
-                        .filter(|n| *n <= MAX_PAYLOAD)
-                        .ok_or_else(|| invalid("compound encoded payload budget exceeded"))?;
-                }
-                staged.push((object.placement.encoding, payloads));
+                plan.push((key, bytes, placement.clone()));
                 done += amount;
             }
             node.size = node.size.max(logical_end);
@@ -2338,6 +2339,72 @@ impl ManagedFilesystem {
             node.mode &= !0o6000;
             node.xattrs.remove(ns::SECURITY_CAPABILITY);
             inodes.push(node);
+        }
+        // Pass 1: encode every planned block concurrently. Each block keeps the
+        // layout `preferred_layout` chose for its own inode, so tier placement
+        // and per-inode device subsets still decide where a block lands. Blocks
+        // are only batched together when their layouts agree, because the batch
+        // shares one layout; a mixed batch is split into runs of equal layout.
+        //
+        // An encrypted pool binds the object ID into the nonce and associated
+        // data, and IDs are only assigned inside the ordered pass, so those
+        // pools keep the single-pass encoder.
+        let encrypted_pool = self.inner.active_key_epoch().ok().flatten().is_some();
+        // A single block gains nothing from a batch and a 2.5 KiB write is one
+        // block, so short writes stay on the direct encoder and pay no thread
+        // or allocation overhead.
+        let batchable = plan.len() >= 2 && !encrypted_pool;
+        let mut encoded: Vec<Option<(FileBlock, Vec<Vec<u8>>)>> =
+            (0..plan.len()).map(|_| None).collect();
+        if batchable {
+            let mut start = 0usize;
+            while start < plan.len() {
+                let mut end = start + 1;
+                while end < plan.len() && plan[end].2 == plan[start].2 {
+                    end += 1;
+                }
+                if end - start >= 2 {
+                    let blocks = plan[start..end]
+                        .iter()
+                        .map(|(_, bytes, _)| bytes.as_ref())
+                        .collect::<Vec<_>>();
+                    let encoded_run = self.inner.preencode_batch(
+                        &blocks,
+                        &plan[start].2,
+                        tx.id()?.saturating_add(1),
+                        false,
+                    )?;
+                    for (offset, value) in encoded_run.into_iter().enumerate() {
+                        encoded[start + offset] = Some(value);
+                    }
+                }
+                start = end;
+            }
+        }
+        // Pass 2: allocate extents and record ownership in planned order.
+        for (index, (key, bytes, placement)) in plan.into_iter().enumerate() {
+            let (object, payloads) = match encoded[index].take() {
+                Some((encoding, payloads)) => self
+                    .inner
+                    .stage_preencoded_record(&mut tx, &bytes, encoding, payloads)?,
+                None => self
+                    .inner
+                    .stage_native_record(&mut tx, &bytes, &placement)?,
+            };
+            mappings.insert(
+                key,
+                Mapping {
+                    object: object.id,
+                    length: object.length,
+                },
+            );
+            for payload in &payloads {
+                total_payload = total_payload
+                    .checked_add(payload.len())
+                    .filter(|n| *n <= MAX_PAYLOAD)
+                    .ok_or_else(|| invalid("compound encoded payload budget exceeded"))?;
+            }
+            staged.push((object.placement.encoding, payloads));
         }
         if append_only && tx.tree.deferred() {
             tx.stage_append_mappings(view, mappings)?;

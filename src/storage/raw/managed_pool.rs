@@ -13,7 +13,6 @@ use crate::{
     error::{ArgosError, Result},
     types::{BackendKind, StorageTier},
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -49,7 +48,7 @@ fn encode_catalog(headers: &[RawSuperblock]) -> Result<Vec<u8>> {
         let start = 16 + i * SUPERBLOCK_SIZE;
         out[start..start + SUPERBLOCK_SIZE].copy_from_slice(&sb.encode());
     }
-    let digest = Sha256::digest(&out[..CATALOG_BYTES - 32]);
+    let digest = crate::util::digest(&out[..CATALOG_BYTES - 32]);
     out[CATALOG_BYTES - 32..].copy_from_slice(&digest);
     Ok(out)
 }
@@ -58,7 +57,7 @@ fn decode_catalog(bytes: &[u8]) -> Result<Vec<RawSuperblock>> {
     if bytes.len() != CATALOG_BYTES
         || &bytes[..8] != MAGIC
         || bytes[12..16] != [0; 4]
-        || Sha256::digest(&bytes[..CATALOG_BYTES - 32])[..] != bytes[CATALOG_BYTES - 32..]
+        || crate::util::digest(&bytes[..CATALOG_BYTES - 32])[..] != bytes[CATALOG_BYTES - 32..]
     {
         return Err(bad("invalid managed metadata catalog"));
     }
