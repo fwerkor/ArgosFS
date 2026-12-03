@@ -401,6 +401,40 @@ fn certified_crash_boundaries_recover_exact_allocator_and_repair_returned_member
 }
 
 #[test]
+fn certified_stale_repair_reuses_verified_graph_when_space_is_tight() {
+    let (_dir, backend, arenas) = fixture(3, 512);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut tree = TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap();
+    let large = TypedKey::new(1, b"large").unwrap();
+    let small = TypedKey::new(1, b"small").unwrap();
+    let value = vec![0x5a; 1024 * 1024];
+    tree.commit(&TypedChanges::from([(large.clone(), Some(value.clone()))]))
+        .unwrap();
+    tree.commit(&TypedChanges::from([(small.clone(), Some(vec![1]))]))
+        .unwrap();
+    faults.offline.lock().insert("disk-0002".into());
+    tree.commit(&TypedChanges::from([(small.clone(), Some(vec![2]))]))
+        .unwrap();
+    let identity = tree.current;
+    drop(tree);
+    faults.offline.lock().clear();
+    let mut tree = TypedMetadata::open(faults.clone(), POOL, arenas.clone()).unwrap();
+    let repaired = tree.repair_stale().unwrap();
+    let io = repaired["disk-0002"].as_ref().unwrap();
+    assert!(io.pages_written < 32, "{io:?}");
+    assert_eq!(tree.current, identity);
+    assert_eq!(tree.get(large.clone()).unwrap(), Some(value.clone()));
+    assert_eq!(tree.get(small.clone()).unwrap(), Some(vec![2]));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    drop(tree);
+    let tree = TypedMetadata::open(faults, POOL, arenas).unwrap();
+    assert_eq!(tree.current, identity);
+    assert_eq!(tree.get(large).unwrap(), Some(value));
+    assert_eq!(tree.get(small).unwrap(), Some(vec![2]));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
 fn certified_corrupt_allocator_does_not_permit_unsafe_writes() {
     let (_dir, backend, arenas) = fixture(3, 128);
     let key = TypedKey::new(1, b"data").unwrap();

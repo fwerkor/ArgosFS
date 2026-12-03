@@ -1052,6 +1052,15 @@ impl<K: TreeKey> Member<K> {
             None
         };
         let graph = source_full.as_ref().unwrap_or(&source.graph);
+        // A stale replica normally shares most of its authenticated graph
+        // with the selected root. Reuse verified local subtrees by logical
+        // digest instead of allocating a second copy of the entire tree.
+        // Both retained roots remain protected until publication.
+        let (_, target_graph) = self.scan_graph(backend)?;
+        let local = target_graph
+            .values()
+            .map(|entry| (entry.ptr.hash, entry.ptr))
+            .collect::<BTreeMap<_, _>>();
         let keep = (0..2)
             .filter(|&slot| self.roots[slot].is_some())
             .max_by_key(|&slot| (self.is_certified(slot), self.roots[slot].unwrap().txid))
@@ -1065,7 +1074,7 @@ impl<K: TreeKey> Member<K> {
             true,
             |plan| {
                 root.tree
-                    .map(|ptr| plan.copy_tree(source, graph, ptr))
+                    .map(|ptr| plan.copy_tree(source, graph, &local, ptr))
                     .transpose()
             },
         )?;
@@ -2316,7 +2325,13 @@ impl<K: TreeKey> Plan<'_, K> {
     // Copy the exact authenticated tree shape rather than rebuilding from
     // keys (which could change the logical digest). An explicit postorder
     // stack also handles long overflow chains without recursive stack use.
-    fn copy_tree(&mut self, source: &Member<K>, graph: &Graph, root: Ptr) -> Result<Ptr> {
+    fn copy_tree(
+        &mut self,
+        source: &Member<K>,
+        graph: &Graph,
+        local: &BTreeMap<Hash, Ptr>,
+        root: Ptr,
+    ) -> Result<Ptr> {
         let mut pending = vec![(root, false)];
         let mut translated = BTreeMap::<u64, Ptr>::new();
         while let Some((ptr, expanded)) = pending.pop() {
@@ -2324,6 +2339,10 @@ impl<K: TreeKey> Plan<'_, K> {
                 if existing.hash != ptr.hash {
                     return Err(corrupt("repair shared page identity mismatch"));
                 }
+                continue;
+            }
+            if let Some(&existing) = local.get(&ptr.hash) {
+                translated.insert(ptr.page, existing);
                 continue;
             }
             if !expanded {
