@@ -240,6 +240,38 @@ fn paged_topology_add_remove_and_reopen_with_retired_members() {
 }
 
 #[test]
+fn paged_topology_changes_work_at_the_large_layout_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = images(&dir);
+    let capacity = 128 * 1024 * 1024u64;
+    let fs =
+        ArgosFs::create_loop_paged(&paths, config(false), capacity, "boundary", false).unwrap();
+    // The old 64 MiB floor reserved half of a 128 MiB member, leaving too
+    // little tail for the staging arena required by a topology change.
+    let bytes = vec![73; 16_384];
+    fs.write_file("/before", &bytes, 0o600).unwrap();
+    fs.sync().unwrap();
+    let added = dir.path().join("added.img");
+    assert_eq!(
+        fs.add_block_device(added.clone(), capacity, false).unwrap(),
+        "disk-0003"
+    );
+    paths.push(added);
+    fs.write_file("/after-add", &bytes, 0o600).unwrap();
+    fs.sync().unwrap();
+    fs.remove_disk("disk-0000").unwrap();
+    fs.mark_clean_unmount().unwrap();
+    drop(fs);
+    let fs = ArgosFs::open_loop(&paths[1..], false).unwrap();
+    assert_eq!(
+        fs.metadata_snapshot().disks["disk-0000"].status,
+        DiskStatus::Removed
+    );
+    assert_eq!(fs.read_file("/before", false).unwrap(), bytes);
+    assert_eq!(fs.read_file("/after-add", false).unwrap(), bytes);
+}
+
+#[test]
 fn paged_audit_event_does_not_commit_dirty_namespace_and_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir);
