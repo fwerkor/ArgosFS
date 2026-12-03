@@ -898,6 +898,12 @@ impl<K: TreeKey> Member<K> {
 
     // Fast open validates tree heads only. Before replica repair, distinguish
     // fully readable roots from headers whose descendants are damaged.
+    pub(super) fn has_member_evidence(&self) -> bool {
+        self.headers_complete
+            && (self.headers.iter().any(Option::is_some)
+                || self.certificates.iter().any(Option::is_some))
+    }
+
     pub(super) fn refresh_recovery_roots(&mut self, backend: &dyn StorageBackend) -> Result<()> {
         // Do not leave unchecked shallow roots eligible after a failed scan.
         self.roots = [None; 2];
@@ -1067,10 +1073,10 @@ impl<K: TreeKey> Member<K> {
         // digest instead of allocating a second copy of the entire tree.
         // Both retained roots remain protected until publication.
         let (_, target_graph) = self.scan_graph(backend)?;
-        let local = target_graph
-            .values()
-            .map(|entry| (entry.ptr.hash, entry.ptr))
-            .collect::<BTreeMap<_, _>>();
+        let mut local = BTreeMap::<Hash, Vec<&GraphPage>>::new();
+        for entry in target_graph.values() {
+            local.entry(entry.ptr.hash).or_default().push(entry);
+        }
         let keep = (0..2)
             .filter(|&slot| self.roots[slot].is_some())
             .max_by_key(|&slot| (self.is_certified(slot), self.roots[slot].unwrap().txid))
@@ -2343,11 +2349,12 @@ impl<K: TreeKey> Plan<'_, K> {
         &mut self,
         source: &Member<K>,
         graph: &Graph,
-        local: &BTreeMap<Hash, Ptr>,
+        local: &BTreeMap<Hash, Vec<&GraphPage>>,
         root: Ptr,
     ) -> Result<Ptr> {
         let mut pending = vec![(root, false)];
         let mut translated = BTreeMap::<u64, Ptr>::new();
+        let mut reused = BTreeSet::new();
         while let Some((ptr, expanded)) = pending.pop() {
             if let Some(existing) = translated.get(&ptr.page) {
                 if existing.hash != ptr.hash {
@@ -2355,17 +2362,40 @@ impl<K: TreeKey> Plan<'_, K> {
                 }
                 continue;
             }
-            if let Some(&existing) = local.get(&ptr.hash) {
-                translated.insert(ptr.page, existing);
-                continue;
-            }
+            let entry = graph
+                .get(&ptr.page)
+                .filter(|entry| entry.ptr == ptr)
+                .ok_or_else(|| corrupt("repair source graph changed"))?;
             if !expanded {
-                let entry = graph
-                    .get(&ptr.page)
-                    .filter(|entry| entry.ptr == ptr)
-                    .ok_or_else(|| corrupt("repair source graph changed"))?;
                 pending.push((ptr, true));
                 pending.extend(entry.children.iter().rev().map(|&child| (child, false)));
+                continue;
+            }
+            // Equal digests do not imply the same physical node: separate
+            // overflow chains can contain identical bytes. Preserve the
+            // source graph's sharing exactly, and only reuse a local node
+            // whose outgoing references match the translated children.
+            let children = entry
+                .children
+                .iter()
+                .map(|child| {
+                    translated
+                        .get(&child.page)
+                        .copied()
+                        .filter(|new| new.hash == child.hash)
+                        .ok_or_else(|| corrupt("repair child translation missing"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(existing) = local.get(&ptr.hash).and_then(|candidates| {
+                candidates
+                    .iter()
+                    .filter(|candidate| {
+                        !reused.contains(&candidate.ptr.page) && candidate.children == children
+                    })
+                    .max_by_key(|candidate| candidate.ptr.page == ptr.page)
+            }) {
+                reused.insert(existing.ptr.page);
+                translated.insert(ptr.page, existing.ptr);
                 continue;
             }
             let bytes = source.data.read(self.backend, ptr.page)?;

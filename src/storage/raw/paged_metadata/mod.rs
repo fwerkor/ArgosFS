@@ -355,7 +355,14 @@ fn select_members_inner<K: TreeKey>(
         .iter()
         .filter(|member| member.headers_complete && member.roots.iter().any(Option::is_some))
         .count();
-    if valid_members < quorum {
+    // A damaged logical body does not erase the identity of a present
+    // member. Certified recovery can rebuild such a member, but only when
+    // a configured majority has readable, member-bound header evidence.
+    let evidence_members = members
+        .iter()
+        .filter(|member| member.has_member_evidence())
+        .count();
+    if valid_members < quorum && (!K::PERSISTENT_ALLOCATOR || evidence_members < quorum) {
         return Err(unavailable(quorum, valid_members));
     }
     let mut votes = BTreeMap::<(u64, Hash), usize>::new();
@@ -407,6 +414,9 @@ fn select_members_inner<K: TreeKey>(
                 root.validate_features(true)?;
             }
         }
+    }
+    if valid_members < quorum && !certified.contains(&current) {
+        return Err(unavailable(quorum, valid_members));
     }
     if !full && !certified.contains(&current) {
         return select_members_inner::<K>(backend, pool, arenas, true);

@@ -435,6 +435,87 @@ fn certified_stale_repair_reuses_verified_graph_when_space_is_tight() {
 }
 
 #[test]
+fn certified_repair_preserves_distinct_identical_overflow_chains() {
+    let (_dir, backend, arenas) = fixture(3, 512);
+    let faults = Arc::new(FaultBackend::new(backend.clone()));
+    let first = TypedKey::new(1, b"first").unwrap();
+    let second = TypedKey::new(1, b"second").unwrap();
+    let third = TypedKey::new(1, b"third").unwrap();
+    let value = vec![0x42; 24_000];
+    let mut tree = TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap();
+    tree.commit(&TypedChanges::from([
+        (first.clone(), Some(value.clone())),
+        (second.clone(), Some(value.clone())),
+    ]))
+    .unwrap();
+    faults.offline.lock().insert("disk-0002".into());
+    tree.commit(&TypedChanges::from([(third.clone(), Some(value.clone()))]))
+        .unwrap();
+    let identity = tree.current;
+    drop(tree);
+    faults.offline.lock().clear();
+    let mut tree = TypedMetadata::open(faults.clone(), POOL, arenas.clone()).unwrap();
+    let report = tree.repair_stale().unwrap();
+    assert!(report.values().all(|result| result.is_ok()), "{report:?}");
+    let audit = tree.audit_allocators();
+    assert!(audit.values().all(Result::is_ok), "{audit:?}");
+    drop(tree);
+    let tree = TypedMetadata::open(faults, POOL, arenas).unwrap();
+    assert_eq!(tree.current, identity);
+    for key in [first, second, third] {
+        assert_eq!(tree.get(key).unwrap(), Some(value.clone()));
+    }
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
+fn certified_open_accepts_member_evidence_with_damaged_bodies() {
+    let (_dir, backend, arenas) = fixture(5, 512);
+    let key = TypedKey::new(1, b"value").unwrap();
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![1; 12000]))]))
+        .unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![2; 12000]))]))
+        .unwrap();
+    let identity = tree.current;
+    let damaged = tree
+        .members
+        .iter()
+        .take(3)
+        .flat_map(|member| {
+            member
+                .roots
+                .iter()
+                .flatten()
+                .filter_map(|root| root.tree)
+                .map(|ptr| (member.arena.disk_id.clone(), ptr.page))
+        })
+        .collect::<BTreeSet<_>>();
+    drop(tree);
+    for (disk, page) in damaged {
+        let at = page * PAGE_SIZE as u64 + 20;
+        let mut byte = [0];
+        backend.read_at(&disk, at, &mut byte).unwrap();
+        byte[0] ^= 0xff;
+        backend.write_at(&disk, at, &byte).unwrap();
+        backend.flush_device(&disk).unwrap();
+    }
+    let mut tree = TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap();
+    assert_eq!(tree.current, identity);
+    assert_eq!(tree.replica_health().current, 2);
+    let report = tree.repair_stale().unwrap();
+    assert!(report.values().all(|result| result.is_ok()), "{report:?}");
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    assert_eq!(tree.get(key.clone()).unwrap(), Some(vec![2; 12000]));
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![3; 12000]))]))
+        .unwrap();
+    drop(tree);
+    let tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    assert_eq!(tree.get(key).unwrap(), Some(vec![3; 12000]));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
 fn certified_recovery_rebuilds_damaged_replicas_before_mutation() {
     let (_dir, backend, arenas) = fixture(5, 512);
     let faults = Arc::new(FaultBackend::new(backend.clone()));
