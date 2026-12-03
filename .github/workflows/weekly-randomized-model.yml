@@ -6,38 +6,10 @@ on:
     - cron: "0 19 * * 2"
   workflow_dispatch:
     inputs:
-      ops:
-        description: Number of x86_64 core randomized operations per seed
-        required: false
-        default: "1500"
-      arm64_ops:
-        description: Number of arm64 core randomized operations per seed
-        required: false
-        default: "800"
-      seed_count:
-        description: Number of fresh core-model seeds
-        required: false
-        default: "12"
-      fuse_ops:
-        description: Number of mounted FUSE randomized operations per seed
-        required: false
-        default: "1200"
-      fuse_seed_count:
-        description: Number of seeds used by the mounted FUSE matrix
-        required: false
-        default: "6"
-      fault_seed_count:
-        description: Number of seeds used for every FUSE block-fault profile
-        required: false
-        default: "2"
       seeds:
-        description: Optional comma-separated replay seeds; leave empty for fresh random seeds
+        description: Optional comma-separated replay seeds; leave empty for the full weekly campaign
         required: false
         default: ""
-      max_file_size:
-        description: Maximum generated file size in bytes
-        required: false
-        default: "131072"
 permissions:
   contents: read
   issues: write
@@ -66,9 +38,9 @@ jobs:
         id: seeds
         env:
           REQUESTED_SEEDS: ${{ github.event_name == 'workflow_dispatch' && inputs.seeds || '' }}
-          REQUESTED_SEED_COUNT: ${{ github.event_name == 'workflow_dispatch' && inputs.seed_count || '12' }}
-          REQUESTED_FUSE_SEED_COUNT: ${{ github.event_name == 'workflow_dispatch' && inputs.fuse_seed_count || '6' }}
-          REQUESTED_FAULT_SEED_COUNT: ${{ github.event_name == 'workflow_dispatch' && inputs.fault_seed_count || '2' }}
+          REQUESTED_SEED_COUNT: "12"
+          REQUESTED_FUSE_SEED_COUNT: "6"
+          REQUESTED_FAULT_SEED_COUNT: "2"
           SEED_MANIFEST: ${{ runner.temp }}/weekly-random-seeds.json
         run: |
           python3 scripts/ci/generate-random-seeds.py \
@@ -181,9 +153,9 @@ jobs:
         env:
           ARGOSFS_CARGO_PROFILE: release
           ARGOSFS_TEST_ARTIFACTS: ${{ runner.temp }}/weekly-core-${{ matrix.arch }}-${{ matrix.seed }}
-          ARGOSFS_RANDOM_MODEL_OPS: ${{ matrix.arch == 'arm64' && (github.event_name == 'workflow_dispatch' && inputs.arm64_ops || matrix.default_ops) || (github.event_name == 'workflow_dispatch' && inputs.ops || matrix.default_ops) }}
+          ARGOSFS_RANDOM_MODEL_OPS: ${{ matrix.default_ops }}
           ARGOSFS_RANDOM_MODEL_CHECK_INTERVAL: "150"
-          ARGOSFS_RANDOM_MODEL_MAX_FILE_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.max_file_size || '131072' }}
+          ARGOSFS_RANDOM_MODEL_MAX_FILE_SIZE: "131072"
           ARGOSFS_RANDOM_MODEL_SEEDS: ${{ matrix.seed }}
           ARGOSFS_RANDOM_MODEL_DISKS: "6"
           ARGOSFS_RANDOM_MODEL_K: "4"
@@ -355,9 +327,9 @@ jobs:
           ARGOSFS_TEST_ARTIFACTS: ${{ runner.temp }}/weekly-fuse-${{ matrix.arch }}-${{ matrix.seed }}
           ARGOSFS_REQUIRE_FUSE_RANDOM: "1"
           ARGOSFS_FUSE_RANDOM_SEED: ${{ matrix.seed }}
-          ARGOSFS_FUSE_RANDOM_OPS: ${{ github.event_name == 'workflow_dispatch' && inputs.fuse_ops || '1200' }}
+          ARGOSFS_FUSE_RANDOM_OPS: "1200"
           ARGOSFS_FUSE_RANDOM_CHECK_INTERVAL: "200"
-          ARGOSFS_FUSE_RANDOM_MAX_FILE_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.max_file_size || '131072' }}
+          ARGOSFS_FUSE_RANDOM_MAX_FILE_SIZE: "131072"
         run: scripts/tests/host/randomized_fuse.sh
 
       - name: Run mandatory cross-user permission checks
