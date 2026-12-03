@@ -14,6 +14,10 @@ authenticated COW pages in segmented storage; the allocator accounts
 for metadata, retained recovery roots and payload extents. Segment
 growth and reclamation are certified transactions, not changes to a
 fixed checkpoint region. Unknown or obsolete formats are rejected.
+Initial metadata backing on members of at least 128 MiB is capacity / 64,
+bounded to 8 MiB–1 GiB, with additional space for the full-address allocation
+map when needed. This leaves small members room for a disjoint staging bank;
+metadata can grow later through certified segments.
 Formatting must never implicitly overwrite a recognized or nonempty
 device.
 

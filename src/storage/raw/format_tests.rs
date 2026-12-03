@@ -163,7 +163,7 @@ fn constructor_and_large_layout_cover_capacity_and_overflow_edges() {
     assert_eq!(small.metadata.length, METADATA_REGION_SIZE);
     let large = create(LARGE_LAYOUT_MIN_DEVICE_BYTES, 1, 0).unwrap();
     assert_eq!(large.journal.length, LARGE_JOURNAL_REGION_SIZE);
-    assert_eq!(large.metadata.length, LARGE_METADATA_REGION_SIZE);
+    assert_eq!(large.metadata.length, METADATA_REGION_SIZE);
     assert_eq!(large.device_label().disk_id, "disk");
 }
 
@@ -186,7 +186,7 @@ fn metadata_region_scales_with_device_capacity() {
 
     assert_eq!(
         create(LARGE_LAYOUT_MIN_DEVICE_BYTES).metadata.length,
-        LARGE_METADATA_REGION_SIZE
+        METADATA_REGION_SIZE
     );
     assert_eq!(
         create(32 * 1024 * 1024 * 1024).metadata.length,
@@ -220,7 +220,7 @@ fn previously_formatted_large_devices_keep_their_original_regions() {
     )
     .unwrap();
     let new_metadata_size = original.metadata.length;
-    let old_metadata_size = LARGE_METADATA_REGION_SIZE;
+    let old_metadata_size = 64 * 1024 * 1024;
     assert!(new_metadata_size > old_metadata_size);
     let size_difference = new_metadata_size - old_metadata_size;
 
@@ -476,49 +476,20 @@ fn codec_identifier_does_not_change_existing_superblock_geometry() {
 }
 
 #[test]
-fn paged_layout_reserves_metadata_for_record_pages() {
-    let capacity = 32 * 1024 * 1024 * 1024u64;
-    let legacy = RawSuperblock::new(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        "disk-0000".to_string(),
-        0,
-        4,
-        4,
-        262_144,
-        capacity,
-        "pool".to_string(),
-    )
-    .unwrap();
-    let paged = RawSuperblock::new_with_layout(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        "disk-0000".to_string(),
-        0,
-        4,
-        4,
-        262_144,
-        capacity,
-        "pool".to_string(),
-        true,
-    )
-    .unwrap();
-    assert_eq!(legacy.metadata.length, capacity / 64);
-    assert_eq!(paged.metadata.length, (capacity / 12) & !4095);
-    assert!(paged.data.length < legacy.data.length);
-    // Very large members keep the reserve bounded.
-    let huge = RawSuperblock::new_with_layout(
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        "disk-0000".to_string(),
-        0,
-        4,
-        4,
-        262_144,
-        1024 * 1024 * 1024 * 1024,
-        "pool".to_string(),
-        true,
-    )
-    .unwrap();
-    assert_eq!(huge.metadata.length, 4 * 1024 * 1024 * 1024);
+fn initial_layout_leaves_room_for_a_disjoint_metadata_bank() {
+    for capacity in [127, 128, 129, 256, 512, 1024].map(|mib| mib * 1024 * 1024) {
+        let member = RawSuperblock::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "disk-0000".into(),
+            0,
+            2,
+            1,
+            65536,
+            capacity,
+            "pool".into(),
+        )
+        .unwrap();
+        assert!(member.data.length >= 2 * member.metadata.length);
+    }
 }

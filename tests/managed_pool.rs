@@ -124,6 +124,15 @@ fn managed_pool_corrupt_catalog_and_wrong_device_type_fail_closed() {
 
 #[test]
 fn managed_topology_add_evacuate_remove_and_reopen_retired_members() {
+    exercise_managed_topology(96 * 1024 * 1024);
+}
+
+#[test]
+fn managed_topology_at_large_layout_boundary() {
+    exercise_managed_topology(128 * 1024 * 1024);
+}
+
+fn exercise_managed_topology(capacity: u64) {
     use argosfs::storage::raw::paged_metadata::objects::ObjectLayout;
     let dir = tempfile::tempdir().unwrap();
     let paths = (0..4)
@@ -131,7 +140,7 @@ fn managed_topology_add_evacuate_remove_and_reopen_retired_members() {
             let p = dir.path().join(format!("disk-{i}.img"));
             std::fs::File::create(&p)
                 .unwrap()
-                .set_len(96 * 1024 * 1024)
+                .set_len(capacity)
                 .unwrap();
             p
         })
