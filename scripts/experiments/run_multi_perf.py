@@ -88,9 +88,7 @@ def measure(r, case: Case, out, mode, work, file_mib, small_files):
             elif fs == "zfs":
                 pool = f"argosperf_{os.getpid()}_{r.CURRENT_ITERATION}_{case.topology.replace('-', '_')}"
                 paths = list(map(str, images))
-                if case.layout == "mirror pairs":
-                    paths = ["mirror", *paths[:2], "mirror", *paths[2:]]
-                elif case.layout != "stripe":
+                if case.layout != "stripe":
                     paths = [case.layout, *paths]
                 checked(["zpool", "create", "-f", "-o", "cachefile=none", "-o", "ashift=12",
                          "-O", "compression=off", "-m", str(root), pool, *paths])
