@@ -15,9 +15,6 @@ on:
         required: false
         type: string
         default: "3"
-  schedule:
-    # Sunday 04:00 Asia/Shanghai (UTC+8), separated from Wednesday chaos CI.
-    - cron: "0 20 * * 6"
   workflow_dispatch:
     inputs:
       mode:
@@ -46,8 +43,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      PERF_MODE: ${{ github.event_name == 'schedule' && 'full' || inputs.mode || 'quick' }}
-      PERF_ITERATIONS: ${{ github.event_name == 'schedule' && '5' || inputs.iterations || '3' }}
+      PERF_MODE: ${{ inputs.mode || 'quick' }}
+      PERF_ITERATIONS: ${{ inputs.iterations || '3' }}
       PERF_OUTPUT: ${{ github.workspace }}/target/ci-performance
     steps:
       - name: Checkout
