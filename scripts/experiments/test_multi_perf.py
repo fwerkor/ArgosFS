@@ -19,14 +19,28 @@ class MultiPerfTests(unittest.TestCase):
         self.assertTrue(set(quick) < set(full))
         self.assertIn("zfs-pool", quick)
         self.assertIn("argosfs-mirror2", quick)
-        self.assertNotIn("argosfs-parity6", quick)
+        self.assertIn("argosfs-parity6", quick)
+        self.assertEqual(len(quick), 42)
+        self.assertEqual(len(full), 118)
+        self.assertEqual(sum(name.startswith("argosfs-") for name in full), 28)
+        self.assertEqual(sum(name.startswith("argosfs-") for name in quick), 8)
+        self.assertFalse(any("copies4" in name for name in full))
+        self.assertIn("argosfs-parity16-4", full)
+        self.assertEqual(topology.baseline("argosfs-parity16-3"), "zfs-parity16-3")
+        self.assertEqual(topology.baseline("argosfs-parity16-4"), "")
         self.assertEqual(topology.CASES["argosfs-parity6"].k, 4)
         self.assertEqual(topology.CASES["argosfs-parity6"].m, 2)
         self.assertNotIn("argosfs-copies4", full)
         for case in topology.CASES.values():
             if case.fs == "argosfs":
                 self.assertEqual(case.k + case.m, case.disks)
-            self.assertIn(topology.baseline(case.name), full)
+            baseline = topology.baseline(case.name)
+            if baseline:
+                self.assertIn(baseline, full)
+                self.assertEqual(topology.group(baseline), case.topology)
+            else:
+                self.assertEqual(case.fs, "argosfs")
+                self.assertEqual(case.m, 4)
 
     def test_missing_zfs_tool_is_explicit_skip(self):
         with tempfile.TemporaryDirectory() as temp:
