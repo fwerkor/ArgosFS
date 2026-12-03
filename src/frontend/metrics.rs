@@ -6,7 +6,17 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
-type Renderer = Arc<dyn Fn(bool) -> Result<String> + Send + Sync>;
+/// What a scrape is allowed to do. The default Prometheus paths are bounded;
+/// the exhaustive namespace/tier audit is only reachable from an explicit
+/// `/metrics/full` request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MetricsScope {
+    Commit,
+    Standard,
+    Full,
+}
+
+type Renderer = Arc<dyn Fn(MetricsScope) -> Result<String> + Send + Sync>;
 use std::thread;
 use std::time::Duration;
 
@@ -32,7 +42,7 @@ impl MountedMetricsServer {
 
     pub(crate) fn start_managed(
         listen: &str,
-        render: impl Fn(bool) -> Result<String> + Send + Sync + 'static,
+        render: impl Fn(MetricsScope) -> Result<String> + Send + Sync + 'static,
     ) -> Result<Self> {
         Self::start_renderer(listen, Arc::new(render))
     }
@@ -111,7 +121,7 @@ fn spawn_client(render: Renderer, stream: TcpStream) -> thread::JoinHandle<()> {
 }
 
 fn volume_renderer(volume: Volume) -> Renderer {
-    Arc::new(move |commit_only| volume.inspect(|pool| render_pool(pool, !commit_only)))
+    Arc::new(move |scope| volume.inspect(|pool| render_pool(pool, scope == MetricsScope::Full)))
 }
 
 fn serve_listener(listener: TcpListener, render: Renderer) -> Result<()> {
@@ -353,15 +363,27 @@ fn handle_client(render: &Renderer, stream: &mut TcpStream) -> Result<()> {
     let mut request = [0u8; 1024];
     let n = stream.read(&mut request)?;
     let first_line = std::str::from_utf8(&request[..n]).unwrap_or_default();
-    let commit_only = first_line.starts_with("GET /commit-metrics ");
-    let full = first_line.starts_with("GET /metrics ") || first_line.starts_with("GET / ");
-    let (status, body) = if commit_only || full {
-        match render(commit_only) {
+    let path = first_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default();
+    let scope = match path {
+        "/commit-metrics" => Some(MetricsScope::Commit),
+        "/metrics" | "/" => Some(MetricsScope::Standard),
+        // The exhaustive tier/namespace audit is opt-in. A default Prometheus
+        // scrape must not allocate the full record and object indexes.
+        "/metrics/full" => Some(MetricsScope::Full),
+        _ => None,
+    };
+    let (status, body) = match scope {
+        Some(scope) => match render(scope) {
             Ok(body) => ("200 OK", body),
             Err(_) => ("503 Service Unavailable", "# metadata unavailable\n".into()),
-        }
-    } else {
-        ("404 Not Found", "# unsupported path\n".into())
+        },
+        None => ("404 Not Found", "# unsupported path\n".into()),
     };
     write!(
         stream,

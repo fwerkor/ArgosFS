@@ -59,6 +59,11 @@ fn certified_server_http_bind_conflict_and_lease_lifetime() {
         assert!(response.contains("argosfs_txid"));
     }
     assert!(request(addr, "/not-found").starts_with("HTTP/1.1 404"));
+    // The default scrape must not run the exhaustive tier/namespace audit.
+    assert!(!request(addr, "/metrics").contains("argosfs_tier_inodes"));
+    let full = request(addr, "/metrics/full");
+    assert!(full.starts_with("HTTP/1.1 200 OK"));
+    assert!(full.contains("argosfs_tier_inodes"));
     fs.write_file("/next", b"data", 0o600).unwrap();
     assert!(request(addr, "/metrics").contains(&format!("argosfs_txid {}\n", fs.txid())));
     drop(fs);

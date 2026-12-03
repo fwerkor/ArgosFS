@@ -1,15 +1,18 @@
 # Mounted commit telemetry
 
 Use `argosfs mount-root ... --metrics-listen 127.0.0.1:9109`.
-The mounted server exposes `/metrics` and a lightweight
-`/commit-metrics` endpoint. Use the latter for foreground transaction
-measurements without triggering full namespace/tier traversal.
+The mounted server exposes `/metrics`, `/commit-metrics` and an explicit
+`/metrics/full` endpoint. `/metrics` and `/commit-metrics` are bounded; they
+do not walk the namespace. `/metrics/full` additionally runs the exhaustive
+namespace/tier audit and can hold the mount's read lock while it runs, so do
+not use it for routine Prometheus scrapes.
 
 The mount counters include write/create transactions, grouped requests,
 transaction errors, sync requests/errors and the negotiated kernel-writeback
-state. The full scrape additionally reports the certified transaction ID,
-metadata free pages, replica health, member capacity and usage, and tier
-statistics where applicable. Counters reset when the mount opens.
+state. The standard scrape additionally reports the certified transaction ID,
+metadata free pages, replica health, and member capacity and usage. The
+explicit full scrape adds tier statistics where applicable. Counters reset
+when the mount opens.
 
 Use before/after counter deltas alongside wall time, mode, workload and
 durability barriers. A foreground edit or grouped request is not necessarily
