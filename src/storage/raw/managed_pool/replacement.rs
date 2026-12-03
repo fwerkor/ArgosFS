@@ -28,6 +28,7 @@ impl ManagedPool {
         &mut self,
         replacements: Vec<(String, PathBuf)>,
     ) -> Result<ReplacementReport> {
+        self.fs.check_layout_transition()?;
         let result = self.replace_missing_inner(replacements);
         if result.is_err() {
             self.fs.fence_configuration();
@@ -47,6 +48,7 @@ impl ManagedPool {
         &mut self,
         replacements: Vec<(String, PathBuf)>,
     ) -> Result<ReplacementReport> {
+        self.fs.check_layout_transition()?;
         if self.fs.data_regions() != self.epoch.regions {
             return Err(bad(
                 "complete pending metadata extension before replacement",

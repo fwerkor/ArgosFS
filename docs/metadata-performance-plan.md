@@ -63,6 +63,18 @@ was 354 MB. These single-run image-backed results are not a qualification of
 the raw-loop 333k-entry workload. The targeted regression tests both strict
 and deferred modes and their write-verification/cache policy after replacement.
 
+The subsequent full raw-loop run (#1294, `21aa9f97`) copied and verified
+333,000 entries with a 15.31 GB unique payload. The 18,206-entry control
+phase reached 15.68 MB/s; the remaining copy reached 12.72 MB/s. All nine
+metadata replicas were certified, with zero create/write/sync errors before
+compaction. The test stopped after about 25 minutes because an active
+background scrub was incorrectly treated as incompatible with metadata-only
+compaction. Membership/layout changes still require a completed maintenance
+sweep, but relocating the metadata bank with unchanged member IDs preserves
+its durable cursor and payload placements. Regression coverage includes
+active scrub, rekey and evacuation across compaction, and rejection of
+conflicting membership changes before staging without fencing the pool.
+
 ## Qualification
 
 Measure comparable workloads, report actual mode and median of repeated

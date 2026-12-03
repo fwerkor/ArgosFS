@@ -761,6 +761,23 @@ impl ManagedFilesystem {
             self.inner.graph.tree.root_hash(),
         )
     }
+    /// Membership and erasure-layout changes can invalidate a maintenance
+    /// cursor's selected devices. Metadata-bank relocation alone cannot:
+    /// it preserves object IDs, physical payload extents and cursor records.
+    pub(in crate::storage::raw) fn check_layout_transition(&self) -> Result<()> {
+        if self.scrub_progress()?.is_some_and(|p| !p.complete) {
+            return Err(ArgosError::Conflict(
+                "finish scrub/rekey before topology change".into(),
+            ));
+        }
+        if self.evacuation_progress()?.is_some_and(|p| !p.complete) {
+            return Err(ArgosError::Conflict(
+                "finish evacuation before topology change".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn stage_configuration_inner(
         &mut self,
         arenas: Vec<super::super::super::Arena>,
@@ -774,16 +791,13 @@ impl ManagedFilesystem {
         self.sync()?;
         self.audit()?;
         let topology = union.is_some();
-        if topology && self.scrub_progress()?.is_some_and(|p| !p.complete) {
-            return Err(invalid("finish scrub/rekey before topology change"));
-        }
-        if topology && self.evacuation_progress()?.is_some_and(|p| !p.complete) {
-            return Err(invalid("finish evacuation before topology change"));
-        }
         let next_ids = regions
             .iter()
             .map(|r| r.disk_id.as_str())
             .collect::<BTreeSet<_>>();
+        if replacing || next_ids != self.inner.regions.keys().map(String::as_str).collect() {
+            self.check_layout_transition()?;
+        }
         let old_regions = self.inner.regions.clone();
         let adjust = |tx: &mut edit::Edit<'_>| -> Result<()> {
             for old in old_regions

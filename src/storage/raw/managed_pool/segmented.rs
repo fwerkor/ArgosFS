@@ -1204,6 +1204,144 @@ mod tests {
         }
     }
     #[test]
+    fn compact_during_scrub_preserves_cursor_and_rejects_layout_change_without_fencing() {
+        let (dir, paths, mut pool) = fixture();
+        let extra = dir.path().join("extra.img");
+        std::fs::File::create(&extra)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+        let ids: Vec<_> = (0..4)
+            .map(|i| {
+                let id = pool
+                    .fs
+                    .create(
+                        "live",
+                        1,
+                        format!("file-{i}").as_bytes(),
+                        NamespaceKind::File,
+                        0o600,
+                        0,
+                        0,
+                    )
+                    .unwrap();
+                pool.fs
+                    .write_at("live", id, 0, &[i; 64], &pool.layout)
+                    .unwrap();
+                id
+            })
+            .collect();
+        pool.fs.start_scrub_original().unwrap();
+        let (progress, _) = pool.fs.scrub_step(1).unwrap();
+        assert!(!progress.complete);
+        let before = pool.metadata_epoch();
+        let error = pool
+            .reconfigure_mounted(std::slice::from_ref(&extra), &[], 2, 2, None)
+            .unwrap_err();
+        assert!(matches!(error, crate::error::ArgosError::Conflict(_)));
+        assert!(!pool.fs.configuration_fenced());
+        assert_eq!(pool.metadata_epoch(), before);
+        assert_eq!(pool.fs.scrub_progress().unwrap(), Some(progress.clone()));
+        pool.compact_metadata_mounted().unwrap();
+        pool.reclaim_metadata_mounted().unwrap();
+        assert!(!pool.fs.configuration_fenced());
+        assert_eq!(pool.fs.scrub_progress().unwrap(), Some(progress.clone()));
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.scrub_progress().unwrap(), Some(progress));
+        let (done, _) = pool.fs.scrub_step(16).unwrap();
+        assert!(done.complete);
+        assert_eq!(done.failed, 0);
+        for (i, id) in ids.into_iter().enumerate() {
+            assert_eq!(
+                pool.fs.read_at("live", id, 0, 64).unwrap(),
+                vec![i as u8; 64]
+            );
+        }
+        pool.reconfigure_mounted(&[extra], &[], 2, 2, None).unwrap();
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
+    fn compact_during_rekey_preserves_keys_and_cursor() {
+        let (_dir, paths, mut pool) = fixture();
+        pool.fs.enable_encryption("old-test-key").unwrap();
+        let ids: Vec<_> = (0..3)
+            .map(|i| {
+                let id = pool
+                    .fs
+                    .create(
+                        "live",
+                        1,
+                        format!("encrypted-{i}").as_bytes(),
+                        NamespaceKind::File,
+                        0o600,
+                        0,
+                        0,
+                    )
+                    .unwrap();
+                pool.fs
+                    .write_at("live", id, 0, &[i; 128], &pool.layout)
+                    .unwrap();
+                id
+            })
+            .collect();
+        pool.fs.add_key_epoch("new-test-key").unwrap();
+        pool.fs.start_rekey(pool.layout.clone()).unwrap();
+        let (progress, _) = pool.fs.scrub_step(1).unwrap();
+        assert!(!progress.complete);
+        pool.compact_metadata_mounted().unwrap();
+        assert_eq!(pool.fs.scrub_progress().unwrap(), Some(progress.clone()));
+        assert!(pool.fs.locked_key_epochs().unwrap().is_empty());
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(
+                pool.fs.read_at("live", *id, 0, 128).unwrap(),
+                vec![i as u8; 128]
+            );
+        }
+        drop(pool);
+        let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        pool.fs.unlock_epoch(1, "old-test-key").unwrap();
+        pool.fs.unlock_epoch(2, "new-test-key").unwrap();
+        assert_eq!(pool.fs.scrub_progress().unwrap(), Some(progress));
+        let (done, _) = pool.fs.scrub_step(16).unwrap();
+        assert!(done.complete);
+        assert_eq!(done.failed, 0);
+        assert_eq!(done.rekeyed, 3);
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
+    fn compact_during_evacuation_preserves_allocation_exclusion() {
+        let (_dir, _paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"before", &pool.layout)
+            .unwrap();
+        let disk = pool.layout.devices[0].clone();
+        let mut layout = pool.layout.clone();
+        layout.devices.retain(|id| id != &disk);
+        layout.data_shards = 1;
+        layout.parity_shards = 1;
+        let progress = pool.fs.start_evacuation(&disk, layout).unwrap();
+        pool.compact_metadata_mounted().unwrap();
+        assert_eq!(pool.fs.evacuation_progress().unwrap(), Some(progress));
+        assert!(!pool.fs.configuration_fenced());
+        for _ in 0..128 {
+            if pool.fs.evacuation_step(16).unwrap().complete {
+                break;
+            }
+        }
+        assert!(pool.fs.evacuation_progress().unwrap().unwrap().complete);
+        assert_eq!(pool.fs.read_at("live", id, 0, 6).unwrap(), b"before");
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
     fn staged_topology_preserves_mounted_runtime_policy() {
         use crate::storage::raw::paged_metadata::objects::WriteVerification;
         for deferred in [false, true] {

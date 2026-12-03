@@ -28,11 +28,7 @@ impl ManagedPool {
         m: u32,
         metadata_bytes: Option<u64>,
     ) -> Result<()> {
-        let result = self.reconfigure_inner(add, remove, k, m, metadata_bytes, false);
-        if result.is_err() {
-            self.fs.fence_configuration();
-        }
-        result
+        self.reconfigure_inner(add, remove, k, m, metadata_bytes, false)
     }
     /// Compact the certified graph into a disjoint physical bank. Existing
     /// logical object and namespace identities are unchanged.
@@ -63,12 +59,7 @@ impl ManagedPool {
             .saturating_sub(free.saturating_mul(4096))
             .saturating_add(1024 * 4096)
             .max(2 * 1024 * 1024);
-        let result =
-            self.reconfigure_inner(&[], &[], self.epoch.k, self.epoch.m, Some(needed), true);
-        if let Err(e) = result {
-            self.fs.fence_configuration();
-            return Err(e);
-        }
+        self.reconfigure_inner(&[], &[], self.epoch.k, self.epoch.m, Some(needed), true)?;
         self.reclaim_metadata_mounted()
     }
     fn reconfigure_inner(
@@ -105,6 +96,9 @@ impl ManagedPool {
             || k.checked_add(m).map(|n| n as usize) != Some(count)
         {
             return Err(bad("new layout must use every selected member"));
+        }
+        if !add.is_empty() || !remove.is_empty() || k != self.epoch.k || m != self.epoch.m {
+            self.fs.check_layout_transition()?;
         }
         let mut next = self.epoch.clone();
         next.number = next
@@ -185,42 +179,51 @@ impl ManagedPool {
         } else {
             self.backend.clone()
         };
-        if let Some(added) = &added {
-            let added_io = self.io.select(added);
-            let catalog = encode_catalog(&self.headers)?;
-            member_header::initialize_member_headers(&*added_io, &fresh)?;
-            for sb in &fresh {
-                epochs::initialize(&*added_io, sb)?;
-                added_io.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
-                added_io.flush_device(&sb.disk_id)?;
+        // All preflight refusals above leave the active configuration usable.
+        // Once staging begins, retain the conservative reopen requirement
+        // on errors, including an uncertain joint-epoch publication.
+        let result = (|| {
+            if let Some(added) = &added {
+                let added_io = self.io.select(added);
+                let catalog = encode_catalog(&self.headers)?;
+                member_header::initialize_member_headers(&*added_io, &fresh)?;
+                for sb in &fresh {
+                    epochs::initialize(&*added_io, sb)?;
+                    added_io.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
+                    added_io.flush_device(&sb.disk_id)?;
+                }
             }
+            let union_io = self.io.select(&union);
+            let mut mappings = self.epoch.segments.clone();
+            mappings.extend(next.segments.iter().cloned());
+            let mut staged = self.fs.stage_configuration(
+                next.active.clone(),
+                &next.regions,
+                Some(super::segmented::wrap(union_io.clone(), &mappings)),
+            )?;
+            epochs::publish(&*union_io, &self.headers, &next)?;
+            let active = next
+                .members
+                .iter()
+                .map(|s| s.disk_id.clone())
+                .collect::<BTreeSet<_>>();
+            let backend = union.subset_claimed(&active)?;
+            staged.replace_claimed_backend(super::segmented::wrap(
+                self.io.select(&backend),
+                &next.segments,
+            ));
+            self.fs = staged;
+            self.backend = backend;
+            self.epoch = next;
+            self.available = active.into_iter().collect();
+            self.layout.data_shards = k as usize;
+            self.layout.parity_shards = m as usize;
+            self.layout.devices = self.available.clone();
+            Ok(())
+        })();
+        if result.is_err() {
+            self.fs.fence_configuration();
         }
-        let union_io = self.io.select(&union);
-        let mut mappings = self.epoch.segments.clone();
-        mappings.extend(next.segments.iter().cloned());
-        let mut staged = self.fs.stage_configuration(
-            next.active.clone(),
-            &next.regions,
-            Some(super::segmented::wrap(union_io.clone(), &mappings)),
-        )?;
-        epochs::publish(&*union_io, &self.headers, &next)?;
-        let active = next
-            .members
-            .iter()
-            .map(|s| s.disk_id.clone())
-            .collect::<BTreeSet<_>>();
-        let backend = union.subset_claimed(&active)?;
-        staged.replace_claimed_backend(super::segmented::wrap(
-            self.io.select(&backend),
-            &next.segments,
-        ));
-        self.fs = staged;
-        self.backend = backend;
-        self.epoch = next;
-        self.available = active.into_iter().collect();
-        self.layout.data_shards = k as usize;
-        self.layout.parity_shards = m as usize;
-        self.layout.devices = self.available.clone();
-        Ok(())
+        result
     }
 }
