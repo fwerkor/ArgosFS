@@ -39,6 +39,30 @@ to improve the matched baseline. No format or integrity change is retained
 from that experiment. Detailed phase measurements are preserved in Git
 history at 14b9be08.
 
+## Online topology transition regression
+
+The #390 mounted namespace qualification adds a ninth member before copying
+files. The staged configuration installed a freshly opened filesystem with
+strict commits, full payload readback, and disabled runtime caches even though
+the existing FUSE mount had negotiated deferred metadata. Preserve runtime
+policy across the common staged configuration/replacement path, without
+transferring cache contents or dirty work between physical generations.
+
+Same-host Release, the #390 real FUSE workload with nine sparse image members
+(4+5 erasure coding, zstd), base `17dc841e` versus the policy-preserving fix:
+
+| Metric | Base | Fixed |
+|---|---:|---:|
+| 256-entry rsync (MB/s, decimal) | 0.273 | 3.393 |
+| 2048-entry qualification | >400 s (timeout) | Passed |
+| Remaining 1792-entry rsync (MB/s, decimal) | Not completed | 3.505 |
+
+The fixed run completed checksum verification, compaction/reclaim, incremental
+copy, audit, payload scrub and reopened checksum verification; peak mounted RSS
+was 354 MB. These single-run image-backed results are not a qualification of
+the raw-loop 333k-entry workload. The targeted regression tests both strict
+and deferred modes and their write-verification/cache policy after replacement.
+
 ## Qualification
 
 Measure comparable workloads, report actual mode and median of repeated

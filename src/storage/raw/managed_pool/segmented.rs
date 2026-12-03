@@ -1204,6 +1204,64 @@ mod tests {
         }
     }
     #[test]
+    fn staged_topology_preserves_mounted_runtime_policy() {
+        use crate::storage::raw::paged_metadata::objects::WriteVerification;
+        for deferred in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths: Vec<_> = (0..4)
+                .map(|i| {
+                    let path = dir.path().join(format!("policy-{i}.img"));
+                    std::fs::File::create(&path)
+                        .unwrap()
+                        .set_len(512 * 1024 * 1024)
+                        .unwrap();
+                    path
+                })
+                .collect();
+            let mut pool =
+                ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "policy").unwrap();
+            let verification = if deferred {
+                WriteVerification::Sampled(7)
+            } else {
+                WriteVerification::Full
+            };
+            pool.fs.set_metadata_cache_budget(2 * 1024 * 1024);
+            pool.fs.set_write_verification(verification);
+            pool.fs.set_deferred_metadata(deferred).unwrap();
+            pool.fs.set_runtime_metadata_cache(true);
+            pool.reconfigure_mounted(&paths[3..], &[], 2, 2, None)
+                .unwrap();
+            assert_eq!(pool.fs.deferred_metadata(), deferred);
+            assert_eq!(pool.fs.write_verification(), verification);
+            assert_eq!(pool.fs.metadata_cache_info().budget_bytes, 2 * 1024 * 1024);
+            let before = pool.fs.txid();
+            let id = pool
+                .fs
+                .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+                .unwrap();
+            pool.fs
+                .write_at("live", id, 0, b"after topology", &pool.layout)
+                .unwrap();
+            assert_eq!(pool.fs.txid(), before + if deferred { 0 } else { 2 });
+            assert_eq!(pool.fs.has_pending_metadata(), deferred);
+            pool.fs.sync().unwrap();
+            assert!(!pool.fs.has_pending_metadata());
+            assert_eq!(
+                pool.fs.read_at("live", id, 0, 14).unwrap(),
+                b"after topology"
+            );
+            pool.fs.audit().unwrap();
+            drop(pool);
+            let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+            assert_eq!(
+                pool.fs.read_at("live", id, 0, 14).unwrap(),
+                b"after topology"
+            );
+            pool.fs.audit().unwrap();
+        }
+    }
+
+    #[test]
     fn large_virtual_arena_compacts_after_adding_member() {
         let dir = tempfile::tempdir().unwrap();
         let paths: Vec<_> = (0..4)

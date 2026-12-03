@@ -238,10 +238,13 @@ def qualification(args, work):
         pool.start(8, "initial")
         initial = pool.control("info")
         pool.record("initial", initial)
+        assert initial["deferred_metadata"], initial
         changed = pool.control("reconfigure", "--add", pool.devices[8], "--k", "4", "--m", "5")
         pool.record("ninth-member", changed)
         info = pool.control("info")
         assert len(info["available"]) == 9 and not info["fenced"], info
+        assert info["deferred_metadata"], info
+        pool.record("post-reconfigure-info", info)
         fixture.grow(args.control_entries)
         pool.copy(source, "control")
         pool.copy(source, "control-verify", verify=True)

@@ -878,6 +878,15 @@ impl ManagedFilesystem {
         let mut next = Self::open_leased(target, false)?;
         next.inner.keys = std::mem::take(&mut self.inner.keys);
         next.audit()?;
+        // Staging uses synchronous, uncached verification. Once certified,
+        // carry the source handle's runtime policy into the new engine.
+        // A mounted topology change must not silently turn every subsequent
+        // small-file operation into a synchronous replicated commit. Never
+        // copy cached records or pending edits across physical generations.
+        next.set_metadata_cache_budget(self.inner.graph.tree.point_budget);
+        next.set_write_verification(self.write_verification());
+        next.set_deferred_metadata(self.deferred_metadata())?;
+        next.set_runtime_metadata_cache(self.inner.graph.tree.runtime_cache);
         Ok(next)
     }
     pub(in crate::storage::raw) fn replace_claimed_backend(

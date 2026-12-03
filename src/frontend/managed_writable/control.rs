@@ -158,7 +158,7 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
             )
         };
         return Ok(
-            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":free,"fenced":fenced,"metadata_replicas":pool.fs.metadata_replica_health(),"disk_health":health,"write_transactions":counters.write_transactions,"grouped_writes":counters.grouped_writes,"create_transactions":counters.create_transactions,"grouped_creates":counters.grouped_creates,"write_transaction_errors":counters.write_errors,"create_transaction_errors":counters.create_errors,"sync_errors":counters.sync_errors,"sync_requests":counters.sync_requests}),
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":free,"fenced":fenced,"deferred_metadata":pool.fs.deferred_metadata(),"metadata_txid":pool.fs.txid(),"metadata_replicas":pool.fs.metadata_replica_health(),"disk_health":health,"write_transactions":counters.write_transactions,"grouped_writes":counters.grouped_writes,"create_transactions":counters.create_transactions,"grouped_creates":counters.grouped_creates,"write_transaction_errors":counters.write_errors,"create_transaction_errors":counters.create_errors,"sync_errors":counters.sync_errors,"sync_requests":counters.sync_requests}),
         );
     }
     if pool.fs.configuration_fenced() {
@@ -587,6 +587,8 @@ mod tests {
             },
         )
         .unwrap();
+        let info = control_request(&socket, &ControlRequest::Info).unwrap();
+        assert_eq!(info["deferred_metadata"], true);
         file.seek(SeekFrom::End(0)).unwrap();
         file.write_all(b"-after").unwrap();
         file.sync_all().unwrap();
