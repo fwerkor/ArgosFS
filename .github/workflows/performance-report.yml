@@ -80,8 +80,6 @@ jobs:
           mkfs.btrfs --version
           mkfs.f2fs -V
           mdadm --version
-          if command -v bcachefs >/dev/null; then bcachefs version || true; fi
-          sudo modprobe bcachefs 2>/dev/null || true
           # The OpenZFS module is supplied by the runner kernel, not zfsutils-linux.
           # Some hosted kernels do not expose it: record the absence as a skip.
           if sudo modprobe zfs; then
@@ -162,7 +160,6 @@ jobs:
             echo "cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
             echo "memory_kib=$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
             echo "filesystem=$(findmnt -no FSTYPE -T "$RUNNER_TEMP")"
-            echo "bcachefs_version=$(bcachefs version 2>&1 | head -1 || true)"
             echo "mdadm_version=$(mdadm --version 2>&1 | head -1 || true)"
             echo "zfs_module=$(lsmod | awk '$1 == "zfs" {print $1}' | head -1)"
             zfs_info="$(zpool version 2>&1 || true)"

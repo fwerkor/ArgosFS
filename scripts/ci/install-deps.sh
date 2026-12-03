@@ -94,11 +94,6 @@ case "${1:-}" in
 		install_required_packages \
 			build-essential e2fsprogs xfsprogs btrfs-progs f2fs-tools \
 			zfsutils-linux mdadm fuse3 libssl-dev pkg-config
-		# bcachefs is not packaged for every runner image/kernel combination.
-		if ! command -v bcachefs >/dev/null; then
-			apt_get install -y --no-install-recommends bcachefs-tools ||
-				echo "::warning::bcachefs-tools unavailable; benchmark will record a skip"
-		fi
 		exit 0
 		;;
 	--musl)

@@ -21,20 +21,18 @@ The weekly scheduled **Performance report** workflow and manual full runs add
 the remaining groups below. Each multi-device member is a fresh sparse 1 GiB
 image. The four-disk two-copy group is not equivalent to ArgosFS 2+2 parity.
 
-| Group | ArgosFS | OpenZFS | Btrfs | bcachefs | ext4/XFS + md |
-|---|---|---|---|---|---|
-| Single | 1+0 | Single | Single | 1 copy | Native single |
-| 2 devices, no redundancy | 2+0 | Stripe | RAID0 | 1 copy | RAID0 |
-| 2 devices, one loss | 1+1 | Mirror | RAID1 | 2 copies | RAID1 |
-| 4 devices, no redundancy | 4+0 | Stripe | RAID0 | 1 copy | RAID0 |
-| 4 devices, any three losses | 1+3 | Mirror | RAID1C4 | 4 copies | RAID1 |
-| 4 devices, two copies | — | Two mirrors | RAID10 | 2 copies | RAID10 |
-| 4 devices, one loss | 3+1 | RAIDZ1 | RAID5 | — | RAID5 |
-| 4 devices, two losses | 2+2 | RAIDZ2 | RAID6 | — | RAID6 |
-| 6 devices, two losses | 4+2 | RAIDZ2 | RAID6 | — | RAID6 |
+| Group | ArgosFS | OpenZFS | Btrfs | ext4/XFS + md |
+|---|---|---|---|---|
+| Single | 1+0 | Single | Single | Native single |
+| 2 devices, no redundancy | 2+0 | Stripe | RAID0 | RAID0 |
+| 2 devices, one loss | 1+1 | Mirror | RAID1 | RAID1 |
+| 4 devices, no redundancy | 4+0 | Stripe | RAID0 | RAID0 |
+| 4 devices, any three losses | 1+3 | Mirror | RAID1C4 | RAID1 |
+| 4 devices, two copies | — | Two mirrors | RAID10 | RAID10 |
+| 4 devices, one loss | 3+1 | RAIDZ1 | RAID5 | RAID5 |
+| 4 devices, two losses | 2+2 | RAIDZ2 | RAID6 | RAID6 |
+| 6 devices, two losses | 4+2 | RAIDZ2 | RAID6 | RAID6 |
 
-The replication/allocation policy of bcachefs is not fixed striping. Its
-experimental erasure coding is not used as a production-equivalent baseline.
 Btrfs RAID5/6 uses RAID1/RAID1C3 metadata, respectively. Parity modes are
 benchmarked for performance only; this is not a claim of equal crash safety.
 All devices share the runner's underlying storage.
@@ -69,7 +67,7 @@ remain visible, including partially completed runs.
 ## Requirements and interpretation
 
 Mount privileges, loop devices, FUSE and filesystem tools are required.
-OpenZFS, bcachefs and md RAID may be skipped only when their tools or
+OpenZFS and md RAID may be skipped only when their tools or
 kernel support are missing; failures after setup is attempted remain
 failures. ArgosFS and the native single-device/Btrfs cases are required.
 Use `--strict-support` with `--require-all` to require every default case.

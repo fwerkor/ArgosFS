@@ -37,16 +37,15 @@ def add(topology, disks, *layouts):
         CASES[case.name] = case
 
 
-add("single", 1, ("bcachefs", "replicas=1"))
 for n in (2, 4):
     add(f"stripe{n}", n, ("argosfs", f"EC {n}+0", n, 0),
-        ("zfs", "stripe"), ("btrfs", "raid0"), ("bcachefs", "replicas=1"),
+        ("zfs", "stripe"), ("btrfs", "raid0"),
         ("ext4-md", "raid0"), ("xfs-md", "raid0"))
     add(f"mirror{n}", n, ("argosfs", f"EC 1+{n-1}", 1, n-1),
         ("zfs", "mirror"), ("btrfs", "raid1" if n == 2 else "raid1c4"),
-        ("bcachefs", f"replicas={n}"), ("ext4-md", "raid1"), ("xfs-md", "raid1"))
+        ("ext4-md", "raid1"), ("xfs-md", "raid1"))
 add("copies4", 4, ("zfs", "mirror pairs"), ("btrfs", "raid10"),
-    ("bcachefs", "replicas=2"), ("ext4-md", "raid10"), ("xfs-md", "raid10"))
+    ("ext4-md", "raid10"), ("xfs-md", "raid10"))
 add("parity4", 4, ("argosfs", "EC 3+1", 3, 1), ("zfs", "raidz1"),
     ("btrfs", "raid5"), ("ext4-md", "raid5"), ("xfs-md", "raid5"))
 add("parity4-2", 4, ("argosfs", "EC 2+2", 2, 2), ("zfs", "raidz2"),
@@ -66,7 +65,7 @@ def selected(mode):
 
 def optional(name):
     return name == "zfs-pool" or (name in CASES and CASES[name].fs in
-                                  ("zfs", "bcachefs", "ext4-md", "xfs-md"))
+                                  ("zfs", "ext4-md", "xfs-md"))
 
 
 def group(name):

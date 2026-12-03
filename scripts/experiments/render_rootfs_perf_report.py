@@ -156,7 +156,7 @@ def render_markdown(
         if name in CASES:
             case = CASES[name]
             fs = {"argosfs": "ArgosFS", "zfs": "OpenZFS", "btrfs": "Btrfs",
-                  "bcachefs": "bcachefs", "ext4-md": "ext4 + md", "xfs-md": "XFS + md"}[case.fs]
+                  "ext4-md": "ext4 + md", "xfs-md": "XFS + md"}[case.fs]
             return f"{fs} ({case.layout})"
         return SCENARIO_LABELS.get(name, name)
 
@@ -220,7 +220,7 @@ def render_markdown(
                          f"{record.get('status')} — {reason}")
     lines.extend(["", "## Interpretation limits", "",
         "- All devices are disposable files on the same runner storage; this measures software overhead, not physical-disk scaling.",
-        "- ArgosFS uses FUSE; native drivers have different caching and metadata policies. ZFS compression is off; Btrfs RAID5/6 uses mirrored metadata. Bcachefs replica allocation is not fixed striping.",
+        "- ArgosFS uses FUSE; native drivers have different caching and metadata policies. ZFS compression is off; Btrfs RAID5/6 uses mirrored metadata.",
         "- The four-device two-copy group is distinct from 2+2 erasure coding; ArgosFS has no equivalent two-copy placement policy here.",
         "- Sequential and random reads are warm/buffered; writes include a final fsync, small-file creation/deletion does not. Random I/O is 4 KiB, queue depth 1; concurrent creation uses four workers.",
         "- RAID parity/mirror groups compare nominal data redundancy, not identical crash semantics. md arrays are initialized with assume-clean on new zero-filled images.",

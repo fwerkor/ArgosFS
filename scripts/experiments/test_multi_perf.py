@@ -17,7 +17,7 @@ class MultiPerfTests(unittest.TestCase):
     def test_profiles_and_redundancy_classes(self):
         quick, full = topology.selected("quick"), topology.selected("full")
         self.assertTrue(set(quick) < set(full))
-        self.assertIn("bcachefs-single", quick)
+        self.assertIn("zfs-pool", quick)
         self.assertIn("argosfs-mirror2", quick)
         self.assertNotIn("argosfs-parity6", quick)
         self.assertEqual(topology.CASES["argosfs-parity6"].k, 4)
@@ -28,16 +28,16 @@ class MultiPerfTests(unittest.TestCase):
                 self.assertEqual(case.k + case.m, case.disks)
             self.assertIn(topology.baseline(case.name), full)
 
-    def test_missing_bcachefs_tool_is_explicit_skip(self):
+    def test_missing_zfs_tool_is_explicit_skip(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             out = root / "out.jsonl"
             with patch.object(runner, "command", return_value=None):
-                multi.measure(runner, topology.CASES["bcachefs-mirror2"],
+                multi.measure(runner, topology.CASES["zfs-mirror2"],
                               out, "quick", root, 16, 256)
             record = json.loads(out.read_text())
             self.assertEqual(record["status"], "skipped")
-            self.assertIn("bcachefs", record["reason"])
+            self.assertIn("zpool", record["reason"])
 
     def test_btrfs_raid6_uses_mirrored_metadata_and_cleans_loop_devices(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -78,7 +78,7 @@ class MultiPerfTests(unittest.TestCase):
             self.assertEqual(sum(cmd[:2] == ["losetup", "-d"] for cmd in calls), 6)
 
     def test_report_never_uses_single_ext4_for_parity(self):
-        names = ["ext4-loop", "argosfs-parity4", "ext4-md-parity4", "bcachefs-single"]
+        names = ["ext4-loop", "argosfs-parity4", "ext4-md-parity4", "zfs-parity4"]
         records = [{"scenario": "environment", "status": "info", "iterations": 1},
                    {"scenario": "plan", "status": "info", "requested": names}]
         aggs = defaultdict(lambda: defaultdict(list))
@@ -92,7 +92,7 @@ class MultiPerfTests(unittest.TestCase):
             content = md.read_text()
         self.assertIn("100.0 MiB/s (0.50x)", content)
         self.assertNotIn("100.0 MiB/s (0.10x)", content)
-        self.assertIn("bcachefs (replicas=1) | missing", content)
+        self.assertIn("OpenZFS (raidz1) | missing", content)
 
     def test_workload_runs_all_eight_metrics(self):
         with tempfile.TemporaryDirectory() as temp:

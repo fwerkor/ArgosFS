@@ -15,7 +15,6 @@ def measure(r, case: Case, out, mode, work, file_mib, small_files):
         "argosfs": ("fusermount3",),
         "zfs": ("zpool", "zfs", "modprobe"),
         "btrfs": ("mkfs.btrfs", "losetup"),
-        "bcachefs": ("bcachefs", "losetup", "modprobe"),
         "ext4-md": ("mdadm", "mkfs.ext4", "losetup", "modprobe"),
         "xfs-md": ("mdadm", "mkfs.xfs", "losetup", "modprobe"),
     }[fs]
@@ -26,12 +25,12 @@ def measure(r, case: Case, out, mode, work, file_mib, small_files):
     if fs == "argosfs" and not Path("/dev/fuse").exists():
         r.skip(out, mode, case.name, "/dev/fuse unavailable")
         return
-    if fs in ("zfs", "bcachefs") or md:
+    if fs == "zfs" or md:
         module = case.layout if md else fs
         if module in ("raid5", "raid6"):
             module = "raid456"
         probe = r.run(r.privileged(["modprobe", module]), check=False)
-        available = (fs in ("zfs", "bcachefs") and
+        available = (fs == "zfs" and
                      fs in Path("/proc/filesystems").read_text().split())
         if probe.returncode and not available:
             r.skip(out, mode, case.name, f"{module} kernel module unavailable: {probe.stderr.strip()}")
@@ -120,12 +119,7 @@ def measure(r, case: Case, out, mode, work, file_mib, small_files):
                     checked(["mkfs.btrfs", "-f", "-q", "-d", case.layout, "-m", metadata, *devices])
                     source, kind = devices[0], fs
                 else:
-                    replicas = case.layout.split("=")[1]
-                    checked(["bcachefs", "format", "--force", "--compression=none",
-                             "--data_replicas=" + replicas, "--metadata_replicas=" + replicas,
-                             "--data_replicas_required=" + replicas, "--metadata_replicas_required=" + replicas,
-                             *devices])
-                    source, kind = ":".join(devices), fs
+                    raise ValueError(f"unsupported filesystem: {fs}")
                 checked(["mount", "-t", kind, source, str(root)])
                 stack.callback(unmount, root)
             checked(["mountpoint", "-q", str(root)], privileged=False)
