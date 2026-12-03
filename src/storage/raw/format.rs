@@ -479,8 +479,20 @@ fn large_metadata_region_size(capacity: u64, paged: bool) -> u64 {
     } else {
         (METADATA_CAPACITY_DIVISOR, LARGE_METADATA_REGION_MAX_SIZE)
     };
+    // A paged member needs a second arena of the same size to stage the next
+    // configuration. A 64 MiB floor on a 128 MiB member would reserve half of
+    // the device and leave no room for that staging arena, so every topology
+    // change (add/remove/replace/reshape) failed with DiskFull. The scaled
+    // default already leaves ample room above this threshold; only the floor
+    // forced the broken geometry. Keep the historical 64 MiB floor for the
+    // legacy checkpoint layout.
+    let min = if paged {
+        METADATA_REGION_SIZE
+    } else {
+        LARGE_METADATA_REGION_SIZE
+    };
     let scaled = align_down(capacity / divisor, RAW_BLOCK_SIZE);
-    scaled.clamp(LARGE_METADATA_REGION_SIZE, max)
+    scaled.clamp(min, max)
 }
 
 fn raw_regions_for_capacity_mode(

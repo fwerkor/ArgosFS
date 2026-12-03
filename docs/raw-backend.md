@@ -32,7 +32,9 @@ size-scaled metadata region. Legacy checkpoint pools reserve
 `clamp(capacity / 64, 64 MiB, 1 GiB)` and split it into two checkpoint slots.
 Paged pools store one authenticated COW page record per inode, directory
 entry, extended attribute and block mapping, so their default reserve is
-`clamp(capacity / 12, 64 MiB, 4 GiB)`; a 32 GiB member reserves about 2.7 GiB. This
+`clamp(capacity / 12, 8 MiB, 4 GiB)`; a 32 GiB member reserves about 2.7 GiB.
+The lower bound leaves room for the second arena a topology change stages on
+each member, which a 64 MiB floor could not do on a 128 MiB device. This
 capacity-based allocation applies only when formatting a **new** pool.
 `mkfs --arena-size SIZE` overrides it for a new paged pool; reserve roughly
 6 KiB per inode plus headroom (4 GiB for 500k inodes, 6 GiB for margin).

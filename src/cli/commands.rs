@@ -286,7 +286,7 @@ pub(super) enum Command {
         #[arg(long, conflicts_with = "legacy_metadata")]
         paged_metadata: bool,
         /// Per-member paged metadata arena size (for example 4GiB or 6GiB).
-        /// Default: capacity/12, bounded to 64MiB..4GiB.
+        /// Default: capacity/12, bounded to 8MiB..4GiB.
         #[arg(
             long,
             value_name = "SIZE",

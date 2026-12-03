@@ -476,6 +476,37 @@ fn codec_identifier_does_not_change_existing_superblock_geometry() {
 }
 
 #[test]
+fn paged_layout_at_the_large_boundary_leaves_room_for_a_staging_arena() {
+    let capacity = LARGE_LAYOUT_MIN_DEVICE_BYTES;
+    let create = |paged| {
+        RawSuperblock::new_with_layout(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "disk-0000".to_string(),
+            0,
+            2,
+            1,
+            262_144,
+            capacity,
+            "pool".to_string(),
+            paged,
+        )
+        .unwrap()
+    };
+    let paged = create(true);
+    assert_eq!(
+        paged.metadata.length,
+        align_down(capacity / 12, RAW_BLOCK_SIZE)
+    );
+    assert!(paged.metadata.length < LARGE_METADATA_REGION_SIZE);
+    // Reconfiguration reserves a second arena from the data tail, so the
+    // data region must remain larger than one arena even before any writes.
+    assert!(paged.data.length >= 2 * paged.metadata.length);
+    // The legacy checkpoint layout keeps its historical 64 MiB floor.
+    assert_eq!(create(false).metadata.length, LARGE_METADATA_REGION_SIZE);
+}
+
+#[test]
 fn paged_layout_reserves_metadata_for_record_pages() {
     let capacity = 32 * 1024 * 1024 * 1024u64;
     let legacy = RawSuperblock::new(

@@ -136,7 +136,7 @@ events. Retention is bounded to 512 events and 256 KiB; details exceeding
 ## Offline migration protocol
 
 Fresh pools use the original metadata region as a page arena, sized at
-`clamp(capacity / 12, 64 MiB, 4 GiB)` per member because a record page is
+`clamp(capacity / 12, 8 MiB, 4 GiB)` per member because a record page is
 needed for each inode, directory entry, extended attribute and block mapping.
 `mkfs --arena-size SIZE` overrides that default for a **new** paged pool; a
 large namespace should reserve about 6 KiB of arena per inode plus headroom
