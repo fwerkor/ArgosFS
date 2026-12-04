@@ -62,6 +62,78 @@ fn key_files_accept_crlf_line_endings() {
 }
 
 #[test]
+fn encrypted_host_scrub_accepts_both_environment_key_sources() {
+    let dir = TempDir::new().unwrap();
+    let volume = dir.path().join("volume");
+    let local = dir.path().join("payload");
+    let key = dir.path().join("key");
+    let payload = vec![b'a'; 32768];
+    fs::write(&local, &payload).unwrap();
+    fs::write(&key, "test key\r\n").unwrap();
+    let binary = argosfs_binary();
+    let root = volume.to_str().unwrap();
+    let run = |args: &[&str], inline: Option<&str>, file: bool| {
+        let mut cmd = Command::new(&binary);
+        cmd.args(args)
+            .env_remove("ARGOSFS_KEY")
+            .env_remove("ARGOSFS_KEY_FILE");
+        if let Some(value) = inline {
+            cmd.env("ARGOSFS_KEY", value);
+        }
+        if file {
+            cmd.env("ARGOSFS_KEY_FILE", &key);
+        }
+        cmd.output().unwrap()
+    };
+    let check = |out: std::process::Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    check(run(
+        &["mkfs", root, "--disks", "3", "--k", "2", "--m", "1"],
+        None,
+        false,
+    ));
+    check(run(
+        &["put", root, local.to_str().unwrap(), "/payload"],
+        None,
+        false,
+    ));
+    check(run(
+        &[
+            "enable-encryption",
+            root,
+            "--key-file",
+            key.to_str().unwrap(),
+        ],
+        None,
+        false,
+    ));
+    assert!(!run(&["cat", root, "/payload"], None, false)
+        .status
+        .success());
+    assert!(!run(&["scrub", root], None, false).status.success());
+    assert!(!run(&["cat", root, "/payload"], Some("wrong"), false)
+        .status
+        .success());
+    for (inline, file) in [(Some("test key"), false), (Some("wrong"), true)] {
+        assert_eq!(
+            check(run(&["cat", root, "/payload"], inline, file)),
+            payload
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&check(run(&["scrub", root], inline, file))).unwrap();
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["failed"], 0);
+        assert!(report["scanned"].as_u64().unwrap() > 0);
+    }
+}
+
+#[test]
 fn l2_cache_enforces_limit_and_evicts_bad_entries() {
     let tmp = TempDir::new().unwrap();
     let cache = BlockCache::new(tmp.path(), 0, 6);
