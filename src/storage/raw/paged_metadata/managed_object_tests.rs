@@ -2886,6 +2886,51 @@ fn managed_deferred_payload_corruption_fences_before_metadata_publication() {
 }
 
 #[test]
+fn managed_background_verification_defers_detection_and_recent_sweep_repairs() {
+    use super::super::objects::{
+        ManagedFilesystem, NamespaceKind, ObjectLayout, WriteVerification,
+    };
+    use crate::types::ShardLocation;
+    let (_dir, backend, arenas, regions) = fixture_managed(2, 512);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into()],
+        compression: Compression::None,
+        compression_level: 3,
+        tier: StorageTier::Warm,
+    };
+    fs.set_deferred_metadata(true).unwrap();
+    fs.set_write_verification(WriteVerification::Background);
+    let file = fs
+        .create("live", 1, b"payload", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", file, 0, b"durable payload", &layout)
+        .unwrap();
+    let object = fs.file_object("live", file, 0).unwrap().unwrap();
+    let Some(ShardLocation::RawExtent(extent)) = &object.placement.encoding.shards[0].location
+    else {
+        panic!("missing extent")
+    };
+    flip_stored_bit(backend.as_ref(), &extent.disk_id, extent.offset);
+    // Background policy publishes without a foreground payload readback; a
+    // full verification policy would reject this corrupt shard during sync.
+    fs.sync().unwrap();
+    let high = fs.object_high_water().unwrap();
+    let page = fs.verify_recent_page(Some(0), high, 8).unwrap();
+    assert_eq!(page.damaged, 1);
+    assert_eq!(page.repaired, 1);
+    assert!(page.failures.is_empty());
+    assert_eq!(fs.read_at("live", file, 0, 15).unwrap(), b"durable payload");
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_aligned_encrypted_parity_preserves_snapshot_and_reopens() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);

@@ -174,15 +174,24 @@ Every staged shard is hashed when it is encoded and that digest is part of the
 certified record, so a later read or scrub detects corruption regardless of
 what was re-read at write time. What remains is how much of a fresh write is
 read back from the device before the referencing metadata is published.
-Deferred mounts by default sample one extent in sixteen, including the first
-extent of each device in a batch. The sampled comparison flushes the member
-and requests eviction of sampled ranges before reading them back, so dirty
-cached data cannot mask a failed write. This is deterministic sampling, not a
-guarantee that every bad write is detected before publication.
-`-o verify_write=full` requests complete readback. Strict mounts always
-verify every extent; offline handles also default to full verification.
-Non-strict mounts can explicitly request sampling with `-o verify_write`.
-Offline relocation, repair and re-encoding verify every extent.
+Deferred mounts by default do **not** read payloads back in the foreground.
+The digest remains certified, so a later read or scrub detects corruption;
+moving the check out of the write path avoids a second pass over fresh data
+inside the durability barrier. Autopilot verifies objects written since its
+previous checkpoint after the mount goes idle. `ARGOSFS_VERIFY_WRITE_AFTER_MS`
+sets that delay explicitly (0 disables the delayed check); USB mode defaults
+it to one minute. The delayed check is bounded by the background I/O policy,
+repairs recoverable damage onto the original placement, and retries an
+unrepaired page using `ARGOSFS_VERIFY_WRITE_RETRIES` (default 3). Periodic
+full scrub remains the exhaustive backstop.
+
+`-o verify_write` requests deterministic foreground sampling: one extent in
+sixteen, including the first extent of each device in a batch. The sampled
+comparison flushes the member and requests eviction of sampled ranges before
+reading them back, so dirty cached data cannot mask a failed write.
+`-o verify_write=full` requests complete readback. Strict mounts always verify
+every extent; offline handles also default to full verification. Offline
+relocation, repair and re-encoding verify every extent.
 
 ## Mounted root monitoring and CapOS handoff
 

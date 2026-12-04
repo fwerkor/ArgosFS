@@ -2023,6 +2023,18 @@ pub(super) struct Prepared {
     body_written: bool,
 }
 
+impl Prepared {
+    /// Physical body pages this replica plan will write, split between the
+    /// logical tree and the persistent allocator. Used only for telemetry.
+    pub(super) fn body_page_counts(&self) -> (usize, usize) {
+        let allocator = self
+            .allocation
+            .as_ref()
+            .map_or(0, PreparedAllocation::pages_written);
+        (self.pages.len(), allocator)
+    }
+}
+
 enum FreeCursor<'a> {
     Resident(Box<dyn Iterator<Item = u64> + 'a>),
     Persistent {

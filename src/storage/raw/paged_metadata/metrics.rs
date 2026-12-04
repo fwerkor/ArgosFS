@@ -33,6 +33,46 @@ impl DataPlaneByteKind {
     }
 }
 
+/// Bounded delayed payload verification performed by Autopilot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackgroundVerifyKind {
+    Checked,
+    Damaged,
+    Repaired,
+}
+
+impl BackgroundVerifyKind {
+    pub(crate) const ALL: [Self; 3] = [Self::Checked, Self::Damaged, Self::Repaired];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Checked => "checked",
+            Self::Damaged => "damaged",
+            Self::Repaired => "repaired",
+        }
+    }
+}
+
+/// Physical metadata body pages written for one certified replica plan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MetadataBodyPageKind {
+    /// Logical tree pages (namespace, object, mapping, ownership records).
+    Logical,
+    /// Persistent physical allocator pages.
+    Allocator,
+}
+
+impl MetadataBodyPageKind {
+    pub(crate) const ALL: [Self; 2] = [Self::Logical, Self::Allocator];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Logical => "logical",
+            Self::Allocator => "allocator",
+        }
+    }
+}
+
 /// Certified metadata transaction stages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CommitPhase {
@@ -102,6 +142,8 @@ pub(crate) struct PhaseSnapshot {
 #[derive(Default)]
 pub(crate) struct PerformanceMetrics {
     data_plane: [AtomicU64; DataPlaneByteKind::ALL.len()],
+    metadata_body_pages: [AtomicU64; MetadataBodyPageKind::ALL.len()],
+    background_verify: [AtomicU64; BackgroundVerifyKind::ALL.len()],
     phases: [PhaseCounters; CommitPhase::ALL.len()],
 }
 
@@ -125,6 +167,56 @@ impl PerformanceMetrics {
             (
                 kind.name(),
                 self.data_plane[kind as usize].load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    pub(crate) fn add_metadata_body_pages(&self, kind: MetadataBodyPageKind, pages: usize) {
+        let pages = u64::try_from(pages).unwrap_or(u64::MAX);
+        let counter = &self.metadata_body_pages[kind as usize];
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(pages);
+            match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub(crate) fn metadata_body_page_snapshots(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        MetadataBodyPageKind::ALL.into_iter().map(|kind| {
+            (
+                kind.name(),
+                self.metadata_body_pages[kind as usize].load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    pub(crate) fn add_background_verify(&self, kind: BackgroundVerifyKind, objects: usize) {
+        let objects = u64::try_from(objects).unwrap_or(u64::MAX);
+        let counter = &self.background_verify[kind as usize];
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(objects);
+            match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub(crate) fn background_verify_snapshots(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        BackgroundVerifyKind::ALL.into_iter().map(|kind| {
+            (
+                kind.name(),
+                self.background_verify[kind as usize].load(Ordering::Relaxed),
             )
         })
     }
@@ -174,5 +266,22 @@ mod tests {
         assert_eq!(snapshot.count, 1);
         assert_eq!(snapshot.total_ns, 2_000_000);
         assert_eq!(snapshot.max_ns, 2_000_000);
+        metrics.add_metadata_body_pages(MetadataBodyPageKind::Logical, 3);
+        metrics.add_metadata_body_pages(MetadataBodyPageKind::Logical, 4);
+        metrics.add_metadata_body_pages(MetadataBodyPageKind::Allocator, 2);
+        let pages = metrics
+            .metadata_body_page_snapshots()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(pages["logical"], 7);
+        assert_eq!(pages["allocator"], 2);
+        metrics.add_background_verify(BackgroundVerifyKind::Checked, 9);
+        metrics.add_background_verify(BackgroundVerifyKind::Damaged, 2);
+        metrics.add_background_verify(BackgroundVerifyKind::Repaired, 2);
+        let verify = metrics
+            .background_verify_snapshots()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(verify["checked"], 9);
+        assert_eq!(verify["damaged"], 2);
+        assert_eq!(verify["repaired"], 2);
     }
 }

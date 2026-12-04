@@ -238,6 +238,24 @@ pub(crate) fn render_performance_metrics(metrics: &PerformanceMetrics) -> String
             "counter",
         );
     }
+    for (kind, pages) in metrics.metadata_body_page_snapshots() {
+        emitter.typed_metric(
+            "argosfs_metadata_body_pages_total",
+            "Physical metadata body pages written by replica plan stage",
+            pages as f64,
+            &[("kind", kind)],
+            "counter",
+        );
+    }
+    for (kind, objects) in metrics.background_verify_snapshots() {
+        emitter.typed_metric(
+            "argosfs_background_verify_objects_total",
+            "Objects examined by delayed Autopilot payload verification",
+            objects as f64,
+            &[("result", kind)],
+            "counter",
+        );
+    }
     for (phase, snapshot) in metrics.phase_snapshots() {
         let labels = [("phase", phase)];
         emitter.typed_metric(
