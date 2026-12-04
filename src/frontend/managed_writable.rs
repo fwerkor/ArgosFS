@@ -353,6 +353,14 @@ impl Drop for DeferredWorker {
     }
 }
 
+impl ManagedWritable {
+    pub(crate) fn performance_metrics(
+        &self,
+    ) -> std::sync::Arc<crate::storage::raw::paged_metadata::PerformanceMetrics> {
+        self.state.read().fs.performance_metrics()
+    }
+}
+
 /// The kernel bounds background writeback; this queue also bounds synchronous
 /// work. Apply backpressure at saturation rather than reporting a spurious
 /// error for a dirty page. Replies are owned by the queued operation.
@@ -1894,6 +1902,7 @@ pub fn mount_pool(
     mountpoint: impl AsRef<Path>,
     socket: Option<&Path>,
     kernel_posix_acl: bool,
+    metrics: Option<&str>,
 ) -> Result<()> {
     let config = Config {
         n_threads: Some(
@@ -1919,7 +1928,7 @@ pub fn mount_pool(
         config,
         MountServices {
             monitor_only: false,
-            metrics: None,
+            metrics,
             cache_mode: if kernel_posix_acl {
                 CacheMode::Auto
             } else {
@@ -1952,6 +1961,7 @@ pub(crate) fn mount_pool_with_config(
     services: MountServices<'_>,
 ) -> Result<()> {
     let mut filesystem = ManagedWritable::new_pool(pool, view, layout)?;
+    let performance_metrics = filesystem.performance_metrics();
     filesystem.verify_write = services.verify_write;
     filesystem.cache_mode = services.cache_mode;
     filesystem.kernel_posix_acl = services.kernel_posix_acl;
@@ -1970,7 +1980,11 @@ pub(crate) fn mount_pool_with_config(
             let counters = state.read().counters.clone();
             super::metrics::MountedMetricsServer::start_managed(listen, move |scope| {
                 let mut result = super::metrics::render_managed_counters(*counters.lock());
-                if scope != super::metrics::MetricsScope::Commit {
+                if scope == super::metrics::MetricsScope::Commit {
+                    result.push_str(&super::metrics::render_performance_metrics(
+                        &performance_metrics,
+                    ));
+                } else {
                     let state = state.read();
                     if state.shutting_down {
                         return Err(ArgosError::Conflict("mount is shutting down".into()));

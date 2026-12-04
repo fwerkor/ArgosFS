@@ -480,6 +480,24 @@ fn mount_metrics_listener_is_explicit_opt_in() {
             ..
         }
     ));
+    let managed = Cli::try_parse_from([
+        "argosfs",
+        "managed",
+        "mount",
+        "--images",
+        "/tmp/member.img",
+        "--write",
+        "--metrics-listen",
+        "127.0.0.1:9109",
+        "/tmp/mnt",
+    ])
+    .unwrap();
+    match managed.command {
+        Command::Managed {
+            command: super::managed::ManagedCommand::Mount { metrics_listen, .. },
+        } => assert_eq!(metrics_listen.as_deref(), Some("127.0.0.1:9109")),
+        _ => panic!("unexpected command"),
+    }
 }
 
 #[test]

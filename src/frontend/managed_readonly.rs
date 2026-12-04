@@ -373,6 +373,7 @@ pub fn mount(
     view: String,
     mountpoint: impl AsRef<Path>,
     kernel_posix_acl: bool,
+    metrics: Option<&str>,
 ) -> Result<()> {
     let config = Config {
         mount_options: vec![
@@ -383,7 +384,15 @@ pub fn mount(
         ],
         ..Default::default()
     };
-    mount_with_monitor(fs, view, mountpoint, config, None, None, kernel_posix_acl)
+    mount_with_monitor(
+        fs,
+        view,
+        mountpoint,
+        config,
+        None,
+        metrics,
+        kernel_posix_acl,
+    )
 }
 pub(crate) fn mount_with_monitor(
     fs: ManagedFilesystem,

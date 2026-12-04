@@ -114,6 +114,9 @@ pub(super) enum ManagedCommand {
         /// Local admin socket inside an owner-only directory.
         #[arg(long, requires = "write")]
         control_socket: Option<PathBuf>,
+        /// Expose live mount metrics via HTTP (recommend binding to loopback).
+        #[arg(long, value_name = "ADDR")]
+        metrics_listen: Option<String>,
     },
     /// Send a command to a mounted managed pool (same local UID).
     Control {
@@ -382,6 +385,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             write,
             nfs4_acl,
             control_socket,
+            metrics_listen,
         } => {
             let pool = storage.open()?;
             if write {
@@ -393,9 +397,16 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                     mountpoint,
                     control_socket.as_deref(),
                     !nfs4_acl,
+                    metrics_listen.as_deref(),
                 )?;
             } else {
-                crate::frontend::managed_readonly::mount(pool.fs, view, mountpoint, !nfs4_acl)?;
+                crate::frontend::managed_readonly::mount(
+                    pool.fs,
+                    view,
+                    mountpoint,
+                    !nfs4_acl,
+                    metrics_listen.as_deref(),
+                )?;
             }
         }
         ManagedCommand::Control { socket, command } => {
