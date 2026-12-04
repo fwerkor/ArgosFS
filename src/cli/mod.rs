@@ -873,24 +873,26 @@ pub fn run() -> Result<()> {
         } => {
             let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
-            if storage.backend != BackendKind::Host {
-                let mut pool = production::open(storage, true)?;
-                if member.is_some() {
-                    bail!("use managed replace-members for missing members; targeted scrub is not yet exposed");
+            let mut pool = match root.as_deref() {
+                Some(location) => {
+                    production::open_location(location, true)?.context("not a segmented pool")?
                 }
-                let progress = production::scrub(&mut pool)?;
-                println!("{}", serde_json::to_string_pretty(&progress)?);
-                if progress.failed != 0 {
-                    bail!("scrub detected unrecoverable objects");
-                }
-                if progress.damaged > progress.repaired {
-                    bail!(
-                        "scrub found {} damaged object(s) but repaired {}; the pool remains degraded - for a missing or expired-offline member use 'managed replace-missing' or 'managed replace-members' instead of scrubbing with an omitted member",
-                        progress.damaged,
-                        progress.repaired
-                    );
-                }
-                return Ok(());
+                None => production::open(storage, true)?,
+            };
+            if member.is_some() {
+                bail!("use managed replace-members for missing members; targeted scrub is not yet exposed");
+            }
+            let progress = production::scrub(&mut pool)?;
+            println!("{}", serde_json::to_string_pretty(&progress)?);
+            if progress.failed != 0 {
+                bail!("scrub detected unrecoverable objects");
+            }
+            if progress.damaged > progress.repaired {
+                bail!(
+                    "scrub found {} damaged object(s) but repaired {}; the pool remains degraded - for a missing or expired-offline member use 'managed replace-missing' or 'managed replace-members' instead of scrubbing with an omitted member",
+                    progress.damaged,
+                    progress.repaired
+                );
             }
         }
         Command::Rebalance {

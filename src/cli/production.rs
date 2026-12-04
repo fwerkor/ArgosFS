@@ -735,25 +735,18 @@ pub(super) fn open_location(location: &Path, degraded: bool) -> Result<Option<Ma
     Ok(None)
 }
 
-/// `ARGOSFS_KEY_FILE` has always supplied the CLI payload passphrase. Unlock
-/// every still-locked epoch from it so existing automation keeps working.
+/// Unlock remaining payload epochs using the same environment key source as
+/// enable-encryption, with key files taking precedence over inline keys.
 pub(super) fn unlock_from_environment(pool: &mut ManagedPool) -> Result<()> {
-    let Ok(path) = std::env::var("ARGOSFS_KEY_FILE") else {
-        return Ok(());
-    };
-    if path.is_empty() {
-        return Ok(());
-    }
     let locked = pool.fs.locked_key_epochs()?;
     if locked.is_empty() {
         return Ok(());
     }
-    let pass = zeroize::Zeroizing::new(
-        fs::read_to_string(&path).with_context(|| format!("read key file {path}"))?,
-    );
+    let Some(pass) = crypto::passphrase_from_env()?.map(zeroize::Zeroizing::new) else {
+        return Ok(());
+    };
     for epoch in locked {
-        pool.fs
-            .unlock_epoch(epoch, pass.trim_end_matches(['\r', '\n']))?;
+        pool.fs.unlock_epoch(epoch, &pass)?;
     }
     Ok(())
 }
