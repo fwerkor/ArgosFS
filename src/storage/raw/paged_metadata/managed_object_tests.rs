@@ -327,7 +327,7 @@ fn managed_foreground_reads_skip_healthy_parity_but_recover_damaged_data() {
         compression_level: 0,
         tier: StorageTier::Warm,
     };
-    let data = vec![0x42; 8193];
+    let data = vec![0x42; 32_769];
     graph.write_plain("live", key(0), &data, &layout).unwrap();
     let object = graph.resolve("live", key(0)).unwrap().unwrap();
     let extents = object
@@ -379,7 +379,7 @@ fn degraded_foreground_read_uses_only_one_parity_shard_per_missing_data_shard() 
         compression_level: 0,
         tier: StorageTier::Warm,
     };
-    let data = vec![0x5a; 12_289];
+    let data = vec![0x5a; 32_769];
     graph.write_plain("live", key(0), &data, &layout).unwrap();
     let object = graph.resolve("live", key(0)).unwrap().unwrap();
     let extents = object

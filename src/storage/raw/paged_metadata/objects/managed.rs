@@ -19,6 +19,7 @@ pub use keys::ConversionReport;
 pub(super) use keys::{encoding_epoch, registry_key, KeyRegistry};
 mod maintenance;
 mod replacement;
+mod shard_read;
 pub use codec::ObjectLayout;
 pub(super) use free::audit_free;
 pub(super) use maintenance::{evacuation_key, scrub_key};
@@ -1153,61 +1154,68 @@ impl ManagedObjectGraph {
         Ok(payloads)
     }
 
-    /// Read independently placed shards concurrently. A 5+5 foreground read
-    /// used to pay five serial device round trips for every 64 KiB block,
-    /// which dominates random-read latency. Bound the workers so a 256-shard
-    /// verification does not create one thread per shard.
+    /// Parallelize independent shard reads without creating a set of OS
+    /// threads for each object. The shared queue bounds cross-request work.
     fn read_shard_jobs(
         &self,
         jobs: &[(usize, &crate::types::Shard, &PhysicalExtent)],
     ) -> Vec<(usize, Option<Vec<u8>>)> {
-        let read = |(index, shard, extent): &(usize, &crate::types::Shard, &PhysicalExtent)| {
-            (*index, self.read_shard_payload(shard, extent))
+        let available = |extent: &PhysicalExtent| {
+            !self.degraded
+                || self
+                    .graph
+                    .tree
+                    .members
+                    .iter()
+                    .any(|m| m.arena.disk_id == extent.disk_id)
         };
+        let backend = &self.graph.tree.backend;
         let total: usize = jobs.iter().map(|(_, shard, _)| shard.size).sum();
         if jobs.len() <= 1 || total < 16 * 1024 {
-            return jobs.iter().map(read).collect();
-        }
-        let workers = jobs.len().min(8);
-        let chunk = jobs.len().div_ceil(workers);
-        std::thread::scope(|scope| {
-            let handles = jobs
-                .chunks(chunk)
-                .map(|chunk| scope.spawn(move || chunk.iter().map(read).collect::<Vec<_>>()))
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().unwrap_or_default())
-                .collect()
-        })
-    }
-
-    fn read_shard_payload(
-        &self,
-        shard: &crate::types::Shard,
-        extent: &PhysicalExtent,
-    ) -> Option<Vec<u8>> {
-        if self.degraded
-            && !self
-                .graph
-                .tree
-                .members
+            return jobs
                 .iter()
-                .any(|m| m.arena.disk_id == extent.disk_id)
-        {
-            return None;
+                .map(|(index, shard, extent)| {
+                    (
+                        *index,
+                        available(extent)
+                            .then(|| {
+                                shard_read::read_payload(
+                                    &**backend,
+                                    &extent.disk_id,
+                                    extent.offset,
+                                    shard.size,
+                                    &shard.sha256,
+                                )
+                            })
+                            .flatten(),
+                    )
+                })
+                .collect();
         }
-        let mut data = vec![0; shard.size];
-        let read = self
-            .graph
-            .tree
-            .backend
-            .read_shard_at(&extent.disk_id, extent.offset, &mut data);
-        if read.is_ok() && ContentDigest::matches(&data, &shard.sha256) {
-            Some(data)
-        } else {
-            None
+
+        let mut results = Vec::with_capacity(jobs.len());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pool = shard_read::pool();
+        for &(index, shard, extent) in jobs {
+            if !available(extent) {
+                results.push((index, None));
+                continue;
+            }
+            pool.submit(shard_read::Job {
+                backend: backend.clone(),
+                disk: extent.disk_id.clone(),
+                offset: extent.offset,
+                size: shard.size,
+                digest: shard.sha256.clone(),
+                index,
+                reply: tx.clone(),
+            });
         }
+        drop(tx);
+        // Wait for every queued job; no worker retains a reference to a
+        // caller's buffers or performs I/O against an unleased backend.
+        results.extend(rx);
+        results
     }
 
     pub fn read_verified(
