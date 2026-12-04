@@ -1,5 +1,6 @@
 use crate::error::Result;
 use crate::storage::raw::paged_metadata::objects::ManagedFilesystem;
+use crate::storage::raw::paged_metadata::PerformanceMetrics;
 use crate::{storage::raw::managed_pool::ManagedPool, Volume};
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -223,6 +224,46 @@ pub(crate) fn render_managed_counters(counters: ManagedMountCounters) -> String 
     out
 }
 
+/// Data-plane byte accounting and certified-commit phase timings. The
+/// counters are lock-free snapshots, so this is safe on `/commit-metrics`.
+pub(crate) fn render_performance_metrics(metrics: &PerformanceMetrics) -> String {
+    let mut out = String::new();
+    let mut emitter = MetricEmitter::new(&mut out);
+    for (kind, bytes) in metrics.data_plane_snapshots() {
+        emitter.typed_metric(
+            "argosfs_data_plane_bytes_total",
+            "Successful data-plane payload bytes by accounting stage (metadata I/O excluded)",
+            bytes as f64,
+            &[("kind", kind)],
+            "counter",
+        );
+    }
+    for (phase, snapshot) in metrics.phase_snapshots() {
+        let labels = [("phase", phase)];
+        emitter.typed_metric(
+            "argosfs_commit_phase_duration_seconds_count",
+            "Number of completed certified metadata commit phase timings",
+            snapshot.count as f64,
+            &labels,
+            "counter",
+        );
+        emitter.typed_metric(
+            "argosfs_commit_phase_duration_seconds_sum",
+            "Total observed certified metadata commit phase wall time in seconds",
+            snapshot.total_ns as f64 / 1e9,
+            &labels,
+            "counter",
+        );
+        emitter.metric(
+            "argosfs_commit_phase_duration_seconds_max",
+            "Maximum observed certified metadata commit phase wall time in seconds",
+            snapshot.max_ns as f64 / 1e9,
+            &labels,
+        );
+    }
+    out
+}
+
 pub(crate) fn render_managed(fs: &ManagedFilesystem, include_tiers: bool) -> Result<String> {
     if fs.configuration_fenced() {
         return Err(crate::error::ArgosError::IndeterminateCommit(
@@ -311,6 +352,7 @@ pub(crate) fn render_managed(fs: &ManagedFilesystem, include_tiers: bool) -> Res
             );
         }
     }
+    out.push_str(&render_performance_metrics(&fs.performance_metrics()));
     Ok(out)
 }
 

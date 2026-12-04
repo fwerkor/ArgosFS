@@ -3,7 +3,9 @@
 //! persistent allocator are the sole production format. Publication
 //! flushes unreachable pages before certifying a new logical root.
 mod member;
+mod metrics;
 pub(in crate::storage::raw) use member::reclaim_reserve_bytes;
+pub(crate) use metrics::{CommitPhase, DataPlaneByteKind, PerformanceMetrics};
 pub mod objects;
 mod payload;
 pub mod physical;
@@ -21,6 +23,7 @@ use member::{Member, Prepared};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
+use std::time::Instant;
 use wire::{Hash, Root, PAGE_SIZE, RESERVED_PAGES};
 
 /// A region exclusively reserved for this metadata format. The first two
@@ -266,6 +269,7 @@ pub struct MetadataTree<K: TreeKey> {
     drain_verify_every: usize,
     runtime_cache: bool,
     visible_revision: u64,
+    metrics: Arc<PerformanceMetrics>,
     decoded_cache: parking_lot::Mutex<DecodedCache<K>>,
     point_budget: usize,
     point_cache: parking_lot::Mutex<typed_cache::State<K>>,
@@ -674,6 +678,7 @@ impl<K: TreeKey> MetadataTree<K> {
             drain_verify_every: 1,
             runtime_cache: false,
             visible_revision: 0,
+            metrics: Arc::new(PerformanceMetrics::default()),
             decoded_cache: parking_lot::Mutex::new(DecodedCache {
                 entries: BTreeMap::new(),
                 bytes: 0,
@@ -703,6 +708,9 @@ impl<K: TreeKey> MetadataTree<K> {
 
     pub(crate) fn visible_revision(&self) -> u64 {
         self.visible_revision
+    }
+    pub(crate) fn set_metrics(&mut self, metrics: Arc<PerformanceMetrics>) {
+        self.metrics = metrics;
     }
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -1229,6 +1237,7 @@ impl<K: TreeKey> MetadataTree<K> {
         if let Some(reason) = &self.readonly {
             return Err(ArgosError::ReadonlyRequired(reason.clone()));
         }
+        let commit_start = Instant::now();
         self.ensure_certified_base(allowed)?;
         let mut recovered = false;
         loop {
@@ -1256,6 +1265,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 })
                 .collect();
             let eligible = jobs.len();
+            let prepare_start = Instant::now();
             let plans: Vec<(usize, Prepared)> = member_phase(jobs, |(index, member, slot)| {
                 (
                     index,
@@ -1275,6 +1285,8 @@ impl<K: TreeKey> MetadataTree<K> {
                 }
             })
             .collect();
+            self.metrics
+                .observe(CommitPhase::Prepare, prepare_start.elapsed());
             // Certified root election is separate from writable quorum
             // recovery. A certificate or a shallow root does not prove that
             // the replica body is readable. If fewer replicas can prepare than
@@ -1313,6 +1325,8 @@ impl<K: TreeKey> MetadataTree<K> {
                 }
             }
             self.visible_revision = self.visible_revision.wrapping_add(1);
+            self.metrics
+                .observe(CommitPhase::Total, commit_start.elapsed());
             return Ok(report);
         }
     }
@@ -1398,6 +1412,7 @@ impl<K: TreeKey> MetadataTree<K> {
         }
         // Complete the body write/flush phase on a quorum before publishing
         // any root. A failed body write cannot change an acknowledged root.
+        let body_start = Instant::now();
         let durable: Vec<(usize, Prepared)> = member_phase(plans, |(index, plan)| {
             let result = self.members[index].write_body(&*self.backend, &plan);
             (index, plan, result)
@@ -1411,6 +1426,8 @@ impl<K: TreeKey> MetadataTree<K> {
             }
         })
         .collect();
+        self.metrics
+            .observe(CommitPhase::Body, body_start.elapsed());
         if durable.len() < self.quorum {
             self.record_member_failure("body", &failures);
             return Err(unavailable(self.quorum, durable.len()));
@@ -1428,10 +1445,13 @@ impl<K: TreeKey> MetadataTree<K> {
             .filter_map(|(index, member)| Some((index, member, by_index.remove(&index)?)))
             .collect();
         let backend = &*self.backend;
+        let root_start = Instant::now();
         let results = member_phase(jobs, |(index, member, plan)| {
             let result = member.publish(backend, namespace, plan);
             (index, member.arena.disk_id.clone(), result)
         });
+        self.metrics
+            .observe(CommitPhase::Root, root_start.elapsed());
         let mut committed = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
         for (index, disk, result) in results {
@@ -1469,10 +1489,13 @@ impl<K: TreeKey> MetadataTree<K> {
             .filter(|member| committed.contains_key(&member.arena.disk_id))
             .collect();
         let backend = &*self.backend;
+        let certificate_start = Instant::now();
         let certificates = member_phase(jobs, |member| {
             let result = member.certify(backend, namespace, identity);
             (member.arena.disk_id.clone(), result)
         });
+        self.metrics
+            .observe(CommitPhase::Certificate, certificate_start.elapsed());
         let mut certified = 0;
         for (disk, result) in certificates {
             match result {
