@@ -834,6 +834,7 @@ pub fn run() -> Result<()> {
                 None => production::open(storage, true)?,
             };
             if repair {
+                production::require_scrub_members(&pool)?;
                 for (_, result) in pool.fs.repair_metadata_members()? {
                     result.map_err(anyhow::Error::msg)?;
                 }
@@ -862,8 +863,8 @@ pub fn run() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&json!({"metadata_audit":audit,"scrub":scrub}))?
             );
-            if scrub.is_some_and(|p| p.failed != 0) {
-                bail!("scrub detected unrecoverable objects");
+            if let Some(progress) = scrub {
+                production::check_scrub_result(&progress)?;
             }
         }
         Command::Scrub {
@@ -884,16 +885,7 @@ pub fn run() -> Result<()> {
             }
             let progress = production::scrub(&mut pool)?;
             println!("{}", serde_json::to_string_pretty(&progress)?);
-            if progress.failed != 0 {
-                bail!("scrub detected unrecoverable objects");
-            }
-            if progress.damaged > progress.repaired {
-                bail!(
-                    "scrub found {} damaged object(s) but repaired {}; the pool remains degraded - for a missing or expired-offline member use 'managed replace-missing' or 'managed replace-members' instead of scrubbing with an omitted member",
-                    progress.damaged,
-                    progress.repaired
-                );
-            }
+            production::check_scrub_result(&progress)?;
         }
         Command::Rebalance {
             mut root,

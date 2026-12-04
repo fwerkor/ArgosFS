@@ -1,5 +1,10 @@
 # Physical shard repair
 
+The following historical repair implementation and benchmark describe the
+retired pre-v3 engine, not the current on-disk format or CLI report schema.
+For current operation, see [Fast recovery of a known failed member](#fast-recovery-of-a-known-failed-member)
+and [the metadata engine](metadata-engine.md#missing-member-replacement).
+
 A scrub or self-healing read can reconstruct an erasure-coded stripe without
 re-encoding the file. The repair preserves every healthy shard's extent and the
 existing stripe ID, layout, compression, encrypted payload, nonce and AAD.
@@ -106,42 +111,31 @@ workload, and no Borg/full-pool production benchmark has yet been performed.
 
 ## Fast recovery of a known failed member
 
-For a degraded 4+4 pool with a known failed member, run a **targeted**
-reconstruction instead of full-scrub verification:
+Certified managed (v3) pools require every configured member for a repair
+scrub. Both `scrub` and `fsck --repair` reject missing members before
+starting a sweep. A metadata-only `fsck` remains available with a surviving
+metadata quorum; it is not a payload rebuild.
+
+For a failed member, identify its logical disk ID with `inspect-pool`,
+unmount the pool, and use the supported replacement command with all
+surviving devices and a blank replacement of the same aligned capacity:
 
 ```sh
-argosfs scrub --devices /dev/<member0> --devices /dev/<member1> ... \
-  --member disk-0003 --json 2>member-rebuild-progress.jsonl
+argosfs managed replace-missing --devices /dev/<survivor1>,/dev/<survivor2>,... \
+  --degraded --offline-confirmed --disk disk-0003 \
+  --replacement /dev/<blank-replacement> --json
 ```
 
-Use the actual device selectors for the pool (the example paths are
-placeholders); the member ID comes from `inspect-pool`. In a host backend,
-provide the volume root instead of `--devices`.
+Replace the placeholders with the actual device paths. For multiple missing
+members use `managed replace-members`, supplying every missing slot and
+its replacement. The old metadata configuration must retain a majority
+and each referenced object must be reconstructable.
 
-This path builds a transient index of files/stripes referencing the failed
-member with **one in-memory traversal** and visits only those candidates.
-It rechecks live inode mappings under the per-inode lock. Physical repair
-reconstructs and validates original encoded shards (and plaintext checksums)
-before publishing a journal transaction. The operation refuses an unknown,
-healthy, or newly offline member during its recovery grace period.
+The old targeted `scrub --member` procedure is no longer supported,
+including on host-backed segmented pools. See
+[Missing-member replacement](metadata-engine.md#missing-member-replacement)
+for the current rebuild protocol and failure handling.
 
-The procedure is intentionally **not a full scrub**: it does not verify
-unrelated members, check every healthy stripe, or perform orphan reclamation.
-Run the usual `argosfs scrub` and `verify-journal` after member recovery when
-the pool can tolerate the full integrity pass.
-
-Both targeted and full scrubs emit JSON progress records to **stderr**,
-leaving the final JSON report on stdout. This allows callers to preserve
-completed-file, reconstructed-shard, write-byte and error counts if an
-external timeout terminates a long verification before its final report.
-Targeted recovery also emits its scope warning as a JSON `member-rebuild-start`
-event, so every line of the stderr stream can be parsed as JSONL.
-If enough verified shards survive but no spare member or capacity is available,
-the report records `repair deferred` in `errors` without incrementing
-`unrecoverable_files`; after adding capacity, rerun targeted recovery.
-It does not make an interrupted transaction recoverable by itself; the
-normal journal protocol remains authoritative.
-
-No on-disk format change is required, and the targeted procedure should be
-benchmarked on the same physical pool before claims about the 294k-inode
-8-hour rebuild can be made.
+After replacement, run a full-member scrub, metadata verification and
+application-level verification. A replacement is not a substitute for a
+full integrity sweep.
