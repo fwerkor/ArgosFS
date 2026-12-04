@@ -101,12 +101,12 @@ test ! -e /sys/class/block/vdc
 echo ARGOSFS_CHAOS_DEVICE_LOSS_OBSERVED
 survivors=/dev/vdb,/dev/vdd,/dev/vde,/dev/vdf
 minimum=/dev/vdb,/dev/vdd,/dev/vdf
-full=/dev/vdb,/dev/vdc,/dev/vdd,/dev/vde,/dev/vdf
-argosfs list-devices --backend raw --devices "\$full" >/tmp/argosfs-chaos-devices-degraded.json
-if argosfs preflight-root --backend raw --devices "\$full" --mode rw >/tmp/argosfs-chaos-preflight-rw.log 2>&1; then
+argosfs list-devices --backend raw --devices "\$survivors" >/tmp/argosfs-chaos-devices-degraded.json
+if argosfs preflight-root --backend raw --devices "\$survivors" --mode rw >/tmp/argosfs-chaos-preflight-rw.log 2>&1; then
   echo unexpected degraded read-write preflight success >&2
   exit 1
 fi
+grep -q insufficient-root-layout /tmp/argosfs-chaos-preflight-rw.log
 argosfs preflight-root --backend raw --devices "\$minimum" --mode degraded-ro >/tmp/argosfs-chaos-preflight-ro.json
 degraded=/tmp/argosfs-chaos-degraded
 rm -rf "\$degraded"
@@ -187,9 +187,9 @@ qemu_device_add() {
 
 qemu_device_del() {
   local prefix="$1" index="$2"
-  argosfs_qemu_monitor_command "$monitor" "device_del ${prefix}disk$index" "$monitor_log" || return
-  sleep 3
-  argosfs_qemu_monitor_command "$monitor" "drive_del $prefix$index" "$monitor_log" "Device '[^']+' not found" || return
+  # PCI removal is asynchronous. The guest waits for the block device to
+  # disappear; the unused drive backend can remain until this VM is killed.
+  argosfs_qemu_monitor_command "$monitor" "device_del ${prefix}disk$index" "$monitor_log"
 }
 
 run_phase1_until_kill_marker() {

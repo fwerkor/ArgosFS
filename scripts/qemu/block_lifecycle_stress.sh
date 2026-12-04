@@ -67,7 +67,7 @@ echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE list-devices-after-add begin"
 argosfs list-devices --backend raw --devices "$all" >/tmp/argosfs-lifecycle-devices-after-add.json
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE list-devices-after-add done"
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE reshape begin"
-argosfs reshape --backend raw --devices "$all" --k 2 --m 1 --max-files 96 >/tmp/argosfs-lifecycle-reshape.json
+argosfs reshape --backend raw --devices "$all" --k 2 --m 2 >/tmp/argosfs-lifecycle-reshape.json
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE reshape done"
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE scrub-after-reshape begin"
 argosfs scrub --backend raw --devices "$all" >/tmp/argosfs-lifecycle-scrub-after-reshape.json
@@ -78,10 +78,11 @@ echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE drain-device done"
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE remove-device begin"
 argosfs remove-device --backend raw --devices "$all" --device disk-0000 >/tmp/argosfs-lifecycle-remove.json
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE remove-device done"
+all=/dev/vdc,/dev/vdd,/dev/vde
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE replace-device begin"
 argosfs replace-device --backend raw --devices "$all" --old disk-0001 --new /dev/vdf --force >/tmp/argosfs-lifecycle-replace.json
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE replace-device done"
-all="$all,/dev/vdf"
+all=/dev/vdd,/dev/vde,/dev/vdf
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE fsck-final begin"
 argosfs fsck --backend raw --devices "$all" --repair --remove-orphans >/tmp/argosfs-lifecycle-fsck-final.json
 echo "ARGOSFS_BLOCK_LIFECYCLE_PHASE fsck-final done"

@@ -60,34 +60,56 @@ rm -rf "$vol" "$src" "$out"
 mkdir -p "$src" "$out"
 printf 'compressible payload\n' >"$src/text.txt"
 dd if=/dev/zero of="$src/zeros.bin" bs=4096 count=32 2>/dev/null
+# Four different, nonzero compressible blocks prevent sparse/duplicate blocks
+# from making a compression check pass accidentally.
+awk 'BEGIN { for (i=1;i<=4;i++) for (j=0;j<4096;j++) printf "%08d", i }' >"$src/compressed.bin"
 argosfs mkfs "$vol" --force --disks 4 --k 2 --m 1 --chunk-size 32768 --compression zstd >/tmp/argosfs-guest-mkfs.json
 argosfs mkdir "$vol" /data --mode 755
 argosfs put "$vol" "$src/text.txt" /data/text.txt
 argosfs put "$vol" "$src/zeros.bin" /data/zeros.bin
+argosfs health "$vol" --json >/tmp/argosfs-guest-before-compression.json
+argosfs put "$vol" "$src/compressed.bin" /data/compressed.bin
+argosfs health "$vol" --json >/tmp/argosfs-guest-after-compression.json
+# Compare authenticated physical payload allocation, including parity.
+payload_used() {
+  awk '/"capacity": [0-9]/{capacity=$2+0} /"free": [0-9]/{used+=capacity-$2; n++} END{if (!n) exit 1; print used}' "$1"
+}
+before=$(payload_used /tmp/argosfs-guest-before-compression.json)
+after=$(payload_used /tmp/argosfs-guest-after-compression.json)
+test "$after" -gt "$before"
+test "$((after - before))" -lt "$(wc -c <"$src/compressed.bin")"
 argosfs get "$vol" /data/text.txt "$out/text.txt"
 argosfs get "$vol" /data/zeros.bin "$out/zeros.bin"
 cmp "$src/text.txt" "$out/text.txt"
 cmp "$src/zeros.bin" "$out/zeros.bin"
-argosfs enable-encryption "$vol" --passphrase ci-guest-key --reencrypt >/tmp/argosfs-guest-encrypt.json
-ARGOSFS_KEY=ci-guest-key argosfs encryption-status "$vol" >/tmp/argosfs-guest-encryption-status.json
-ARGOSFS_KEY=ci-guest-key argosfs scrub "$vol" >/tmp/argosfs-guest-scrub.json
-ARGOSFS_KEY=ci-guest-key argosfs fsck "$vol" --repair --remove-orphans >/tmp/argosfs-guest-fsck.json
-ARGOSFS_KEY=ci-guest-key argosfs verify-journal "$vol" >/tmp/argosfs-guest-journal.json
-ARGOSFS_KEY=ci-guest-key argosfs health "$vol" --json >/tmp/argosfs-guest-health.json
+key=/tmp/argosfs-guest.key
+(umask 077; printf 'ci-guest-key\n' >"$key")
+argosfs enable-encryption "$vol" --key-file "$key" --reencrypt >/tmp/argosfs-guest-encrypt.json
+grep -Eq '"rewritten_objects":[[:space:]]*[1-9][0-9]*' /tmp/argosfs-guest-encrypt.json
+grep -Eq '"damaged_objects":[[:space:]]*0' /tmp/argosfs-guest-encrypt.json
+# A new process without a key must not be able to read encrypted payloads.
+if (unset ARGOSFS_KEY ARGOSFS_KEY_FILE; argosfs cat "$vol" /data/compressed.bin >/dev/null 2>&1); then
+  echo encrypted payload readable without a key >&2
+  exit 1
+fi
+export ARGOSFS_KEY_FILE="$key"
+argosfs encryption-status "$vol" >/tmp/argosfs-guest-encryption-status.json
 grep -q '"enabled": true' /tmp/argosfs-guest-encryption-status.json
-grep -q '"encrypted": true' "$vol/.argosfs/meta.json"
-grep -Eq '"codec": "(zstd|lz4)"' "$vol/.argosfs/meta.json"
-python3 - <<'PY' 2>/tmp/argosfs-python.err || awk '/"enabled": true/{ok=1} END{exit ok?0:1}' /tmp/argosfs-guest-encryption-status.json
-import json
-from pathlib import Path
-status = json.loads(Path('/tmp/argosfs-guest-encryption-status.json').read_text())
-assert status['enabled'] is True
-assert int(status.get('encrypted_blocks', 0)) >= 1
-meta = json.loads(Path('/tmp/argosfs-guest-volume/.argosfs/meta.json').read_text())
-blocks = [b for inode in meta.get('inodes', {}).values() for b in inode.get('blocks', [])]
-assert any(b.get('encrypted') for b in blocks)
-assert any(b.get('codec') not in (None, 'none', 'None') and b.get('compressed_size', 0) < b.get('raw_size', 0) for b in blocks)
-PY
+grep -q '"locked_key_epochs": \[\]' /tmp/argosfs-guest-encryption-status.json
+argosfs scrub "$vol" >/tmp/argosfs-guest-scrub.json
+grep -q '"complete": true' /tmp/argosfs-guest-scrub.json
+grep -Eq '"scanned": [1-9][0-9]*' /tmp/argosfs-guest-scrub.json
+grep -q '"failed": 0' /tmp/argosfs-guest-scrub.json
+argosfs fsck "$vol" --repair --remove-orphans >/tmp/argosfs-guest-fsck.json
+argosfs verify-journal "$vol" >/tmp/argosfs-guest-journal.json
+argosfs health "$vol" --json >/tmp/argosfs-guest-health.json
+for file in text.txt zeros.bin compressed.bin; do
+  rm -f "$out/$file"
+  argosfs get "$vol" "/data/$file" "$out/$file"
+  cmp "$src/$file" "$out/$file"
+done
+unset ARGOSFS_KEY_FILE
+rm -f "$key"
 echo ARGOSFS_GUEST_FEATURES_OK
 # Save a persistence marker for the reboot test and leave rootdir for inspection after reboot.
 printf 'persistent marker\n' | dd of=/root/argosfs-reboot-marker.txt conv=fsync 2>/dev/null
