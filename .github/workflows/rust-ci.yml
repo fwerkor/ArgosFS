@@ -461,6 +461,10 @@ jobs:
         if: matrix.suite == 'mounted-permissions'
         run: sudo python3 tests/fuse_kernel_writeback.py --binary "$PWD/target/release/argosfs"
 
+      - name: Procfs handoff credential regression
+        if: matrix.suite == 'mounted-permissions'
+        run: sudo scripts/tests/host/procfs_handoff.sh "$PWD/target/release/argosfs"
+
       - name: Ordered ACL regressions
         if: matrix.suite == 'mounted-permissions'
         run: sudo python3 tests/fuse_ordered_acl.py --binary "$PWD/target/release/argosfs"

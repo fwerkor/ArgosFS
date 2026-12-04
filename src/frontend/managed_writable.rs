@@ -527,6 +527,7 @@ fn timestamp(t: TimeOrNow) -> u64 {
 }
 impl Filesystem for ManagedWritable {
     fn init(&mut self, _: &Request, cfg: &mut KernelConfig) -> std::io::Result<()> {
+        super::credentials::pin_procfs()?;
         // Kernel POSIX ACL negotiation implicitly enables default_permissions.
         // In ordered-ACL mode the daemon is the only authorization authority.
         let mut capabilities = InitFlags::FUSE_DONT_MASK;
