@@ -601,11 +601,7 @@ impl ManagedObjectGraph {
 
     fn ensure_data_barrier(&mut self) -> Result<()> {
         let tree = &mut self.graph.tree;
-        if tree.fenced {
-            return Err(ArgosError::IndeterminateCommit(
-                "managed graph must reopen".into(),
-            ));
-        }
+        tree.check_writable()?;
         // Deliberately conservative: every configured member must certify
         // the current generation before allocating or reusing data space.
         if self.degraded {

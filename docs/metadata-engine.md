@@ -27,9 +27,13 @@ Certified root election is separate from writable quorum recovery. A valid
 root certificate proves the logical generation, not that every metadata
 replica body or physical allocator is readable. Before a mutation, replicas
 that cannot prepare are rebuilt from a verified writable peer through the
-normal COW body, root and certificate barriers. If the preserved quorum cannot
-be restored, the handle remains readable but rejects mutations with EROFS;
-a fresh open retries recovery once a healthy peer is available.
+normal COW body, root and certificate barriers. Recovery validates the full
+allocator map as well as the logical graph before choosing a writable source.
+If the preserved quorum cannot be restored, the handle remains readable but
+rejects new mutations with EROFS. Previously acknowledged deferred changes
+remain visible and pending; sync returns an error rather than claiming those
+changes are durable. A fresh open retries recovery once a healthy peer is
+available, starting from the certified on-disk state.
 
 Hot records use bounded canonical binary Postcard envelopes; cold
 management records retain bounded JSON with optional compression.
