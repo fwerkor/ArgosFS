@@ -769,6 +769,7 @@ impl<K: TreeKey> MetadataTree<K> {
         edit: ForegroundChanges<K>,
         payloads: Vec<payload::PendingPayload>,
     ) -> Result<()> {
+        self.check_writable()?;
         if !self.deferred {
             return self.stage_foreground(edit, payloads);
         }
@@ -889,7 +890,11 @@ impl<K: TreeKey> MetadataTree<K> {
         let undo = self.pending_undo(&edit);
         self.stage_foreground(edit, payloads)?;
         let result = self.flush_pending();
-        if matches!(result, Err(ArgosError::DiskFull { .. })) && !self.fenced {
+        if matches!(
+            result,
+            Err(ArgosError::DiskFull { .. } | ArgosError::ReadonlyRequired(_))
+        ) && !self.fenced
+        {
             // The newly submitted operation was not acknowledged. Keep the
             // previously accepted overlay, including its staged payloads.
             self.restore_pending(undo);
@@ -1108,9 +1113,23 @@ impl<K: TreeKey> MetadataTree<K> {
         }
     }
 
-    /// Only a known pre-publication capacity error is recoverable in place.
-    /// Retain acknowledged work on ENOSPC; ambiguous publication or payload
-    /// integrity errors still fence the handle.
+    /// Reject new mutations once recovery has established that this handle
+    /// cannot safely publish. Reading the certified root (and any previously
+    /// acknowledged deferred overlay) does not require a writable quorum.
+    pub(super) fn check_writable(&self) -> Result<()> {
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "paged metadata writer must reopen".into(),
+            ));
+        }
+        if let Some(reason) = &self.readonly {
+            return Err(ArgosError::ReadonlyRequired(reason.clone()));
+        }
+        Ok(())
+    }
+
+    /// Known pre-publication capacity and read-only errors retain acknowledged
+    /// work; ambiguous publication or payload integrity errors still fence.
     pub(crate) fn flush_pending(&mut self) -> Result<()> {
         if self.fenced {
             return Err(ArgosError::IndeterminateCommit(
@@ -1120,6 +1139,7 @@ impl<K: TreeKey> MetadataTree<K> {
         if !self.has_pending() {
             return Ok(());
         }
+        self.check_writable()?;
         let mut materialized_undo = None;
         if !self.pending_inodes.is_empty()
             || !self.pending_entries.is_empty()
@@ -1164,7 +1184,9 @@ impl<K: TreeKey> MetadataTree<K> {
             .observe(CommitPhase::PayloadVerify, verify_start.elapsed());
         let result = match verified {
             Ok(()) => match self.commit(&changes) {
-                Err(error @ ArgosError::DiskFull { .. }) if !self.fenced => {
+                Err(error @ (ArgosError::DiskFull { .. } | ArgosError::ReadonlyRequired(_)))
+                    if !self.fenced =>
+                {
                     self.pending = changes;
                     self.pending_payloads = payloads;
                     self.pending_payload_bytes = payload_bytes;
@@ -1235,14 +1257,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 "drain pending metadata before certified control transaction".into(),
             ));
         }
-        if self.fenced {
-            return Err(ArgosError::IndeterminateCommit(
-                "paged metadata writer must reopen".into(),
-            ));
-        }
-        if let Some(reason) = &self.readonly {
-            return Err(ArgosError::ReadonlyRequired(reason.clone()));
-        }
+        self.check_writable()?;
         let commit_start = Instant::now();
         self.ensure_certified_base(allowed)?;
         let mut recovered = false;
@@ -1762,6 +1777,7 @@ impl<K: TreeKey> MetadataTree<K> {
                     continue;
                 }
                 if let Err(err) = self.members[index].reset_recovery_roots(&*self.backend) {
+                    ambiguous.insert(index);
                     report.insert(disk.clone(), Err(err.to_string()));
                     continue;
                 }
@@ -1837,6 +1853,7 @@ impl<K: TreeKey> MetadataTree<K> {
                                     continue;
                                 }
                                 Err(reset) => {
+                                    ambiguous.insert(index);
                                     report.insert(disk.clone(), Err(reset.to_string()));
                                     break;
                                 }

@@ -914,8 +914,31 @@ impl<K: TreeKey> Member<K> {
     pub(super) fn refresh_recovery_roots(&mut self, backend: &dyn StorageBackend) -> Result<()> {
         // Do not leave unchecked shallow roots eligible after a failed scan.
         self.roots = [None; 2];
-        let (roots, _) = self.scan_graph(backend)?;
+        let (roots, graph) = self.scan_graph(backend)?;
         self.roots = roots;
+        if let Some(map) = &self.allocation {
+            let expected = graph
+                .iter()
+                .map(|(&page, entry)| {
+                    Ok((
+                        page,
+                        u32::try_from(entry.refs)
+                            .map_err(|_| corrupt("physical reference count overflow"))?,
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            for slot in 0..2 {
+                // A shallow allocator root can be intact while a descendant
+                // is damaged. Verify the whole map during recovery only.
+                self.allocator_heads_valid[slot] = match self.headers[slot] {
+                    None => true,
+                    Some(root) => root.physical.is_some_and(|state| {
+                        map.allocated_entries(backend, state.allocator)
+                            .is_ok_and(|entries| !self.paired(slot) || entries == expected)
+                    }),
+                };
+            }
+        }
         Ok(())
     }
 
@@ -925,14 +948,20 @@ impl<K: TreeKey> Member<K> {
     /// The caller must immediately rebuild both the body and allocator from a
     /// verified peer; no data is acknowledged from this replica until then.
     pub(super) fn reset_recovery_roots(&mut self, backend: &dyn StorageBackend) -> Result<()> {
+        self.roots = [None; 2];
+        self.allocator_heads_valid = [false; 2];
         let zero = [0; PAGE_SIZE];
         for slot in 0..2 {
             self.arena.write(backend, slot as u64, &zero)?;
         }
         backend.flush_device(&self.arena.disk_id)?;
         self.headers = [None; 2];
-        self.roots = [None; 2];
         self.allocator_heads_valid = [true; 2];
+        self.alloc_hint
+            .store(RESERVED_PAGES, std::sync::atomic::Ordering::Relaxed);
+        *self.alloc_hint_base.get_mut() = None;
+        let cache_enabled = self.plan_cache.get_mut().is_some();
+        self.set_plan_cache(cache_enabled);
         self.graph.clear();
         let backed = backend
             .metadata_page_limit(&self.data.disk_id, self.data.offset + self.data.length)

@@ -729,7 +729,103 @@ fn certified_corrupt_allocator_does_not_permit_unsafe_writes() {
         .unwrap_err();
     assert!(matches!(err, ArgosError::ReadonlyRequired(_)), "{err:?}");
     assert!(tree.replica_health().readonly.is_some());
+    tree.set_deferred(true).unwrap();
+    assert!(matches!(
+        tree.commit_foreground(TypedChanges::from([(key.clone(), Some(vec![3; 4096]))])),
+        Err(ArgosError::ReadonlyRequired(_))
+    ));
+    assert!(!tree.has_pending());
+    assert!(!tree.replica_health().fenced);
     assert_eq!(tree.get(key).unwrap().unwrap(), vec![1; 4096]);
+}
+
+#[test]
+fn certified_deferred_readonly_preserves_reads_and_rejects_new_edits() {
+    let (_dir, backend, arenas) = fixture(3, 128);
+    let key = TypedKey::new(1, b"data").unwrap();
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![1; 4096]))]))
+        .unwrap();
+    drop(tree);
+    for arena in &arenas {
+        let (data, _) = arena.views::<TypedKey>(&*backend).unwrap();
+        backend
+            .write_at(
+                &arena.disk_id,
+                arena.offset + data.length,
+                &vec![0; (arena.length - data.length) as usize],
+            )
+            .unwrap();
+        backend.flush_device(&arena.disk_id).unwrap();
+    }
+    let mut tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    tree.set_deferred(true).unwrap();
+    // A shallow mount has not yet discovered the broken allocators.
+    tree.commit_foreground(TypedChanges::from([(key.clone(), Some(vec![2; 4096]))]))
+        .unwrap();
+    assert!(tree.has_pending());
+    let err = tree.flush_pending().unwrap_err();
+    assert!(matches!(err, ArgosError::ReadonlyRequired(_)), "{err:?}");
+    assert!(tree.replica_health().readonly.is_some());
+    assert!(!tree.replica_health().fenced);
+    // An acknowledged but unsynced edit must remain visible and dirty.
+    assert!(tree.has_pending());
+    assert_eq!(tree.get(key.clone()).unwrap().unwrap(), vec![2; 4096]);
+    let err = tree
+        .commit_foreground(TypedChanges::from([(key.clone(), Some(vec![3; 4096]))]))
+        .unwrap_err();
+    assert!(matches!(err, ArgosError::ReadonlyRequired(_)), "{err:?}");
+    assert_eq!(tree.get(key.clone()).unwrap().unwrap(), vec![2; 4096]);
+    assert!(matches!(
+        tree.flush_pending(),
+        Err(ArgosError::ReadonlyRequired(_))
+    ));
+    assert!(!tree.replica_health().fenced);
+    assert_eq!(tree.get_durable(key).unwrap().unwrap(), vec![1; 4096]);
+}
+
+#[test]
+fn certified_recovery_checks_allocator_descendants_before_reusing_replica() {
+    let (_dir, backend, arenas) = fixture(4, 4096);
+    let key = TypedKey::new(1, b"data").unwrap();
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![1; 12000]))]))
+        .unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![2; 12000]))]))
+        .unwrap();
+    let identity = tree.current;
+    drop(tree);
+
+    // Destroy allocator leaf pages without touching their authenticated
+    // parent or the logical tree. The shallow mount must still succeed.
+    let arena = &arenas[0];
+    let (data, _) = arena.views::<TypedKey>(&*backend).unwrap();
+    let mut damaged = 0;
+    for at in (arena.offset + data.length..arena.offset + arena.length).step_by(PAGE_SIZE) {
+        let mut head = [0; 10];
+        backend.read_at(&arena.disk_id, at, &mut head).unwrap();
+        if &head[..8] == b"ARGAL003" && head[8] == 0 {
+            backend
+                .write_at(&arena.disk_id, at, &[0; PAGE_SIZE])
+                .unwrap();
+            damaged += 1;
+        }
+    }
+    assert!(damaged > 0);
+    backend.flush_device(&arena.disk_id).unwrap();
+    let mut tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
+    assert_eq!(tree.current, identity);
+    assert!(
+        tree.members[0].allocator_healthy(),
+        "fixture must keep allocator heads intact"
+    );
+    let report = tree.repair_stale().unwrap();
+    assert!(
+        report.get("disk-0000").is_some_and(|result| result.is_ok()),
+        "{report:?}"
+    );
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    assert_eq!(tree.get(key).unwrap().unwrap(), vec![2; 12000]);
 }
 
 #[test]
