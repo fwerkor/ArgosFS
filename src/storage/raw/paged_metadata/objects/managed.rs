@@ -620,6 +620,7 @@ impl ManagedObjectGraph {
                     member
                         .root_slot(tree.current)
                         .is_none_or(|slot| !member.paired(slot))
+                        || !member.allocator_healthy()
                 })
             {
                 for (disk, result) in tree.repair_stale()? {

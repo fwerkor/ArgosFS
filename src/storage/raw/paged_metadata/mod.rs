@@ -145,6 +145,7 @@ pub(crate) struct ReplicaHealth {
     pub certified: usize,
     pub quorum: usize,
     pub fenced: bool,
+    pub readonly: Option<String>,
     pub stale_members: Vec<String>,
     pub last_failure_stage: Option<&'static str>,
     pub last_member_errors: BTreeMap<String, String>,
@@ -243,6 +244,11 @@ pub struct MetadataTree<K: TreeKey> {
     members: Vec<Member<K>>,
     current: (u64, Hash),
     fenced: bool,
+    /// A certified root can still be elected and read while no writable
+    /// replica quorum can be rebuilt. The handle remains usable for reads;
+    /// mutations fail with `ReadonlyRequired` until a fresh open retries
+    /// recovery.
+    readonly: Option<String>,
     pending: TreeChanges<K>,
     pending_bytes: usize,
     pending_ops: usize,
@@ -652,6 +658,7 @@ impl<K: TreeKey> MetadataTree<K> {
             members,
             current,
             fenced: false,
+            readonly: None,
             pending: BTreeMap::new(),
             pending_bytes: 0,
             pending_ops: 0,
@@ -1219,80 +1226,95 @@ impl<K: TreeKey> MetadataTree<K> {
                 "paged metadata writer must reopen".into(),
             ));
         }
+        if let Some(reason) = &self.readonly {
+            return Err(ArgosError::ReadonlyRequired(reason.clone()));
+        }
         self.ensure_certified_base(allowed)?;
-        let txid = self
-            .current
-            .0
-            .checked_add(1)
-            .ok_or_else(|| ArgosError::Invalid("metadata transaction ID exhausted".into()))?;
-        // A first publication and any transaction that deletes records may
-        // consume the reclamation reserve: those are exactly the commits that
-        // can repay it. An explicit caller decision can widen that.
-        let allow_reserve =
-            allow_reserve || self.current.1 == [0; 32] || changes.values().any(Option::is_none);
-        let mut failures = BTreeMap::new();
-        let mut capacity_failures = 0usize;
-        let mut capacity_error = None;
-        let jobs: Vec<_> = self
-            .members
-            .iter()
-            .enumerate()
-            .filter_map(|(index, member)| {
-                if allowed.is_some_and(|ids| !ids.contains(&member.arena.disk_id)) {
-                    return None;
+        let mut recovered = false;
+        loop {
+            let txid =
+                self.current.0.checked_add(1).ok_or_else(|| {
+                    ArgosError::Invalid("metadata transaction ID exhausted".into())
+                })?;
+            // A first publication and any transaction that deletes records may
+            // consume the reclamation reserve: those are exactly the commits that
+            // can repay it. An explicit caller decision can widen that.
+            let allow_reserve =
+                allow_reserve || self.current.1 == [0; 32] || changes.values().any(Option::is_none);
+            let mut failures = BTreeMap::new();
+            let mut capacity_failures = 0usize;
+            let mut capacity_error = None;
+            let jobs: Vec<_> = self
+                .members
+                .iter()
+                .enumerate()
+                .filter_map(|(index, member)| {
+                    if allowed.is_some_and(|ids| !ids.contains(&member.arena.disk_id)) {
+                        return None;
+                    }
+                    Some((index, member, member.root_slot(self.current)?))
+                })
+                .collect();
+            let eligible = jobs.len();
+            let plans: Vec<(usize, Prepared)> = member_phase(jobs, |(index, member, slot)| {
+                (
+                    index,
+                    member.prepare(&*self.backend, slot, txid, changes, snapshot, allow_reserve),
+                )
+            })
+            .into_iter()
+            .filter_map(|(index, plan)| match plan {
+                Ok(plan) => Some((index, plan)),
+                Err(err) => {
+                    failures.insert(self.members[index].arena.disk_id.clone(), err.to_string());
+                    if matches!(err, ArgosError::DiskFull { .. }) {
+                        capacity_failures += 1;
+                        capacity_error.get_or_insert(err);
+                    }
+                    None
                 }
-                Some((index, member, member.root_slot(self.current)?))
             })
             .collect();
-        let eligible = jobs.len();
-        let plans = member_phase(jobs, |(index, member, slot)| {
-            (
-                index,
-                member.prepare(&*self.backend, slot, txid, changes, snapshot, allow_reserve),
-            )
-        })
-        .into_iter()
-        .filter_map(|(index, plan)| match plan {
-            Ok(plan) => Some((index, plan)),
-            Err(err) => {
-                failures.insert(self.members[index].arena.disk_id.clone(), err.to_string());
-                if matches!(err, ArgosError::DiskFull { .. }) {
-                    capacity_failures += 1;
-                    capacity_error.get_or_insert(err);
-                }
-                None
+            // Certified root election is separate from writable quorum
+            // recovery. A certificate or a shallow root does not prove that
+            // the replica body is readable. If fewer replicas can prepare than
+            // the preserved quorum, rebuild the damaged/stale members from a
+            // verified peer before failing the transaction.
+            if plans.len() < self.quorum && capacity_error.is_none() && !recovered {
+                recovered = true;
+                self.recover_writable_quorum(allowed)?;
+                continue;
             }
-        })
-        .collect();
-        let report = self.publish_plans(
-            plans,
-            failures,
-            None,
-            Some((eligible, Some(capacity_failures))),
-            capacity_error,
-        )?;
-        // Only the writer can change the root. Point cache entries whose
-        // keys were not changed remain valid across certified commits.
-        // Snapshot-domain edits are not represented in changes.
-        if self.point_budget > 0 {
-            let cache = self.point_cache.get_mut();
+            let report = self.publish_plans(
+                plans,
+                failures,
+                None,
+                Some((eligible, Some(capacity_failures))),
+                capacity_error,
+            )?;
+            // Only the writer can change the root. Point cache entries whose
+            // keys were not changed remain valid across certified commits.
+            // Snapshot-domain edits are not represented in changes.
+            if self.point_budget > 0 {
+                let cache = self.point_cache.get_mut();
+                if snapshot.is_some() {
+                    cache.clear();
+                } else {
+                    for key in changes.keys() {
+                        cache.remove(key);
+                    }
+                }
+            }
             if snapshot.is_some() {
-                cache.clear();
+                self.decoded_cache.get_mut().clear();
             } else {
                 for key in changes.keys() {
-                    cache.remove(key);
+                    self.decoded_cache.get_mut().remove(key);
                 }
             }
+            self.visible_revision = self.visible_revision.wrapping_add(1);
+            return Ok(report);
         }
-        if snapshot.is_some() {
-            self.decoded_cache.get_mut().clear();
-        } else {
-            for key in changes.keys() {
-                self.decoded_cache.get_mut().remove(key);
-            }
-        }
-        self.visible_revision = self.visible_revision.wrapping_add(1);
-        Ok(report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1317,6 +1339,7 @@ impl<K: TreeKey> MetadataTree<K> {
             certified,
             quorum: self.quorum,
             fenced: self.fenced,
+            readonly: self.readonly.clone(),
             stale_members,
             last_failure_stage: self.last_failure_stage,
             last_member_errors: self.last_member_errors.clone(),
@@ -1515,7 +1538,7 @@ impl<K: TreeKey> MetadataTree<K> {
             // surviving copies than a new transaction requires. Rebuild
             // replicas before issuing mutations rather than rejecting a
             // recoverable pool. Never expand an explicit topology quorum.
-            self.repair_stale()?;
+            self.recover_writable_quorum(None)?;
         }
         let holders = holders(self);
         if holders < self.quorum {
@@ -1555,6 +1578,77 @@ impl<K: TreeKey> MetadataTree<K> {
             return Err(unavailable(self.quorum, certified));
         }
         Ok(())
+    }
+
+    /// Count replicas that can actually participate in a write. Unlike the
+    /// cheap shallow-root count used on the normal fast path, this requires a
+    /// verified body and, for the persistent allocator format, a complete
+    /// allocator/alternate-root pairing. It is only consulted after a recovery
+    /// scan, never on every commit.
+    fn verified_writable_members(&self, allowed: Option<&BTreeSet<String>>) -> usize {
+        self.members
+            .iter()
+            .filter(|member| {
+                allowed.is_none_or(|ids| ids.contains(&member.arena.disk_id))
+                    && member.root_slot(self.current).is_some_and(|slot| {
+                        !K::PERSISTENT_ALLOCATOR
+                            || (member.paired(slot) && member.allocator_healthy())
+                    })
+            })
+            .count()
+    }
+
+    fn readonly_required(&mut self, message: String) -> ArgosError {
+        self.readonly = Some(message.clone());
+        ArgosError::ReadonlyRequired(message)
+    }
+
+    /// Rebuild damaged or stale replicas from a verified peer. The elected
+    /// certified root is already fixed; this only restores a writable quorum
+    /// and never changes the logical transaction. If the quorum cannot be
+    /// safely restored, the handle becomes read-only instead of treating the
+    /// damaged replica as a writable member.
+    fn recover_writable_quorum(&mut self, allowed: Option<&BTreeSet<String>>) -> Result<()> {
+        if !K::PERSISTENT_ALLOCATOR {
+            return Err(unavailable(
+                self.quorum,
+                self.verified_writable_members(allowed),
+            ));
+        }
+        if allowed.is_some() {
+            // Never expand an explicit topology quorum with a full-member
+            // repair. The caller selected the eligible replica set.
+            return Err(unavailable(
+                self.quorum,
+                self.verified_writable_members(allowed),
+            ));
+        }
+        let report = match self.repair_stale() {
+            Ok(report) => report,
+            Err(err) => {
+                return Err(self.readonly_required(format!(
+                    "writable metadata quorum cannot be restored: {err}"
+                )))
+            }
+        };
+        let have = self.verified_writable_members(None);
+        if have >= self.quorum {
+            return Ok(());
+        }
+        let failures = report
+            .iter()
+            .filter_map(|(disk, result)| result.as_ref().err().map(|err| format!("{disk}: {err}")))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(self.readonly_required(format!(
+            "writable metadata quorum cannot be restored: need {}, have {have} readable replicas{}",
+            self.quorum,
+            if failures.is_empty() {
+                String::new()
+            } else {
+                format!(": {failures}")
+            }
+        )))
     }
 
     pub(super) fn confirm_all(&mut self, count: usize) -> Result<()> {
@@ -1620,13 +1714,39 @@ impl<K: TreeKey> MetadataTree<K> {
             }
             let disk = self.members[index].arena.disk_id.clone();
             let mut total = CommitIo::default();
+            let mut rebuilt = false;
+            if K::PERSISTENT_ALLOCATOR && !self.members[index].allocator_healthy() {
+                let has_source = self.members.iter().enumerate().any(|(i, member)| {
+                    i != index
+                        && !unreadable.contains(&i)
+                        && !ambiguous.contains(&i)
+                        && member.root_slot(self.current).is_some_and(|slot| {
+                            !K::PERSISTENT_ALLOCATOR
+                                || (member.paired(slot) && member.allocator_healthy())
+                        })
+                });
+                if !has_source {
+                    report.insert(
+                        disk.clone(),
+                        Err("no verified metadata rebuild source".into()),
+                    );
+                    continue;
+                }
+                if let Err(err) = self.members[index].reset_recovery_roots(&*self.backend) {
+                    report.insert(disk.clone(), Err(err.to_string()));
+                    continue;
+                }
+                rebuilt = true;
+            }
             // If both old roots are damaged, the first publication restores
             // one root. A second publication replaces the damaged alternate
             // and establishes the exact allocator/root pairing.
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let current_slot = self.members[index].root_slot(self.current);
                 if current_slot.is_some_and(|slot| {
-                    !K::PERSISTENT_ALLOCATOR || self.members[index].paired(slot)
+                    !K::PERSISTENT_ALLOCATOR
+                        || (self.members[index].paired(slot)
+                            && self.members[index].allocator_healthy())
                 }) {
                     if total.pages_written != 0 {
                         report.insert(disk.clone(), Ok(total));
@@ -1644,10 +1764,14 @@ impl<K: TreeKey> MetadataTree<K> {
                     )
                 } else {
                     let source = self.members.iter().enumerate().find_map(|(i, member)| {
-                        if unreadable.contains(&i) || ambiguous.contains(&i) {
+                        if i == index || unreadable.contains(&i) || ambiguous.contains(&i) {
                             return None;
                         }
-                        member.root_slot(self.current).map(|slot| (member, slot))
+                        member.root_slot(self.current).and_then(|slot| {
+                            (!K::PERSISTENT_ALLOCATOR
+                                || (member.paired(slot) && member.allocator_healthy()))
+                            .then_some((member, slot))
+                        })
                     });
                     match source {
                         Some((source, slot)) => {
@@ -1659,6 +1783,36 @@ impl<K: TreeKey> MetadataTree<K> {
                 let plan = match prepared {
                     Ok(plan) => plan,
                     Err(err) => {
+                        // A readable tree head can still hide a damaged
+                        // allocator or descendant. Rebuild the replica from a
+                        // verified peer once, then retry the same publication.
+                        if !rebuilt
+                            && K::PERSISTENT_ALLOCATOR
+                            && matches!(
+                                err,
+                                ArgosError::Checksum(_) | ArgosError::CorruptedMetadata(_)
+                            )
+                            && self.members.iter().enumerate().any(|(i, member)| {
+                                i != index
+                                    && !unreadable.contains(&i)
+                                    && !ambiguous.contains(&i)
+                                    && member.root_slot(self.current).is_some_and(|slot| {
+                                        !K::PERSISTENT_ALLOCATOR
+                                            || (member.paired(slot) && member.allocator_healthy())
+                                    })
+                            })
+                        {
+                            match self.members[index].reset_recovery_roots(&*self.backend) {
+                                Ok(()) => {
+                                    rebuilt = true;
+                                    continue;
+                                }
+                                Err(reset) => {
+                                    report.insert(disk.clone(), Err(reset.to_string()));
+                                    break;
+                                }
+                            }
+                        }
                         report.insert(disk.clone(), Err(err.to_string()));
                         break;
                     }
@@ -1670,16 +1824,18 @@ impl<K: TreeKey> MetadataTree<K> {
                     );
                     break;
                 }
+                let published_slot = plan.slot;
                 if let Err(err) = self.members[index].write_body(&*self.backend, &plan) {
                     report.insert(disk.clone(), Err(err.to_string()));
                     break;
                 }
                 match self.members[index].publish(&*self.backend, self.namespace, plan) {
                     Ok(io) => {
-                        if let Err(err) = self.members[index].certify(
+                        if let Err(err) = self.members[index].certify_slot(
                             &*self.backend,
                             self.namespace,
                             self.current,
+                            published_slot,
                         ) {
                             report.insert(disk.clone(), Err(err.to_string()));
                             break;
@@ -1689,7 +1845,9 @@ impl<K: TreeKey> MetadataTree<K> {
                         if self.members[index]
                             .root_slot(self.current)
                             .is_some_and(|slot| {
-                                !K::PERSISTENT_ALLOCATOR || self.members[index].paired(slot)
+                                !K::PERSISTENT_ALLOCATOR
+                                    || (self.members[index].paired(slot)
+                                        && self.members[index].allocator_healthy())
                             })
                         {
                             report.insert(disk.clone(), Ok(total));
@@ -1714,6 +1872,9 @@ impl<K: TreeKey> MetadataTree<K> {
             index += 1;
             keep
         });
+        if self.verified_writable_members(None) >= self.quorum {
+            self.readonly = None;
+        }
         Ok(report)
     }
 

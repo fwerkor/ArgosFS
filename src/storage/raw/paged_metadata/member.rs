@@ -919,6 +919,29 @@ impl<K: TreeKey> Member<K> {
         Ok(())
     }
 
+    /// Invalidate the retained logical root slots of a replica whose physical
+    /// allocator is unusable. Certificates are deliberately preserved as
+    /// member evidence so a crashed rebuild can still be elected and retried.
+    /// The caller must immediately rebuild both the body and allocator from a
+    /// verified peer; no data is acknowledged from this replica until then.
+    pub(super) fn reset_recovery_roots(&mut self, backend: &dyn StorageBackend) -> Result<()> {
+        let zero = [0; PAGE_SIZE];
+        for slot in 0..2 {
+            self.arena.write(backend, slot as u64, &zero)?;
+        }
+        backend.flush_device(&self.arena.disk_id)?;
+        self.headers = [None; 2];
+        self.roots = [None; 2];
+        self.allocator_heads_valid = [true; 2];
+        self.graph.clear();
+        let backed = backend
+            .metadata_page_limit(&self.data.disk_id, self.data.offset + self.data.length)
+            .unwrap_or(self.data.pages())
+            .min(self.data.pages());
+        self.free = FreePages::from_graph(backed, &Graph::new());
+        Ok(())
+    }
+
     fn allocator_root(&self, slot: usize) -> AllocatorRoot {
         self.headers[slot]
             .and_then(|root| root.physical)
@@ -1039,6 +1062,10 @@ impl<K: TreeKey> Member<K> {
             && self.allocator_heads_valid.iter().all(|valid| *valid)
     }
 
+    pub(super) fn allocator_healthy(&self) -> bool {
+        self.allocator_heads_valid.iter().all(|valid| *valid)
+    }
+
     pub(super) fn is_certified(&self, slot: usize) -> bool {
         self.roots[slot].is_some() && self.roots[slot] == self.certificates[slot]
     }
@@ -1050,7 +1077,7 @@ impl<K: TreeKey> Member<K> {
         // prefer it even if its certificate still needs to be restored.
         (0..2).filter(|&slot| matches(slot)).max_by_key(|&slot| {
             (
-                K::PERSISTENT_ALLOCATOR && self.paired(slot),
+                K::PERSISTENT_ALLOCATOR && self.paired(slot) && self.allocator_heads_valid[slot],
                 self.is_certified(slot),
             )
         })
@@ -1733,13 +1760,31 @@ impl<K: TreeKey> Member<K> {
         namespace: Hash,
         identity: (u64, Hash),
     ) -> Result<()> {
-        if !self.headers_complete || !self.allocator_heads_valid.iter().all(|valid| *valid) {
-            return Err(corrupt("member recovery evidence is incomplete"));
-        }
         let slot = self
             .root_slot(identity)
             .ok_or_else(|| corrupt("cannot certify missing root"))?;
-        let root = self.roots[slot].unwrap();
+        self.certify_slot(backend, namespace, identity, slot)
+    }
+
+    /// Certify one specific root slot. Repair may have two local slots with
+    /// the same logical identity while only the newly published slot has a
+    /// readable allocator; the certificate belongs to that exact slot.
+    pub(super) fn certify_slot(
+        &mut self,
+        backend: &dyn StorageBackend,
+        namespace: Hash,
+        identity: (u64, Hash),
+        slot: usize,
+    ) -> Result<()> {
+        if !self.headers_complete {
+            return Err(corrupt("member recovery evidence is incomplete"));
+        }
+        if !self.allocator_heads_valid[slot] {
+            return Err(corrupt("member physical allocator head is damaged"));
+        }
+        let root = self.roots[slot]
+            .filter(|root| root.identity() == identity)
+            .ok_or_else(|| corrupt("cannot certify mismatched root"))?;
         let bytes = root.encode::<K>(
             super::member_identity(namespace, &self.arena.disk_id),
             self.arena.pages(),
@@ -1935,7 +1980,7 @@ struct Staged {
 }
 
 pub(super) struct Prepared {
-    slot: usize,
+    pub(super) slot: usize,
     pub(super) root: Root,
     pages: BTreeMap<u64, Staged>,
     /// Number of logical pages staged, retained after the body is written and
