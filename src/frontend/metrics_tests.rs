@@ -73,6 +73,43 @@ fn certified_server_http_bind_conflict_and_lease_lifetime() {
     Volume::open(BackendKind::LoopBlock, &paths, false).unwrap();
 }
 #[test]
+fn data_plane_and_commit_phase_metrics_are_live() {
+    let (_dir, _paths, fs) = fixture();
+    fs.write_file("/payload", &[], 0o600).unwrap();
+    let ino = fs.resolve_path("/payload", true).unwrap();
+    fs.write_inode_range(ino, 0, &vec![7u8; 8192]).unwrap();
+    let text = render(&fs).unwrap();
+    for kind in [
+        "range_accepted",
+        "range_aligned_append",
+        "range_rewrite_input",
+        "shard_payload_written",
+    ] {
+        assert!(
+            text.contains(&format!(
+                "argosfs_data_plane_bytes_total{{kind=\"{kind}\"}}"
+            )),
+            "missing {kind}: {text}"
+        );
+    }
+    assert!(
+        text.contains("argosfs_data_plane_bytes_total{kind=\"range_accepted\"} 8192"),
+        "{text}"
+    );
+    assert!(
+        text.contains("argosfs_data_plane_bytes_total{kind=\"range_aligned_append\"} 8192"),
+        "{text}"
+    );
+    assert!(
+        text.contains("argosfs_data_plane_bytes_total{kind=\"range_rewrite_input\"} 0"),
+        "{text}"
+    );
+    assert!(text.contains("argosfs_commit_phase_duration_seconds_count{phase=\"total\"}"));
+    assert!(text.contains("argosfs_commit_phase_duration_seconds_count{phase=\"prepare\"}"));
+    assert!(text.contains("argosfs_commit_phase_duration_seconds_count{phase=\"body\"}"));
+}
+
+#[test]
 fn mount_counters_export_independent_success_and_failure_totals() {
     let text = render_managed_counters(ManagedMountCounters {
         write_transactions: 4,

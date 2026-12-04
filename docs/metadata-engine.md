@@ -224,8 +224,9 @@ block writers while it runs and should not be a routine scrape target. The
 standalone `prometheus pool.json` command holds the exclusive pool lease and is
 intended for offline observation.
 Fenced state returns HTTP 503. Accepted clients are bounded and drained
-when the mounted server is dropped. Legacy commit-phase histograms have not
-yet been ported to the certified engine.
+when the mounted server is dropped. Certified mounts also expose data-plane
+byte counters and `total`/`prepare`/`body`/`root`/`certificate` commit-phase
+timings; see [commit telemetry](commit-performance-metrics.md).
 
 ## Production key provisioning
 

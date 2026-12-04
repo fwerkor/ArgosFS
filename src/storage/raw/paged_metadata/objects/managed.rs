@@ -5,7 +5,10 @@
 //! prevents a same-handle reader from racing reclamation. Production process
 //! raw-device leases and production format integration remain release gates.
 use super::*;
+use crate::storage::raw::paged_metadata::{CommitPhase, DataPlaneByteKind, PerformanceMetrics};
 use crate::types::DiskStatus;
+use std::sync::Arc;
+use std::time::Instant;
 
 mod codec;
 mod filesystem;
@@ -286,6 +289,7 @@ pub struct ManagedObjectGraph {
     degraded: bool,
     keys: BTreeMap<u64, zeroize::Zeroizing<[u8; 32]>>,
     write_verification: WriteVerification,
+    metrics: Arc<PerformanceMetrics>,
 }
 
 impl ManagedObjectGraph {
@@ -294,10 +298,12 @@ impl ManagedObjectGraph {
     }
 
     fn initialize_inner(
-        tree: TypedMetadata,
+        mut tree: TypedMetadata,
         regions: Vec<DataRegion>,
         namespace_block_size: Option<u64>,
     ) -> Result<Self> {
+        let metrics = Arc::new(PerformanceMetrics::default());
+        tree.set_metrics(metrics.clone());
         validate_regions(&tree, &regions, false)?;
         let mut records = TypedChanges::new();
         for region in &regions {
@@ -334,6 +340,7 @@ impl ManagedObjectGraph {
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
                 .collect(),
+            metrics,
         })
     }
 
@@ -357,7 +364,9 @@ impl ManagedObjectGraph {
     fn open_inner(tree: TypedMetadata) -> Result<Self> {
         Self::open_inner_mode(tree, false)
     }
-    fn open_inner_mode(tree: TypedMetadata, degraded: bool) -> Result<Self> {
+    fn open_inner_mode(mut tree: TypedMetadata, degraded: bool) -> Result<Self> {
+        let metrics = Arc::new(PerformanceMetrics::default());
+        tree.set_metrics(metrics.clone());
         let graph = ObjectGraph::open_with(tree, true)?;
         if let Some(registry) = read::<KeyRegistry>(&graph.tree, registry_key())? {
             registry.validate()?;
@@ -404,7 +413,12 @@ impl ManagedObjectGraph {
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
                 .collect(),
+            metrics,
         })
+    }
+
+    pub(crate) fn metrics(&self) -> Arc<PerformanceMetrics> {
+        self.metrics.clone()
     }
 
     pub fn set_write_verification(&mut self, verification: WriteVerification) {
@@ -768,6 +782,8 @@ impl ManagedObjectGraph {
         let verification = self.write_verification;
         let tree = &mut self.graph.tree;
         let graph_verification = verification;
+        let payload_start = Instant::now();
+        let mut written_bytes = 0usize;
         let result = (|| {
             let mut batches = BTreeMap::<String, Vec<(u64, u64, P)>>::new();
             for (encoding, payloads) in objects {
@@ -780,6 +796,7 @@ impl ManagedObjectGraph {
                     let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
                         return Err(corrupt("missing prepared data placement"));
                     };
+                    written_bytes = written_bytes.saturating_add(data.as_ref().len());
                     batches.entry(extent.disk_id.clone()).or_default().push((
                         extent.offset,
                         extent.length,
@@ -884,6 +901,12 @@ impl ManagedObjectGraph {
         })();
         if result.as_ref().is_err_and(|err| !unavailable(err)) {
             tree.fenced = true;
+        }
+        self.metrics
+            .observe(CommitPhase::Payload, payload_start.elapsed());
+        if result.is_ok() {
+            self.metrics
+                .add_data_plane_bytes(DataPlaneByteKind::ShardPayloadWritten, written_bytes);
         }
         result
     }

@@ -1,11 +1,12 @@
 # Mounted commit telemetry
 
-Use `argosfs mount-root ... --metrics-listen 127.0.0.1:9109`.
-The mounted server exposes `/metrics`, `/commit-metrics` and an explicit
-`/metrics/full` endpoint. `/metrics` and `/commit-metrics` are bounded; they
-do not walk the namespace. `/metrics/full` additionally runs the exhaustive
-namespace/tier audit and can hold the mount's read lock while it runs, so do
-not use it for routine Prometheus scrapes.
+Use `argosfs mount-root ... --metrics-listen 127.0.0.1:9109`, or
+`argosfs managed mount --write --metrics-listen 127.0.0.1:9109 ...` for a
+managed view. The mounted server exposes `/metrics`, `/commit-metrics` and an
+explicit `/metrics/full` endpoint. `/metrics` and `/commit-metrics` are
+bounded; they do not walk the namespace. `/metrics/full` additionally runs the
+exhaustive namespace/tier audit and can hold the mount's read lock while it
+runs, so do not use it for routine Prometheus scrapes.
 
 The mount counters include write/create transactions, grouped requests,
 transaction errors, sync requests/errors and the negotiated kernel-writeback
@@ -13,6 +14,30 @@ state. The standard scrape additionally reports the certified transaction ID,
 metadata free pages, replica health, and member capacity and usage. The
 explicit full scrape adds tier statistics where applicable. Counters reset
 when the mount opens.
+
+The certified engine also exports data-plane byte counters, labelled by
+accounting stage:
+
+- `range_accepted`: successful caller range bytes
+- `range_aligned_append`: caller bytes taking the aligned/full-block fast path
+- `range_rewrite_input`: caller bytes taking the read-modify-write path
+- `shard_payload_written`: physical shard payload bytes written
+
+The last counter covers all data-plane writers, including repair, evacuation
+and relocation. Use `shard_payload_written / range_accepted` as the physical
+payload amplification ratio only over an isolated foreground run; metadata,
+journal and allocation I/O are intentionally excluded.
+
+Certified metadata commits expose `argosfs_commit_phase_duration_seconds_*`
+for phases `total`, `prepare`, `body`, `root`, `certificate`, `deferred_drain`,
+`materialize`, `payload` and `payload_verify`. The `total` phase spans a
+successful certified metadata transaction; the member-facing phases cover
+prepare/encode, body write, root publication and the certificate barrier.
+`deferred_drain` wraps a background drain of the deferred overlay;
+`materialize` covers turning the pending inode workset into a tree edit;
+`payload` covers writing staged shard buffers; and `payload_verify` covers the
+drain readback check. Phase observations are wall-clock and are not additive
+across nested scopes. They are not histograms.
 
 Use before/after counter deltas alongside wall time, mode, workload and
 durability barriers. A foreground edit or grouped request is not necessarily
@@ -22,5 +47,4 @@ certificate. See [metadata engine](metadata-engine.md) for the publication
 contract and [performance report](performance-report.md) for CI workloads.
 
 The current metric names and labels are defined in
-`src/frontend/metrics.rs`. The removed checkpoint and journal phase
-histograms are not exposed by the certified engine.
+`src/frontend/metrics.rs` and `src/storage/raw/paged_metadata/metrics.rs`.

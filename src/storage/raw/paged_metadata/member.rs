@@ -292,7 +292,7 @@ impl Arena {
                         if lower.as_ref().is_some_and(|key| key >= &max) {
                             return Err(corrupt("metadata scan overlapping branch range"));
                         }
-                        if !below_start(&max) && !lower.as_ref().is_some_and(&past_end) {
+                        if !below_start(&max) && !lower.as_ref().is_some_and(past_end) {
                             next.push(Task {
                                 ptr,
                                 level: Some(level - 1),

@@ -5,7 +5,8 @@ use crate::storage::backend::{FileBlockBackend, StorageBackend};
 use crate::storage::raw::paged_metadata::objects::namespace::{
     self as ns, DirectoryPage, NamespaceInode, NamespaceKind, NsKey, NsValue,
 };
-use std::{path::PathBuf, sync::Arc};
+use crate::storage::raw::paged_metadata::CommitPhase;
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 pub const BLOCK_SIZE: u64 = 64 * 1024;
 pub(in crate::storage::raw::paged_metadata::objects) fn valid_namespace_block_size(
@@ -395,6 +396,11 @@ impl ManagedFilesystem {
         self.inner.write_verification()
     }
 
+    pub(crate) fn performance_metrics(
+        &self,
+    ) -> std::sync::Arc<crate::storage::raw::paged_metadata::PerformanceMetrics> {
+        self.inner.metrics()
+    }
     pub fn metadata_cache_info(&self) -> super::super::super::CacheInfo {
         self.inner.graph.tree.point_cache_info()
     }
@@ -901,6 +907,13 @@ impl ManagedFilesystem {
         next.set_write_verification(self.write_verification());
         next.set_deferred_metadata(self.deferred_metadata())?;
         next.set_runtime_metadata_cache(self.inner.graph.tree.runtime_cache);
+        // Keep the mounted counters continuous across a staged topology
+        // change. The new handle otherwise starts a fresh, empty metric set.
+        next.inner.metrics = self.inner.metrics.clone();
+        next.inner
+            .graph
+            .tree
+            .set_metrics(next.inner.metrics.clone());
         Ok(next)
     }
     pub(in crate::storage::raw) fn replace_claimed_backend(
@@ -1068,7 +1081,12 @@ impl ManagedFilesystem {
         self.inner.graph.tree.has_pending()
     }
     pub(crate) fn flush_pending_metadata(&mut self) -> Result<()> {
-        self.inner.graph.tree.flush_pending()
+        let start = Instant::now();
+        let result = self.inner.graph.tree.flush_pending();
+        self.inner
+            .metrics
+            .observe(CommitPhase::DeferredDrain, start.elapsed());
+        result
     }
     pub(crate) fn visible_revision(&self) -> u64 {
         self.inner.graph.tree.visible_revision()
@@ -2314,6 +2332,9 @@ impl ManagedFilesystem {
         let mut append_only = true;
         let mut inodes = Vec::new();
         let mut total_payload = 0usize;
+        let mut accepted_bytes = 0usize;
+        let mut aligned_append_bytes = 0usize;
+        let mut rewrite_input_bytes = 0usize;
         // Pass 1: resolve every block's exact bytes and encode it. Encoding is
         // pure with respect to the graph and is where the per-block integrity
         // hashing happens, so this pass runs on several threads. Extent
@@ -2328,6 +2349,7 @@ impl ManagedFilesystem {
             if data.is_empty() {
                 continue;
             }
+            accepted_bytes = accepted_bytes.saturating_add(data.len());
             let placement = preferred_layout(layout, &observations, node.storage_class, ino);
             let logical_end = offset
                 .checked_add(data.len() as u64)
@@ -2345,21 +2367,27 @@ impl ManagedFilesystem {
                     offset: start,
                 };
                 let input = &data[done..done + amount];
-                let bytes =
-                    if within == 0 && (amount == self.block_size as usize || start >= node.size) {
-                        // A new block beginning at or beyond EOF contains no
-                        // old suffix to preserve, even for a short write.
-                        std::borrow::Cow::Borrowed(input)
+                let aligned_append =
+                    within == 0 && (amount == self.block_size as usize || start >= node.size);
+                if aligned_append {
+                    aligned_append_bytes = aligned_append_bytes.saturating_add(amount);
+                } else {
+                    rewrite_input_bytes = rewrite_input_bytes.saturating_add(amount);
+                }
+                let bytes = if aligned_append {
+                    // A new block beginning at or beyond EOF contains no
+                    // old suffix to preserve, even for a short write.
+                    std::borrow::Cow::Borrowed(input)
+                } else {
+                    let mut partial = if start >= node.size {
+                        Vec::new()
                     } else {
-                        let mut partial = if start >= node.size {
-                            Vec::new()
-                        } else {
-                            self.inner.read_plain(view, key)?.unwrap_or_default()
-                        };
-                        partial.resize(partial.len().max(within + amount), 0);
-                        partial[within..within + amount].copy_from_slice(input);
-                        std::borrow::Cow::Owned(partial)
+                        self.inner.read_plain(view, key)?.unwrap_or_default()
                     };
+                    partial.resize(partial.len().max(within + amount), 0);
+                    partial[within..within + amount].copy_from_slice(input);
+                    std::borrow::Cow::Owned(partial)
+                };
                 plan.push((key, bytes, placement.clone()));
                 done += amount;
             }
@@ -2462,6 +2490,15 @@ impl ManagedFilesystem {
         let changes = tx.finish_foreground()?;
         self.inner
             .commit_foreground_payloads(changes, staged.into_iter())?;
+        self.inner
+            .metrics
+            .add_data_plane_bytes(DataPlaneByteKind::RangeAccepted, accepted_bytes);
+        self.inner
+            .metrics
+            .add_data_plane_bytes(DataPlaneByteKind::RangeAlignedAppend, aligned_append_bytes);
+        self.inner
+            .metrics
+            .add_data_plane_bytes(DataPlaneByteKind::RangeRewriteInput, rewrite_input_bytes);
         Ok(())
     }
     /// Punch a hole without changing the inode size. Whole mapped
