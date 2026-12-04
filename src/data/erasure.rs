@@ -82,7 +82,8 @@ impl RsCodec {
 
     /// Decode data shards only. Reuse the immutable generator matrix and
     /// reconstruction scratch on the current thread, not once per stripe.
-    #[cfg(test)]
+    /// Foreground degraded reads use this so they need only as many parity
+    /// shards as there are missing data shards.
     pub(crate) fn reconstruct_data_cached(
         k: usize,
         m: usize,

@@ -359,6 +359,59 @@ fn managed_foreground_reads_skip_healthy_parity_but_recover_damaged_data() {
 }
 
 #[test]
+fn degraded_foreground_read_uses_only_one_parity_shard_per_missing_data_shard() {
+    use super::super::objects::ObjectLayout;
+    let (_dir, backend, arenas, regions) = fixture_managed(6, 32);
+    let fault = Arc::new(FaultBackend::new(backend.clone()));
+    let mut graph = ManagedObjectGraph::initialize(
+        TypedMetadata::format(fault.clone(), POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let devices = (0..6)
+        .map(|index| format!("disk-{index:04}"))
+        .collect::<Vec<_>>();
+    let layout = ObjectLayout {
+        data_shards: 3,
+        parity_shards: 3,
+        devices,
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let data = vec![0x5a; 12_289];
+    graph.write_plain("live", key(0), &data, &layout).unwrap();
+    let object = graph.resolve("live", key(0)).unwrap().unwrap();
+    let extents = object
+        .placement
+        .encoding
+        .shards
+        .iter()
+        .map(|shard| match shard.location.as_ref().unwrap() {
+            ShardLocation::RawExtent(extent) => extent.clone(),
+            _ => panic!("expected raw extent"),
+        })
+        .collect::<Vec<_>>();
+    // Damage one data shard. Recovering it needs exactly one of the three
+    // parity shards; reading the other two would be a 1.5x byte regression.
+    backend
+        .write_at(&extents[0].disk_id, extents[0].offset, &[0xff])
+        .unwrap();
+    backend.flush_device(&extents[0].disk_id).unwrap();
+    fault.reads.lock().clear();
+    assert_eq!(graph.read_plain("live", key(0)).unwrap().unwrap(), data);
+    let reads = fault.reads.lock();
+    let parity_reads = extents[3..]
+        .iter()
+        .filter(|extent| reads.contains_key(&(extent.disk_id.clone(), extent.offset)))
+        .count();
+    assert_eq!(
+        parity_reads, 1,
+        "one missing data shard needs one parity shard"
+    );
+}
+
+#[test]
 fn managed_native_rs_reconstructs_snapshot_only_object_and_reencodes_layout() {
     use super::super::objects::ObjectLayout;
     let (_dir, backend, arenas, regions) = fixture_managed(4, 32);

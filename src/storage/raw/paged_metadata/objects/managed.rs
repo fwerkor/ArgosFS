@@ -1097,7 +1097,7 @@ impl ManagedObjectGraph {
         if encoding.shards.is_empty() || encoding.shards.len() > MAX_SHARDS {
             return Err(corrupt("invalid managed shard count"));
         }
-        let mut payloads = Vec::new();
+        let mut jobs = Vec::with_capacity(encoding.shards.len());
         let mut total = 0usize;
         for (index, shard) in encoding.shards.iter().enumerate() {
             let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
@@ -1124,34 +1124,73 @@ impl ManagedObjectGraph {
             if shard.size == 0 || shard.size as u64 > extent.length {
                 return Err(corrupt("invalid managed shard size"));
             }
-            if data_count.is_some_and(|k| index >= k && payloads[..k].iter().all(Option::is_some)) {
-                payloads.push(None);
-                continue;
+            jobs.push((index, shard, extent));
+        }
+        let mut payloads = vec![None; encoding.shards.len()];
+        let data_end = data_count.unwrap_or(encoding.shards.len()).min(jobs.len());
+        let (data, parity) = jobs.split_at(data_end);
+        for (index, payload) in self.read_shard_jobs(data) {
+            payloads[index] = payload;
+        }
+        if data_count.is_none() {
+            for (index, payload) in self.read_shard_jobs(parity) {
+                payloads[index] = payload;
             }
-            if self.degraded
-                && !self
-                    .graph
-                    .tree
-                    .members
-                    .iter()
-                    .any(|m| m.arena.disk_id == extent.disk_id)
-            {
-                payloads.push(None);
-                continue;
+            return Ok(payloads);
+        }
+        // A foreground read needs one parity shard per missing data shard,
+        // not the whole parity set. Reading all of it turned a single
+        // degraded member into a 1.8x byte amplification for 5+5.
+        let mut needed = payloads[..data_end].iter().filter(|p| p.is_none()).count();
+        let mut next = 0;
+        while needed > 0 && next < parity.len() {
+            let take = needed.min(parity.len() - next);
+            for (index, payload) in self.read_shard_jobs(&parity[next..next + take]) {
+                if payload.is_some() {
+                    needed -= 1;
+                }
+                payloads[index] = payload;
             }
-            let mut data = vec![0; shard.size];
-            let read =
-                self.graph
-                    .tree
-                    .backend
-                    .read_shard_at(&extent.disk_id, extent.offset, &mut data);
-            if read.is_ok() && ContentDigest::matches(&data, &shard.sha256) {
-                payloads.push(Some(data));
-            } else {
-                payloads.push(None);
-            }
+            next += take;
         }
         Ok(payloads)
+    }
+
+    fn read_shard_jobs(
+        &self,
+        jobs: &[(usize, &crate::types::Shard, &PhysicalExtent)],
+    ) -> Vec<(usize, Option<Vec<u8>>)> {
+        jobs.iter()
+            .map(|(index, shard, extent)| (*index, self.read_shard_payload(shard, extent)))
+            .collect()
+    }
+
+    fn read_shard_payload(
+        &self,
+        shard: &crate::types::Shard,
+        extent: &PhysicalExtent,
+    ) -> Option<Vec<u8>> {
+        if self.degraded
+            && !self
+                .graph
+                .tree
+                .members
+                .iter()
+                .any(|m| m.arena.disk_id == extent.disk_id)
+        {
+            return None;
+        }
+        let mut data = vec![0; shard.size];
+        let read = self
+            .graph
+            .tree
+            .backend
+            .read_shard_at(&extent.disk_id, extent.offset, &mut data);
+        if read.is_ok() && ContentDigest::matches(&data, &shard.sha256) {
+            Some(data)
+        } else {
+            None
+        }
     }
 
     pub fn read_verified(
