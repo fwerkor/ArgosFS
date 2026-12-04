@@ -434,6 +434,36 @@ impl ManagedObjectGraph {
     ) -> Result<Vec<u8>> {
         self.decode_object_mode(id, encoding, shards, false)
     }
+    /// Reconstruct and verify only the data shards of a degraded foreground
+    /// read. The caller may leave unneeded parity shards unread; repair and
+    /// scrub keep using `decode_object`, which authenticates every shard.
+    pub(super) fn decode_object_data(
+        &self,
+        id: u64,
+        encoding: &FileBlock,
+        shards: Vec<Option<Vec<u8>>>,
+    ) -> Result<Vec<u8>> {
+        let epoch = encoding_epoch(encoding)?;
+        if epoch.is_none() && self.active_key_epoch()?.is_some() {
+            return Err(corrupt("plaintext object in encrypted graph"));
+        }
+        let cipher = epoch.map(|epoch| self.cipher(id, epoch)).transpose()?;
+        let (k, m) = geometry(encoding)?;
+        let recovered = RsCodec::reconstruct_data_cached(k, m, shards)?;
+        if recovered.len() != k {
+            return Err(corrupt("managed data shard count mismatch"));
+        }
+        for (index, bytes) in recovered.iter().enumerate() {
+            if bytes.len() != encoding.shard_size
+                || !ContentDigest::matches(bytes, &encoding.shards[index].sha256)
+            {
+                return Err(ArgosError::Checksum(
+                    "managed RS reconstructed data shard mismatch".into(),
+                ));
+            }
+        }
+        decode_data(encoding, recovered, cipher.as_ref())
+    }
     /// `converting` accepts a plaintext object even though the graph already
     /// has an active epoch. Only the conversion sweep may do that: it is
     /// rewriting exactly those objects, and refusing them would make a
@@ -690,7 +720,8 @@ impl ManagedObjectGraph {
             )
             .map(Some);
         }
-        self.decode_object(object.id, encoding, shards).map(Some)
+        self.decode_object_data(object.id, encoding, shards)
+            .map(Some)
     }
     pub(super) fn reencode_data(
         &mut self,
