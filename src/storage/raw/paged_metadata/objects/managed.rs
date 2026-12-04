@@ -1156,13 +1156,33 @@ impl ManagedObjectGraph {
         Ok(payloads)
     }
 
+    /// Read independently placed shards concurrently. A 5+5 foreground read
+    /// used to pay five serial device round trips for every 64 KiB block,
+    /// which dominates random-read latency. Bound the workers so a 256-shard
+    /// verification does not create one thread per shard.
     fn read_shard_jobs(
         &self,
         jobs: &[(usize, &crate::types::Shard, &PhysicalExtent)],
     ) -> Vec<(usize, Option<Vec<u8>>)> {
-        jobs.iter()
-            .map(|(index, shard, extent)| (*index, self.read_shard_payload(shard, extent)))
-            .collect()
+        let read = |(index, shard, extent): &(usize, &crate::types::Shard, &PhysicalExtent)| {
+            (*index, self.read_shard_payload(shard, extent))
+        };
+        let total: usize = jobs.iter().map(|(_, shard, _)| shard.size).sum();
+        if jobs.len() <= 1 || total < 16 * 1024 {
+            return jobs.iter().map(read).collect();
+        }
+        let workers = jobs.len().min(8);
+        let chunk = jobs.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles = jobs
+                .chunks(chunk)
+                .map(|chunk| scope.spawn(move || chunk.iter().map(read).collect::<Vec<_>>()))
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        })
     }
 
     fn read_shard_payload(
