@@ -589,6 +589,117 @@ fn certified_recovery_rebuilds_damaged_replicas_before_mutation() {
 }
 
 #[test]
+fn certified_damaged_body_member_is_repaired_before_mutation() {
+    let (_dir, backend, arenas) = fixture(4, 512);
+    let key = TypedKey::new(1, b"data").unwrap();
+    let next = TypedKey::new(1, b"next").unwrap();
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![1; 12000]))]))
+        .unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![2; 12000]))]))
+        .unwrap();
+    let identity = tree.current;
+    let damaged = tree
+        .members
+        .iter()
+        .find(|member| member.arena.disk_id == "disk-0000")
+        .map(|member| {
+            let slot = member.root_slot(identity).unwrap();
+            let root = member.roots[slot].unwrap();
+            let bytes = member
+                .arena
+                .read(&*backend, root.tree.unwrap().page)
+                .unwrap();
+            let node =
+                super::wire::Node::<TypedKey>::decode(&bytes, root.tree.unwrap().hash).unwrap();
+            node.children()
+                .into_iter()
+                .map(|child| child.page)
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert!(!damaged.is_empty(), "fixture needs a multi-level tree");
+    drop(tree);
+    let disk = "disk-0000".to_owned();
+    for page in damaged {
+        let at = page * PAGE_SIZE as u64 + 20;
+        let mut byte = [0];
+        backend.read_at(&disk, at, &mut byte).unwrap();
+        byte[0] ^= 0xff;
+        backend.write_at(&disk, at, &byte).unwrap();
+        backend.flush_device(&disk).unwrap();
+    }
+    // Drop the other retained root on a different member. Its certificate
+    // remains readable, so the damaged body plus this missing root still look
+    // like a shallow writable quorum of three even though only two replicas
+    // can actually prepare a transaction.
+    let missing = arenas
+        .iter()
+        .find(|arena| arena.disk_id == "disk-0003")
+        .unwrap();
+    backend
+        .write_at(&missing.disk_id, missing.offset, &vec![0; 2 * PAGE_SIZE])
+        .unwrap();
+    backend.flush_device(&missing.disk_id).unwrap();
+    let mut tree = TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap();
+    assert_eq!(tree.current, identity);
+    // The damaged member still exposes a shallow root and certificate, so the
+    // first mutation must rebuild it from the healthy quorum rather than
+    // treating the certificate as proof of a readable replica.
+    tree.commit(&TypedChanges::from([(next.clone(), Some(vec![42]))]))
+        .unwrap();
+    assert_eq!(tree.txid(), identity.0 + 1);
+    assert_eq!(tree.get(key.clone()).unwrap(), Some(vec![2; 12000]));
+    assert_eq!(tree.get(next.clone()).unwrap(), Some(vec![42]));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
+fn certified_damaged_allocator_member_is_rebuilt_before_mutation() {
+    let (_dir, backend, arenas) = fixture(4, 512);
+    let key = TypedKey::new(1, b"data").unwrap();
+    let next = TypedKey::new(1, b"next").unwrap();
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![1; 12000]))]))
+        .unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![2; 12000]))]))
+        .unwrap();
+    let identity = tree.current;
+    drop(tree);
+    let disk = arenas
+        .iter()
+        .find(|arena| arena.disk_id == "disk-0000")
+        .unwrap();
+    let (data, _) = disk.views::<TypedKey>(&*backend).unwrap();
+    // Destroy the reserved physical allocator area while leaving the logical
+    // roots and certificates intact.
+    backend
+        .write_at(
+            &disk.disk_id,
+            disk.offset + data.length,
+            &vec![0; (disk.length - data.length) as usize],
+        )
+        .unwrap();
+    backend.flush_device(&disk.disk_id).unwrap();
+    let missing = arenas
+        .iter()
+        .find(|arena| arena.disk_id == "disk-0003")
+        .unwrap();
+    backend
+        .write_at(&missing.disk_id, missing.offset, &vec![0; 2 * PAGE_SIZE])
+        .unwrap();
+    backend.flush_device(&missing.disk_id).unwrap();
+    let mut tree = TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap();
+    assert_eq!(tree.current, identity);
+    tree.commit(&TypedChanges::from([(next.clone(), Some(vec![42]))]))
+        .unwrap();
+    assert_eq!(tree.txid(), identity.0 + 1);
+    assert_eq!(tree.get(key.clone()).unwrap(), Some(vec![2; 12000]));
+    assert_eq!(tree.get(next.clone()).unwrap(), Some(vec![42]));
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}
+
+#[test]
 fn certified_corrupt_allocator_does_not_permit_unsafe_writes() {
     let (_dir, backend, arenas) = fixture(3, 128);
     let key = TypedKey::new(1, b"data").unwrap();
@@ -610,9 +721,14 @@ fn certified_corrupt_allocator_does_not_permit_unsafe_writes() {
     }
     let mut tree = TypedMetadata::open(backend, POOL, arenas).unwrap();
     assert_eq!(tree.get(key.clone()).unwrap().unwrap(), vec![1; 4096]);
-    assert!(tree
+    // With no verified healthy peer, the allocator cannot be rebuilt. The
+    // handle must fall back to read-only instead of publishing against an
+    // untrusted physical map.
+    let err = tree
         .commit(&TypedChanges::from([(key.clone(), Some(vec![2; 4096]))]))
-        .is_err());
+        .unwrap_err();
+    assert!(matches!(err, ArgosError::ReadonlyRequired(_)), "{err:?}");
+    assert!(tree.replica_health().readonly.is_some());
     assert_eq!(tree.get(key).unwrap().unwrap(), vec![1; 4096]);
 }
 

@@ -23,6 +23,14 @@ alternate recovery roots may be overwritten by a prepared transaction.
 Retirement waits for the relevant recovery and reader boundaries.
 Exhaustive audit reconstructs ownership and allocator indexes from disk.
 
+Certified root election is separate from writable quorum recovery. A valid
+root certificate proves the logical generation, not that every metadata
+replica body or physical allocator is readable. Before a mutation, replicas
+that cannot prepare are rebuilt from a verified writable peer through the
+normal COW body, root and certificate barriers. If the preserved quorum cannot
+be restored, the handle remains readable but rejects mutations with EROFS;
+a fresh open retries recovery once a healthy peer is available.
+
 Hot records use bounded canonical binary Postcard envelopes; cold
 management records retain bounded JSON with optional compression.
 Node descriptors bind the canonical content, identity and aggregate
