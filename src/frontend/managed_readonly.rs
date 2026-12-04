@@ -1,4 +1,5 @@
 //! Read-only mount of a certified disk-resident namespace view.
+use super::credentials::ProcStatus;
 use super::managed_cache::NamespaceCache;
 use super::managed_permissions::{access_mask, open_mask, xattr_mask, Identity};
 use crate::acl::nfs4::*;
@@ -22,6 +23,7 @@ const TTL: Duration = Duration::ZERO;
 const POSIX_TTL: Duration = Duration::from_secs(5);
 
 pub struct ManagedReadonly {
+    proc: ProcStatus,
     fs: std::sync::Arc<ManagedFilesystem>,
     view: String,
     kernel_posix_acl: bool,
@@ -37,6 +39,7 @@ impl ManagedReadonly {
             ));
         }
         Ok(Self {
+            proc: ProcStatus::open(),
             fs: std::sync::Arc::new(fs),
             view,
             kernel_posix_acl: true,
@@ -112,7 +115,7 @@ impl Filesystem for ManagedReadonly {
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let result = (|| {
             let directory = self.stat(parent.0)?;
-            Identity::check_request(req, &directory, EXECUTE)?;
+            Identity::check_request(&self.proc, req, &directory, EXECUTE)?;
             let entry_ttl = self.ttl(&directory);
             let id = match name.as_bytes() {
                 b"." => return Ok((Some(directory), entry_ttl)),
@@ -138,7 +141,7 @@ impl Filesystem for ManagedReadonly {
 
     fn getattr(&self, req: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         match self.stat(ino.0).and_then(|n| {
-            Identity::check_request(req, &n, READ_ATTRIBUTES)?;
+            Identity::check_request(&self.proc, req, &n, READ_ATTRIBUTES)?;
             Ok(n)
         }) {
             Ok(node) => reply.attr(&self.ttl(&node), &attr(&node)),
@@ -159,7 +162,7 @@ impl Filesystem for ManagedReadonly {
         match self
             .fs
             .stat(&self.view, ino.0)
-            .and_then(|n| Identity::check_request(req, &n, access_mask(mask.bits())))
+            .and_then(|n| Identity::check_request(&self.proc, req, &n, access_mask(mask.bits())))
         {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(errno(&e)),
@@ -169,7 +172,7 @@ impl Filesystem for ManagedReadonly {
         match self
             .fs
             .stat(&self.view, ino.0)
-            .and_then(|n| Identity::check_request(req, &n, READ_DATA))
+            .and_then(|n| Identity::check_request(&self.proc, req, &n, READ_DATA))
             .and_then(|_| self.fs.readlink(&self.view, ino.0))
         {
             Ok(data) => reply.data(&data),
@@ -196,7 +199,8 @@ impl Filesystem for ManagedReadonly {
                     name,
                     crate::acl::POSIX_ACL_ACCESS_XATTR | crate::acl::POSIX_ACL_DEFAULT_XATTR
                 ) {
-                    Identity::request(req).check(&self.stat(ino.0)?, xattr_mask(name, false))?;
+                    Identity::request(&self.proc, req)
+                        .check(&self.stat(ino.0)?, xattr_mask(name, false))?;
                 }
                 self.fs.getxattr(&self.view, ino.0, name)
             });
@@ -212,7 +216,7 @@ impl Filesystem for ManagedReadonly {
         match self
             .fs
             .stat(&self.view, ino.0)
-            .and_then(|n| Identity::check_request(req, &n, READ_NAMED_ATTRS))
+            .and_then(|n| Identity::check_request(&self.proc, req, &n, READ_NAMED_ATTRS))
             .and_then(|_| self.fs.listxattr(&self.view, ino.0))
         {
             Ok(names) => {
@@ -237,7 +241,7 @@ impl Filesystem for ManagedReadonly {
             return;
         }
         match self.stat(ino.0).and_then(|n| {
-            Identity::check_request(req, &n, open_mask(flags.0))?;
+            Identity::check_request(&self.proc, req, &n, open_mask(flags.0))?;
             Ok(n)
         }) {
             Ok(node) if node.kind == NamespaceKind::File => {
@@ -297,7 +301,7 @@ impl Filesystem for ManagedReadonly {
     }
     fn opendir(&self, req: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
         match self.stat(ino.0).and_then(|n| {
-            Identity::check_request(req, &n, READ_DATA)?;
+            Identity::check_request(&self.proc, req, &n, READ_DATA)?;
             Ok(n)
         }) {
             Ok(node) if node.kind == NamespaceKind::Directory => {

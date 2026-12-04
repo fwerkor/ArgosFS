@@ -1,4 +1,5 @@
 //! Writable FUSE frontend for certified disk-resident metadata.
+use super::credentials::ProcStatus;
 use super::managed_cache::NamespaceCache;
 use super::managed_permissions::{access_mask, open_mask, xattr_mask, Identity};
 use super::managed_readonly::{attr, errno, kind};
@@ -276,6 +277,7 @@ impl State {
     }
 }
 pub struct ManagedWritable {
+    proc: ProcStatus,
     state: Arc<RwLock<State>>,
     /// `statfs` reads only this, so it stays answerable while a writer holds
     /// the state lock for a certified commit.
@@ -494,6 +496,7 @@ impl ManagedWritable {
                 .unwrap_or(4),
         )?;
         Ok(Self {
+            proc: ProcStatus::open(),
             state,
             statfs,
             writes,
@@ -656,7 +659,7 @@ impl Filesystem for ManagedWritable {
         }
     }
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let name = name.to_owned();
         let state = self.state.clone();
         let kernel_posix_acl = self.kernel_posix_acl;
@@ -722,7 +725,7 @@ impl Filesystem for ManagedWritable {
         });
     }
     fn getattr(&self, req: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let state = self.state.clone();
         let kernel_posix_acl = self.kernel_posix_acl;
         self.workers.submit(move || {
@@ -736,7 +739,7 @@ impl Filesystem for ManagedWritable {
         });
     }
     fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let state = self.state.clone();
         self.workers.submit(move || {
             // A FUSE access reply is empty: success means every requested bit is
@@ -774,7 +777,7 @@ impl Filesystem for ManagedWritable {
         _: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let kernel_posix_acl = self.kernel_posix_acl;
         let state = self.state.clone();
         self.workers.submit(move || {
@@ -891,7 +894,7 @@ impl Filesystem for ManagedWritable {
         });
     }
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let open_flags = self.cache_mode.open_flags(flags.0);
         let state = self.state.clone();
         self.workers.submit(move || {
@@ -932,7 +935,7 @@ impl Filesystem for ManagedWritable {
         mode: i32,
         reply: ReplyEmpty,
     ) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let state = self.state.clone();
         self.workers.submit(move || {
             if mode != libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE {
@@ -1041,7 +1044,7 @@ impl Filesystem for ManagedWritable {
         _: CopyFileRangeFlags,
         reply: ReplyWrite,
     ) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let state = self.state.clone();
         self.workers.submit(move || {
             let mut s = state.write();
@@ -1240,7 +1243,7 @@ impl Filesystem for ManagedWritable {
             },
             name.as_bytes(),
             flags,
-            Identity::request(req),
+            Identity::request(&self.proc, req),
             move |result| match result {
                 Ok((n, h)) => reply.created(
                     &attribute_ttl(kernel_posix_acl, &n),
@@ -1265,7 +1268,7 @@ impl Filesystem for ManagedWritable {
     ) {
         let uid = req.uid();
         let gid = req.gid();
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let name = name.as_bytes().to_vec();
         let state = self.state.clone();
         self.workers.submit(move || {
@@ -1322,7 +1325,7 @@ impl Filesystem for ManagedWritable {
     ) {
         let uid = req.uid();
         let gid = req.gid();
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let name = name.as_bytes().to_vec();
         let state = self.state.clone();
         self.workers.submit(move || {
@@ -1354,7 +1357,7 @@ impl Filesystem for ManagedWritable {
         });
     }
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let name = name.to_owned();
         let state = self.state.clone();
         self.workers.submit(move || {
@@ -1362,7 +1365,7 @@ impl Filesystem for ManagedWritable {
         });
     }
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let name = name.to_owned();
         let state = self.state.clone();
         self.workers.submit(move || {
@@ -1379,7 +1382,7 @@ impl Filesystem for ManagedWritable {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let name = name.as_bytes().to_vec();
         let newname = newname.as_bytes().to_vec();
         let state = self.state.clone();
@@ -1447,7 +1450,7 @@ impl Filesystem for ManagedWritable {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let newname = newname.as_bytes().to_vec();
         let state = self.state.clone();
         self.workers.submit(move || {
@@ -1480,7 +1483,7 @@ impl Filesystem for ManagedWritable {
         target: &Path,
         reply: ReplyEntry,
     ) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let name = name.as_bytes().to_vec();
         let target = target.as_os_str().as_bytes().to_vec();
         let state = self.state.clone();
@@ -1504,7 +1507,7 @@ impl Filesystem for ManagedWritable {
         });
     }
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let state = self.state.clone();
         self.workers.submit(move || {
             let s = state.read();
@@ -1519,7 +1522,7 @@ impl Filesystem for ManagedWritable {
         });
     }
     fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let state = self.state.clone();
         self.workers.submit(move || {
             let mut s = state.write();
@@ -1621,7 +1624,7 @@ impl Filesystem for ManagedWritable {
             reply.error(Errno::ENOSYS);
             return;
         }
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let state = self.state.clone();
         self.workers.submit(move || {
             let s = state.read();
@@ -1718,7 +1721,7 @@ impl Filesystem for ManagedWritable {
         }
     }
     fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let name = name.to_owned();
         let state = self.state.clone();
         self.workers.submit(move || {
@@ -1745,7 +1748,7 @@ impl Filesystem for ManagedWritable {
         });
     }
     fn listxattr(&self, req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let state = self.state.clone();
         self.workers.submit(move || {
             let s = state.read();
@@ -1781,7 +1784,7 @@ impl Filesystem for ManagedWritable {
         position: u32,
         reply: ReplyEmpty,
     ) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let Some(name) = name.to_str() else {
             reply.error(Errno::EINVAL);
             return;
@@ -1825,7 +1828,7 @@ impl Filesystem for ManagedWritable {
         });
     }
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let who = Identity::request(req);
+        let who = Identity::request(&self.proc, req);
         let Some(name) = name.to_str() else {
             reply.error(Errno::EINVAL);
             return;

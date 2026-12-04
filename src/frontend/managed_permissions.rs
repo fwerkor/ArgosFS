@@ -6,6 +6,7 @@
 //! the mode bits deny and a DENY entry can withhold one the mode bits allow.
 //! Kernel `default_permissions` must not be enabled alongside this, or the
 //! kernel would apply POSIX DAC first and silently defeat every ACL grant.
+use super::credentials::{parse_status_groups_for_identity, ProcStatus};
 use crate::frontend::fuse::Request;
 use crate::{
     acl::nfs4::*,
@@ -23,9 +24,9 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
-    pub fn request(req: &Request) -> Self {
-        use super::credentials::{parse_status_groups_for_identity, read_proc_status};
-        let mut groups = read_proc_status(req.pid())
+    pub(super) fn request(proc: &ProcStatus, req: &Request) -> Self {
+        let mut groups = proc
+            .read(req.pid())
             .and_then(|s| parse_status_groups_for_identity(&s, req.uid(), req.gid()));
         if let Some(groups) = groups.as_mut() {
             groups.push(req.gid());
@@ -105,11 +106,16 @@ impl Identity {
         Ok(mode & right == right)
     }
 
-    pub fn check_request(req: &Request, node: &NamespaceInode, mask: u32) -> Result<()> {
+    pub(super) fn check_request(
+        proc: &ProcStatus,
+        req: &Request,
+        node: &NamespaceInode,
+        mask: u32,
+    ) -> Result<()> {
         if mask == 0 {
             return Ok(());
         }
-        Self::request(req).check(node, mask)
+        Self::request(proc, req).check(node, mask)
     }
 
     pub fn check(&self, node: &NamespaceInode, mask: u32) -> Result<()> {
