@@ -97,6 +97,7 @@ impl Filesystem for ManagedReadonly {
         _: &Request,
         cfg: &mut crate::frontend::fuse::KernelConfig,
     ) -> std::io::Result<()> {
+        super::credentials::pin_procfs()?;
         if !self.kernel_posix_acl {
             return Ok(());
         }

@@ -1,12 +1,43 @@
 //! Authenticate FUSE supplementary groups while the request is live.
 use std::{
     ffi::CString,
-    io::Read,
+    fs::{File, OpenOptions},
+    io::{self, Read},
     os::fd::{AsRawFd, FromRawFd},
+    os::unix::fs::OpenOptionsExt,
+    sync::OnceLock,
 };
 
+// The root mount daemon outlives initramfs switch_root, which moves /proc
+// away from its original root. Pin the procfs mount before accepting requests.
+static PROC_ROOT: OnceLock<File> = OnceLock::new();
+
+pub(in crate::frontend) fn pin_procfs() -> io::Result<()> {
+    if PROC_ROOT.get().is_none() {
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open("/proc")?;
+        // Concurrent initializers may open the same mount; retain only one.
+        let _ = PROC_ROOT.set(root);
+    }
+    Ok(())
+}
+
 pub(in crate::frontend) fn read_proc_status(pid: u32) -> Option<String> {
-    let proc_dir = std::fs::File::open(format!("/proc/{pid}")).ok()?;
+    let root = PROC_ROOT.get()?;
+    let pid = CString::new(pid.to_string()).ok()?;
+    let fd = unsafe {
+        libc::openat(
+            root.as_raw_fd(),
+            pid.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let proc_dir = unsafe { File::from_raw_fd(fd) };
     let name = CString::new("status").ok()?;
     let fd = unsafe {
         libc::openat(
@@ -62,6 +93,7 @@ mod tests {
     use super::*;
     #[test]
     fn proc_status_parsers_handle_missing_invalid_and_live_processes() {
+        pin_procfs().unwrap();
         assert!(read_proc_status(std::process::id())
             .unwrap()
             .contains("Uid:"));
