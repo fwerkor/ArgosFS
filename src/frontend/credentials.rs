@@ -35,7 +35,7 @@ fn is_procfs(file: &File) -> bool {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     unsafe {
         libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
-            && stat.assume_init().f_type == libc::PROC_SUPER_MAGIC
+            && stat.assume_init().f_type as u64 == libc::PROC_SUPER_MAGIC as u64
     }
 }
 
