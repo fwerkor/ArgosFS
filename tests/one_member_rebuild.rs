@@ -161,31 +161,49 @@ fn managed_replace_missing_cli_rebuilds_degraded_five_plus_five_pool() {
 fn degraded_scrub_fails_before_scanning_and_names_replace_missing() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, 10);
-    drop(ManagedPool::format(BackendKind::LoopBlock, &paths, 5, 5, "scrub-degraded").unwrap());
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths, 5, 5, "scrub-degraded").unwrap();
+    let expected = write_files(&mut pool, 20);
+    drop(pool);
 
+    for command in ["scrub", "fsck"] {
+        let mut args = vec![command, "--images"];
+        let selected = select_images(&paths[1..]);
+        args.push(&selected);
+        if command == "fsck" {
+            args.push("--repair");
+        }
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{command} unexpectedly succeeded");
+        assert!(stderr.contains("managed replace-missing"), "{stderr}");
+        assert!(stderr.contains("only 9 of 10 members"), "{stderr}");
+        assert!(stderr.contains("missing: disk-0000"), "{stderr}");
+        assert!(output.stdout.is_empty(), "{command} emitted a report");
+    }
+
+    // Neither rejected command may create a persistent sweep or damage data.
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+    assert!(pool.fs.scrub_progress().unwrap().is_none());
+    assert_reads(&pool, &expected);
+    drop(pool);
+
+    // Metadata-only fsck remains available with a surviving quorum.
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
-        .args(["scrub", "--images", &select_images(&paths[1..]), "--json"])
+        .args(["fsck", "--images", &select_images(&paths[1..])])
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "scrub unexpectedly succeeded");
     assert!(
-        stderr.contains("managed replace-missing"),
-        "error must name the supported rebuild path: {stderr}"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        stderr.contains("only 9 of 10 members"),
-        "error must identify the degraded membership: {stderr}"
-    );
-    assert!(
-        stderr.contains("missing: disk-0000"),
-        "error must identify the omitted member: {stderr}"
-    );
-    assert!(
-        output.stdout.is_empty(),
-        "degraded scrub must fail before emitting a misleading report: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["metadata_audit"].is_object(), "{report}");
+    assert!(report["scrub"].is_null(), "{report}");
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
         .args(["scrub", "--images", &select_images(&paths), "--json"])
@@ -199,4 +217,8 @@ fn degraded_scrub_fails_before_scanning_and_names_replace_missing() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["complete"].as_bool(), Some(true), "{report}");
     assert_eq!(report["damaged"].as_u64(), Some(0), "{report}");
+    assert!(
+        report["scanned"].as_u64().unwrap() >= expected.len() as u64,
+        "{report}"
+    );
 }

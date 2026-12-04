@@ -460,8 +460,9 @@ configuration changes.
 
 A scrub over a subset of the devices is not a replacement: each certified
 object layout uses every configured member, so a degraded pool has no spare
-placement to rebuild onto. `scrub` therefore rejects a missing member before
-scanning and points at `replace-missing`.
+placement to rebuild onto. Both `scrub` and `fsck --repair` therefore reject
+a missing member before scanning and point at `replace-missing`. A plain
+`fsck` can still audit metadata with a surviving quorum.
 
 `managed replace-missing --degraded --offline-confirmed --disk ID
 --replacement PATH` replaces exactly one missing member with a blank
