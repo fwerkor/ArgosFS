@@ -106,6 +106,16 @@ workload, and no Borg/full-pool production benchmark has yet been performed.
 
 ## Fast recovery of a known failed member
 
+Certified managed (v3) pools use every configured member in each object
+layout. A pool with an omitted member therefore has no spare placement to
+rebuild onto, and `scrub` with a subset of the devices is **not** a rebuild. It
+is rejected before scanning; use `managed replace-missing` (or
+`managed replace-members` for multiple omissions) with a blank, same-capacity
+replacement device. See [Missing-member replacement](metadata-engine.md#missing-member-replacement).
+
+The targeted `--member` form below is not exposed for certified managed block
+pools; it remains a legacy/host-backed path.
+
 For a degraded 4+4 pool with a known failed member, run a **targeted**
 reconstruction instead of full-scrub verification:
 

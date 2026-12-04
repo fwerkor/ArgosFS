@@ -882,6 +882,27 @@ pub fn run() -> Result<()> {
             if member.is_some() {
                 bail!("use managed replace-members for missing members; targeted scrub is not yet exposed");
             }
+            if pool.available.len() != pool.layout.devices.len() {
+                // A certified object layout uses every configured member,
+                // so a pool with an omitted member has no spare placement
+                // to rebuild onto. Scanning would classify every shard on
+                // the omitted member as damaged and then fail after the
+                // full sweep. Reject it before doing that work.
+                let missing = pool
+                    .layout
+                    .devices
+                    .iter()
+                    .filter(|id| !pool.available.contains(*id))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "scrub cannot rebuild a degraded pool: only {} of {} members are available (missing: {}). Each object layout uses every member, so there is no spare placement to rebuild onto. Use 'managed replace-missing' or 'managed replace-members' with a blank replacement device.",
+                    pool.available.len(),
+                    pool.layout.devices.len(),
+                    missing
+                );
+            }
             let progress = production::scrub(&mut pool)?;
             println!("{}", serde_json::to_string_pretty(&progress)?);
             if progress.failed != 0 {
@@ -889,7 +910,7 @@ pub fn run() -> Result<()> {
             }
             if progress.damaged > progress.repaired {
                 bail!(
-                    "scrub found {} damaged object(s) but repaired {}; the pool remains degraded - for a missing or expired-offline member use 'managed replace-missing' or 'managed replace-members' instead of scrubbing with an omitted member",
+                    "scrub found {} damaged object(s) but repaired {}; repair did not restore every damaged object",
                     progress.damaged,
                     progress.repaired
                 );
