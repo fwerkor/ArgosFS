@@ -41,15 +41,23 @@ pub(crate) enum CommitPhase {
     Body,
     Root,
     Certificate,
+    DeferredDrain,
+    Materialize,
+    Payload,
+    PayloadVerify,
 }
 
 impl CommitPhase {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Total,
         Self::Prepare,
         Self::Body,
         Self::Root,
         Self::Certificate,
+        Self::DeferredDrain,
+        Self::Materialize,
+        Self::Payload,
+        Self::PayloadVerify,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -59,6 +67,10 @@ impl CommitPhase {
             Self::Body => "body",
             Self::Root => "root",
             Self::Certificate => "certificate",
+            Self::DeferredDrain => "deferred_drain",
+            Self::Materialize => "materialize",
+            Self::Payload => "payload",
+            Self::PayloadVerify => "payload_verify",
         }
     }
 }
@@ -97,9 +109,15 @@ impl PerformanceMetrics {
     pub(crate) fn add_data_plane_bytes(&self, kind: DataPlaneByteKind, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         let counter = &self.data_plane[kind as usize];
-        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            Some(current.saturating_add(bytes))
-        });
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(bytes);
+            match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     pub(crate) fn data_plane_snapshots(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {

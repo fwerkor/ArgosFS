@@ -5,7 +5,8 @@ use crate::storage::backend::{FileBlockBackend, StorageBackend};
 use crate::storage::raw::paged_metadata::objects::namespace::{
     self as ns, DirectoryPage, NamespaceInode, NamespaceKind, NsKey, NsValue,
 };
-use std::{path::PathBuf, sync::Arc};
+use crate::storage::raw::paged_metadata::CommitPhase;
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 pub const BLOCK_SIZE: u64 = 64 * 1024;
 pub(in crate::storage::raw::paged_metadata::objects) fn valid_namespace_block_size(
@@ -1080,7 +1081,12 @@ impl ManagedFilesystem {
         self.inner.graph.tree.has_pending()
     }
     pub(crate) fn flush_pending_metadata(&mut self) -> Result<()> {
-        self.inner.graph.tree.flush_pending()
+        let start = Instant::now();
+        let result = self.inner.graph.tree.flush_pending();
+        self.inner
+            .metrics
+            .observe(CommitPhase::DeferredDrain, start.elapsed());
+        result
     }
     pub(crate) fn visible_revision(&self) -> u64 {
         self.inner.graph.tree.visible_revision()

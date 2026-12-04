@@ -1125,6 +1125,7 @@ impl<K: TreeKey> MetadataTree<K> {
             || !self.pending_entries.is_empty()
             || !self.pending_mappings.is_empty()
         {
+            let materialize_start = Instant::now();
             let result = self
                 .materialize_inodes
                 .ok_or_else(|| wire::corrupt("missing inode materializer"))
@@ -1133,6 +1134,8 @@ impl<K: TreeKey> MetadataTree<K> {
                     materialized_undo = Some(self.pending_undo(&edit));
                     self.stage_foreground(edit, Vec::new())
                 });
+            self.metrics
+                .observe(CommitPhase::Materialize, materialize_start.elapsed());
             if let Err(error) = result {
                 self.fenced = true;
                 self.point_cache.get_mut().clear();
@@ -1155,7 +1158,10 @@ impl<K: TreeKey> MetadataTree<K> {
         let visible_cache = std::mem::take(self.decoded_cache.get_mut());
         // A payload verification error is never treated as a metadata-space
         // condition. Only the commit planner can return recoverable DiskFull.
+        let verify_start = Instant::now();
         let verified = payload::verify_pending(&*self.backend, &payloads, self.drain_verify_every);
+        self.metrics
+            .observe(CommitPhase::PayloadVerify, verify_start.elapsed());
         let result = match verified {
             Ok(()) => match self.commit(&changes) {
                 Err(error @ ArgosError::DiskFull { .. }) if !self.fenced => {

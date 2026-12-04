@@ -5,9 +5,10 @@
 //! prevents a same-handle reader from racing reclamation. Production process
 //! raw-device leases and production format integration remain release gates.
 use super::*;
-use crate::storage::raw::paged_metadata::{DataPlaneByteKind, PerformanceMetrics};
+use crate::storage::raw::paged_metadata::{CommitPhase, DataPlaneByteKind, PerformanceMetrics};
 use crate::types::DiskStatus;
 use std::sync::Arc;
+use std::time::Instant;
 
 mod codec;
 mod filesystem;
@@ -781,6 +782,7 @@ impl ManagedObjectGraph {
         let verification = self.write_verification;
         let tree = &mut self.graph.tree;
         let graph_verification = verification;
+        let payload_start = Instant::now();
         let mut written_bytes = 0usize;
         let result = (|| {
             let mut batches = BTreeMap::<String, Vec<(u64, u64, P)>>::new();
@@ -900,6 +902,8 @@ impl ManagedObjectGraph {
         if result.as_ref().is_err_and(|err| !unavailable(err)) {
             tree.fenced = true;
         }
+        self.metrics
+            .observe(CommitPhase::Payload, payload_start.elapsed());
         if result.is_ok() {
             self.metrics
                 .add_data_plane_bytes(DataPlaneByteKind::ShardPayloadWritten, written_bytes);

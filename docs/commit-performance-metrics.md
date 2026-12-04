@@ -29,10 +29,15 @@ payload amplification ratio only over an isolated foreground run; metadata,
 journal and allocation I/O are intentionally excluded.
 
 Certified metadata commits expose `argosfs_commit_phase_duration_seconds_*`
-for phases `total`, `prepare`, `body`, `root` and `certificate`. The `total`
-phase spans a successful certified metadata transaction; the member-facing
-phases cover prepare/encode, body write, root publication and the certificate
-barrier. These are wall-clock observations, not histograms.
+for phases `total`, `prepare`, `body`, `root`, `certificate`, `deferred_drain`,
+`materialize`, `payload` and `payload_verify`. The `total` phase spans a
+successful certified metadata transaction; the member-facing phases cover
+prepare/encode, body write, root publication and the certificate barrier.
+`deferred_drain` wraps a background drain of the deferred overlay;
+`materialize` covers turning the pending inode workset into a tree edit;
+`payload` covers writing staged shard buffers; and `payload_verify` covers the
+drain readback check. Phase observations are wall-clock and are not additive
+across nested scopes. They are not histograms.
 
 Use before/after counter deltas alongside wall time, mode, workload and
 durability barriers. A foreground edit or grouped request is not necessarily
