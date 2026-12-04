@@ -18,10 +18,31 @@ pub(in crate::frontend) fn pin_procfs() -> io::Result<()> {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open("/proc")?;
+        if !is_procfs(&root) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "/proc is not a procfs mount",
+            ));
+        }
         // Concurrent initializers may open the same mount; retain only one.
         let _ = PROC_ROOT.set(root);
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_procfs(file: &File) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    unsafe {
+        libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
+            && stat.assume_init().f_type == libc::PROC_SUPER_MAGIC
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_procfs(_: &File) -> bool {
+    // Other platforms do not expose Linux /proc/<pid>/status credentials.
+    true
 }
 
 pub(in crate::frontend) fn read_proc_status(pid: u32) -> Option<String> {
@@ -91,6 +112,13 @@ pub(in crate::frontend) fn parse_status_groups(status: &str) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn procfs_pin_rejects_a_non_procfs_directory() {
+        assert!(!is_procfs(&File::open("/").unwrap()));
+        assert!(is_procfs(&File::open("/proc").unwrap()));
+    }
+
     #[test]
     fn proc_status_parsers_handle_missing_invalid_and_live_processes() {
         pin_procfs().unwrap();
