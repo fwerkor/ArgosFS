@@ -3,6 +3,10 @@
 use super::*;
 use crate::control::autopilot::{AutopilotMode, AutopilotPolicy, TierPolicy};
 use crate::storage::raw::paged_metadata::objects::{OnlineDedup, OnlineTier};
+use crate::storage::raw::paged_metadata::BackgroundVerifyKind;
+use crate::util::{
+    configured_verify_write_after_ms, configured_verify_write_retries, DEFAULT_VERIFY_WRITE_RETRIES,
+};
 use std::time::Instant;
 
 const OBSERVE_INTERVAL: Duration = Duration::from_secs(60);
@@ -239,6 +243,49 @@ impl IoCredits {
     }
 }
 
+/// Delayed readback of objects written since the verifier's checkpoint.
+/// Foreground writes no longer read payloads back; this bounded sweep moves
+/// the check to idle time and repairs recoverable damage using the original
+/// placement. It is intentionally in-memory: a remount starts from the
+/// current high-water mark and the periodic full scrub remains the durable
+/// backstop.
+struct RecentVerify {
+    delay: Duration,
+    retries: u32,
+    cursor: Option<u64>,
+    target: Option<u64>,
+    due: Option<Instant>,
+    attempts: u32,
+}
+
+impl RecentVerify {
+    fn new(delay_ms: u64, retries: u32) -> Option<Self> {
+        (delay_ms != 0).then(|| Self {
+            delay: Duration::from_millis(delay_ms),
+            retries,
+            cursor: None,
+            target: None,
+            due: None,
+            attempts: 0,
+        })
+    }
+
+    fn defer(&mut self, now: Instant) {
+        self.due = Some(now + self.delay);
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        self.target.is_some() && self.due.is_none_or(|due| now >= due)
+    }
+
+    fn scrub_completed(&mut self, end_id: u64) {
+        self.cursor = Some(self.cursor.unwrap_or(0).max(end_id));
+        self.target = None;
+        self.due = None;
+        self.attempts = 0;
+    }
+}
+
 struct Scheduler {
     policy: AutopilotPolicy,
     io: IoCredits,
@@ -251,6 +298,7 @@ struct Scheduler {
     dedup: Option<OnlineDedup>,
     tier: Option<OnlineTier>,
     scrub_active: bool,
+    recent_verify: Option<RecentVerify>,
     evacuation_active: bool,
     healthy: bool,
     paused: bool,
@@ -264,6 +312,7 @@ struct Scheduler {
 impl Scheduler {
     fn new(policy: AutopilotPolicy) -> Self {
         let now = Instant::now();
+        let verify_after_ms = configured_verify_write_after_ms();
         Self {
             policy,
             io: IoCredits::new(now),
@@ -276,6 +325,14 @@ impl Scheduler {
             dedup: None,
             tier: None,
             scrub_active: false,
+            recent_verify: RecentVerify::new(
+                verify_after_ms,
+                if verify_after_ms == 0 {
+                    DEFAULT_VERIFY_WRITE_RETRIES
+                } else {
+                    configured_verify_write_retries()
+                },
+            ),
             evacuation_active: false,
             healthy: false,
             paused: false,
@@ -321,6 +378,63 @@ impl Scheduler {
         }
     }
 
+    /// Read one bounded page of objects written since the last checkpoint.
+    /// A page with still-unrepaired damage is retried after the configured
+    /// delay before the cursor advances, so a transient USB error does not
+    /// leave a gap in the delayed verification.
+    fn recent_verify_step(
+        &mut self,
+        pool: &mut ManagedPool,
+        now: Instant,
+        budget: usize,
+        cost: f64,
+    ) -> Result<()> {
+        let Some(verify) = &mut self.recent_verify else {
+            return Ok(());
+        };
+        let Some(target) = verify.target else {
+            return Ok(());
+        };
+        let previous = verify.cursor;
+        pool.ensure_metadata_headroom(512)?;
+        self.io.charge(budget, cost, false);
+        let page = pool.fs.verify_recent_page(previous, target, budget)?;
+        let metrics = pool.fs.performance_metrics();
+        metrics.add_background_verify(BackgroundVerifyKind::Checked, page.scanned);
+        metrics.add_background_verify(BackgroundVerifyKind::Damaged, page.damaged);
+        metrics.add_background_verify(BackgroundVerifyKind::Repaired, page.repaired);
+        let unrepaired = page.damaged.saturating_sub(page.repaired) as u64;
+        let failed = !page.failures.is_empty() || unrepaired != 0;
+        if !page.more {
+            if failed {
+                eprintln!(
+                    "argosfs autopilot: recent write verification left {unrepaired} damaged object(s); the full scrub remains the backstop"
+                );
+            }
+            verify.cursor = Some(target);
+            verify.target = None;
+            verify.due = None;
+            verify.attempts = 0;
+        } else if failed && verify.attempts < verify.retries {
+            verify.cursor = previous;
+            verify.attempts = verify.attempts.saturating_add(1);
+            verify.due = Some(now + verify.delay);
+            eprintln!(
+                "argosfs autopilot: recent write verification retrying {unrepaired} damaged object(s)"
+            );
+        } else {
+            if failed {
+                eprintln!(
+                    "argosfs autopilot: recent write verification left {unrepaired} damaged object(s); the full scrub remains the backstop"
+                );
+            }
+            verify.cursor = page.next.or(previous);
+            verify.attempts = 0;
+            verify.due = None;
+        }
+        Ok(())
+    }
+
     fn tick(&mut self, state: &mut State, now: Instant) -> Result<()> {
         if now < self.retry_after || matches!(self.policy.mode, AutopilotMode::Observe) {
             return Ok(());
@@ -329,6 +443,14 @@ impl Scheduler {
         let busy = activity != self.last_activity || state.fs.has_pending_metadata();
         self.last_activity = activity;
         if busy {
+            if let Some(verify) = &mut self.recent_verify {
+                if verify.cursor.is_none() {
+                    if let MountedFilesystem::Pool(pool) = &state.fs {
+                        verify.cursor = Some(pool.fs.object_high_water()?);
+                    }
+                }
+                verify.defer(now);
+            }
             self.migration_pace.spent();
             // Keep samples current so a later idle interval does not average
             // away an earlier foreground burst.
@@ -338,6 +460,11 @@ impl Scheduler {
         let MountedFilesystem::Pool(pool) = &mut state.fs else {
             return Ok(());
         };
+        if let Some(verify) = &mut self.recent_verify {
+            if verify.cursor.is_none() {
+                verify.cursor = Some(pool.fs.object_high_water()?);
+            }
+        }
         let unix_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -365,6 +492,13 @@ impl Scheduler {
             let scrub = pool.fs.scrub_progress()?;
             self.evacuation_active = evacuation.as_ref().is_some_and(|p| !p.complete);
             self.scrub_active = scrub.as_ref().is_some_and(|p| !p.complete && !p.halted);
+            if let Some(progress) = scrub.as_ref().filter(|p| p.complete && !p.halted) {
+                if let Some(verify) = &mut self.recent_verify {
+                    // The full sweep already covered everything up to its
+                    // start high-water mark; do not re-read it immediately.
+                    verify.scrub_completed(progress.end_id);
+                }
+            }
             if !self.paused
                 && !self.evacuation_active
                 && evacuation.is_none()
@@ -433,6 +567,16 @@ impl Scheduler {
             .background_io
             .max_migration_bytes_per_day
             .is_none_or(|limit| self.migration_bytes.saturating_add(daily_cost) <= limit);
+        if let Some(verify) = &mut self.recent_verify {
+            if verify.target.is_none() && verify.due.is_some_and(|due| now >= due) {
+                let high = pool.fs.object_high_water()?;
+                if high > verify.cursor.unwrap_or(0) {
+                    verify.target = Some(high);
+                } else {
+                    verify.due = None;
+                }
+            }
+        }
         if self.healthy && !self.evacuation_active {
             if self.policy.deduplicate
                 && self.dedup.is_none()
@@ -473,6 +617,11 @@ impl Scheduler {
             };
             if progress.halted || progress.complete {
                 self.scrub_active = false;
+                if progress.complete {
+                    if let Some(verify) = &mut self.recent_verify {
+                        verify.scrub_completed(progress.end_id);
+                    }
+                }
                 return Ok(());
             }
             let repairs = progress.repair_layout.is_some() || progress.repair_original;
@@ -494,6 +643,8 @@ impl Scheduler {
                     );
                 }
             }
+        } else if self.recent_verify.as_ref().is_some_and(|v| v.ready(now)) && read_budget != 0 {
+            self.recent_verify_step(pool, now, read_budget, cost)?;
         } else if discretionary {
             // Alternate independent discretionary sweeps so neither starves.
             self.alternate = !self.alternate;
@@ -550,6 +701,23 @@ impl Scheduler {
 mod tests {
     use super::*;
     use crate::types::BackendKind;
+
+    #[test]
+    fn recent_verify_waits_for_the_delay_and_a_completed_scrub_supersedes_it() {
+        let now = Instant::now();
+        let mut verify = RecentVerify::new(60_000, 3).unwrap();
+        assert!(!verify.ready(now));
+        verify.cursor = Some(4);
+        verify.defer(now);
+        verify.target = Some(8);
+        assert!(!verify.ready(now));
+        assert!(verify.ready(now + Duration::from_secs(60)));
+        verify.scrub_completed(12);
+        assert_eq!(verify.cursor, Some(12));
+        assert!(verify.target.is_none());
+        assert!(!verify.ready(now + Duration::from_secs(60)));
+        assert!(RecentVerify::new(0, 3).is_none());
+    }
 
     #[test]
     fn low_rate_scheduled_scrub_starts_with_repair_and_eventually_advances() {

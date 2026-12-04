@@ -226,6 +226,26 @@ impl ManagedObjectGraph {
         }
         Ok(progress)
     }
+    /// Highest object ID ever allocated. New IDs are monotonic, so a verifier
+    /// can remember this value and later re-read exactly the objects written
+    /// after its last checkpoint.
+    pub fn object_high_water(&self) -> Result<u64> {
+        Ok(required::<Lifecycle>(&self.graph.tree, lifecycle_key())?
+            .next_id
+            .saturating_sub(1))
+    }
+    /// Verify, and repair when possible, the objects in `(after, end]`.
+    /// This is the bounded background path used by Autopilot for payloads
+    /// written since the previous checkpoint. It does not advance or replace
+    /// the persistent scrub cursor; the caller owns that cursor.
+    pub(crate) fn verify_recent_page(
+        &mut self,
+        after: Option<u64>,
+        end: u64,
+        budget: usize,
+    ) -> Result<ScrubPage> {
+        self.scrub_page_until(after, budget, None, Some(end), None, true)
+    }
     pub fn start_scrub(&mut self, repair_layout: Option<ObjectLayout>) -> Result<ScrubProgress> {
         self.start_sweep(repair_layout, None)
     }

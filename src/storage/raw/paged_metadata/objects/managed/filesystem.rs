@@ -480,6 +480,17 @@ impl ManagedFilesystem {
     pub fn scrub_progress(&self) -> Result<Option<ScrubProgress>> {
         self.inner.scrub_progress()
     }
+    pub(crate) fn object_high_water(&self) -> Result<u64> {
+        self.inner.object_high_water()
+    }
+    pub(crate) fn verify_recent_page(
+        &mut self,
+        after: Option<u64>,
+        end: u64,
+        budget: usize,
+    ) -> Result<ScrubPage> {
+        self.inner.verify_recent_page(after, end, budget)
+    }
     pub fn scrub_step(&mut self, budget: usize) -> Result<(ScrubProgress, ScrubPage)> {
         self.inner.scrub_step(budget)
     }

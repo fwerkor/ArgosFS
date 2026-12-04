@@ -5,7 +5,9 @@
 mod member;
 mod metrics;
 pub(in crate::storage::raw) use member::reclaim_reserve_bytes;
-pub(crate) use metrics::{CommitPhase, DataPlaneByteKind, PerformanceMetrics};
+pub(crate) use metrics::{
+    BackgroundVerifyKind, CommitPhase, DataPlaneByteKind, MetadataBodyPageKind, PerformanceMetrics,
+};
 pub mod objects;
 mod payload;
 pub mod physical;
@@ -720,9 +722,11 @@ impl<K: TreeKey> MetadataTree<K> {
             || !self.pending_mappings.is_empty()
     }
     /// Readback stride used when a deferred payload group drains. `1` keeps a
-    /// complete readback before publication, matching offline repair.
+    /// complete readback before publication, matching offline repair. `0`
+    /// publishes without a foreground readback; Autopilot and scrub provide
+    /// the later integrity checks.
     pub(crate) fn set_drain_verify_every(&mut self, every: usize) {
-        self.drain_verify_every = every.max(1);
+        self.drain_verify_every = every;
     }
 
     pub(crate) fn set_deferred(&mut self, enabled: bool) -> Result<()> {
@@ -1178,8 +1182,14 @@ impl<K: TreeKey> MetadataTree<K> {
         let visible_cache = std::mem::take(self.decoded_cache.get_mut());
         // A payload verification error is never treated as a metadata-space
         // condition. Only the commit planner can return recoverable DiskFull.
+        // A zero stride means the foreground policy deferred verification:
+        // the certified shard digests still make a later read detect damage.
         let verify_start = Instant::now();
-        let verified = payload::verify_pending(&*self.backend, &payloads, self.drain_verify_every);
+        let verified = if self.drain_verify_every == 0 {
+            Ok(())
+        } else {
+            payload::verify_pending(&*self.backend, &payloads, self.drain_verify_every)
+        };
         self.metrics
             .observe(CommitPhase::PayloadVerify, verify_start.elapsed());
         let result = match verified {
@@ -1433,6 +1443,20 @@ impl<K: TreeKey> MetadataTree<K> {
         }
         // Complete the body write/flush phase on a quorum before publishing
         // any root. A failed body write cannot change an acknowledged root.
+        let (logical_pages, allocator_pages) =
+            plans
+                .iter()
+                .fold((0usize, 0usize), |(logical, allocator), (_, plan)| {
+                    let (plan_logical, plan_allocator) = plan.body_page_counts();
+                    (
+                        logical.saturating_add(plan_logical),
+                        allocator.saturating_add(plan_allocator),
+                    )
+                });
+        self.metrics
+            .add_metadata_body_pages(MetadataBodyPageKind::Logical, logical_pages);
+        self.metrics
+            .add_metadata_body_pages(MetadataBodyPageKind::Allocator, allocator_pages);
         let body_start = Instant::now();
         let durable: Vec<(usize, Prepared)> = member_phase(plans, |(index, plan)| {
             let result = self.members[index].write_body(&*self.backend, &plan);

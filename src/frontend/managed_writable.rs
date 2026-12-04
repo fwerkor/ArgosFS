@@ -579,7 +579,7 @@ impl Filesystem for ManagedWritable {
         let verification = if self.strict_durability {
             WriteVerification::Full
         } else {
-            self.verify_write.unwrap_or(WriteVerification::Sampled(16))
+            self.verify_write.unwrap_or(WriteVerification::Background)
         };
         let mut state = self.state.write();
         state.kernel_writeback = enabled;
@@ -1946,8 +1946,10 @@ pub(crate) struct MountServices<'a> {
     pub cache_mode: CacheMode,
     pub kernel_posix_acl: bool,
     /// How much of each fresh payload write is read back before the
-    /// referencing metadata is published. `-o verify_write=full` restores a
-    /// complete re-read for qualification runs.
+    /// referencing metadata is published. Non-strict mounts default to
+    /// background verification by Autopilot; `-o verify_write` restores
+    /// foreground sampling and `-o verify_write=full` a complete re-read for
+    /// qualification runs.
     pub verify_write: Option<crate::storage::raw::paged_metadata::objects::WriteVerification>,
 }
 

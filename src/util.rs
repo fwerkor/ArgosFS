@@ -141,6 +141,53 @@ fn resolve_offline_grace_ms(value: Option<&str>, usb: bool) -> u64 {
         })
 }
 
+/// Delay before Autopilot re-reads payloads written since its last checkpoint.
+///
+/// `ARGOSFS_VERIFY_WRITE_AFTER_MS` sets it explicitly (0 disables the delayed
+/// check). USB mode defaults it to one minute so a write that the controller
+/// accepted but did not persist is noticed after the benchmark or foreground
+/// I/O has finished. Without USB mode the default is 0.
+pub const DEFAULT_VERIFY_WRITE_AFTER_MS: u64 = 0;
+pub const USB_VERIFY_WRITE_AFTER_MS: u64 = 60_000;
+pub const MAX_VERIFY_WRITE_AFTER_MS: u64 = 60 * 60 * 1000;
+
+pub fn configured_verify_write_after_ms() -> u64 {
+    resolve_verify_write_after_ms(
+        std::env::var("ARGOSFS_VERIFY_WRITE_AFTER_MS")
+            .ok()
+            .as_deref(),
+        usb_mode(),
+    )
+}
+
+fn resolve_verify_write_after_ms(value: Option<&str>, usb: bool) -> u64 {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| value.min(MAX_VERIFY_WRITE_AFTER_MS))
+        .unwrap_or(if usb {
+            USB_VERIFY_WRITE_AFTER_MS
+        } else {
+            DEFAULT_VERIFY_WRITE_AFTER_MS
+        })
+}
+
+/// Delayed retries for a background write-verification page that still has
+/// unrepaired damage.
+pub const DEFAULT_VERIFY_WRITE_RETRIES: u32 = 3;
+pub const MAX_VERIFY_WRITE_RETRIES: u32 = 10;
+
+pub fn configured_verify_write_retries() -> u32 {
+    for name in ["ARGOS_VERIFY_WRITE_RETRIES", "ARGOSFS_VERIFY_WRITE_RETRIES"] {
+        if let Some(retries) = std::env::var(name)
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+        {
+            return retries.min(MAX_VERIFY_WRITE_RETRIES);
+        }
+    }
+    DEFAULT_VERIFY_WRITE_RETRIES
+}
+
 /// Read a value up to `attempts` times.  An error is returned immediately;
 /// a successful value that does not validate is retried, and `None` means
 /// every attempt produced an invalid value.  The second value is the number
@@ -414,6 +461,30 @@ mod tests {
             resolve_offline_grace_ms(Some("bad"), true),
             USB_OFFLINE_GRACE_MS
         );
+    }
+
+    #[test]
+    fn verify_after_write_uses_usb_default_and_explicit_override() {
+        assert_eq!(
+            resolve_verify_write_after_ms(None, false),
+            DEFAULT_VERIFY_WRITE_AFTER_MS
+        );
+        assert_eq!(
+            resolve_verify_write_after_ms(None, true),
+            USB_VERIFY_WRITE_AFTER_MS
+        );
+        assert_eq!(resolve_verify_write_after_ms(Some("1500"), false), 1500);
+        assert_eq!(resolve_verify_write_after_ms(Some("0"), true), 0);
+        assert_eq!(
+            resolve_verify_write_after_ms(Some("999999999999"), true),
+            MAX_VERIFY_WRITE_AFTER_MS
+        );
+        assert_eq!(
+            resolve_verify_write_after_ms(Some("bad"), true),
+            USB_VERIFY_WRITE_AFTER_MS
+        );
+        assert_eq!(DEFAULT_VERIFY_WRITE_RETRIES, 3);
+        assert_eq!(MAX_VERIFY_WRITE_RETRIES, 10);
     }
 
     #[test]

@@ -15,10 +15,20 @@ pub(super) fn read_payload(
     offset: u64,
     size: usize,
     digest: &str,
+    retries: usize,
 ) -> Option<Vec<u8>> {
     let mut data = vec![0; size];
-    backend.read_shard_at(disk, offset, &mut data).ok()?;
-    ContentDigest::matches(&data, digest).then_some(data)
+    // A transient USB/controller error is common enough that retrying the
+    // read is cheaper than treating the shard as damaged and rewriting it.
+    for _ in 0..=retries {
+        data.fill(0);
+        if backend.read_shard_at(disk, offset, &mut data).is_ok()
+            && ContentDigest::matches(&data, digest)
+        {
+            return Some(data);
+        }
+    }
+    None
 }
 
 pub(super) struct Job {
@@ -27,6 +37,7 @@ pub(super) struct Job {
     pub offset: u64,
     pub size: usize,
     pub digest: String,
+    pub retries: usize,
     pub index: usize,
     pub reply: Sender<Completion>,
 }
@@ -39,6 +50,7 @@ impl Job {
             self.offset,
             self.size,
             &self.digest,
+            self.retries,
         );
         // Release the worker's backend lease before notifying the caller.
         drop(self.backend);

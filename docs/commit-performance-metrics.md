@@ -28,6 +28,17 @@ and relocation. Use `shard_payload_written / range_accepted` as the physical
 payload amplification ratio only over an isolated foreground run; metadata,
 journal and allocation I/O are intentionally excluded.
 
+`argosfs_metadata_body_pages_total{kind="logical"|"allocator"}` splits the
+physical body pages written for each replica plan between the logical metadata
+tree and the persistent allocator. Multiplying by the 4 KiB page size gives
+the body write bytes; compare that with `body` duration and payload bytes when
+investigating metadata write amplification.
+
+`argosfs_background_verify_objects_total{result="checked"|"damaged"|"repaired"}`
+counts objects examined by the delayed Autopilot payload verifier and the
+recoverable damage it repaired. These counters stay at zero when
+`ARGOSFS_VERIFY_WRITE_AFTER_MS` is disabled (the non-USB default).
+
 Certified metadata commits expose `argosfs_commit_phase_duration_seconds_*`
 for phases `total`, `prepare`, `body`, `root`, `certificate`, `deferred_drain`,
 `materialize`, `payload` and `payload_verify`. The `total` phase spans a
@@ -36,8 +47,11 @@ prepare/encode, body write, root publication and the certificate barrier.
 `deferred_drain` wraps a background drain of the deferred overlay;
 `materialize` covers turning the pending inode workset into a tree edit;
 `payload` covers writing staged shard buffers; and `payload_verify` covers the
-drain readback check. Phase observations are wall-clock and are not additive
-across nested scopes. They are not histograms.
+drain readback check. Non-strict mounts default to background payload
+verification, so `payload_verify` stays near zero during the write workload;
+`-o verify_write` or strict/offline paths restore foreground observations.
+Phase observations are wall-clock and are not additive across nested scopes.
+They are not histograms.
 
 Use before/after counter deltas alongside wall time, mode, workload and
 durability barriers. A foreground edit or grouped request is not necessarily

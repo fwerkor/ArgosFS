@@ -107,6 +107,22 @@ fn data_plane_and_commit_phase_metrics_are_live() {
     assert!(text.contains("argosfs_commit_phase_duration_seconds_count{phase=\"total\"}"));
     assert!(text.contains("argosfs_commit_phase_duration_seconds_count{phase=\"prepare\"}"));
     assert!(text.contains("argosfs_commit_phase_duration_seconds_count{phase=\"body\"}"));
+    for kind in ["logical", "allocator"] {
+        let prefix = format!("argosfs_metadata_body_pages_total{{kind=\"{kind}\"}}");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing {kind} body pages: {text}"));
+        assert_ne!(line, format!("{prefix} 0"), "{text}");
+    }
+    for result in ["checked", "damaged", "repaired"] {
+        assert!(
+            text.contains(&format!(
+                "argosfs_background_verify_objects_total{{result=\"{result}\"}}"
+            )),
+            "missing background verify {result}: {text}"
+        );
+    }
 }
 
 #[test]

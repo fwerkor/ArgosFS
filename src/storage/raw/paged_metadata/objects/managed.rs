@@ -277,6 +277,10 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
 /// verification.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WriteVerification {
+    /// Do not read back in the foreground. Autopilot verifies objects written
+    /// since its last checkpoint after the mount goes idle, and a full scrub
+    /// remains the exhaustive backstop. This is the normal non-strict mode.
+    Background,
     /// Read back one extent per this many, plus the first of every device.
     Sampled(u32),
     /// Read back every staged extent before publication.
@@ -290,6 +294,7 @@ pub struct ManagedObjectGraph {
     degraded: bool,
     keys: BTreeMap<u64, zeroize::Zeroizing<[u8; 32]>>,
     write_verification: WriteVerification,
+    read_retries: usize,
     metrics: Arc<PerformanceMetrics>,
 }
 
@@ -337,6 +342,7 @@ impl ManagedObjectGraph {
             degraded: false,
             keys: BTreeMap::new(),
             write_verification: WriteVerification::default(),
+            read_retries: crate::util::configured_read_retries(),
             regions: regions
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
@@ -410,6 +416,7 @@ impl ManagedObjectGraph {
             degraded,
             keys: BTreeMap::new(),
             write_verification: WriteVerification::default(),
+            read_retries: crate::util::configured_read_retries(),
             regions: regions
                 .into_iter()
                 .map(|r| (r.disk_id.clone(), r))
@@ -425,6 +432,7 @@ impl ManagedObjectGraph {
     pub fn set_write_verification(&mut self, verification: WriteVerification) {
         self.write_verification = verification;
         self.graph.tree.set_drain_verify_every(match verification {
+            WriteVerification::Background => 0,
             WriteVerification::Full => 1,
             WriteVerification::Sampled(every) => every.max(1) as usize,
         });
@@ -811,15 +819,18 @@ impl ManagedObjectGraph {
                     if !defer {
                         // Sample by position in this device's batch so the
                         // first extent of every device is always read back and
-                        // the rest are covered at the configured rate.
+                        // the rest are covered at the configured rate. A
+                        // background policy deliberately skips foreground
+                        // readback; Autopilot verifies the new objects later.
                         let sample = match graph_verification {
+                            WriteVerification::Background => 0usize,
                             WriteVerification::Full => 1usize,
                             WriteVerification::Sampled(every) => every.max(1) as usize,
                         };
                         let verify = batch
                             .iter()
                             .enumerate()
-                            .filter(|(index, _)| index % sample == 0)
+                            .filter(|(index, _)| sample != 0 && index % sample == 0)
                             .map(|(_, (offset, length, data))| (*offset, *length, data.as_ref()))
                             .collect::<Vec<_>>();
                         if !verify.is_empty() {
@@ -1208,6 +1219,7 @@ impl ManagedObjectGraph {
                                     extent.offset,
                                     shard.size,
                                     &shard.sha256,
+                                    self.read_retries,
                                 )
                             })
                             .flatten(),
@@ -1230,6 +1242,7 @@ impl ManagedObjectGraph {
                 offset: extent.offset,
                 size: shard.size,
                 digest: shard.sha256.clone(),
+                retries: self.read_retries,
                 index,
                 reply: tx.clone(),
             });
