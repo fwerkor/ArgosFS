@@ -137,6 +137,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Test CI APT recovery
+        run: scripts/ci/test-apt-install.sh
+
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
 
@@ -449,7 +452,6 @@ jobs:
           test -c /dev/fuse
           sudo chmod a+rw /dev/fuse
           sudo sh -c 'grep -qxF user_allow_other /etc/fuse.conf 2>/dev/null || printf "%s\n" user_allow_other >>/etc/fuse.conf'
-          sudo apt-get install -y rsync
 
       - name: Run compatibility suite
         env:
