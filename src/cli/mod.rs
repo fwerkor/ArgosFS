@@ -883,6 +883,13 @@ pub fn run() -> Result<()> {
                 if progress.failed != 0 {
                     bail!("scrub detected unrecoverable objects");
                 }
+                if progress.damaged > progress.repaired {
+                    bail!(
+                        "scrub found {} damaged object(s) but repaired {}; the pool remains degraded - for a missing or expired-offline member use 'managed replace-missing' or 'managed replace-members' instead of scrubbing with an omitted member",
+                        progress.damaged,
+                        progress.repaired
+                    );
+                }
                 return Ok(());
             }
         }
