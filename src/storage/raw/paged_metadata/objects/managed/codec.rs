@@ -426,6 +426,33 @@ impl ManagedObjectGraph {
             ContentDigest::preferred(&self.graph.tree)?,
         )
     }
+
+    /// Encode and verify a relocation using the object's existing digest
+    /// algorithm. The returned payloads are ready for allocation and batch
+    /// persistence; this does not touch the metadata tree.
+    pub(super) fn encode_relocation(
+        &self,
+        object: &Object,
+        data: &[u8],
+        layout: &ObjectLayout,
+    ) -> Result<(FileBlock, Vec<Vec<u8>>)> {
+        let cipher = self.write_cipher(object.id)?;
+        let (encoding, shards) = encode_with(
+            data,
+            layout,
+            cipher.as_ref(),
+            ContentDigest::parse(&object.digest)?,
+        )?;
+        let decoded = self.decode_object(
+            object.id,
+            &encoding,
+            shards.iter().cloned().map(Some).collect(),
+        )?;
+        if decoded != data {
+            return Err(corrupt("relocation encoding changed object bytes"));
+        }
+        Ok((encoding, shards))
+    }
     pub(super) fn decode_object(
         &self,
         id: u64,

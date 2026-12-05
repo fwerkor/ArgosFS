@@ -1115,6 +1115,95 @@ impl ManagedObjectGraph {
         Ok(())
     }
 
+    /// Relocate several objects in one certified metadata transaction.
+    ///
+    /// Evacuation used to call `reencode_object` once per object, so every
+    /// 64 KiB object paid a complete metadata body/root/certificate barrier.
+    /// Reading and encoding the batch before opening the edit keeps the
+    /// transaction bounded, while one payload barrier and one metadata commit
+    /// cover the whole batch.
+    fn reencode_objects(
+        &mut self,
+        requests: &[(u64, u64)],
+        layout: &ObjectLayout,
+    ) -> Result<usize> {
+        self.ensure_data_barrier()?;
+        let mut prepared = Vec::with_capacity(requests.len());
+        let mut seen = BTreeSet::new();
+        for &(id, expected_revision) in requests {
+            if !seen.insert(id) {
+                continue;
+            }
+            let object: Object = required(&self.graph.tree, id_key(OBJECT, id))?;
+            if object.id != id || object.placement.revision != expected_revision {
+                return Err(ArgosError::Conflict(
+                    "object placement revision changed".into(),
+                ));
+            }
+            let data = self.decode_object(
+                id,
+                &object.placement.encoding,
+                self.read_shards(&object.placement.encoding)?,
+            )?;
+            let mut object_layout = layout.clone();
+            object_layout.tier = object.placement.encoding.storage_class;
+            let (encoding, payloads) = self.encode_relocation(&object, &data, &object_layout)?;
+            prepared.push((id, expected_revision, encoding, payloads));
+        }
+        if prepared.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let mut staged = Vec::with_capacity(prepared.len());
+        for (id, expected_revision, encoding, payloads) in prepared {
+            let mut object: Object = tx.require(id_key(OBJECT, id))?;
+            if object.id != id
+                || object.placement.revision != expected_revision
+                || tx.object_ref_count(id)? == 0
+            {
+                return Err(ArgosError::Conflict(
+                    "object placement revision changed".into(),
+                ));
+            }
+            let encoding =
+                Self::prepare_encoding(&self.regions, &mut tx, encoding, &payloads, None)?;
+            if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
+                return Err(invalid("relocation changes object bytes"));
+            }
+            let revision = expected_revision
+                .checked_add(1)
+                .ok_or_else(|| corrupt("placement revision exhausted"))?;
+            let next = Placement {
+                revision,
+                written_txid: self.graph.tree.txid() + 1,
+                encoding,
+            };
+            tx.index_placement(id, &next)?;
+            tx.retire_placement(id, object.placement)?;
+            object.placement = next;
+            tx.put(id_key(OBJECT, id), &object)?;
+            staged.push((object, payloads));
+        }
+        let changes = tx.finish()?;
+        let sampling = self.write_verification;
+        self.write_verification = WriteVerification::Full;
+        let result = self
+            .persist_payload_batches(
+                staged.iter().map(|(object, payloads)| {
+                    (
+                        &object.placement.encoding,
+                        payloads.iter().map(Vec::as_slice),
+                    )
+                }),
+                false,
+            )
+            .map(|_| ());
+        self.write_verification = sampling;
+        result?;
+        self.graph.tree.commit(&changes)?;
+        Ok(staged.len())
+    }
+
     fn read_shards(&self, encoding: &FileBlock) -> Result<Vec<Option<Vec<u8>>>> {
         self.read_shards_mode(encoding, None)
     }
