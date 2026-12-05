@@ -1185,11 +1185,9 @@ impl<K: TreeKey> MetadataTree<K> {
         // A zero stride means the foreground policy deferred verification:
         // the certified shard digests still make a later read detect damage.
         let verify_start = Instant::now();
-        let verified = if self.drain_verify_every == 0 {
-            Ok(())
-        } else {
-            payload::verify_pending(&*self.backend, &payloads, self.drain_verify_every)
-        };
+        // Certify the referencing metadata only after every affected payload
+        // member has flushed, even when foreground readback is disabled.
+        let verified = payload::verify_pending(&*self.backend, &payloads, self.drain_verify_every);
         self.metrics
             .observe(CommitPhase::PayloadVerify, verify_start.elapsed());
         let result = match verified {

@@ -47,9 +47,10 @@ prepare/encode, body write, root publication and the certificate barrier.
 `deferred_drain` wraps a background drain of the deferred overlay;
 `materialize` covers turning the pending inode workset into a tree edit;
 `payload` covers writing staged shard buffers; and `payload_verify` covers the
-drain readback check. Non-strict mounts default to background payload
-verification, so `payload_verify` stays near zero during the write workload;
-`-o verify_write` or strict/offline paths restore foreground observations.
+drain payload durability barrier and optional readback check. Non-strict
+mounts default to background payload verification, so `payload_verify`
+includes the required flush but no foreground readback; `-o verify_write`
+or strict/offline paths restore readback.
 Phase observations are wall-clock and are not additive across nested scopes.
 They are not histograms.
 

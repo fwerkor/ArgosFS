@@ -3961,3 +3961,37 @@ fn managed_digest_upgrade_preserves_old_objects_and_encrypted_recovery() {
     assert_eq!(fs.read_at("live", new, 0, 128).unwrap(), b"new object");
     fs.audit().unwrap();
 }
+
+#[test]
+fn managed_background_drain_rejects_failed_payload_flush() {
+    use super::super::objects::{
+        ManagedFilesystem, NamespaceKind, ObjectLayout, WriteVerification,
+    };
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 512);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let file = fs
+        .create("live", 1, b"payload", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.set_deferred_metadata(true).unwrap();
+    fs.set_write_verification(WriteVerification::Background);
+    fs.write_at("live", file, 0, b"pending data", &layout)
+        .unwrap();
+    let before = fs.txid();
+    assert!(fs.has_pending_metadata());
+    faults.offline.lock().insert("disk-0000".into());
+    assert!(fs.flush_pending_metadata().is_err());
+    assert_eq!(fs.txid(), before);
+}

@@ -833,7 +833,10 @@ impl ManagedObjectGraph {
                             .filter(|(index, _)| sample != 0 && index % sample == 0)
                             .map(|(_, (offset, length, data))| (*offset, *length, data.as_ref()))
                             .collect::<Vec<_>>();
-                        if !verify.is_empty() {
+                        if sample == 0 {
+                            // Skip readback, not the durability barrier.
+                            backend.flush_device(disk)?;
+                        } else {
                             super::super::payload::verify_batch(backend, disk, &verify)?;
                         }
                     }

@@ -175,6 +175,8 @@ certified record, so a later read or scrub detects corruption regardless of
 what was re-read at write time. What remains is how much of a fresh write is
 read back from the device before the referencing metadata is published.
 Deferred mounts by default do **not** read payloads back in the foreground.
+Every member receiving staged payload must still complete its flush before
+the referencing metadata is certified.
 The digest remains certified, so a later read or scrub detects corruption;
 moving the check out of the write path avoids a second pass over fresh data
 inside the durability barrier. Autopilot verifies objects written since its
