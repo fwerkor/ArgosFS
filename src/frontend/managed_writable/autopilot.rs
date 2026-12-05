@@ -42,11 +42,22 @@ impl Worker {
             .smart_refresh_interval_seconds
             .map(|seconds| super::smart::Worker::start(state.clone(), Duration::from_secs(seconds)))
             .transpose()?;
+        // Capture the initial checkpoint before returning from mount init,
+        // not on the first asynchronous tick after foreground writes.
+        let mut scheduler = Scheduler::new(policy);
+        {
+            let s = state.read();
+            scheduler.last_activity = s.activity;
+            if let (Some(verify), MountedFilesystem::Pool(pool)) =
+                (&mut scheduler.recent_verify, &s.fs)
+            {
+                verify.cursor = Some(pool.fs.object_high_water().map_err(std::io::Error::other)?);
+            }
+        }
         let (stop, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("argosfs-autopilot".into())
             .spawn(move || {
-                let mut scheduler = Scheduler::new(policy);
                 while matches!(
                     receiver.recv_timeout(Duration::from_secs(1)),
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -278,11 +289,39 @@ impl RecentVerify {
         self.target.is_some() && self.due.is_none_or(|due| now >= due)
     }
 
-    fn scrub_completed(&mut self, end_id: u64) {
-        self.cursor = Some(self.cursor.unwrap_or(0).max(end_id));
-        self.target = None;
-        self.due = None;
+    fn scrub_completed(&mut self, end_id: u64, now: Instant) {
+        // A persisted completed scrub is observed repeatedly. It must not
+        // cancel a scheduled or active sweep of objects created after it.
+        if self.cursor.is_some_and(|cursor| cursor >= end_id) {
+            return;
+        }
+        self.cursor = Some(end_id);
         self.attempts = 0;
+        if self.target.is_some_and(|target| target <= end_id) {
+            self.target = None;
+            self.due = self.due.or(Some(now));
+        }
+    }
+
+    /// Return true if the same page should be retried. The final page is
+    /// subject to the same retry policy as all preceding pages.
+    fn finish_page(&mut self, failed: bool, more: bool, next: Option<u64>, now: Instant) -> bool {
+        if failed && self.attempts < self.retries {
+            self.attempts += 1;
+            self.defer(now);
+            return true;
+        }
+        self.attempts = 0;
+        if more {
+            self.cursor = next.or(self.cursor);
+            self.due = None;
+        } else {
+            self.cursor = self.target.take().or(self.cursor);
+            // Writes may have arrived while a previous target was active.
+            // Recheck the high-water mark rather than forgetting that work.
+            self.due = Some(now);
+        }
+        false
     }
 }
 
@@ -405,32 +444,15 @@ impl Scheduler {
         metrics.add_background_verify(BackgroundVerifyKind::Repaired, page.repaired);
         let unrepaired = page.damaged.saturating_sub(page.repaired) as u64;
         let failed = !page.failures.is_empty() || unrepaired != 0;
-        if !page.more {
-            if failed {
-                eprintln!(
-                    "argosfs autopilot: recent write verification left {unrepaired} damaged object(s); the full scrub remains the backstop"
-                );
-            }
-            verify.cursor = Some(target);
-            verify.target = None;
-            verify.due = None;
-            verify.attempts = 0;
-        } else if failed && verify.attempts < verify.retries {
-            verify.cursor = previous;
-            verify.attempts = verify.attempts.saturating_add(1);
-            verify.due = Some(now + verify.delay);
+        let retrying = verify.finish_page(failed, page.more, page.next, now);
+        if retrying {
             eprintln!(
                 "argosfs autopilot: recent write verification retrying {unrepaired} damaged object(s)"
             );
-        } else {
-            if failed {
-                eprintln!(
-                    "argosfs autopilot: recent write verification left {unrepaired} damaged object(s); the full scrub remains the backstop"
-                );
-            }
-            verify.cursor = page.next.or(previous);
-            verify.attempts = 0;
-            verify.due = None;
+        } else if failed {
+            eprintln!(
+                "argosfs autopilot: recent write verification left {unrepaired} damaged object(s); the full scrub remains the backstop"
+            );
         }
         Ok(())
     }
@@ -496,7 +518,7 @@ impl Scheduler {
                 if let Some(verify) = &mut self.recent_verify {
                     // The full sweep already covered everything up to its
                     // start high-water mark; do not re-read it immediately.
-                    verify.scrub_completed(progress.end_id);
+                    verify.scrub_completed(progress.end_id, now);
                 }
             }
             if !self.paused
@@ -619,7 +641,7 @@ impl Scheduler {
                 self.scrub_active = false;
                 if progress.complete {
                     if let Some(verify) = &mut self.recent_verify {
-                        verify.scrub_completed(progress.end_id);
+                        verify.scrub_completed(progress.end_id, now);
                     }
                 }
                 return Ok(());
@@ -633,6 +655,11 @@ impl Scheduler {
                     .fs
                     .scrub_step_with_limit(budget, self.policy.scrub.max_damaged_per_page)?;
                 self.scrub_active = !progress.complete && !progress.halted;
+                if progress.complete && !progress.halted {
+                    if let Some(verify) = &mut self.recent_verify {
+                        verify.scrub_completed(progress.end_id, now);
+                    }
+                }
                 if progress.halted {
                     eprintln!("argosfs autopilot: scrub stopped after exceeding damage threshold; explicit scrub step required to resume");
                 }
@@ -712,11 +739,55 @@ mod tests {
         verify.target = Some(8);
         assert!(!verify.ready(now));
         assert!(verify.ready(now + Duration::from_secs(60)));
-        verify.scrub_completed(12);
+        verify.scrub_completed(12, now);
         assert_eq!(verify.cursor, Some(12));
         assert!(verify.target.is_none());
         assert!(!verify.ready(now + Duration::from_secs(60)));
         assert!(RecentVerify::new(0, 3).is_none());
+    }
+
+    #[test]
+    fn completed_scrub_preserves_verification_of_newer_objects() {
+        let now = Instant::now();
+        let mut verify = RecentVerify::new(60_000, 3).unwrap();
+        verify.cursor = Some(4);
+        verify.defer(now);
+        let due = verify.due;
+        // The periodic observation of an old scrub must not cancel the timer.
+        verify.scrub_completed(4, now);
+        assert_eq!(verify.due, due);
+        verify.target = Some(12);
+        verify.scrub_completed(8, now);
+        assert_eq!(verify.cursor, Some(8));
+        assert_eq!(verify.target, Some(12));
+        assert_eq!(verify.due, due);
+        // Repeated observations of that same completed scrub are no-ops.
+        verify.attempts = 1;
+        verify.scrub_completed(8, now);
+        assert_eq!(verify.attempts, 1);
+        assert_eq!(verify.target, Some(12));
+    }
+
+    #[test]
+    fn recent_verify_retries_final_page_and_rechecks_high_water() {
+        let now = Instant::now();
+        let mut verify = RecentVerify::new(60_000, 3).unwrap();
+        verify.cursor = Some(4);
+        verify.target = Some(8);
+        for attempt in 1..=3 {
+            assert!(verify.finish_page(true, false, Some(8), now));
+            assert_eq!(verify.attempts, attempt);
+            assert_eq!(verify.cursor, Some(4));
+            assert_eq!(verify.target, Some(8));
+            assert!(!verify.ready(now));
+            assert!(verify.ready(now + Duration::from_secs(60)));
+        }
+        assert!(!verify.finish_page(true, false, Some(8), now));
+        assert_eq!(verify.cursor, Some(8));
+        assert!(verify.target.is_none());
+        assert_eq!(verify.attempts, 0);
+        // The scheduler must look again for writes beyond the finished target.
+        assert_eq!(verify.due, Some(now));
     }
 
     #[test]

@@ -109,7 +109,8 @@ fn read_back_sorted(
 /// `every` follows the same policy as the write path: the first extent on
 /// each device is always covered, so corruption affecting the sampled writes is
 /// detected before publication, while a sequential write
-/// does not pay a second full pass over everything it just wrote.
+/// does not pay a second full pass over everything it just wrote. A zero
+/// stride skips readback, never the per-device durability barrier.
 pub(super) fn verify_pending(
     backend: &dyn StorageBackend,
     payloads: &[PendingPayload],
@@ -122,18 +123,23 @@ pub(super) fn verify_pending(
             .or_default()
             .push((p.offset, p.length, &p.bytes));
     }
+    let persist = |disk: &String, batch: &[(u64, u64, &[u8])]| {
+        if every == 0 {
+            backend.flush_device(disk)
+        } else {
+            verify_batch_sampled(backend, disk, batch, every)
+        }
+    };
     if batches.len() <= 1 {
         for (disk, batch) in batches {
-            verify_batch_sampled(backend, disk, &batch, every)?;
+            persist(disk, &batch)?;
         }
         return Ok(());
     }
     std::thread::scope(|scope| {
         let jobs = batches
             .into_iter()
-            .map(|(disk, batch)| {
-                scope.spawn(move || verify_batch_sampled(backend, disk, &batch, every))
-            })
+            .map(|(disk, batch)| scope.spawn(move || persist(disk, &batch)))
             .collect::<Vec<_>>();
         let mut first = None;
         for job in jobs {
