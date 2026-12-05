@@ -6,6 +6,7 @@ use crate::acl::nfs4::*;
 use crate::error::{ArgosError, Result};
 use crate::storage::raw::managed_pool::ManagedPool;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 mod autopilot;
 pub(crate) mod control;
@@ -29,6 +30,10 @@ use std::{
 };
 const TTL: Duration = Duration::ZERO;
 const ATTR_TTL: Duration = Duration::from_secs(5);
+/// Background metadata GC waits this many 500 ms ticks after the last
+/// foreground read/write before it may run. A brief gap between reads must
+/// not turn into a multi-second certified metadata commit.
+const MAINTENANCE_QUIET_TICKS: u64 = 20;
 
 fn attribute_ttl(kernel_posix_acl: bool, node: &NamespaceInode) -> Duration {
     // The kernel invalidates attributes after setattr/setxattr and writes.
@@ -86,6 +91,10 @@ struct State {
     next: u64,
     ops: u64,
     activity: u64,
+    /// Incremented by foreground read requests. The deferred maintenance
+    /// worker uses it to yield instead of rewriting metadata while a reader
+    /// is streaming from the pool.
+    read_activity: AtomicU64,
     shutting_down: bool,
     kernel_writeback: bool,
     counters: Arc<parking_lot::Mutex<super::metrics::ManagedMountCounters>>,
@@ -306,6 +315,9 @@ impl DeferredWorker {
             .name("argosfs-deferred-commit".into())
             .spawn(move || {
                 let mut maintenance_tick = 0u64;
+                let mut quiet_ticks = 0u64;
+                let mut last_activity = 0u64;
+                let mut last_read_activity = 0u64;
                 while matches!(
                     receiver.recv_timeout(Duration::from_millis(500)),
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -313,6 +325,18 @@ impl DeferredWorker {
                     let mut s = state.write();
                     if s.shutting_down || s.fs.configuration_fenced() {
                         continue;
+                    }
+                    let activity = s.activity;
+                    let read_activity = s.read_activity.load(Ordering::Relaxed);
+                    let busy = activity != last_activity
+                        || read_activity != last_read_activity
+                        || s.fs.has_pending_metadata();
+                    last_activity = activity;
+                    last_read_activity = read_activity;
+                    if busy {
+                        quiet_ticks = 0;
+                    } else {
+                        quiet_ticks = quiet_ticks.saturating_add(1);
                     }
                     let dirty = s.fs.has_pending_metadata();
                     if dirty {
@@ -322,7 +346,8 @@ impl DeferredWorker {
                         }
                     }
                     maintenance_tick = maintenance_tick.wrapping_add(1);
-                    if maintenance_tick.is_multiple_of(4) {
+                    if quiet_ticks >= MAINTENANCE_QUIET_TICKS && maintenance_tick.is_multiple_of(4)
+                    {
                         if let Err(e) = s.metadata_headroom().and_then(|_| s.fs.maintenance_step())
                         {
                             eprintln!("background metadata maintenance: {e}");
@@ -483,6 +508,7 @@ impl ManagedWritable {
             next: 1,
             ops: 0,
             activity: 0,
+            read_activity: AtomicU64::new(0),
             shutting_down: false,
             kernel_writeback: false,
             counters: Arc::new(parking_lot::Mutex::new(Default::default())),
@@ -1025,6 +1051,7 @@ impl Filesystem for ManagedWritable {
         let state = self.state.clone();
         self.workers.submit(move || {
             let s = state.read();
+            s.read_activity.fetch_add(1, Ordering::Relaxed);
             if s.get(ino, fh, false)
                 .is_none_or(|h| h.flags & libc::O_ACCMODE == libc::O_WRONLY && !s.kernel_writeback)
             {
