@@ -1251,16 +1251,19 @@ impl ManagedObjectGraph {
             jobs.push((index, shard, extent));
         }
         let mut payloads = vec![None; encoding.shards.len()];
+        if data_count.is_none() {
+            // Verification/scrub must inspect every shard. Submit the whole
+            // stripe at once so data and parity reads overlap; splitting them
+            // into two waves doubled the stripe latency.
+            for (index, payload) in self.read_shard_jobs(&jobs) {
+                payloads[index] = payload;
+            }
+            return Ok(payloads);
+        }
         let data_end = data_count.unwrap_or(encoding.shards.len()).min(jobs.len());
         let (data, parity) = jobs.split_at(data_end);
         for (index, payload) in self.read_shard_jobs(data) {
             payloads[index] = payload;
-        }
-        if data_count.is_none() {
-            for (index, payload) in self.read_shard_jobs(parity) {
-                payloads[index] = payload;
-            }
-            return Ok(payloads);
         }
         // A foreground read needs one parity shard per missing data shard,
         // not the whole parity set. Reading all of it turned a single

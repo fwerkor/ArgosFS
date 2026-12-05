@@ -9,6 +9,10 @@ use std::sync::{
 
 type Completion = (usize, Option<Vec<u8>>);
 
+/// Enough workers to keep a normal 5+5/6+5 stripe fully read-parallel while
+/// still bounding process-wide worker count on small hosts.
+const READ_WORKERS: usize = 16;
+
 pub(super) fn read_payload(
     backend: &dyn StorageBackend,
     disk: &crate::backend::DeviceId,
@@ -79,9 +83,9 @@ impl Pool {
     fn new() -> Self {
         // Bound the process-wide thread count independently of FUSE worker
         // count, object count and storage geometry. The queue is bounded too.
-        let (sender, receiver) = mpsc::sync_channel(32);
+        let (sender, receiver) = mpsc::sync_channel(READ_WORKERS * 2);
         let receiver = Arc::new(Mutex::new(receiver));
-        for index in 0..8 {
+        for index in 0..READ_WORKERS {
             let receiver = receiver.clone();
             // On thread creation failure, use the workers that did start.
             // If none did, the disconnected queue falls back to inline I/O.
@@ -102,4 +106,113 @@ impl Pool {
 pub(super) fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     POOL.get_or_init(Pool::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{BackendCapabilities, BackendDeviceInfo, DeviceId, FileBlockBackend};
+    use crate::types::{BackendKind, DiskStatus};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct CountingBackend {
+        inner: Arc<dyn StorageBackend>,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+    }
+
+    impl CountingBackend {
+        fn new(inner: Arc<dyn StorageBackend>) -> Self {
+            Self {
+                inner,
+                active: AtomicUsize::new(0),
+                max_active: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl StorageBackend for CountingBackend {
+        fn backend_kind(&self) -> BackendKind {
+            self.inner.backend_kind()
+        }
+        fn list_devices(&self) -> crate::Result<Vec<BackendDeviceInfo>> {
+            self.inner.list_devices()
+        }
+        fn read_at(&self, id: &DeviceId, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+            self.inner.read_at(id, offset, buf)
+        }
+        fn read_shard_at(&self, id: &DeviceId, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            let result = self.inner.read_shard_at(id, offset, buf);
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            result
+        }
+        fn write_at(&self, id: &DeviceId, offset: u64, data: &[u8]) -> crate::Result<()> {
+            self.inner.write_at(id, offset, data)
+        }
+        fn flush_device(&self, id: &DeviceId) -> crate::Result<()> {
+            self.inner.flush_device(id)
+        }
+        fn flush_all(&self) -> crate::Result<()> {
+            self.inner.flush_all()
+        }
+        fn drop_cache(&self, id: &DeviceId, offset: u64, length: u64) -> crate::Result<()> {
+            self.inner.drop_cache(id, offset, length)
+        }
+        fn capacity(&self, id: &DeviceId) -> crate::Result<u64> {
+            self.inner.capacity(id)
+        }
+        fn device_status(&self, id: &DeviceId) -> crate::Result<DiskStatus> {
+            self.inner.device_status(id)
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    #[test]
+    fn one_stripe_is_read_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member.img");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1024 * 1024)
+            .unwrap();
+        let inner = Arc::new(FileBlockBackend::open_loop(&[path], true).unwrap());
+        let data = vec![0xabu8; 4096];
+        let digest = crate::util::digest_hex(&data);
+        let disk = "disk-0000".to_string();
+        for index in 0..11usize {
+            inner.write_at(&disk, (index * 4096) as u64, &data).unwrap();
+        }
+        let backend = Arc::new(CountingBackend::new(inner));
+        let pool = Pool::new();
+        let (tx, rx) = mpsc::channel();
+        for index in 0..11usize {
+            pool.submit(Job {
+                backend: backend.clone(),
+                disk: disk.clone(),
+                offset: (index * 4096) as u64,
+                size: data.len(),
+                digest: digest.clone(),
+                retries: 0,
+                index,
+                reply: tx.clone(),
+            });
+        }
+        drop(tx);
+        let mut results = Vec::new();
+        for _ in 0..11 {
+            results.push(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert!(results.iter().all(|(_, payload)| payload.is_some()));
+        assert!(
+            backend.max_active.load(Ordering::SeqCst) >= 11,
+            "stripe reads were serialized: max concurrency {}",
+            backend.max_active.load(Ordering::SeqCst)
+        );
+    }
 }
