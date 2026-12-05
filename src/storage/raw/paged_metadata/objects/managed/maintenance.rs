@@ -473,6 +473,7 @@ impl ManagedObjectGraph {
         }
         if !p.scanned {
             let (owners, more) = self.graph.member_placements(&p.disk, p.after, budget)?;
+            let mut requests = Vec::with_capacity(owners.len());
             for owner in owners {
                 let current: Option<Object> = read(&self.graph.tree, id_key(OBJECT, owner.object))?;
                 if let Some(object) = current {
@@ -482,17 +483,16 @@ impl ManagedObjectGraph {
                         }) {
                             return Err(corrupt("member reverse index disagrees with object"));
                         }
-                        let mut layout = p.layout.clone();
-                        layout.tier = object.placement.encoding.storage_class;
-                        self.reencode_object(object.id, &layout)?;
-                        p.migrated = p
-                            .migrated
-                            .checked_add(1)
-                            .ok_or_else(|| corrupt("evacuation counter overflow"))?;
+                        requests.push((object.id, object.placement.revision));
                     }
                 }
                 p.after = Some(owner.extent.offset);
             }
+            let migrated = self.reencode_objects(&requests, &p.layout)?;
+            p.migrated = p
+                .migrated
+                .checked_add(migrated as u64)
+                .ok_or_else(|| corrupt("evacuation counter overflow"))?;
             p.scanned = !more;
         }
         if p.scanned {

@@ -152,6 +152,7 @@ pub(crate) struct FaultBackend {
     reads: Mutex<BTreeMap<(String, u64), usize>>,
     read_calls: std::sync::atomic::AtomicUsize,
     flush_calls: std::sync::atomic::AtomicUsize,
+    write_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl FaultBackend {
@@ -165,7 +166,15 @@ impl FaultBackend {
             reads: Mutex::new(BTreeMap::new()),
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             flush_calls: std::sync::atomic::AtomicUsize::new(0),
+            write_bytes: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+    pub(crate) fn write_bytes(&self) -> usize {
+        self.write_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub(crate) fn reset_write_bytes(&self) {
+        self.write_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
     pub(crate) fn set_errno_offline(&self, disk: &str, offline: bool) {
         if offline {
@@ -207,6 +216,8 @@ impl StorageBackend for FaultBackend {
     }
     fn write_at(&self, id: &DeviceId, offset: u64, data: &[u8]) -> Result<()> {
         self.check(id)?;
+        self.write_bytes
+            .fetch_add(data.len(), std::sync::atomic::Ordering::Relaxed);
         if self
             .payload_outage
             .lock()

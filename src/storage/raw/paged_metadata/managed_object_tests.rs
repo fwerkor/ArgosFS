@@ -1912,6 +1912,74 @@ fn managed_member_evacuation_persists_exclusion_and_moves_historical_data() {
 }
 
 #[test]
+fn managed_evacuation_batches_objects_into_one_certified_transaction() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 256);
+    let fault = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(fault.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let old = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let new = ObjectLayout {
+        devices: vec!["disk-0001".into(), "disk-0002".into()],
+        ..old.clone()
+    };
+    let id = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    for block in 0..8u64 {
+        fs.write_at(
+            "live",
+            id,
+            block * 65536,
+            format!("block-{block}").as_bytes(),
+            &old,
+        )
+        .unwrap();
+    }
+    fs.start_evacuation("disk-0000", new.clone()).unwrap();
+    fault.reset_write_bytes();
+    let before = fs.txid();
+    let progress = fs.evacuation_step(4).unwrap();
+    let committed = fs.txid() - before;
+    eprintln!(
+        "batched evacuation wrote {} bytes for four objects",
+        fault.write_bytes()
+    );
+    assert!(fault.write_bytes() < 16 * 1024 * 1024);
+    assert_eq!(progress.migrated, 4);
+    // One transaction for the four object relocations and one for the
+    // progress cursor. The old per-object path needed four relocations plus
+    // the cursor.
+    assert_eq!(
+        committed, 2,
+        "evacuation did not batch its metadata commits"
+    );
+    for _ in 0..8 {
+        if fs.evacuation_step(4).unwrap().complete {
+            break;
+        }
+    }
+    assert!(fs.evacuation_progress().unwrap().unwrap().complete);
+    for block in 0..8u64 {
+        assert_eq!(
+            fs.read_at("live", id, block * 65536, 7).unwrap(),
+            format!("block-{block}").as_bytes()
+        );
+    }
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_encrypted_snapshot_epochs_and_rekey_survive_reopen() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
