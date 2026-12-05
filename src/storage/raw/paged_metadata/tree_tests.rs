@@ -700,6 +700,61 @@ fn certified_damaged_allocator_member_is_rebuilt_before_mutation() {
 }
 
 #[test]
+fn certified_repair_rebuilds_source_before_unrooted_replicas() {
+    let (_dir, backend, arenas) = fixture(5, 512);
+    let key = TypedKey::new(1, b"data").unwrap();
+    let mut tree = TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![1; 12000]))]))
+        .unwrap();
+    tree.commit(&TypedChanges::from([(key.clone(), Some(vec![2; 12000]))]))
+        .unwrap();
+    let identity = tree.current;
+    let source = tree
+        .members
+        .iter()
+        .find(|member| member.arena.disk_id == "disk-0004")
+        .unwrap();
+    let slot = source.root_slot(identity).unwrap();
+    let source_arena = source.arena.clone();
+    let source_other = source_arena.offset + ((1 - slot) as u64) * PAGE_SIZE as u64;
+    drop(tree);
+
+    // Leave the latest root only on the last configured member. Remove that
+    // member's alternate retained root too, so it is readable but not yet
+    // allocator-paired. The other members keep their certificates as member
+    // evidence but lose both logical roots.
+    for arena in &arenas {
+        if arena.disk_id != source_arena.disk_id {
+            backend
+                .write_at(&arena.disk_id, arena.offset, &vec![0; 2 * PAGE_SIZE])
+                .unwrap();
+            backend.flush_device(&arena.disk_id).unwrap();
+        }
+    }
+    backend
+        .write_at(&source_arena.disk_id, source_other, &vec![0; PAGE_SIZE])
+        .unwrap();
+    backend.flush_device(&source_arena.disk_id).unwrap();
+
+    let mut tree = TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap();
+    assert_eq!(tree.current, identity);
+    let source = tree
+        .members
+        .iter()
+        .find(|member| member.arena.disk_id == "disk-0004")
+        .unwrap();
+    assert!(!source.paired(slot), "fixture must start unpaired");
+    assert!(source.allocator_healthy());
+
+    // Repairs must establish a verified source before trying members that
+    // need one, regardless of configured member order.
+    let report = tree.repair_stale().unwrap();
+    assert!(report.values().all(|result| result.is_ok()), "{report:?}");
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    assert_eq!(tree.get(key).unwrap(), Some(vec![2; 12000]));
+}
+
+#[test]
 fn certified_corrupt_allocator_does_not_permit_unsafe_writes() {
     let (_dir, backend, arenas) = fixture(3, 128);
     let key = TypedKey::new(1, b"data").unwrap();

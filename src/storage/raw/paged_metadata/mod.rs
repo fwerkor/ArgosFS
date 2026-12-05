@@ -1774,7 +1774,25 @@ impl<K: TreeKey> MetadataTree<K> {
                 "latest certified metadata root has no verified repair source",
             ));
         }
-        for index in 0..self.members.len() {
+        // Rebuild replicas that already hold the latest root and have a
+        // usable allocator first. They can restore their own pairing without
+        // a peer, and become the verified source that the remaining replicas
+        // need regardless of their configured member order.
+        let mut repair_order: Vec<usize> = (0..self.members.len())
+            .filter(|index| !unreadable.contains(index))
+            .collect();
+        repair_order.sort_by_key(|&index| {
+            let member = &self.members[index];
+            match (
+                member.root_slot(self.current).is_some(),
+                member.allocator_healthy(),
+            ) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, _) => 2,
+            }
+        });
+        for index in repair_order {
             if unreadable.contains(&index) {
                 continue;
             }
