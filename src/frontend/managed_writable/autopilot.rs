@@ -48,6 +48,8 @@ impl Worker {
         {
             let s = state.read();
             scheduler.last_activity = s.activity;
+            scheduler.last_read_activity =
+                s.read_activity.load(std::sync::atomic::Ordering::Relaxed);
             if let (Some(verify), MountedFilesystem::Pool(pool)) =
                 (&mut scheduler.recent_verify, &s.fs)
             {
@@ -333,6 +335,7 @@ struct Scheduler {
     next_dedup: Instant,
     next_tier: Instant,
     last_activity: u64,
+    last_read_activity: u64,
     dedup_activity: Option<u64>,
     dedup: Option<OnlineDedup>,
     tier: Option<OnlineTier>,
@@ -360,6 +363,7 @@ impl Scheduler {
             next_dedup: now + OBSERVE_INTERVAL,
             next_tier: now + OBSERVE_INTERVAL,
             last_activity: 0,
+            last_read_activity: 0,
             dedup_activity: None,
             dedup: None,
             tier: None,
@@ -462,8 +466,14 @@ impl Scheduler {
             return Ok(());
         }
         let activity = state.activity;
-        let busy = activity != self.last_activity || state.fs.has_pending_metadata();
+        let read_activity = state
+            .read_activity
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let busy = activity != self.last_activity
+            || read_activity != self.last_read_activity
+            || state.fs.has_pending_metadata();
         self.last_activity = activity;
+        self.last_read_activity = read_activity;
         if busy {
             if let Some(verify) = &mut self.recent_verify {
                 if verify.cursor.is_none() {
