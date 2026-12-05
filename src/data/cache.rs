@@ -13,6 +13,12 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+/// Default bounded in-memory tier for a mounted pool.
+pub(crate) const DEFAULT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+/// Default disposable on-disk tier. The mount path still honors
+/// `ARGOSFS_L2_CACHE_BYTES` and `ARGOSFS_DISABLE_L2_CACHE`.
+pub(crate) const DEFAULT_L2_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Base directory for raw-device L2 caches. Root uses `/var/cache/argosfs/blocks`;
 /// unprivileged pools use the user's cache directory.
 pub(crate) fn default_raw_cache_base() -> PathBuf {
@@ -32,6 +38,27 @@ pub(crate) fn loop_cache_base(paths: &[PathBuf]) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     root.push(".argosfs-block-cache");
     root
+}
+
+/// Directory holding one pool's decoded-block cache.
+///
+/// `ARGOSFS_BLOCK_CACHE_DIR` names the base directory and takes precedence for
+/// every backend. Raw and host pools use the system/user cache base; loop
+/// images keep a colocated cache next to the images.
+pub(crate) fn block_cache_root(
+    pool_uuid: &str,
+    backend: crate::types::BackendKind,
+    paths: &[PathBuf],
+) -> PathBuf {
+    if let Some(root) = std::env::var_os("ARGOSFS_BLOCK_CACHE_DIR") {
+        return PathBuf::from(root).join(pool_uuid);
+    }
+    match backend {
+        crate::types::BackendKind::LoopBlock => loop_cache_base(paths).join(pool_uuid),
+        crate::types::BackendKind::RawBlock | crate::types::BackendKind::Host => {
+            default_raw_cache_base().join(pool_uuid)
+        }
+    }
 }
 
 pub(crate) fn raw_block_cache_base(uid: u32, xdg: Option<&Path>, home: Option<&Path>) -> PathBuf {
@@ -77,6 +104,9 @@ impl MemoryItem {
         }
         // Existing pools may use SHA-256 block hashes. Compute the legacy
         // digest at most once; a mismatched request is still invalidated.
+        // v3 tags SHA-256 object digests as `sha256:<hex>`, while legacy
+        // v2 callers passed bare hex, so accept both spellings.
+        let expected = expected.strip_prefix("sha256:").unwrap_or(expected);
         self.legacy_sha256
             .get_or_insert_with(|| digest_hex(&self.data))
             == expected
@@ -610,6 +640,8 @@ impl BlockCache {
         let inner = self.inner.lock();
         let total = inner.hits + inner.misses + inner.l2_hits;
         BTreeMap::from([
+            ("memory_limit".to_string(), json!(self.memory_limit)),
+            ("l2_limit".to_string(), json!(self.l2_limit)),
             ("memory_items".to_string(), json!(inner.items.len())),
             ("memory_bytes".to_string(), json!(inner.bytes)),
             ("hits".to_string(), json!(inner.hits)),

@@ -359,6 +359,111 @@ fn managed_foreground_reads_skip_healthy_parity_but_recover_damaged_data() {
 }
 
 #[test]
+fn verified_decoded_cache_serves_repeat_reads_without_card_io() {
+    use super::super::objects::ObjectLayout;
+    let cache_dir = tempfile::tempdir().unwrap();
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 32);
+    let fault = Arc::new(FaultBackend::new(backend.clone()));
+    let mut graph = ManagedObjectGraph::initialize(
+        TypedMetadata::format(fault.clone(), POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let data = vec![0x42; 32_769];
+    graph.write_plain("live", key(0), &data, &layout).unwrap();
+    let extents = graph
+        .resolve("live", key(0))
+        .unwrap()
+        .unwrap()
+        .placement
+        .encoding
+        .shards
+        .iter()
+        .map(|shard| match shard.location.as_ref().unwrap() {
+            ShardLocation::RawExtent(extent) => extent.clone(),
+            _ => panic!("expected raw extent"),
+        })
+        .collect::<Vec<_>>();
+    // Zero RAM, so every repeat read must be served by the persistent tier.
+    graph.set_block_cache(Arc::new(crate::cache::BlockCache::new(
+        cache_dir.path(),
+        0,
+        1024 * 1024,
+    )));
+    fault.reads.lock().clear();
+    assert_eq!(graph.read_plain("live", key(0)).unwrap().unwrap(), data);
+    assert_eq!(
+        graph.block_cache_stats().unwrap()["l2_writes"]
+            .as_u64()
+            .unwrap(),
+        1
+    );
+    fault.reads.lock().clear();
+    assert_eq!(graph.read_plain("live", key(0)).unwrap().unwrap(), data);
+    assert_eq!(graph.read_plain("live", key(0)).unwrap().unwrap(), data);
+    let reads = fault.reads.lock();
+    for extent in &extents {
+        for page in (extent.offset..extent.offset + extent.length).step_by(4096) {
+            assert!(
+                !reads.contains_key(&(extent.disk_id.clone(), page)),
+                "a verified cached block was read from the cards again"
+            );
+        }
+    }
+    drop(reads);
+    let stats = graph.block_cache_stats().unwrap();
+    assert!(stats["l2_hits"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn enabling_encryption_purges_and_detaches_the_decoded_cache() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 8);
+    let mut graph = ManagedObjectGraph::initialize(
+        TypedMetadata::format(backend, POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let data = vec![0x33; BLOCK as usize];
+    let layout = super::super::objects::ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    graph.write_plain("live", key(0), &data, &layout).unwrap();
+    graph.set_block_cache(Arc::new(crate::cache::BlockCache::new(
+        cache_dir.path(),
+        0,
+        1024 * 1024,
+    )));
+    assert_eq!(graph.read_plain("live", key(0)).unwrap().unwrap(), data);
+    assert!(
+        graph.block_cache_stats().unwrap()["l2_writes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    graph.enable_encryption("cache purge test").unwrap();
+    assert!(graph.block_cache_stats().is_none());
+    assert_eq!(
+        std::fs::read_dir(cache_dir.path()).unwrap().count(),
+        0,
+        "plaintext cache entries survived the encryption boundary"
+    );
+}
+
+#[test]
 fn degraded_foreground_read_uses_only_one_parity_shard_per_missing_data_shard() {
     use super::super::objects::ObjectLayout;
     let (_dir, backend, arenas, regions) = fixture_managed(6, 32);

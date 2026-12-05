@@ -299,6 +299,12 @@ impl ManagedObjectGraph {
             registry.registered_txid = Some(self.graph.tree.txid().saturating_add(1));
         }
         registry.validate()?;
+        // Publishing the key registry makes the plaintext tier unreachable.
+        // Purge before the commit so a failed purge cannot leave decoded
+        // plaintext behind with encryption published.
+        if let Some(cache) = self.block_cache.take() {
+            cache.clear()?;
+        }
         let mut tx = edit::Edit::new(&self.graph.tree)?;
         tx.put(registry_key(), &registry)?;
         let changes = tx.finish()?;

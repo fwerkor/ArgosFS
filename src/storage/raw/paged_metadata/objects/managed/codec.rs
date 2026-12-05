@@ -714,14 +714,33 @@ impl ManagedObjectGraph {
         if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
             return Err(corrupt("object identity mismatch"));
         }
+        let epoch = encoding_epoch(encoding)?;
+        if epoch.is_none() && self.active_key_epoch()?.is_some() {
+            return Err(corrupt("plaintext object in encrypted graph"));
+        }
+        // Key by immutable object identity *and* its authenticated digest. A
+        // rewritten block gets a new object id, and even a reused id can never
+        // return bytes that do not match the mapping's current digest.
+        let cache_key = self
+            .block_cache
+            .as_ref()
+            .map(|_| format!("object:{}:{}", object.id, object.digest));
+        if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
+            if epoch.is_some() {
+                // Encrypted reads bypass both tiers and purge any plaintext
+                // admitted before an encryption transition.
+                cache.remove(key);
+            } else if let Some(data) = cache.get(key, Some(&object.digest)) {
+                if usize::try_from(object.length).ok() == Some(data.len()) {
+                    return Ok(Some(data));
+                }
+                cache.remove(key);
+            }
+        }
         let mut shards = self.read_shards_mode(encoding, Some(k))?;
-        if shards[..k].iter().all(Option::is_some) {
+        let data = if shards[..k].iter().all(Option::is_some) {
             // read_shards_mode has already authenticated the data shard hashes.
             // Still verify the complete decoded object's digest and AEAD tag.
-            let epoch = encoding_epoch(encoding)?;
-            if epoch.is_none() && self.active_key_epoch()?.is_some() {
-                return Err(corrupt("plaintext object in encrypted graph"));
-            }
             let cipher = epoch
                 .map(|epoch| self.cipher(object.id, epoch))
                 .transpose()?;
@@ -737,18 +756,25 @@ impl ManagedObjectGraph {
                         "identity payload digest or size mismatch".into(),
                     ));
                 }
-                return Ok(Some(data));
+                data
+            } else {
+                shards.truncate(k);
+                decode_data(
+                    encoding,
+                    shards.into_iter().map(Option::unwrap).collect(),
+                    cipher.as_ref(),
+                )?
             }
-            shards.truncate(k);
-            return decode_data(
-                encoding,
-                shards.into_iter().map(Option::unwrap).collect(),
-                cipher.as_ref(),
-            )
-            .map(Some);
+        } else {
+            self.decode_object_data(object.id, encoding, shards)?
+        };
+        if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
+            // `data` has passed the full-object digest/AEAD checks above.
+            if epoch.is_none() {
+                let _ = cache.put(key, &data);
+            }
         }
-        self.decode_object_data(object.id, encoding, shards)
-            .map(Some)
+        Ok(Some(data))
     }
     pub(super) fn reencode_data(
         &mut self,

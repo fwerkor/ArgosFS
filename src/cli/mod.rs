@@ -1207,6 +1207,42 @@ fn load_autopilot_policy(root: &Path, requested: Option<&Path>) -> Result<Autopi
     Ok(AutopilotPolicy::load_optional_json(&default_path)?.unwrap_or_default())
 }
 
+/// Configure the bounded verified-block cache and metadata point cache for a
+/// mounted or CLI-opened pool. The block cache is plaintext-only; encrypted
+/// pools clear any stale directory and never consult the tier.
+fn attach_read_caches(
+    pool: &mut crate::storage::raw::managed_pool::ManagedPool,
+    backend: BackendKind,
+    paths: &[PathBuf],
+) -> Result<()> {
+    if let Some(bytes) = std::env::var("ARGOSFS_METADATA_CACHE_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|bytes| *bytes > 0)
+    {
+        pool.fs.set_metadata_cache_budget(bytes);
+    }
+    if std::env::var_os("ARGOSFS_DISABLE_BLOCK_CACHE").is_some() {
+        return Ok(());
+    }
+    let root = crate::cache::block_cache_root(&pool.pool_uuid.to_string(), backend, paths);
+    let memory_limit = std::env::var("ARGOSFS_MEMORY_CACHE_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(crate::cache::DEFAULT_MEMORY_LIMIT);
+    let cache = std::sync::Arc::new(crate::cache::BlockCache::new_async(
+        root,
+        memory_limit,
+        crate::cache::DEFAULT_L2_LIMIT,
+    ));
+    if pool.fs.active_key_epoch()?.is_some() {
+        cache.clear()?;
+        return Ok(());
+    }
+    pool.fs.set_block_cache(cache);
+    Ok(())
+}
+
 fn backend_paths(
     backend: BackendKind,
     images: Vec<PathBuf>,

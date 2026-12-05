@@ -43,6 +43,7 @@ impl Selector {
             pool.fs
                 .unlock_epoch(epoch.parse()?, pass.trim_end_matches(['\r', '\n']))?;
         }
+        attach_read_caches(&mut pool, kind, paths)?;
         Ok(pool)
     }
 }
