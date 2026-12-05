@@ -395,6 +395,19 @@ impl ManagedFilesystem {
     ) -> crate::storage::raw::paged_metadata::objects::WriteVerification {
         self.inner.write_verification()
     }
+    /// Attach the verified decoded-block cache. The mount path passes a bounded
+    /// RAM + disposable L2 cache; offline handles leave it unset.
+    pub fn set_block_cache(&mut self, cache: std::sync::Arc<crate::cache::BlockCache>) {
+        self.inner.set_block_cache(cache);
+    }
+    pub fn clear_block_cache(&self) -> Result<()> {
+        self.inner.clear_block_cache()
+    }
+    pub fn block_cache_stats(
+        &self,
+    ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+        self.inner.block_cache_stats()
+    }
 
     pub(crate) fn performance_metrics(
         &self,

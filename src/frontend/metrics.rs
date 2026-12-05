@@ -370,6 +370,38 @@ pub(crate) fn render_managed(fs: &ManagedFilesystem, include_tiers: bool) -> Res
             );
         }
     }
+    // Bounded point cache for object/mapping records. A warm read still pays
+    // a card round trip for every mapping that misses this cache.
+    let metadata = fs.metadata_cache_info();
+    for (name, value) in [
+        ("entries", metadata.entries as f64),
+        ("charged_bytes", metadata.charged_bytes as f64),
+        ("budget_bytes", metadata.budget_bytes as f64),
+        ("hits", metadata.hits as f64),
+        ("misses", metadata.misses as f64),
+    ] {
+        emitter.metric(
+            &format!("argosfs_metadata_cache_{name}"),
+            "Bounded metadata point-cache gauges and counters",
+            value,
+            &[],
+        );
+    }
+    // Verified decoded-block cache. These counters make a warm-read fix
+    // observable before and after the physical-read measurement.
+    if let Some(stats) = fs.block_cache_stats() {
+        for (name, value) in stats {
+            let Some(value) = value.as_f64() else {
+                continue;
+            };
+            emitter.metric(
+                &format!("argosfs_block_cache_{name}"),
+                "Verified decoded-block cache counters and gauges",
+                value,
+                &[],
+            );
+        }
+    }
     out.push_str(&render_performance_metrics(&fs.performance_metrics()));
     Ok(out)
 }

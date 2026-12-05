@@ -46,6 +46,7 @@ pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Re
     {
         unlock_from_environment(&mut pool)?;
     }
+    attach_read_caches(&mut pool, backend, &paths)?;
     Ok(pool)
 }
 

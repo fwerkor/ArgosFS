@@ -255,6 +255,18 @@ fn range_hit_legacy_sha256_and_digest_mismatch_are_checked() {
 }
 
 #[test]
+fn tagged_sha256_object_digest_hits_the_legacy_sha256_bytes() {
+    let dir = tempdir().unwrap();
+    let cache = BlockCache::new(dir.path(), 4096, 0);
+    cache.put("key", b"trusted-data").unwrap();
+    let tagged = format!("sha256:{}", digest_hex(b"trusted-data"));
+    assert_eq!(
+        cache.get("key", Some(&tagged)),
+        Some(b"trusted-data".to_vec())
+    );
+}
+
+#[test]
 fn l2_range_hit_promotes_without_trusting_damaged_l2_content() {
     let dir = tempdir().unwrap();
     let writer = BlockCache::new(dir.path(), 0, 128 * 1024);

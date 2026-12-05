@@ -296,6 +296,9 @@ pub struct ManagedObjectGraph {
     write_verification: WriteVerification,
     read_retries: usize,
     metrics: Arc<PerformanceMetrics>,
+    /// Verified decoded plaintext. Only attached for plaintext pools; encrypted
+    /// object reads and pool encryption transitions bypass or purge it.
+    block_cache: Option<Arc<crate::cache::BlockCache>>,
 }
 
 impl ManagedObjectGraph {
@@ -348,6 +351,7 @@ impl ManagedObjectGraph {
                 .map(|r| (r.disk_id.clone(), r))
                 .collect(),
             metrics,
+            block_cache: None,
         })
     }
 
@@ -422,11 +426,31 @@ impl ManagedObjectGraph {
                 .map(|r| (r.disk_id.clone(), r))
                 .collect(),
             metrics,
+            block_cache: None,
         })
     }
 
     pub(crate) fn metrics(&self) -> Arc<PerformanceMetrics> {
         self.metrics.clone()
+    }
+
+    /// Attach a bounded decoded-block cache to a plaintext pool. Cached bytes
+    /// are admitted only after `read_plain` authenticates the whole object.
+    pub fn set_block_cache(&mut self, cache: Arc<crate::cache::BlockCache>) {
+        self.block_cache = Some(cache);
+    }
+
+    /// Drop every cached plaintext block. Called before an encryption
+    /// transition so old decoded data cannot outlive the plaintext graph.
+    pub fn clear_block_cache(&self) -> Result<()> {
+        if let Some(cache) = &self.block_cache {
+            cache.clear()?;
+        }
+        Ok(())
+    }
+
+    pub fn block_cache_stats(&self) -> Option<BTreeMap<String, serde_json::Value>> {
+        self.block_cache.as_ref().map(|cache| cache.stats())
     }
 
     pub fn set_write_verification(&mut self, verification: WriteVerification) {
