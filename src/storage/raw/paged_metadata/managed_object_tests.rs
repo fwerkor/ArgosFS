@@ -1980,6 +1980,36 @@ fn managed_evacuation_batches_objects_into_one_certified_transaction() {
 }
 
 #[test]
+fn managed_object_pages_allow_large_scrub_batches() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 256);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let id = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    for block in 0..80u64 {
+        fs.write_at("live", id, block * 65536, b"payload", &layout)
+            .unwrap();
+    }
+    let (objects, more) = fs.objects_page(None, 128).unwrap();
+    assert_eq!(objects.len(), 80);
+    assert!(!more);
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_encrypted_snapshot_epochs_and_rekey_survive_reopen() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(3, 128);

@@ -88,8 +88,8 @@ impl ManagedObjectGraph {
     /// Ordered bounded object iteration. A cursor is the last processed
     /// object ID, not a view-specific offset. New IDs are monotonic.
     pub fn objects_page(&self, after: Option<u64>, budget: usize) -> Result<(Vec<Object>, bool)> {
-        if !(1..=64).contains(&budget) {
-            return Err(invalid("object maintenance budget must be 1..64"));
+        if !(1..=1024).contains(&budget) {
+            return Err(invalid("object maintenance budget must be 1..1024"));
         }
         let mut window = prefix_window(key(OBJECT, b""), budget);
         if let Some(id) = after {
