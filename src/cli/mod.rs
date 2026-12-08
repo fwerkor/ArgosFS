@@ -303,24 +303,10 @@ pub fn run() -> Result<()> {
                     json!({"disk_id":old,"epoch":pool.metadata_epoch(),"objects":report.objects})
                 );
             } else {
-                if pool.available.len() != pool.layout.devices.len() {
-                    bail!("replacement of a present member requires complete membership");
-                }
-                let before = pool.available.clone();
-                let k = u32::try_from(pool.layout.data_shards)?;
-                let m = u32::try_from(pool.layout.parity_shards)?;
-                let mut pool = pool.reconfigure(&[new], &[], k + 1, m, None)?;
-                let new_id = pool
-                    .available
-                    .iter()
-                    .find(|id| !before.contains(id))
-                    .context("replacement member missing")?
-                    .clone();
-                let migrated = production::evacuate(&mut pool, &old)?;
-                let pool = pool.reconfigure(&[], std::slice::from_ref(&old), k, m, None)?;
+                let (pool, report) = pool.replace_present(&old, new)?;
                 println!(
                     "{}",
-                    json!({"old_disk_id":old,"new_disk_id":new_id,"migrated_objects":migrated,"epoch":pool.metadata_epoch()})
+                    json!({"disk_id":old,"epoch":pool.metadata_epoch(),"objects":report.objects})
                 );
             }
         }

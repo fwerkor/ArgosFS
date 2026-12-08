@@ -1744,6 +1744,69 @@ impl<K: TreeKey> MetadataTree<K> {
         Ok(())
     }
 
+    /// Rebuild one member's complete metadata replica from a verified source
+    /// into a blank device that occupies the same logical slot. The old and
+    /// new device may share the same disk ID, so the source and destination
+    /// are deliberately separate backends. This does not alter the logical
+    /// root, the member set, or the metadata arena geometry.
+    pub(super) fn rebuild_replica(
+        &self,
+        target_disk: &str,
+        target_arena: Arena,
+        source_disk: Option<&str>,
+        source_backend: &dyn StorageBackend,
+        target_backend: &dyn StorageBackend,
+    ) -> Result<CommitIo> {
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "paged metadata writer must reopen".into(),
+            ));
+        }
+        if target_arena.disk_id != target_disk {
+            return Err(wire::corrupt("replacement arena identity mismatch"));
+        }
+        let source = match source_disk {
+            Some(id) => self
+                .members
+                .iter()
+                .find(|member| member.arena.disk_id == id)
+                .ok_or_else(|| wire::corrupt("replacement source member is absent"))?,
+            None => self
+                .members
+                .iter()
+                .find(|member| member.arena.disk_id != target_disk)
+                .ok_or_else(|| wire::corrupt("replacement has no verified metadata source"))?,
+        };
+        let source_slot = source
+            .root_slot(self.current)
+            .ok_or_else(|| wire::corrupt("replacement source lacks the selected root"))?;
+        if K::PERSISTENT_ALLOCATOR && !(source.paired(source_slot) && source.allocator_healthy()) {
+            return Err(wire::corrupt(
+                "replacement source metadata allocator is not verified",
+            ));
+        }
+        let mut target = Member::<K>::open(target_backend, target_arena, self.namespace, false)?;
+        // A retry after a failed source scan must not inherit a partially
+        // published root. The new device is blank by preflight, so this is
+        // only meaningful for the fallback path.
+        target.reset_recovery_roots(target_backend)?;
+        let mut plan =
+            target.prepare_repair_from(target_backend, source_backend, source, source_slot)?;
+        if plan.root.identity() != self.current {
+            return Err(wire::corrupt(
+                "replacement changed the logical metadata root",
+            ));
+        }
+        let slot = plan.slot;
+        target.stage_body(target_backend, &mut plan)?;
+        let io = target.publish(target_backend, self.namespace, plan)?;
+        target.certify_slot(target_backend, self.namespace, self.current, slot)?;
+        Ok(CommitIo {
+            pages_read: io.pages_read.saturating_add(1),
+            pages_written: io.pages_written.saturating_add(1),
+        })
+    }
+
     /// Resynchronize verified but stale configured members from the selected
     /// root. Full graph copy is a recovery operation, never a steady-state
     /// commit. An ambiguous repair publication excludes that member until
