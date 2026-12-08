@@ -496,6 +496,48 @@ must have an intact matching vote to bound its epoch; simultaneous
 unbounded damage fails closed. Tests exercise both cases and subsequent
 configuration changes.
 
+## Erasure-coded metadata (experimental)
+
+A new pool can opt into pool-wide erasure-coded bulk metadata with
+`--ec-metadata` (or `managed mkfs --ec-metadata`). The format is marked by
+`REQUIRED_FEATURE_MANAGED_EC_METADATA`; older binaries reject it instead of
+treating EC shards as a full replica.
+
+The logical metadata arena differs from the v3 per-member replica model:
+
+- there is one logical metadata tree for the pool;
+- its 4 KiB pages remain the existing authenticated page format;
+- consecutive pages are packed into one physical block whose size is the
+  pool's data block size (64 KiB by default);
+- each block is encoded with the same `RsCodec` and `k+m` geometry as data;
+- one shard is stored on each member in the physical metadata region;
+- the logical arena is fully addressed by its shard banks, so there is no
+  append-only per-member metadata tail to grow or compact.
+
+Each logical block has two shard banks and a generation number in the shard
+header. A write goes to the alternate bank with the next generation, so a torn
+or lost block write cannot destroy the previous generation that an older
+retained root may still reference. A read selects the newest generation with
+at least `k` verifiable shards and reconstructs the block when some members are
+missing or a shard fails its digest. Every shard header carries the logical
+block digest, its own shard digest, the pool UUID, block index, geometry and
+generation. Unwritten blocks read as zeros; a non-zero block with no
+reconstructible generation is an error, not a silent zero-fill.
+
+Data reads and writes continue to use the existing object graph and data
+layout. The physical members available for data are tracked separately from
+the single logical metadata member, so a degraded EC pool still knows which
+data shards are reachable.
+
+Slot replacement works without re-encoding unrelated blocks. A present member
+copies its metadata shard region and rebuilds its data shards in the existing
+slot. A missing member scans the current metadata generations, reconstructs
+each block from the surviving shards, and writes only that member's shard.
+Initial limitations: `k`/`m` reshape, add/remove/compact and metadata extension
+are rejected on EC pools. Metadata scrub/repair reporting is not yet split
+into block-level counters; metadata reads reconstruct damaged blocks on
+demand.
+
 ## Missing-member replacement
 
 A scrub over a subset of the devices is not a replacement: each certified

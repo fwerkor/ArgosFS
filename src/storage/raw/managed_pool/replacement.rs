@@ -49,6 +49,11 @@ impl ManagedPool {
         &mut self,
         replacements: Vec<(String, PathBuf)>,
     ) -> Result<ReplacementReport> {
+        if self.uses_ec_metadata() {
+            return Err(bad(
+                "mounted replacement is not supported on EC metadata pools; unmount and use the offline command",
+            ));
+        }
         self.fs.check_layout_transition()?;
         let result = self.replace_missing_staged_inner(replacements);
         if result.is_err() {
@@ -163,6 +168,11 @@ impl ManagedPool {
         super::segmented::plan_vote_storage(&mut next, 0)?;
         if next.regions != self.epoch.regions {
             if mode == SlotReplaceMode::Missing {
+                if self.uses_ec_metadata() {
+                    return Err(bad(
+                        "EC metadata replacement cannot reserve a new vote slot while degraded",
+                    ));
+                }
                 // A degraded pool cannot commit a new live data geometry
                 // before publication. Large descriptors still need the
                 // established staged path, which is rare for an in-place
@@ -188,35 +198,60 @@ impl ManagedPool {
         }
         let destination_meta = super::segmented::wrap(destination_io.clone(), &next.segments);
         let source_backend = self.fs.metadata_backend();
+        let ec_metadata = self.uses_ec_metadata();
+        let physical_source = ec_metadata.then(|| self.io.select(&self.backend));
+        let available = self.available.iter().cloned().collect::<BTreeSet<_>>();
         let mut report = ReplacementReport::default();
         for id in &ids {
-            let arena = next
-                .active
-                .iter()
-                .find(|arena| &arena.disk_id == id)
-                .cloned()
-                .ok_or_else(|| bad("replacement arena is missing"))?;
-            let source = (mode == SlotReplaceMode::Present).then_some(id.as_str());
-            if let Err(first) = self.fs.rebuild_replica_metadata(
-                id,
-                arena.clone(),
-                source,
-                &*source_backend,
-                &*destination_meta,
-            ) {
-                if mode != SlotReplaceMode::Present {
-                    return Err(first);
+            if ec_metadata {
+                let source = physical_source
+                    .as_ref()
+                    .ok_or_else(|| bad("replacement physical source is missing"))?;
+                if mode == SlotReplaceMode::Present {
+                    let layout = self
+                        .epoch
+                        .segments
+                        .iter()
+                        .find(|layout| &layout.disk_id == id)
+                        .ok_or_else(|| bad("replacement metadata layout is missing"))?;
+                    copy_ec_metadata_member(&**source, &*destination_io, id, layout)?;
+                } else {
+                    let ec = super::ec_metadata::EcMetadataBackend::open(
+                        source.clone(),
+                        &self.epoch,
+                        &available,
+                    )?;
+                    ec.rebuild_missing_member(id, &*destination_io)?;
                 }
-                // A present old device can expose the logical tree head but
-                // still fail deeper reads. Fall back to any verified current
-                // peer; the replacement target is reset by the rebuild.
-                self.fs.rebuild_replica_metadata(
+            } else {
+                let arena = next
+                    .active
+                    .iter()
+                    .find(|arena| &arena.disk_id == id)
+                    .cloned()
+                    .ok_or_else(|| bad("replacement arena is missing"))?;
+                let source = (mode == SlotReplaceMode::Present).then_some(id.as_str());
+                if let Err(first) = self.fs.rebuild_replica_metadata(
                     id,
-                    arena,
-                    None,
+                    arena.clone(),
+                    source,
                     &*source_backend,
                     &*destination_meta,
-                )?;
+                ) {
+                    if mode != SlotReplaceMode::Present {
+                        return Err(first);
+                    }
+                    // A present old device can expose the logical tree head but
+                    // still fail deeper reads. Fall back to any verified current
+                    // peer; the replacement target is reset by the rebuild.
+                    self.fs.rebuild_replica_metadata(
+                        id,
+                        arena,
+                        None,
+                        &*source_backend,
+                        &*destination_meta,
+                    )?;
+                }
             }
             let r = match mode {
                 SlotReplaceMode::Present => self.fs.copy_member_shards(id, &*destination_io)?,
@@ -257,6 +292,7 @@ impl ManagedPool {
                     .ok_or_else(|| bad("replacement device path is missing"))
             })
             .collect::<Result<Vec<_>>>()?;
+        drop(physical_source);
         drop(source_backend);
         drop(union_io);
         drop(union);
@@ -387,6 +423,43 @@ impl ManagedPool {
             .collect();
         Ok(report)
     }
+}
+
+fn copy_ec_metadata_member(
+    source: &dyn StorageBackend,
+    destination: &dyn StorageBackend,
+    disk: &str,
+    layout: &super::segmented::SegmentLayout,
+) -> Result<()> {
+    const CHUNK: usize = 1024 * 1024;
+    let mut spans = layout
+        .segments
+        .iter()
+        .chain(std::iter::once(&layout.map))
+        .filter(|region| region.length != 0)
+        .map(|region| (region.offset, region.offset + region.length))
+        .collect::<Vec<_>>();
+    spans.sort_unstable();
+    let disk = disk.to_string();
+    let mut buffer = vec![0u8; CHUNK];
+    let mut actual = vec![0u8; CHUNK];
+    for (start, end) in spans {
+        let mut cursor = start;
+        while cursor < end {
+            let len = (end - cursor).min(CHUNK as u64) as usize;
+            source.read_at(&disk, cursor, &mut buffer[..len])?;
+            destination.write_at(&disk, cursor, &buffer[..len])?;
+            destination.flush_device(&disk)?;
+            destination.read_at(&disk, cursor, &mut actual[..len])?;
+            if actual[..len] != buffer[..len] {
+                return Err(ArgosError::Checksum(
+                    "replacement metadata shard readback mismatch".into(),
+                ));
+            }
+            cursor += len as u64;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

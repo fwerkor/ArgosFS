@@ -46,6 +46,11 @@ impl ManagedPool {
         Ok(self)
     }
     pub fn compact_metadata_mounted(&mut self) -> Result<u64> {
+        if self.uses_ec_metadata() {
+            return Err(bad(
+                "EC metadata blocks are copy-on-write and do not use a staged bank",
+            ));
+        }
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
         {
@@ -82,6 +87,11 @@ impl ManagedPool {
         metadata_bytes: Option<u64>,
         compact: bool,
     ) -> Result<()> {
+        if self.uses_ec_metadata() {
+            return Err(bad(
+                "EC metadata pools do not support add/remove/reshape yet",
+            ));
+        }
         if self.fs.data_regions() != self.epoch.regions {
             return Err(bad(
                 "complete pending metadata extension before topology change",

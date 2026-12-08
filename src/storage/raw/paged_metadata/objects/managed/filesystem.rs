@@ -1013,6 +1013,9 @@ impl ManagedFilesystem {
     pub(in crate::storage::raw) fn metadata_backend(&self) -> Arc<dyn StorageBackend> {
         self.inner.graph.tree.backend.clone()
     }
+    pub(in crate::storage::raw) fn set_available_members(&mut self, members: BTreeSet<String>) {
+        self.inner.available_members = members;
+    }
 
     pub fn minimum_backed_free_pages(&self) -> Result<Option<u64>> {
         self.inner.graph.tree.minimum_backed_free_pages()

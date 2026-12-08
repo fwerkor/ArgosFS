@@ -20,6 +20,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod ec_metadata;
 mod epochs;
 mod io;
 use io::PoolIo;
@@ -37,7 +38,13 @@ const CATALOG_BYTES: usize = 4096 * (LIMIT + 1);
 // belong to the certified root (MetadataFeatures), which can be changed
 // transactionally without rewriting genesis headers or membership catalogs.
 fn valid_flags(flags: u64) -> bool {
-    flags == epochs::FLAGS | segmented::FLAG
+    let base = epochs::FLAGS | segmented::FLAG;
+    flags == base || flags == base | REQUIRED_FEATURE_MANAGED_EC_METADATA
+}
+pub(super) fn ec_metadata_enabled(headers: &[RawSuperblock]) -> bool {
+    headers
+        .first()
+        .is_some_and(|sb| sb.required_feature_flags & REQUIRED_FEATURE_MANAGED_EC_METADATA != 0)
 }
 fn bad(message: &str) -> ArgosError {
     ArgosError::IncompatibleFormat(message.into())
@@ -208,6 +215,31 @@ impl ManagedPool {
         label: &str,
         block_size: u64,
     ) -> Result<Self> {
+        Self::format_with_mode(kind, paths, k, m, label, block_size, false)
+    }
+
+    /// Format a pool whose bulk metadata is erasure-coded instead of fully
+    /// replicated on every member.
+    pub fn format_ec_with_block_size(
+        kind: BackendKind,
+        paths: &[PathBuf],
+        k: u32,
+        m: u32,
+        label: &str,
+        block_size: u64,
+    ) -> Result<Self> {
+        Self::format_with_mode(kind, paths, k, m, label, block_size, true)
+    }
+
+    fn format_with_mode(
+        kind: BackendKind,
+        paths: &[PathBuf],
+        k: u32,
+        m: u32,
+        label: &str,
+        block_size: u64,
+        ec_metadata: bool,
+    ) -> Result<Self> {
         if !ManagedFilesystem::supports_block_size(block_size) {
             return Err(bad(
                 "block size must be a power of two between 4 KiB and 1 MiB",
@@ -235,6 +267,9 @@ impl ManagedPool {
                 label.into(),
             )?;
             sb.required_feature_flags = epochs::FLAGS | segmented::FLAG;
+            if ec_metadata {
+                sb.required_feature_flags |= REQUIRED_FEATURE_MANAGED_EC_METADATA;
+            }
             segmented::provision_header(&mut sb)?;
             headers.push(sb);
         }
@@ -249,12 +284,23 @@ impl ManagedPool {
             backend.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
             backend.flush_device(&sb.disk_id)?;
         }
-        let tree = TypedMetadata::format(
-            segmented::wrap(Arc::new(backend.clone()), &epoch.segments),
-            *pool.as_bytes(),
-            epoch.active.clone(),
-        )?;
-        let fs = ManagedFilesystem::initialize_leased(tree, epoch.regions.clone(), block_size)?;
+        let tree = if ec_metadata {
+            let all = headers
+                .iter()
+                .map(|sb| sb.disk_id.clone())
+                .collect::<BTreeSet<_>>();
+            let ec = ec_metadata::EcMetadataBackend::open(Arc::new(backend.clone()), &epoch, &all)?;
+            let arena = ec.arena();
+            TypedMetadata::format(Arc::new(ec), *pool.as_bytes(), vec![arena])?
+        } else {
+            TypedMetadata::format(
+                segmented::wrap(Arc::new(backend.clone()), &epoch.segments),
+                *pool.as_bytes(),
+                epoch.active.clone(),
+            )?
+        };
+        let mut fs = ManagedFilesystem::initialize_leased(tree, epoch.regions.clone(), block_size)?;
+        fs.set_available_members(headers.iter().map(|s| s.disk_id.clone()).collect());
         Self::finish(
             fs,
             &headers,
@@ -359,11 +405,19 @@ impl ManagedPool {
                 .filter(|s| prior.members.contains(s))
                 .map(|s| s.disk_id.clone())
                 .collect::<BTreeSet<_>>();
-            let old = TypedMetadata::open(
-                segmented::wrap(io.select(&union.subset_claimed(&ids)?), &prior.segments),
-                *pool.as_bytes(),
-                prior.active,
-            )?;
+            let prior_backend = union.subset_claimed(&ids)?;
+            let old = if ec_metadata_enabled(&headers) {
+                let ec =
+                    ec_metadata::EcMetadataBackend::open(io.select(&prior_backend), &prior, &ids)?;
+                let arena = ec.arena();
+                TypedMetadata::open(Arc::new(ec), *pool.as_bytes(), vec![arena])?
+            } else {
+                TypedMetadata::open(
+                    segmented::wrap(io.select(&prior_backend), &prior.segments),
+                    *pool.as_bytes(),
+                    prior.active,
+                )?
+            };
             if Some((old.txid(), old.root_hash())) != epoch.source {
                 return Err(bad(
                     "staged topology predecessor advanced; refusing publication",
@@ -386,12 +440,21 @@ impl ManagedPool {
         }
         let backend = union.subset_claimed(&present)?;
         segmented::validate_physical_capacity(&epoch, &backend)?;
-        let tree = TypedMetadata::open(
-            segmented::wrap(io.select(&backend), &epoch.segments),
-            *pool.as_bytes(),
-            epoch.active.clone(),
-        )?;
+        let ec = ec_metadata_enabled(&headers);
+        let tree = if ec {
+            let ec_backend =
+                ec_metadata::EcMetadataBackend::open(io.select(&backend), &epoch, &present)?;
+            let arena = ec_backend.arena();
+            TypedMetadata::open(Arc::new(ec_backend), *pool.as_bytes(), vec![arena])?
+        } else {
+            TypedMetadata::open(
+                segmented::wrap(io.select(&backend), &epoch.segments),
+                *pool.as_bytes(),
+                epoch.active.clone(),
+            )?
+        };
         let mut fs = ManagedFilesystem::open_leased(tree, present.len() != epoch.members.len())?;
+        fs.set_available_members(present.iter().cloned().collect());
         let pending_reclaim = fs.valid_pending_segment_reclaim(epoch.number, &epoch.regions)?;
         if fs.data_regions() != epoch.regions
             && !pending_reclaim
@@ -402,10 +465,12 @@ impl ManagedPool {
             ));
         }
         if needs_audit {
-            for (disk, result) in fs.repair_metadata_members()? {
-                result.map_err(|err| {
-                    ArgosError::CorruptedMetadata(format!("metadata recovery on {disk}: {err}"))
-                })?;
+            if !ec {
+                for (disk, result) in fs.repair_metadata_members()? {
+                    result.map_err(|err| {
+                        ArgosError::CorruptedMetadata(format!("metadata recovery on {disk}: {err}"))
+                    })?;
+                }
             }
             fs.audit()?;
         }
@@ -776,6 +841,9 @@ impl ManagedPool {
     }
     pub fn label(&self) -> &str {
         &self.headers[0].label
+    }
+    pub fn uses_ec_metadata(&self) -> bool {
+        ec_metadata_enabled(&self.headers)
     }
 
     fn finish(

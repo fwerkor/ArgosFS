@@ -213,9 +213,18 @@ fn change_free(
     tx.put(key, &usage)
 }
 
+fn is_ec_metadata_tree(tree: &TypedMetadata) -> bool {
+    tree.members.len() == 1
+        && tree.configured_members == 1
+        && tree.members[0].arena.disk_id
+            == crate::storage::raw::paged_metadata::EC_METADATA_ARENA_ID
+}
+
 fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool) -> Result<()> {
+    let ec = is_ec_metadata_tree(tree);
     if (!degraded && tree.members.len() != tree.configured_members)
-        || regions.len() != tree.configured_members
+        || (!ec && regions.len() != tree.configured_members)
+        || (ec && regions.is_empty())
     {
         return Err(invalid(
             "managed object graph requires all configured metadata members",
@@ -232,6 +241,18 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
         region.validate_geometry()?;
         if !seen.insert(&region.disk_id) {
             return Err(invalid("invalid managed data region geometry"));
+        }
+        if ec {
+            if let Some(device) = devices.get(&region.disk_id) {
+                if device.status != DiskStatus::Online
+                    || region.spans().any(|(_, end)| end > device.capacity)
+                {
+                    return Err(invalid("invalid managed data region"));
+                }
+            } else if !degraded {
+                return Err(invalid("unavailable managed member"));
+            }
+            continue;
         }
         let arena = tree
             .members
@@ -256,10 +277,11 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
             _ => return Err(invalid("unavailable managed member")),
         }
     }
-    if tree
-        .members
-        .iter()
-        .any(|m| !seen.contains(&m.arena.disk_id))
+    if !ec
+        && tree
+            .members
+            .iter()
+            .any(|m| !seen.contains(&m.arena.disk_id))
     {
         return Err(corrupt("configured member has no data region"));
     }
@@ -292,6 +314,11 @@ pub struct ManagedObjectGraph {
     graph: ObjectGraph,
     regions: BTreeMap<String, DataRegion>,
     degraded: bool,
+    /// Physical members that can serve payload reads. With EC metadata the
+    /// metadata tree has one synthetic member, so data-plane availability is
+    /// tracked separately from the metadata replica set.
+    available_members: BTreeSet<String>,
+    ec_metadata: bool,
     keys: BTreeMap<u64, zeroize::Zeroizing<[u8; 32]>>,
     write_verification: WriteVerification,
     read_retries: usize,
@@ -339,10 +366,14 @@ impl ManagedObjectGraph {
                 }
             }
         }
+        let ec_metadata = is_ec_metadata_tree(&tree);
+        let available_members = regions.iter().map(|r| r.disk_id.clone()).collect();
         let graph = ObjectGraph::initialize_with(tree, true, records, namespace_block_size)?;
         Ok(Self {
             graph,
             degraded: false,
+            available_members,
+            ec_metadata,
             keys: BTreeMap::new(),
             write_verification: WriteVerification::default(),
             read_retries: crate::util::configured_read_retries(),
@@ -383,15 +414,26 @@ impl ManagedObjectGraph {
             registry.validate()?;
         }
         // Geometry is replicated, including absent members. Bound startup
-        // by the configured member count; no data extent or inode scan.
-        let limit = graph
-            .tree
-            .configured_members
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| corrupt("member count overflow"))?;
+        // by the configured member count; no data extent or inode scan. A
+        // pool-wide EC metadata arena has one logical metadata member but
+        // many physical data regions, so its region catalog may exceed that
+        // logical count.
+        let ec_metadata = is_ec_metadata_tree(&graph.tree);
+        let limit = if ec_metadata {
+            512
+        } else {
+            graph
+                .tree
+                .configured_members
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| corrupt("member count overflow"))?
+        };
         let page = graph.tree.scan(&prefix_window(key(REGION, b""), limit))?;
-        if page.more || page.records.len() != graph.tree.configured_members * 2 {
+        if page.more
+            || (!ec_metadata && page.records.len() != graph.tree.configured_members * 2)
+            || (ec_metadata && (page.records.is_empty() || !page.records.len().is_multiple_of(2)))
+        {
             return Err(corrupt("managed member catalog count mismatch"));
         }
         let mut regions = Vec::new();
@@ -415,9 +457,12 @@ impl ManagedObjectGraph {
                 return Err(corrupt("invalid managed capacity counter"));
             }
         }
+        let available_members = regions.iter().map(|r| r.disk_id.clone()).collect();
         Ok(Self {
             graph,
             degraded,
+            available_members,
+            ec_metadata,
             keys: BTreeMap::new(),
             write_verification: WriteVerification::default(),
             read_retries: crate::util::configured_read_retries(),
@@ -658,7 +703,8 @@ impl ManagedObjectGraph {
             // configured member is temporarily unavailable. Before allocating
             // payload space, bring that replica (including its allocator pair)
             // back to the certified base. Never reuse extents until it agrees.
-            if tree.members.len() == tree.configured_members
+            if !self.ec_metadata
+                && tree.members.len() == tree.configured_members
                 && tree.members.iter().any(|member| {
                     member
                         .root_slot(tree.current)
@@ -686,24 +732,15 @@ impl ManagedObjectGraph {
                 "member excluded from new allocations by evacuation",
             ));
         }
-        if self.degraded {
-            let available = self
-                .graph
-                .tree
-                .members
-                .iter()
-                .filter(|m| m.root_slot(self.graph.tree.current).is_some())
-                .map(|m| m.arena.disk_id.as_str())
-                .collect::<BTreeSet<_>>();
-            if encoding
+        if self.degraded
+            && encoding
                 .shards
                 .iter()
-                .any(|s| !available.contains(s.disk_id.as_str()))
-            {
-                return Err(invalid(
-                    "degraded writes require an explicitly available, certified-member layout",
-                ));
-            }
+                .any(|s| !self.available_members.contains(&s.disk_id))
+        {
+            return Err(invalid(
+                "degraded writes require an explicitly available, certified-member layout",
+            ));
         }
         Ok(())
     }
@@ -1314,13 +1351,7 @@ impl ManagedObjectGraph {
         jobs: &[(usize, &crate::types::Shard, &PhysicalExtent)],
     ) -> Vec<(usize, Option<Vec<u8>>)> {
         let available = |extent: &PhysicalExtent| {
-            !self.degraded
-                || self
-                    .graph
-                    .tree
-                    .members
-                    .iter()
-                    .any(|m| m.arena.disk_id == extent.disk_id)
+            !self.degraded || self.available_members.contains(&extent.disk_id)
         };
         let backend = &self.graph.tree.backend;
         let total: usize = jobs.iter().map(|(_, shard, _)| shard.size).sum();

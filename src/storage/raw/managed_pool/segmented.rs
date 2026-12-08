@@ -749,6 +749,11 @@ impl ManagedPool {
     /// A missing or fragmented data tail is not itself a fencing condition.
     /// An ambiguous reserve/publication failure still fences the handle.
     pub fn ensure_metadata_headroom(&mut self, pages: u64) -> Result<bool> {
+        if self.uses_ec_metadata() {
+            // The pool-wide EC arena is fully addressed by fixed shard banks;
+            // there is no append-only per-member metadata tail to extend.
+            return Ok(false);
+        }
         if self.available.len() != self.epoch.members.len() {
             return Ok(false);
         }
@@ -804,6 +809,11 @@ impl ManagedPool {
         Ok(self)
     }
     pub fn reclaim_metadata_mounted(&mut self) -> Result<u64> {
+        if self.uses_ec_metadata() {
+            return Err(bad(
+                "EC metadata regions are fixed shard banks and cannot be reclaimed",
+            ));
+        }
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
         {
@@ -918,6 +928,11 @@ impl ManagedPool {
         Ok(self)
     }
     pub fn reserve_configuration_mounted(&mut self, bytes: u64) -> Result<()> {
+        if self.uses_ec_metadata() {
+            return Err(bad(
+                "EC metadata pools reserve configuration slots at format time",
+            ));
+        }
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
         {
@@ -980,6 +995,9 @@ impl ManagedPool {
         Ok(self)
     }
     pub fn grow_members_mounted(&mut self) -> Result<u64> {
+        if self.uses_ec_metadata() {
+            return Err(bad("EC metadata pools do not support member growth yet"));
+        }
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
         {
@@ -1047,6 +1065,11 @@ impl ManagedPool {
         result
     }
     fn extend_inner(&mut self, bytes: u64) -> Result<()> {
+        if self.uses_ec_metadata() {
+            return Err(bad(
+                "EC metadata regions are fully addressed and are not extended by segment",
+            ));
+        }
         if self.epoch.segments.is_empty()
             || self.available.len() != self.epoch.members.len()
             || bytes == 0
