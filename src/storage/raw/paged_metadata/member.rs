@@ -1118,11 +1118,25 @@ impl<K: TreeKey> Member<K> {
         source: &Member<K>,
         source_slot: usize,
     ) -> Result<Prepared> {
+        self.prepare_repair_from(backend, backend, source, source_slot)
+    }
+
+    /// Repair a replica whose source lives on a different backend. This is
+    /// required for a present-member replacement: the old and new device
+    /// share a logical slot ID, so the source and destination cannot be
+    /// addressed through one backend map.
+    pub(super) fn prepare_repair_from(
+        &self,
+        backend: &dyn StorageBackend,
+        source_backend: &dyn StorageBackend,
+        source: &Member<K>,
+        source_slot: usize,
+    ) -> Result<Prepared> {
         let root = source.roots[source_slot].ok_or_else(|| corrupt("missing repair source"))?;
         // Verify the source graph before copying. Recovery is allowed to
         // perform full scans; the ordinary commit path is not.
         let source_full = if source.allocation.is_some() {
-            let (roots, graph) = source.scan_graph(backend)?;
+            let (roots, graph) = source.scan_graph(source_backend)?;
             if roots[source_slot] != Some(root) {
                 return Err(corrupt("repair source root is not fully readable"));
             }
@@ -1153,7 +1167,7 @@ impl<K: TreeKey> Member<K> {
             true,
             |plan| {
                 root.tree
-                    .map(|ptr| plan.copy_tree(source, graph, &local, ptr))
+                    .map(|ptr| plan.copy_tree(source_backend, source, graph, &local, ptr))
                     .transpose()
             },
         )?;
@@ -2468,6 +2482,7 @@ impl<K: TreeKey> Plan<'_, K> {
     // stack also handles long overflow chains without recursive stack use.
     fn copy_tree(
         &mut self,
+        source_backend: &dyn StorageBackend,
         source: &Member<K>,
         graph: &Graph,
         local: &BTreeMap<Hash, Vec<&GraphPage>>,
@@ -2519,7 +2534,7 @@ impl<K: TreeKey> Plan<'_, K> {
                 translated.insert(ptr.page, existing.ptr);
                 continue;
             }
-            let bytes = source.data.read(self.backend, ptr.page)?;
+            let bytes = source.data.read(source_backend, ptr.page)?;
             let digest = PageDigest::from_page::<K>(&bytes)?;
             let mut node = Node::<K>::decode(&bytes, ptr.hash)?;
             self.reads += 1;

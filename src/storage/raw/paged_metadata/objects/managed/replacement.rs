@@ -28,7 +28,39 @@ impl ManagedObjectGraph {
         {
             return Err(invalid("replacement requires a missing configured member"));
         }
+        self.rebuild_member_shards(disk, destination, false)
+    }
+
+    /// Copy a present member's current data shards into the same logical slot
+    /// on a blank device. A shard that cannot be read or verified falls back
+    /// to Reed-Solomon reconstruction from the surviving members.
+    pub(super) fn copy_member_shards(
+        &self,
+        disk: &str,
+        destination: &dyn StorageBackend,
+    ) -> Result<ReplacementReport> {
+        if self.degraded
+            || !self
+                .graph
+                .tree
+                .members
+                .iter()
+                .any(|m| m.arena.disk_id == disk)
+            || !self.regions.contains_key(disk)
+        {
+            return Err(invalid("slot copy requires a present configured member"));
+        }
+        self.rebuild_member_shards(disk, destination, true)
+    }
+
+    fn rebuild_member_shards(
+        &self,
+        disk: &str,
+        destination: &dyn StorageBackend,
+        copy_source: bool,
+    ) -> Result<ReplacementReport> {
         let target = disk.to_string();
+        let source = &*self.graph.tree.backend;
         let mut report = ReplacementReport::default();
         let mut after = None;
         loop {
@@ -56,21 +88,42 @@ impl ManagedObjectGraph {
                         "replacement owner does not match current placement",
                     ));
                 }
-                let (k, m) = codec::geometry(encoding)?;
-                let mut shards = self.read_shards(encoding)?;
-                shards[owner.slot] = None;
-                let mut restored = RsCodec::reconstruct_cached(k, m, shards)?;
-                for (actual, expected) in restored.iter().zip(&encoding.shards) {
-                    if actual.len() != expected.size
-                        || !ContentDigest::matches(actual, &expected.sha256)
-                    {
-                        return Err(ArgosError::Checksum(format!(
-                            "replacement reconstructed shard mismatch for object {}",
-                            object.id
-                        )));
+                let copied = copy_source
+                    .then(|| {
+                        let mut bytes = vec![0; shard.size];
+                        source
+                            .read_at(&target, owner.extent.offset, &mut bytes)
+                            .ok()
+                            .filter(|()| ContentDigest::matches(&bytes, &shard.sha256))
+                            .map(|()| bytes)
+                    })
+                    .flatten();
+                let bytes = match copied {
+                    Some(bytes) => bytes,
+                    None => {
+                        let (k, m) = codec::geometry(encoding)?;
+                        let mut shards = self.read_shards(encoding)?;
+                        shards[owner.slot] = None;
+                        let mut restored = RsCodec::reconstruct_cached(k, m, shards)?;
+                        for (actual, expected) in restored.iter().zip(&encoding.shards) {
+                            if actual.len() != expected.size
+                                || !ContentDigest::matches(actual, &expected.sha256)
+                            {
+                                return Err(ArgosError::Checksum(format!(
+                                    "replacement reconstructed shard mismatch for object {}",
+                                    object.id
+                                )));
+                            }
+                        }
+                        std::mem::take(&mut restored[owner.slot])
                     }
+                };
+                if bytes.len() != shard.size || !ContentDigest::matches(&bytes, &shard.sha256) {
+                    return Err(ArgosError::Checksum(format!(
+                        "replacement shard mismatch for object {}",
+                        object.id
+                    )));
                 }
-                let bytes = std::mem::take(&mut restored[owner.slot]);
                 report.objects = report
                     .objects
                     .checked_add(1)

@@ -394,7 +394,7 @@ pub(super) enum Command {
         #[arg(long)]
         device: String,
     },
-    #[command(about = "Add a replacement member and remove an old member")]
+    #[command(about = "Replace a member in its existing slot")]
     ReplaceDevice {
         #[command(flatten)]
         storage: PoolArgs,

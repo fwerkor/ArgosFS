@@ -493,6 +493,28 @@ impl FileBlockBackend {
             devices: Arc::new(devices),
         })
     }
+    /// Build the union for a slot-preserving replacement. The supplied
+    /// backend maps every replaced slot to its new device, including slots
+    /// that are still present in `self`. Unlike `join_claimed`, an ID in
+    /// `replacements` overrides the existing device instead of colliding
+    /// with it, so the old and new incarnation never need to be addressable
+    /// at the same time.
+    pub(crate) fn with_claimed_replacements(&self, replacements: &Self) -> Result<Self> {
+        if self.kind != replacements.kind {
+            return Err(ArgosError::Invalid("mixed backend types".into()));
+        }
+        let mut devices = BTreeMap::new();
+        for (id, device) in self.devices.iter() {
+            devices.insert(id.clone(), Self::duplicate_device(device)?);
+        }
+        for (id, device) in replacements.devices.iter() {
+            devices.insert(id.clone(), Self::duplicate_device(device)?);
+        }
+        Ok(Self {
+            kind: self.kind,
+            devices: Arc::new(devices),
+        })
+    }
     /// Refresh sizes on the already leased file descriptions. Never reopen
     /// by pathname (which could refer to a different device).
     pub(crate) fn refresh_claimed_capacities(&self) -> Result<Self> {

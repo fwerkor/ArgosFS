@@ -82,9 +82,12 @@ than walking every pathname that references an object.
 
 Host volumes use member images under `ROOT/.argosfs/host/`; loop and raw
 pools address the same member envelope on images or block devices. All three
-use the same certified tree, object encoding and topology protocol. Member
-add/remove/replace is a certified configuration operation, not an in-place
-edit to an independent allocator or metadata copy.
+use the same certified tree, object encoding and topology protocol. Adding a
+member, removing one after evacuation, and changing `k`/`m` are certified
+configuration operations. Replacing one card with a same-geometry blank
+device is a slot-preserving operation: `k`, `m`, the logical disk ID, the
+metadata arenas and the object graph stay unchanged, and only the replacement
+member's own data and metadata replica are rebuilt.
 
 Per-member tier and weight preferences are authenticated observations.
 With explicit tiers, ordinary writes and tier migration may select narrower

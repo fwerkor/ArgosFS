@@ -762,6 +762,47 @@ impl ManagedFilesystem {
         Ok(next)
     }
 
+    /// Apply a pure capacity reduction to the live data geometry. Slot
+    /// replacement can need one more vote reservation on the next epoch's
+    /// parity slot; that only removes free data ranges, so it does not need
+    /// the disjoint metadata-bank staging used for add/remove reshape.
+    pub(in crate::storage::raw) fn shorten_data_regions(
+        &mut self,
+        regions: &[DataRegion],
+    ) -> Result<()> {
+        if !self.leased || self.inner.degraded {
+            return Err(invalid(
+                "data geometry change requires a complete exclusive pool",
+            ));
+        }
+        let old = self.data_regions();
+        if old == regions {
+            return Ok(());
+        }
+        if old.len() != regions.len() {
+            return Err(invalid("data geometry member count mismatch"));
+        }
+        let mut tx = self.edit()?;
+        for (before, after) in old.iter().zip(regions) {
+            if before == after {
+                continue;
+            }
+            if !after.contains_region(before) {
+                return Err(invalid(
+                    "slot replacement may only reserve free data capacity",
+                ));
+            }
+            free::transition_region(&mut tx, before, after)?;
+        }
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        self.inner.regions = regions
+            .iter()
+            .map(|region| (region.disk_id.clone(), region.clone()))
+            .collect();
+        self.sync()
+    }
+
     pub(in crate::storage::raw) fn stage_configuration(
         &mut self,
         arenas: Vec<super::super::super::Arena>,
@@ -776,6 +817,29 @@ impl ManagedFilesystem {
         destination: &dyn StorageBackend,
     ) -> Result<ReplacementReport> {
         self.inner.rebuild_missing_member(disk, destination)
+    }
+    pub(in crate::storage::raw) fn rebuild_replica_metadata(
+        &self,
+        target_disk: &str,
+        target_arena: super::super::super::Arena,
+        source_disk: Option<&str>,
+        source_backend: &dyn StorageBackend,
+        target_backend: &dyn StorageBackend,
+    ) -> Result<super::super::super::CommitIo> {
+        self.inner.graph.tree.rebuild_replica(
+            target_disk,
+            target_arena,
+            source_disk,
+            source_backend,
+            target_backend,
+        )
+    }
+    pub(in crate::storage::raw) fn copy_member_shards(
+        &self,
+        disk: &str,
+        destination: &dyn StorageBackend,
+    ) -> Result<ReplacementReport> {
+        self.inner.copy_member_shards(disk, destination)
     }
     pub(in crate::storage::raw) fn stage_replacement(
         &mut self,
@@ -946,7 +1010,6 @@ impl ManagedFilesystem {
     ) {
         self.inner.graph.tree.backend = backend;
     }
-    #[cfg(test)]
     pub(in crate::storage::raw) fn metadata_backend(&self) -> Arc<dyn StorageBackend> {
         self.inner.graph.tree.backend.clone()
     }

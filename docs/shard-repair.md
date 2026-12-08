@@ -131,6 +131,20 @@ members use `managed replace-members`, supplying every missing slot and
 its replacement. The old metadata configuration must retain a majority
 and each referenced object must be reconstructable.
 
+A card that is still readable can be replaced in place without an
+add/evacuate/remove reshape:
+
+```sh
+argosfs managed replace-device --devices /dev/<member0>,/dev/<member1>,... \
+  --offline-confirmed --old disk-0003 \
+  --replacement /dev/<blank-replacement> --json
+```
+
+The replacement must have the same usable geometry. `k`, `m`, the logical
+disk ID, the metadata arenas and the object graph stay unchanged; only that
+slot's shards and metadata replica are rebuilt before one joint epoch is
+published.
+
 The old targeted `scrub --member` procedure is no longer supported,
 including on host-backed segmented pools. See
 [Missing-member replacement](metadata-engine.md#missing-member-replacement)

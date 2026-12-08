@@ -458,12 +458,36 @@ requires reopening under local leases.
 
 The existing evacuation API moves all live and snapshot-only object
 placements, then waits for retirement GC. Removing a still-owned device
-is rejected. A healthy replacement can be implemented by adding the
-replacement, evacuating the old member and removing it. The CLI supports
-single or combined changes, but requires all old members accessible.
-Recovery when both a vote and its certificate are damaged without matching evidence, retrying a partially initialized
+is rejected. The CLI supports single or combined changes, but requires all
+old members accessible. Recovery when both a vote and its certificate are
+damaged without matching evidence, retrying a partially initialized
 blank-device addition, and dynamic metadata segment allocation remain
 release gates. Obsolete format feature sets are rejected.
+
+### Slot-preserving replacement
+
+A single card of the same usable geometry can be replaced without a
+topology change. `managed replace-device` keeps `k`, `m`, the logical disk
+ID, every metadata arena offset and length, and the object graph unchanged.
+It assigns a new device UUID, rebuilds that slot's data shards and complete
+metadata replica on the blank device, and publishes one joint epoch. The
+old UUID remains fenced by the predecessor record. Surviving members are
+not re-staged, evacuated or moved into a `k+1` layout.
+
+A present source shard is copied and verified; an unreadable or checksum-
+failing shard is reconstructed from parity instead. Metadata is rebuilt
+from the old replica when it is current, or from a verified peer if the old
+device cannot supply a complete logical tree. The new member's allocator map
+is rebuilt from the logical DAG rather than copied from another member,
+whose pages are bound to a different disk ID. A replacement that requires
+different capacities, `k`/`m`, or a new metadata bank is an explicit reshape,
+not this fast path.
+
+`managed replace-missing` uses the same slot-preserving primitive when the
+replacement device matches the missing slot. The old configuration must
+still have a metadata majority and every referenced shard must be
+reconstructable; surviving members keep their existing banks. Mounted
+administration continues to use the staged protocol for compatibility.
 
 A damaged configuration vote is excluded from election. With an
 independently selected quorum and all current devices present, a full
@@ -493,14 +517,17 @@ owned but are not reconstructed: no named view reads their data, and
 they are released only after the ordinary retained-root GC barrier.
 
 A new device UUID replaces the missing physical identity while retaining
-the logical disk ID and geometry. Surviving old voters and all new
-voters certify a staged disjoint metadata tree. The failed identity
-does not count as a vote. A returned old disk is not a current member;
-supplying both physical devices for the same logical ID is rejected
-explicitly. The predecessor transaction ID and root hash are stored
-in every new epoch. Recovery of an incomplete joint vote must verify
-that the old authoritative tree has not advanced before finishing
-publication. No current data is overwritten on surviving devices.
+the logical disk ID and geometry. When the replacement fits the missing
+slot, the offline command preserves every existing arena and rebuilds only
+that slot's metadata replica from a verified peer; surviving members are
+not re-staged. The joint epoch is then certified by the surviving old
+voters and all new voters. The failed identity does not count as a vote.
+A returned old disk is not a current member; supplying both physical
+devices for the same logical ID is rejected explicitly. The predecessor
+transaction ID and root hash are stored in every new epoch. Recovery of an
+incomplete joint vote must verify that the old authoritative tree has not
+advanced before finishing publication. No current data is overwritten on
+surviving devices.
 
 The operation needs enough redundancy to reconstruct every live or
 historical current placement, and sufficient contiguous free metadata
