@@ -89,6 +89,14 @@ device is a slot-preserving operation: `k`, `m`, the logical disk ID, the
 metadata arenas and the object graph stay unchanged, and only the replacement
 member's own data and metadata replica are rebuilt.
 
+Pools formatted with `--ec-metadata` make bulk metadata one logical tree
+stored as erasure-coded blocks across the same `k+m` members as data. The
+4 KiB logical pages and authenticated root remain unchanged; physical blocks
+use the data block size, the same Reed-Solomon codec, and alternating shard
+banks for crash safety. The root/epoch vote and certificate records remain
+replicated on every member, so configuration quorum and recovery do not depend
+on reconstructing the bulk metadata tree.
+
 Per-member tier and weight preferences are authenticated observations.
 With explicit tiers, ordinary writes and tier migration may select narrower
 member subsets while retaining configured parity. Weight breaks ties where

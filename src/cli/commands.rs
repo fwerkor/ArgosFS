@@ -311,6 +311,10 @@ pub(super) enum Command {
         /// Logical data block size (power of two, 4 KiB through 1 MiB).
         #[arg(long, default_value = "64KiB", value_name = "SIZE", value_parser = parse_byte_size_usize)]
         chunk_size: usize,
+        /// Store bulk metadata as pool-wide erasure-coded blocks instead of a
+        /// full replica on every member. Experimental opt-in format.
+        #[arg(long)]
+        ec_metadata: bool,
         /// Per-stripe compression codec: none, lz4, or zstd.
         #[arg(long, default_value = "zstd")]
         compression: Compression,

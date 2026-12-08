@@ -100,6 +100,38 @@ fn managed_cli_creates_and_reopens_pool_and_snapshot() {
 }
 
 #[test]
+fn managed_cli_formats_ec_metadata_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 3);
+    let image_arg = paths
+        .iter()
+        .map(|path| path.to_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+        .args([
+            "managed",
+            "mkfs",
+            "--images",
+            &image_arg,
+            "--data-shards",
+            "2",
+            "--parity-shards",
+            "1",
+            "--ec-metadata",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert!(pool.uses_ec_metadata());
+}
+
+#[test]
 fn managed_pool_corrupt_catalog_and_wrong_device_type_fail_closed() {
     use argosfs::raw_format::{RawSuperblock, PRIMARY_SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE};
     use std::os::unix::fs::FileExt;

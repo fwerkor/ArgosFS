@@ -28,6 +28,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use wire::{Hash, Root, PAGE_SIZE, RESERVED_PAGES};
 
+/// Synthetic device ID for the pool-wide logical arena used when bulk
+/// metadata is stored as erasure-coded blocks rather than full replicas.
+pub(super) const EC_METADATA_ARENA_ID: &str = "metadata";
+
 /// A region exclusively reserved for this metadata format. The first two
 /// 4 KiB pages are root slots; the next two are quorum certificates. Never point this at a live legacy checkpoint,
 /// data extent, or allocator region.

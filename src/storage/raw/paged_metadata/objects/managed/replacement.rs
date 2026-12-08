@@ -18,12 +18,7 @@ impl ManagedObjectGraph {
         destination: &dyn StorageBackend,
     ) -> Result<ReplacementReport> {
         if !self.degraded
-            || self
-                .graph
-                .tree
-                .members
-                .iter()
-                .any(|m| m.arena.disk_id == disk)
+            || self.available_members.contains(disk)
             || !self.regions.contains_key(disk)
         {
             return Err(invalid("replacement requires a missing configured member"));
@@ -40,12 +35,7 @@ impl ManagedObjectGraph {
         destination: &dyn StorageBackend,
     ) -> Result<ReplacementReport> {
         if self.degraded
-            || !self
-                .graph
-                .tree
-                .members
-                .iter()
-                .any(|m| m.arena.disk_id == disk)
+            || !self.available_members.contains(disk)
             || !self.regions.contains_key(disk)
         {
             return Err(invalid("slot copy requires a present configured member"));

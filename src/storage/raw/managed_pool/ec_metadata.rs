@@ -1,0 +1,887 @@
+//! Pool-wide erasure-coded metadata blocks.
+//!
+//! The logical metadata arena remains a single byte-addressable device. Every
+//! fixed-size logical block is encoded with the same Reed-Solomon codec and
+//! the same `k+m` geometry as data, then stored as one shard per member in the
+//! physical metadata region. Two shard banks per logical block make block
+//! replacement crash-safe: a torn write cannot destroy the previous generation
+//! that an older retained metadata root may still reference.
+use super::epochs::Epoch;
+use super::*;
+use crate::backend::{BackendCapabilities, DeviceId, StorageBackend};
+use crate::data::erasure::RsCodec;
+use crate::storage::raw::paged_metadata::{Arena, EC_METADATA_ARENA_ID};
+use crate::types::DiskStatus;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const MAGIC: &[u8; 8] = b"ARGECM01";
+const HEADER_BYTES: u64 = 128;
+const ALIGN: u64 = 512;
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const DIRTY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Header {
+    block: u64,
+    generation: u64,
+    shard: usize,
+    k: usize,
+    m: usize,
+    block_size: u32,
+    shard_payload: u32,
+    block_digest: [u8; 32],
+    shard_digest: [u8; 32],
+}
+
+struct Member {
+    disk_id: String,
+    index: usize,
+    spans: Vec<(u64, u64)>,
+    total: u64,
+}
+
+struct Cached {
+    bytes: Vec<u8>,
+    generation: u64,
+}
+
+struct Dirty {
+    bytes: Vec<u8>,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct State {
+    dirty: BTreeMap<u64, Dirty>,
+    dirty_bytes: usize,
+    cached: BTreeMap<u64, Cached>,
+    cached_bytes: usize,
+    order: VecDeque<u64>,
+}
+
+pub(super) struct EcMetadataBackend {
+    inner: Arc<dyn StorageBackend>,
+    members: Vec<Member>,
+    available: BTreeSet<String>,
+    k: usize,
+    m: usize,
+    block_size: u64,
+    shard_payload: usize,
+    shard_stride: u64,
+    logical_len: u64,
+    pool: [u8; 16],
+    state: Mutex<State>,
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    value.div_ceil(align) * align
+}
+
+fn part<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    bytes[at..at + N].try_into().unwrap()
+}
+
+fn header_bytes(header: &Header, pool: &[u8; 16], shard_digest: [u8; 32]) -> Vec<u8> {
+    let mut out = vec![0u8; HEADER_BYTES as usize];
+    out[..8].copy_from_slice(MAGIC);
+    out[8..16].copy_from_slice(&header.block.to_le_bytes());
+    out[16..24].copy_from_slice(&header.generation.to_le_bytes());
+    out[24..26].copy_from_slice(&(header.shard as u16).to_le_bytes());
+    out[26..28].copy_from_slice(&(header.k as u16).to_le_bytes());
+    out[28..30].copy_from_slice(&(header.m as u16).to_le_bytes());
+    out[30..34].copy_from_slice(&header.block_size.to_le_bytes());
+    out[34..38].copy_from_slice(&header.shard_payload.to_le_bytes());
+    out[38..70].copy_from_slice(&header.block_digest);
+    out[70..102].copy_from_slice(&shard_digest);
+    out[102..118].copy_from_slice(pool);
+    out
+}
+
+#[allow(clippy::too_many_arguments)] // fixed on-disk header fields, not a public API
+fn parse_header(
+    bytes: &[u8],
+    pool: &[u8; 16],
+    block: u64,
+    shard: usize,
+    k: usize,
+    m: usize,
+    block_size: u64,
+    shard_payload: usize,
+) -> Option<(Header, [u8; 32])> {
+    if bytes.len() < HEADER_BYTES as usize
+        || &bytes[..8] != MAGIC
+        || bytes[102..118] != pool[..]
+        || u64::from_le_bytes(part::<8>(bytes, 8)) != block
+        || usize::from(u16::from_le_bytes(part::<2>(bytes, 24))) != shard
+        || usize::from(u16::from_le_bytes(part::<2>(bytes, 26))) != k
+        || usize::from(u16::from_le_bytes(part::<2>(bytes, 28))) != m
+        || u64::from(u32::from_le_bytes(part::<4>(bytes, 30))) != block_size
+        || usize::try_from(u32::from_le_bytes(part::<4>(bytes, 34))).ok()? != shard_payload
+        || bytes[118..HEADER_BYTES as usize].iter().any(|b| *b != 0)
+    {
+        return None;
+    }
+    let header = Header {
+        block,
+        generation: u64::from_le_bytes(part::<8>(bytes, 16)),
+        shard,
+        k,
+        m,
+        block_size: u32::try_from(block_size).ok()?,
+        shard_payload: u32::try_from(shard_payload).ok()?,
+        block_digest: part::<32>(bytes, 38),
+        shard_digest: part::<32>(bytes, 70),
+    };
+    Some((header, part::<32>(bytes, 70)))
+}
+
+impl EcMetadataBackend {
+    pub(super) fn open(
+        inner: Arc<dyn StorageBackend>,
+        epoch: &Epoch,
+        available: &BTreeSet<String>,
+    ) -> Result<Self> {
+        let first = epoch
+            .members
+            .first()
+            .ok_or_else(|| bad("empty metadata membership"))?;
+        let block_size = first.chunk_size;
+        if !block_size.is_multiple_of(4096) {
+            return Err(bad("EC metadata requires a 4 KiB-aligned block size"));
+        }
+        let k = epoch.k as usize;
+        let m = epoch.m as usize;
+        if k == 0 || k.checked_add(m) != Some(epoch.members.len()) {
+            return Err(bad("EC metadata geometry disagrees with membership"));
+        }
+        let shard_payload = block_size.div_ceil(k as u64) as usize;
+        let shard_stride = align_up(HEADER_BYTES + shard_payload as u64, ALIGN);
+        let mut members = Vec::with_capacity(epoch.members.len());
+        let mut minimum = u64::MAX;
+        for (index, sb) in epoch.members.iter().enumerate() {
+            let layout = epoch
+                .segments
+                .iter()
+                .find(|layout| layout.disk_id == sb.disk_id)
+                .ok_or_else(|| bad("missing EC metadata segment layout"))?;
+            let mut spans = layout
+                .segments
+                .iter()
+                .chain(std::iter::once(&layout.map))
+                .filter(|region| region.length != 0)
+                .map(|region| (region.offset, region.offset + region.length))
+                .collect::<Vec<_>>();
+            spans.sort_unstable();
+            let total = spans.iter().try_fold(0u64, |total, (start, end)| {
+                total
+                    .checked_add(end - start)
+                    .ok_or_else(|| bad("EC metadata shard capacity overflow"))
+            })?;
+            minimum = minimum.min(total);
+            members.push(Member {
+                disk_id: sb.disk_id.clone(),
+                index,
+                spans,
+                total,
+            });
+        }
+        let slots = minimum / (2 * shard_stride);
+        let logical_len = slots
+            .checked_mul(block_size)
+            .filter(|len| *len >= 8 * 4096)
+            .ok_or_else(|| bad("EC metadata shard region is too small"))?;
+        Ok(Self {
+            inner,
+            members,
+            available: available.clone(),
+            k,
+            m,
+            block_size,
+            shard_payload,
+            shard_stride,
+            logical_len,
+            pool: *first.pool_uuid.as_bytes(),
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    pub(super) fn arena(&self) -> Arena {
+        Arena {
+            disk_id: EC_METADATA_ARENA_ID.into(),
+            offset: 0,
+            length: self.logical_len,
+        }
+    }
+
+    fn is_meta(&self, id: &str) -> bool {
+        id == EC_METADATA_ARENA_ID
+    }
+
+    fn read_member(&self, member: &Member, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| bad("EC metadata read overflow"))?;
+        if end > member.total {
+            return Err(bad("EC metadata shard read outside member region"));
+        }
+        let mut remaining = offset;
+        let mut done = 0usize;
+        for &(start, span_end) in &member.spans {
+            let length = span_end - start;
+            if remaining >= length {
+                remaining -= length;
+                continue;
+            }
+            let within = remaining;
+            let take = ((length - within) as usize).min(buf.len() - done);
+            self.inner
+                .read_at(&member.disk_id, start + within, &mut buf[done..done + take])?;
+            done += take;
+            remaining = 0;
+            if done == buf.len() {
+                return Ok(());
+            }
+        }
+        Err(bad("short EC metadata shard read"))
+    }
+
+    fn write_member(&self, member: &Member, offset: u64, buf: &[u8]) -> Result<()> {
+        Self::write_to(&*self.inner, member, offset, buf)
+    }
+
+    fn write_to(
+        backend: &dyn StorageBackend,
+        member: &Member,
+        offset: u64,
+        buf: &[u8],
+    ) -> Result<()> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| bad("EC metadata write overflow"))?;
+        if end > member.total {
+            return Err(bad("EC metadata shard write outside member region"));
+        }
+        let mut remaining = offset;
+        let mut done = 0usize;
+        for &(start, span_end) in &member.spans {
+            let length = span_end - start;
+            if remaining >= length {
+                remaining -= length;
+                continue;
+            }
+            let within = remaining;
+            let take = ((length - within) as usize).min(buf.len() - done);
+            backend.write_at(&member.disk_id, start + within, &buf[done..done + take])?;
+            done += take;
+            remaining = 0;
+            if done == buf.len() {
+                return Ok(());
+            }
+        }
+        Err(bad("short EC metadata shard write"))
+    }
+
+    /// Reconstruct the current shard generation for one missing member.
+    /// Both banks are scanned because a crash may leave the newest bank
+    /// incomplete; `read_block_disk` selects the newest reconstructible
+    /// generation. Only that generation is written to the replacement.
+    pub(super) fn rebuild_missing_member(
+        &self,
+        target: &str,
+        destination: &dyn StorageBackend,
+    ) -> Result<u64> {
+        let member = self
+            .members
+            .iter()
+            .find(|member| member.disk_id == target)
+            .ok_or_else(|| bad("EC replacement target is not a configured member"))?;
+        if self.available.contains(target) {
+            return Err(bad("EC replacement target is still available"));
+        }
+        let mut written = 0u64;
+        let blocks = self.logical_len / self.block_size;
+        for block in 0..blocks {
+            let Some((bytes, generation)) = self.read_block_disk(block)? else {
+                continue;
+            };
+            let shards = self.encode_block(&bytes, block, generation)?;
+            let shard = shards
+                .get(member.index)
+                .ok_or_else(|| bad("EC replacement shard index is missing"))?;
+            let offset = self.slot_offset(member, block, generation)?;
+            Self::write_to(destination, member, offset, shard)?;
+            written = written
+                .checked_add(1)
+                .ok_or_else(|| bad("EC replacement block count overflow"))?;
+            if written.is_multiple_of(64) {
+                destination.flush_device(&member.disk_id)?;
+            }
+        }
+        destination.flush_device(&member.disk_id)?;
+        Ok(written)
+    }
+
+    fn slot_offset(&self, member: &Member, block: u64, generation: u64) -> Result<u64> {
+        let bank = generation % 2;
+        let slot = block
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(bank))
+            .ok_or_else(|| bad("EC metadata slot index overflow"))?;
+        let offset = slot
+            .checked_mul(self.shard_stride)
+            .ok_or_else(|| bad("EC metadata slot offset overflow"))?;
+        if offset + self.shard_stride > member.total {
+            return Err(bad("EC metadata slot outside member region"));
+        }
+        Ok(offset)
+    }
+
+    fn read_header(
+        &self,
+        member: &Member,
+        block: u64,
+        generation: u64,
+    ) -> Result<Option<(Header, [u8; 32])>> {
+        let offset = self.slot_offset(member, block, generation)?;
+        let mut bytes = vec![0u8; HEADER_BYTES as usize];
+        self.read_member(member, offset, &mut bytes)?;
+        if bytes.iter().all(|b| *b == 0) {
+            return Ok(None);
+        }
+        Ok(parse_header(
+            &bytes,
+            &self.pool,
+            block,
+            member.index,
+            self.k,
+            self.m,
+            self.block_size,
+            self.shard_payload,
+        ))
+    }
+
+    fn read_payload(
+        &self,
+        member: &Member,
+        block: u64,
+        generation: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let offset = self.slot_offset(member, block, generation)? + HEADER_BYTES;
+        let mut payload = vec![0u8; self.shard_payload];
+        self.read_member(member, offset, &mut payload)?;
+        Ok(Some(payload))
+    }
+
+    fn encode_block(&self, bytes: &[u8], block: u64, generation: u64) -> Result<Vec<Vec<u8>>> {
+        if bytes.len() as u64 != self.block_size {
+            return Err(bad("EC metadata block has the wrong size"));
+        }
+        let mut padded = vec![0u8; self.k * self.shard_payload];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        let data = padded
+            .chunks_exact(self.shard_payload)
+            .map(|chunk| chunk.to_vec())
+            .collect::<Vec<_>>();
+        let shards = RsCodec::new(self.k, self.m)?.encode(&data)?;
+        let block_digest = crate::util::digest(bytes);
+        let mut encoded = Vec::with_capacity(shards.len());
+        for (index, payload) in shards.iter().enumerate() {
+            let digest = crate::util::digest(payload);
+            let header = Header {
+                block,
+                generation,
+                shard: index,
+                k: self.k,
+                m: self.m,
+                block_size: self.block_size as u32,
+                shard_payload: self.shard_payload as u32,
+                block_digest,
+                shard_digest: digest,
+            };
+            let mut shard = vec![0u8; self.shard_stride as usize];
+            let header = header_bytes(&header, &self.pool, digest);
+            shard[..header.len()].copy_from_slice(&header);
+            shard[header.len()..header.len() + payload.len()].copy_from_slice(payload);
+            encoded.push(shard);
+        }
+        Ok(encoded)
+    }
+
+    fn decode_candidate(
+        &self,
+        block: u64,
+        generation: u64,
+        block_digest: [u8; 32],
+        candidates: &[(usize, Header)],
+    ) -> Result<Option<(Vec<u8>, u64)>> {
+        let mut shards = vec![None; self.k + self.m];
+        for &(index, header) in candidates {
+            if index >= shards.len() || header.shard != index {
+                continue;
+            }
+            let member = &self.members[index];
+            let Some(payload) = self.read_payload(member, block, generation)? else {
+                continue;
+            };
+            if crate::util::digest(&payload) != header.shard_digest {
+                continue;
+            }
+            shards[index] = Some(payload);
+        }
+        if shards.iter().filter(|shard| shard.is_some()).count() < self.k {
+            return Ok(None);
+        }
+        let decoded = RsCodec::new(self.k, self.m)?.reconstruct(shards)?;
+        let mut bytes = Vec::with_capacity(self.block_size as usize);
+        for shard in decoded.iter().take(self.k) {
+            bytes.extend_from_slice(shard);
+        }
+        bytes.truncate(self.block_size as usize);
+        if crate::util::digest(&bytes) != block_digest {
+            return Ok(None);
+        }
+        Ok(Some((bytes, generation)))
+    }
+
+    fn read_block_disk(&self, block: u64) -> Result<Option<(Vec<u8>, u64)>> {
+        let mut groups = BTreeMap::<(u64, [u8; 32]), Vec<(usize, Header)>>::new();
+        for member in &self.members {
+            if !self.available.contains(&member.disk_id) {
+                continue;
+            }
+            for bank in 0..2u64 {
+                let generation = bank; // bank is derived from generation parity below
+                if let Some((header, _digest)) = self.read_header(member, block, generation)? {
+                    groups
+                        .entry((header.generation, header.block_digest))
+                        .or_default()
+                        .push((member.index, header));
+                }
+            }
+        }
+        let mut candidates = groups.into_iter().collect::<Vec<_>>();
+        candidates.sort_by_key(|((generation, _), _)| std::cmp::Reverse(*generation));
+        for ((generation, digest), group) in candidates {
+            if group.len() < self.k {
+                continue;
+            }
+            if let Some(decoded) = self.decode_candidate(block, generation, digest, &group)? {
+                return Ok(Some(decoded));
+            }
+        }
+        Ok(None)
+    }
+
+    fn cache_insert(state: &mut State, block: u64, bytes: Vec<u8>, generation: u64) {
+        if let Some(old) = state.cached.remove(&block) {
+            state.cached_bytes = state.cached_bytes.saturating_sub(old.bytes.len());
+        }
+        state.cached_bytes += bytes.len();
+        state.cached.insert(block, Cached { bytes, generation });
+        state.order.push_back(block);
+        while state.cached_bytes > CACHE_BYTES {
+            let Some(old) = state.order.pop_front() else {
+                state.cached.clear();
+                state.cached_bytes = 0;
+                break;
+            };
+            if let Some(entry) = state.cached.remove(&old) {
+                state.cached_bytes = state.cached_bytes.saturating_sub(entry.bytes.len());
+            }
+        }
+    }
+
+    fn block_for_read(&self, state: &mut State, block: u64) -> Result<Vec<u8>> {
+        if let Some(dirty) = state.dirty.get(&block) {
+            return Ok(dirty.bytes.clone());
+        }
+        if let Some(cached) = state.cached.get(&block) {
+            return Ok(cached.bytes.clone());
+        }
+        match self.read_block_disk(block)? {
+            Some((bytes, generation)) => {
+                Self::cache_insert(state, block, bytes.clone(), generation);
+                Ok(bytes)
+            }
+            None => {
+                // A never-written block reads as zeros. The metadata layer
+                // checks its own page/root digests, so a torn or partially
+                // initialized non-zero block must not be silently zeroed.
+                if self.block_has_any_header(block)? {
+                    return Err(ArgosError::CorruptedMetadata(format!(
+                        "EC metadata block {block} has no reconstructible generation"
+                    )));
+                }
+                Ok(vec![0; self.block_size as usize])
+            }
+        }
+    }
+
+    fn block_has_any_header(&self, block: u64) -> Result<bool> {
+        let mut header = vec![0u8; HEADER_BYTES as usize];
+        for member in &self.members {
+            if !self.available.contains(&member.disk_id) {
+                continue;
+            }
+            for bank in 0..2u64 {
+                let offset = self.slot_offset(member, block, bank)?;
+                self.read_member(member, offset, &mut header)?;
+                // Ignore unrelated stale bytes on a reused device. A header
+                // that carries this pool's magic and UUID is evidence of a
+                // partially written EC metadata block even if the rest of the
+                // header is torn.
+                if &header[..8] == MAGIC && header[102..118] == self.pool[..] {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn current_generation(&self, state: &mut State, block: u64) -> Result<u64> {
+        if let Some(dirty) = state.dirty.get(&block) {
+            return Ok(dirty.generation);
+        }
+        if let Some(cached) = state.cached.get(&block) {
+            return Ok(cached.generation);
+        }
+        // A partially written newer bank is not a valid current generation.
+        // Advance from the newest generation that still has at least k
+        // verifiable shards, not merely the highest header number present.
+        Ok(self
+            .read_block_disk(block)?
+            .map_or(0, |(_, generation)| generation))
+    }
+
+    fn flush_dirty(&self, state: &mut State) -> Result<()> {
+        if state.dirty.is_empty() {
+            return Ok(());
+        }
+        if self.available.len() != self.members.len() {
+            return Err(ArgosError::Invalid(
+                "EC metadata writes require every configured member".into(),
+            ));
+        }
+        let blocks = state
+            .dirty
+            .iter()
+            .map(|(&block, dirty)| (block, dirty.bytes.clone(), dirty.generation))
+            .collect::<Vec<_>>();
+        for (block, bytes, generation) in &blocks {
+            let shards = self.encode_block(bytes, *block, *generation)?;
+            for (member, shard) in self.members.iter().zip(shards) {
+                let offset = self.slot_offset(member, *block, *generation)?;
+                self.write_member(member, offset, &shard)?;
+            }
+        }
+        self.inner.flush_all()?;
+        for (block, bytes, generation) in blocks {
+            state.dirty.remove(&block);
+            Self::cache_insert(state, block, bytes, generation);
+        }
+        state.dirty_bytes = 0;
+        Ok(())
+    }
+
+    fn write_file(&self, offset: u64, data: &[u8]) -> Result<()> {
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|end| *end <= self.logical_len)
+            .ok_or_else(|| bad("EC metadata write outside logical arena"))?;
+        let mut state = self.state.lock();
+        let mut cursor = offset;
+        let mut done = 0usize;
+        while cursor < end {
+            let block = cursor / self.block_size;
+            let within = (cursor % self.block_size) as usize;
+            let take = (data.len() - done).min(self.block_size as usize - within);
+            let mut bytes = self.block_for_read(&mut state, block)?;
+            bytes[within..within + take].copy_from_slice(&data[done..done + take]);
+            let (generation, charged) = match state.dirty.get(&block) {
+                Some(dirty) => (dirty.generation, false),
+                None => (self.current_generation(&mut state, block)? + 1, true),
+            };
+            if charged {
+                state.dirty_bytes += bytes.len();
+            }
+            state.dirty.insert(block, Dirty { bytes, generation });
+            done += take;
+            cursor += take as u64;
+            if state.dirty_bytes >= DIRTY_BYTES {
+                self.flush_dirty(&mut state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_file(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .filter(|end| *end <= self.logical_len)
+            .ok_or_else(|| bad("EC metadata read outside logical arena"))?;
+        let mut state = self.state.lock();
+        let mut cursor = offset;
+        let mut done = 0usize;
+        while cursor < end {
+            let block = cursor / self.block_size;
+            let within = (cursor % self.block_size) as usize;
+            let take = (buf.len() - done).min(self.block_size as usize - within);
+            let bytes = self.block_for_read(&mut state, block)?;
+            buf[done..done + take].copy_from_slice(&bytes[within..within + take]);
+            done += take;
+            cursor += take as u64;
+        }
+        Ok(())
+    }
+}
+
+impl StorageBackend for EcMetadataBackend {
+    fn backend_kind(&self) -> BackendKind {
+        self.inner.backend_kind()
+    }
+
+    fn list_devices(&self) -> Result<Vec<crate::backend::BackendDeviceInfo>> {
+        self.inner.list_devices()
+    }
+
+    fn read_at(&self, device_id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if self.is_meta(device_id) {
+            self.read_file(offset, buf)
+        } else {
+            self.inner.read_at(device_id, offset, buf)
+        }
+    }
+
+    fn write_at(&self, device_id: &DeviceId, offset: u64, data: &[u8]) -> Result<()> {
+        if self.is_meta(device_id) {
+            self.write_file(offset, data)
+        } else {
+            self.inner.write_at(device_id, offset, data)
+        }
+    }
+
+    fn flush_device(&self, device_id: &DeviceId) -> Result<()> {
+        if self.is_meta(device_id) {
+            let mut state = self.state.lock();
+            self.flush_dirty(&mut state)
+        } else {
+            self.inner.flush_device(device_id)
+        }
+    }
+
+    fn flush_all(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        self.flush_dirty(&mut state)?;
+        self.inner.flush_all()
+    }
+
+    fn drop_cache(&self, device_id: &DeviceId, offset: u64, length: u64) -> Result<()> {
+        if self.is_meta(device_id) {
+            Ok(())
+        } else {
+            self.inner.drop_cache(device_id, offset, length)
+        }
+    }
+
+    fn capacity(&self, device_id: &DeviceId) -> Result<u64> {
+        if self.is_meta(device_id) {
+            Ok(self.logical_len)
+        } else {
+            self.inner.capacity(device_id)
+        }
+    }
+
+    fn device_status(&self, device_id: &DeviceId) -> Result<DiskStatus> {
+        if self.is_meta(device_id) {
+            Ok(DiskStatus::Online)
+        } else {
+            self.inner.device_status(device_id)
+        }
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn metadata_page_limit(&self, device_id: &DeviceId, _allocator_offset: u64) -> Option<u64> {
+        if self.is_meta(device_id) {
+            Some(self.logical_len / 4096)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::raw::paged_metadata::objects::NamespaceKind;
+
+    fn fixture() -> (tempfile::TempDir, Vec<PathBuf>, ManagedPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(96 * 1024 * 1024)
+                    .unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let pool = ManagedPool::format_ec_with_block_size(
+            BackendKind::LoopBlock,
+            &paths,
+            2,
+            1,
+            "ec-metadata",
+            64 * 1024,
+        )
+        .unwrap();
+        (dir, paths, pool)
+    }
+
+    #[test]
+    fn ec_metadata_pool_round_trips_and_reopens() {
+        let (_dir, paths, mut pool) = fixture();
+        assert!(pool.uses_ec_metadata());
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"ec metadata works", &pool.layout)
+            .unwrap();
+        pool.fs.fork_view("live", "saved", false).unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"new contents!!!", &pool.layout)
+            .unwrap();
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert!(pool.uses_ec_metadata());
+        assert_eq!(
+            pool.fs.read_at("live", id, 0, 15).unwrap(),
+            b"new contents!!!"
+        );
+        assert_eq!(
+            pool.fs.read_at("saved", id, 0, 17).unwrap(),
+            b"ec metadata works"
+        );
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
+    fn ec_metadata_reads_with_one_missing_member() {
+        let (_dir, paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"survives", &pool.layout)
+            .unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+        assert_eq!(pool.fs.read_at("live", id, 0, 100).unwrap(), b"survives");
+        pool.fs.audit().unwrap();
+    }
+    #[test]
+    fn ec_metadata_present_replacement_preserves_data() {
+        let (dir, paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"replacement", &pool.layout)
+            .unwrap();
+        let replacement = dir.path().join("replacement.img");
+        std::fs::File::create(&replacement)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+        let (pool, report) = pool
+            .replace_present("disk-0000", replacement.clone())
+            .unwrap();
+        assert!(report.objects > 0);
+        assert_eq!(pool.fs.read_at("live", id, 0, 11).unwrap(), b"replacement");
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let active = vec![replacement, paths[1].clone(), paths[2].clone()];
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &active, false).unwrap();
+        assert_eq!(pool.fs.read_at("live", id, 0, 11).unwrap(), b"replacement");
+        pool.fs.audit().unwrap();
+    }
+    #[test]
+    fn ec_metadata_missing_replacement_rebuilds_shards() {
+        let (dir, paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"missing", &pool.layout)
+            .unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+        let replacement = dir.path().join("replacement.img");
+        std::fs::File::create(&replacement)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+        let (pool, report) = pool
+            .replace_missing("disk-0000", replacement.clone())
+            .unwrap();
+        assert!(report.objects > 0);
+        assert_eq!(pool.fs.read_at("live", id, 0, 7).unwrap(), b"missing");
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let active = vec![replacement, paths[1].clone(), paths[2].clone()];
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &active, false).unwrap();
+        assert_eq!(pool.fs.read_at("live", id, 0, 7).unwrap(), b"missing");
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
+    fn ec_metadata_reconstructs_damaged_shards_from_parity() {
+        use std::io::{Seek, SeekFrom, Write};
+        let (_dir, paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"parity", &pool.layout)
+            .unwrap();
+        let layout = pool.epoch.segments[0].clone();
+        let mut spans = layout
+            .segments
+            .iter()
+            .chain(std::iter::once(&layout.map))
+            .map(|region| (region.offset, region.offset + region.length))
+            .collect::<Vec<_>>();
+        spans.sort_unstable();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&paths[0])
+            .unwrap();
+        let zeros = vec![0u8; 1024 * 1024];
+        for (start, end) in spans {
+            let mut cursor = start;
+            while cursor < end {
+                let len = (end - cursor).min(zeros.len() as u64) as usize;
+                file.seek(SeekFrom::Start(cursor)).unwrap();
+                file.write_all(&zeros[..len]).unwrap();
+                cursor += len as u64;
+            }
+        }
+        file.sync_all().unwrap();
+        drop(file);
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(pool.fs.read_at("live", id, 0, 6).unwrap(), b"parity");
+        pool.fs.audit().unwrap();
+    }
+}

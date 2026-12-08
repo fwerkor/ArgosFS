@@ -83,6 +83,7 @@ pub fn run() -> Result<()> {
             k,
             m,
             chunk_size,
+            ec_metadata,
             compression,
             compression_level,
             strict_durability,
@@ -119,6 +120,7 @@ pub fn run() -> Result<()> {
                     compression,
                     compression_level,
                     chunk_size as u64,
+                    ec_metadata,
                     strict_durability,
                 )?;
                 return Ok(());
@@ -161,6 +163,7 @@ pub fn run() -> Result<()> {
                 compression_level,
                 force,
                 chunk_size as u64,
+                ec_metadata,
                 strict_durability,
             )?;
         }
