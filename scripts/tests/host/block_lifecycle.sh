@@ -53,7 +53,10 @@ test -n "$new_id"
 
 replacement="$artifacts/disk4.img"
 "$argosfs" replace-device --backend loop --images "$all_images" --old disk-0001 --new "$replacement" --image-size $((64 * 1024 * 1024)) --force >"$artifacts/logs/replace-disk-0001.json"
-all_images="$all_images,$replacement"
+# Slot-preserving replacement keeps the logical disk ID. The old image is
+# retired, so the new image takes its place in the active path list rather
+# than being appended beside it.
+all_images="$replacement,$artifacts/disk2.img,$artifacts/disk3.img"
 "$argosfs" list-devices --backend loop --images "$all_images" >"$artifacts/logs/devices-after-replace.json"
 "$argosfs" reshape --backend loop --images "$all_images" --k 2 --m 1 >"$artifacts/logs/reshape.json"
 "$argosfs" fsck --backend loop --images "$all_images" --repair --remove-orphans >"$artifacts/logs/fsck-final.json"
@@ -67,8 +70,10 @@ import sys
 report = json.loads(Path(sys.argv[1]).read_text())
 members = set(report["members"])
 online = set(report["available"])
-if "disk-0000" in members or "disk-0001" in members:
-    raise SystemExit(f"retired members remain active: {members}")
+if "disk-0000" in members:
+    raise SystemExit(f"removed member remains active: {members}")
+if "disk-0001" not in members:
+    raise SystemExit(f"slot-preserving replacement lost its logical member ID: {members}")
 if online != members or len(online) != 3:
     raise SystemExit(f"expected three available current members, got {online} / {members}")
 print("block lifecycle metadata checks passed")
