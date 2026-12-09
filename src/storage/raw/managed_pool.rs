@@ -269,6 +269,27 @@ impl ManagedPool {
             sb.required_feature_flags = epochs::FLAGS | segmented::FLAG;
             if ec_metadata {
                 sb.required_feature_flags |= REQUIRED_FEATURE_MANAGED_EC_METADATA;
+                // An EC metadata arena is fixed at format time and cannot be
+                // extended later (metadata extension is out of scope for the
+                // experimental format). Reserve the paged default of
+                // capacity/12, bounded to 64 MiB..4 GiB, instead of the small
+                // legacy capacity/64 region. On the 31 GB pool cards this is
+                // about 2.6 GiB per member; the legacy default filled up
+                // during a full Borg repository write.
+                let target = (d.capacity / 12)
+                    .clamp(64 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
+                    .min(d.capacity / 2)
+                    / 4096
+                    * 4096;
+                if target > sb.metadata.length {
+                    let delta = target - sb.metadata.length;
+                    if sb.data.length > delta + 4096 {
+                        sb.metadata.length = target;
+                        sb.allocator.offset += delta;
+                        sb.data.offset += delta;
+                        sb.data.length -= delta;
+                    }
+                }
             }
             segmented::provision_header(&mut sb)?;
             headers.push(sb);
