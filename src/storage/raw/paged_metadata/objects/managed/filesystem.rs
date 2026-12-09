@@ -1104,6 +1104,102 @@ impl ManagedFilesystem {
             .set_metrics(next.inner.metrics.clone());
         Ok(next)
     }
+    /// Stage a configuration change over an already copied EC arena. The
+    /// caller has copied the source logical blocks into a fresh target bank
+    /// and verified that the logical arena length is unchanged, so only the
+    /// data-region/vote geometry needs a new root.
+    pub(in crate::storage::raw) fn stage_configuration_copied(
+        &mut self,
+        arenas: Vec<super::super::super::Arena>,
+        regions: &[DataRegion],
+        target_backend: Arc<dyn StorageBackend>,
+    ) -> Result<Self> {
+        if !self.leased || self.inner.degraded {
+            return Err(invalid("arena switch requires a complete exclusive pool"));
+        }
+        self.sync()?;
+        self.audit()?;
+        let next_ids = regions
+            .iter()
+            .map(|r| r.disk_id.as_str())
+            .collect::<BTreeSet<_>>();
+        if next_ids != self.inner.regions.keys().map(String::as_str).collect() {
+            self.check_layout_transition()?;
+        }
+        let old_regions = self.inner.regions.clone();
+        let adjust = |tx: &mut edit::Edit<'_>| -> Result<()> {
+            for old in old_regions
+                .values()
+                .filter(|old| !next_ids.contains(old.disk_id.as_str()))
+            {
+                free::remove_region(tx, old)?;
+            }
+            for region in regions {
+                if let Some(old) = old_regions.get(&region.disk_id) {
+                    if old.start != region.start || old.block_size != region.block_size {
+                        return Err(invalid("invalid reserve geometry"));
+                    }
+                    free::transition_region(tx, old, region)?;
+                } else {
+                    free::add_region(tx, region)?;
+                }
+            }
+            if let Some(mut records) =
+                tx.get::<BTreeMap<String, MemberObservation>>(observations_key())?
+            {
+                records.retain(|id, _| next_ids.contains(id.as_str()));
+                tx.put(observations_key(), &records)?;
+            }
+            tx.remove(Self::segment_reservation_key());
+            tx.remove(Self::segment_reclaim_key());
+            if tx
+                .get::<EvacuationProgress>(evacuation_key())?
+                .is_some_and(|p| !next_ids.contains(p.disk.as_str()))
+            {
+                tx.remove(evacuation_key());
+            }
+            Ok(())
+        };
+        for old in old_regions
+            .values()
+            .filter(|old| !next_ids.contains(old.disk_id.as_str()))
+        {
+            if !self
+                .inner
+                .graph
+                .member_placements(&old.disk_id, None, 1)?
+                .0
+                .is_empty()
+            {
+                return Err(invalid("member still owns current or retired data"));
+            }
+        }
+        let mut check = self.edit()?;
+        adjust(&mut check)?;
+        drop(check);
+        let source = &mut self.inner.graph.tree;
+        let pool = source.pool;
+        let mut target = TypedMetadata::open(target_backend, pool, arenas)?;
+        target.confirm_all(target.configured_members)?;
+        let mut tx = edit::Edit::new(&target)?;
+        adjust(&mut tx)?;
+        let changes = tx.finish()?;
+        target.commit(&changes)?;
+        target.confirm_all(target.configured_members)?;
+        let mut next = Self::open_leased(target, false)?;
+        next.inner.keys = std::mem::take(&mut self.inner.keys);
+        next.audit()?;
+        next.set_metadata_cache_budget(self.inner.graph.tree.point_budget);
+        next.set_write_verification(self.write_verification());
+        next.set_deferred_metadata(self.deferred_metadata())?;
+        next.set_runtime_metadata_cache(self.inner.graph.tree.runtime_cache);
+        next.inner.metrics = self.inner.metrics.clone();
+        next.inner
+            .graph
+            .tree
+            .set_metrics(next.inner.metrics.clone());
+        Ok(next)
+    }
     pub(in crate::storage::raw) fn replace_claimed_backend(
         &mut self,
         backend: Arc<dyn StorageBackend>,

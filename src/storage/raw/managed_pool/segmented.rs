@@ -96,7 +96,7 @@ impl SegmentLayout {
             .map(|n| n / PAGE)
             .ok_or_else(|| bad("segment capacity overflow"))
     }
-    fn initial(sb: &RawSuperblock) -> Result<Self> {
+    pub(super) fn initial(sb: &RawSuperblock) -> Result<Self> {
         let max_pages = Self::address_capacity(sb)?;
         let map_len = AllocationMap::required_bytes(max_pages)?;
         let initial = sb
@@ -1212,6 +1212,7 @@ impl ManagedPool {
         {
             return Err(bad("member growth requires complete stable pool"));
         }
+        self.fs.sync()?;
         let backend = self.backend.refresh_claimed_capacities()?;
         let mut next = self.epoch.clone();
         let mut added = 0u64;
@@ -1252,7 +1253,33 @@ impl ManagedPool {
         .max(8 * PAGE)
         .div_ceil(PAGE)
             * PAGE;
-        plan_stage_minimum(&self.epoch, &mut next, minimum)?;
+        let required = super::ec_metadata::EcMetadataBackend::span_bytes_for_logical(
+            self.epoch.k as usize,
+            block_size,
+            old_logical,
+        );
+        let min_map = next.members.iter().try_fold(u64::MAX, |minimum, sb| {
+            Ok::<_, ArgosError>(minimum.min(SegmentLayout::initial(sb)?.map.length))
+        })?;
+        let raw_minimum = required
+            .saturating_sub(min_map)
+            .max(8 * PAGE)
+            .div_ceil(PAGE)
+            * PAGE;
+        let mut raw_copy = false;
+        let mut candidate = next.clone();
+        plan_stage_minimum(&self.epoch, &mut candidate, raw_minimum)?;
+        if super::ec_metadata::EcMetadataBackend::logical_len_for(
+            &candidate,
+            self.epoch.k as usize,
+            block_size,
+        )? == old_logical
+        {
+            next = candidate;
+            raw_copy = true;
+        } else {
+            plan_stage_minimum(&self.epoch, &mut next, minimum)?;
+        }
         epochs::encode(&next, &self.headers)?;
         let result = (|| {
             let io = self.io.select(&backend);
@@ -1268,9 +1295,25 @@ impl ManagedPool {
             )?);
             target.clear_headers()?;
             let arena = target.arena();
-            let staged =
+            let staged = if raw_copy {
+                let old_ids = self
+                    .epoch
+                    .members
+                    .iter()
+                    .map(|sb| sb.disk_id.clone())
+                    .collect::<BTreeSet<_>>();
+                let source = super::ec_metadata::EcMetadataBackend::open(
+                    self.io.select(&backend),
+                    &self.epoch,
+                    &old_ids,
+                )?;
+                source.copy_blocks_to(&target)?;
                 self.fs
-                    .stage_configuration_disjoint(vec![arena], &next.regions, target)?;
+                    .stage_configuration_copied(vec![arena], &next.regions, target)?
+            } else {
+                self.fs
+                    .stage_configuration_disjoint(vec![arena], &next.regions, target)?
+            };
             epochs::publish(&*io, &self.headers, &next)?;
             self.fs = staged;
             self.backend = backend;

@@ -296,6 +296,9 @@ impl ManagedPool {
         if metadata_bytes.is_some_and(|bytes| !bytes.is_multiple_of(4096)) {
             return Err(bad("EC metadata growth must be 4 KiB aligned"));
         }
+        // The raw block copy reads the committed arena, so flush any pending
+        // metadata before the source backend is opened.
+        self.fs.sync()?;
         if !add.is_empty() || !remove.is_empty() || k != self.epoch.k || m != self.epoch.m {
             self.fs.check_layout_transition()?;
         }
@@ -310,12 +313,13 @@ impl ManagedPool {
             .ok_or_else(|| bad("EC metadata growth overflow"))?
             .div_ceil(block_size)
             .saturating_mul(block_size);
-        let minimum = super::ec_metadata::EcMetadataBackend::span_bytes_for_logical(
+        let paged_minimum = super::ec_metadata::EcMetadataBackend::span_bytes_for_logical(
             k as usize, block_size, desired,
         )
         .max(8 * 4096)
         .div_ceil(4096)
             * 4096;
+        let raw_candidate = !compact && metadata_bytes.is_none();
 
         let mut next = self.epoch.clone();
         next.number = next
@@ -373,10 +377,43 @@ impl ManagedPool {
         }
         next.members.extend(fresh.iter().cloned());
         next.members.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
-        // Plan a fresh shard bank large enough for the whole logical tree.
-        // Its physical extent comes from free data space, so the old bank
-        // remains intact until the new epoch is published.
-        super::segmented::plan_stage_minimum(&self.epoch, &mut next, minimum)?;
+        // Same-length topology/reservation changes can copy the logical EC
+        // blocks sequentially instead of rewriting the paged tree page by
+        // page. Plan the target for exactly the old logical length; if the
+        // reuse/rounding makes that impossible, fall back to the paged path.
+        let mut raw_copy = false;
+        if raw_candidate {
+            let required = super::ec_metadata::EcMetadataBackend::span_bytes_for_logical(
+                k as usize,
+                block_size,
+                old_logical,
+            );
+            let min_map = next.members.iter().try_fold(u64::MAX, |minimum, sb| {
+                Ok::<_, ArgosError>(
+                    minimum.min(super::segmented::SegmentLayout::initial(sb)?.map.length),
+                )
+            })?;
+            let raw_minimum = required
+                .saturating_sub(min_map)
+                .max(8 * 4096)
+                .div_ceil(4096)
+                * 4096;
+            let mut candidate = next.clone();
+            super::segmented::plan_stage_minimum(&self.epoch, &mut candidate, raw_minimum)?;
+            if super::ec_metadata::EcMetadataBackend::logical_len_for(
+                &candidate, k as usize, block_size,
+            )? == old_logical
+            {
+                next = candidate;
+                raw_copy = true;
+            }
+        }
+        if !raw_copy {
+            // Plan a fresh shard bank large enough for the whole logical tree.
+            // Its physical extent comes from free data space, so the old bank
+            // remains intact until the new epoch is published.
+            super::segmented::plan_stage_minimum(&self.epoch, &mut next, paged_minimum)?;
+        }
         if let Some(bytes) = reserve_vote {
             super::segmented::plan_vote_storage(&mut next, bytes)?;
         }
@@ -416,9 +453,25 @@ impl ManagedPool {
             )?);
             target.clear_headers()?;
             let arena = target.arena();
-            let mut staged =
+            let mut staged = if raw_copy {
+                let source_ids = self
+                    .epoch
+                    .members
+                    .iter()
+                    .map(|sb| sb.disk_id.clone())
+                    .collect::<BTreeSet<_>>();
+                let source = super::ec_metadata::EcMetadataBackend::open(
+                    self.io.select(&self.backend),
+                    &self.epoch,
+                    &source_ids,
+                )?;
+                source.copy_blocks_to(&target)?;
                 self.fs
-                    .stage_configuration_disjoint(vec![arena], &next.regions, target)?;
+                    .stage_configuration_copied(vec![arena], &next.regions, target)?
+            } else {
+                self.fs
+                    .stage_configuration_disjoint(vec![arena], &next.regions, target)?
+            };
             epochs::publish(&*union_io, &self.headers, &next)?;
             let active = next
                 .members

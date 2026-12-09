@@ -315,7 +315,9 @@ pub(super) enum Command {
         /// full replica on every member. Experimental opt-in format.
         #[arg(long)]
         ec_metadata: bool,
-        /// Per-member metadata region size (for example 256MiB).
+        /// Per-member metadata region size (for example 256MiB). The region
+        /// includes the self-contained allocator map, so large members need a
+        /// larger value than the useful backed metadata.
         #[arg(long, value_name = "SIZE", value_parser = parse_byte_size_u64)]
         arena_size: Option<u64>,
         /// Per-stripe compression codec: none, lz4, or zstd.

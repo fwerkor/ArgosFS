@@ -455,6 +455,52 @@ impl EcMetadataBackend {
         self.flush_members()
     }
 
+    /// Copy every logical block of a same-length source arena into a fresh
+    /// target arena. Blocks are read and written whole and both target banks
+    /// are filled with the same content, turning the strided shard slots into
+    /// one contiguous write run per member. The caller must have cleared the
+    /// target headers first; unwritten blocks then stay empty.
+    pub(super) fn copy_blocks_to(&self, target: &EcMetadataBackend) -> Result<()> {
+        if self.block_size != target.block_size || self.logical_len != target.logical_len {
+            return Err(bad(
+                "EC metadata block copy requires identical logical arena geometry",
+            ));
+        }
+        const BATCH_BLOCKS: u64 = 64;
+        let blocks = self.logical_len / self.block_size;
+        let mut start = 0u64;
+        while start < blocks {
+            let end = (start + BATCH_BLOCKS).min(blocks);
+            let mut per_member: Vec<Vec<(u64, Vec<u8>)>> =
+                (0..target.members.len()).map(|_| Vec::new()).collect();
+            for block in start..end {
+                let Some((bytes, _generation)) = self.read_block_disk(block, None)? else {
+                    continue;
+                };
+                // Fill both banks with the same content. The bank slots for
+                // one logical block are adjacent, so a run of blocks becomes
+                // one large contiguous write per member instead of one tiny
+                // strided shard write per bank. Generation 2 is the newer
+                // bank; generation 1 is the crash-safe previous copy.
+                let newer = target.encode_block(&bytes, block, 2)?;
+                let older = target.encode_block(&bytes, block, 1)?;
+                for (index, (newer, older)) in newer.into_iter().zip(older).enumerate() {
+                    let member = &target.members[index];
+                    if !target.available.contains(&member.disk_id) {
+                        continue;
+                    }
+                    let newer_offset = slot_offset(member, block, 2, target.shard_stride)?;
+                    let older_offset = slot_offset(member, block, 1, target.shard_stride)?;
+                    per_member[index].push((newer_offset, newer));
+                    per_member[index].push((older_offset, older));
+                }
+            }
+            target.write_member_batches(per_member)?;
+            start = end;
+        }
+        target.flush_members()
+    }
+
     fn is_meta(&self, id: &str) -> bool {
         id == EC_METADATA_ARENA_ID
     }
