@@ -21,6 +21,7 @@ use std::{
 use uuid::Uuid;
 
 mod ec_metadata;
+mod ec_worker;
 mod epochs;
 mod io;
 use io::PoolIo;

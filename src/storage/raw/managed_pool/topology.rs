@@ -47,9 +47,13 @@ impl ManagedPool {
     }
     pub fn compact_metadata_mounted(&mut self) -> Result<u64> {
         if self.uses_ec_metadata() {
-            return Err(bad(
-                "EC metadata blocks are copy-on-write and do not use a staged bank",
-            ));
+            if self.available.len() != self.epoch.members.len()
+                || self.fs.data_regions() != self.epoch.regions
+            {
+                return Err(bad("compaction requires a complete stable pool"));
+            }
+            self.reconfigure_inner(&[], &[], self.epoch.k, self.epoch.m, Some(0), true)?;
+            return self.reclaim_ec_metadata_mounted();
         }
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
@@ -78,7 +82,7 @@ impl ManagedPool {
         self.reconfigure_inner(&[], &[], self.epoch.k, self.epoch.m, Some(needed), true)?;
         self.reclaim_metadata_mounted()
     }
-    fn reconfigure_inner(
+    pub(super) fn reconfigure_inner(
         &mut self,
         add: &[PathBuf],
         remove: &[String],
@@ -88,9 +92,7 @@ impl ManagedPool {
         compact: bool,
     ) -> Result<()> {
         if self.uses_ec_metadata() {
-            return Err(bad(
-                "EC metadata pools do not support add/remove/reshape yet",
-            ));
+            return self.reconfigure_ec_inner(add, remove, k, m, metadata_bytes, compact);
         }
         if self.fs.data_regions() != self.epoch.regions {
             return Err(bad(
@@ -240,6 +242,203 @@ impl ManagedPool {
             self.layout.data_shards = k as usize;
             self.layout.parity_shards = m as usize;
             self.layout.devices = self.available.clone();
+            Ok(())
+        })();
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+
+    /// EC topology/growth path: re-encode the one logical EC metadata tree
+    /// into a fresh shard bank, publish the new geometry, then swap the live
+    /// backend. `metadata_bytes` is additional *logical* arena bytes for EC
+    /// (unlike the per-member staging minimum used by the segmented path).
+    /// The old bank stays in `spare_segments` until reclamation.
+    fn reconfigure_ec_inner(
+        &mut self,
+        add: &[PathBuf],
+        remove: &[String],
+        k: u32,
+        m: u32,
+        metadata_bytes: Option<u64>,
+        compact: bool,
+    ) -> Result<()> {
+        if self.fs.data_regions() != self.epoch.regions {
+            return Err(bad(
+                "complete pending metadata extension before topology change",
+            ));
+        }
+        if self.available.len() != self.epoch.members.len() {
+            return Err(bad("topology change requires all current members"));
+        }
+        let removed = remove.iter().cloned().collect::<BTreeSet<_>>();
+        if removed.len() != remove.len()
+            || removed.iter().any(|id| !self.available.contains(id))
+            || add.is_empty()
+                && removed.is_empty()
+                && k == self.epoch.k
+                && m == self.epoch.m
+                && metadata_bytes.is_none()
+        {
+            return Err(bad("invalid topology change set"));
+        }
+        let count = self.epoch.members.len() - removed.len() + add.len();
+        if !(1..=LIMIT).contains(&count)
+            || k == 0
+            || k.checked_add(m).map(|n| n as usize) != Some(count)
+        {
+            return Err(bad("new layout must use every selected member"));
+        }
+        if metadata_bytes.is_some_and(|bytes| !bytes.is_multiple_of(4096)) {
+            return Err(bad("EC metadata growth must be 4 KiB aligned"));
+        }
+        if !add.is_empty() || !remove.is_empty() || k != self.epoch.k || m != self.epoch.m {
+            self.fs.check_layout_transition()?;
+        }
+        let block_size = self.fs.block_size();
+        let old_logical = super::ec_metadata::EcMetadataBackend::logical_len_for(
+            &self.epoch,
+            self.epoch.k as usize,
+            block_size,
+        )?;
+        let desired = old_logical
+            .checked_add(metadata_bytes.unwrap_or(0))
+            .ok_or_else(|| bad("EC metadata growth overflow"))?
+            .div_ceil(block_size)
+            .saturating_mul(block_size);
+        let minimum = super::ec_metadata::EcMetadataBackend::span_bytes_for_logical(
+            k as usize, block_size, desired,
+        )
+        .max(8 * 4096)
+        .div_ceil(4096)
+            * 4096;
+
+        let mut next = self.epoch.clone();
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("topology epoch exhausted"))?;
+        next.previous = self.epoch.members.clone();
+        next.replacements.clear();
+        next.members.retain(|sb| !removed.contains(&sb.disk_id));
+        next.grown_ends.retain(|id, _| !removed.contains(id));
+        next.k = k;
+        next.m = m;
+        let kind = self.backend.backend_kind();
+        let mut ids = Vec::new();
+        for path in add {
+            if next.next_disk_index > u64::from(u32::MAX) {
+                return Err(bad("managed member ID space exhausted"));
+            }
+            ids.push((format!("disk-{:04}", next.next_disk_index), path.clone()));
+            next.next_disk_index += 1;
+        }
+        let added = if ids.is_empty() {
+            None
+        } else {
+            Some(match kind {
+                BackendKind::LoopBlock => FileBlockBackend::open_loop_exclusive(ids)?,
+                BackendKind::Host => FileBlockBackend::open_host_exclusive(ids)?,
+                BackendKind::RawBlock => FileBlockBackend::open_raw_exclusive(ids)?,
+            })
+        };
+        let mut fresh = Vec::new();
+        if let Some(added) = &added {
+            for d in added.list_devices()? {
+                let index = d
+                    .device_id
+                    .strip_prefix("disk-")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .ok_or_else(|| bad("invalid new member ID"))?;
+                let mut sb = RawSuperblock::new(
+                    self.pool_uuid,
+                    Uuid::new_v4(),
+                    d.device_id,
+                    index,
+                    k,
+                    m,
+                    block_size,
+                    d.capacity,
+                    self.headers[0].label.clone(),
+                )?;
+                sb.required_feature_flags = self.headers[0].required_feature_flags;
+                super::segmented::provision_header(&mut sb)?;
+                fresh.push(sb);
+            }
+            member_header::preflight_empty(added, &fresh, false)?;
+        }
+        next.members.extend(fresh.iter().cloned());
+        next.members.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
+        // Plan a fresh shard bank large enough for the whole logical tree.
+        // Its physical extent comes from free data space, so the old bank
+        // remains intact until the new epoch is published.
+        super::segmented::plan_stage_minimum(&self.epoch, &mut next, minimum)?;
+        next.source = Some(self.fs.metadata_identity());
+        epochs::encode(&next, &self.headers)?;
+        for usage in self.fs.capacity_usage()? {
+            if removed.contains(&usage.disk_id) && usage.free != usage.capacity {
+                return Err(bad("member must be fully evacuated before removal"));
+            }
+        }
+        let union = if let Some(added) = &added {
+            self.backend.join_claimed(added)?
+        } else {
+            self.backend.clone()
+        };
+        let result = (|| {
+            if let Some(added) = &added {
+                let added_io = self.io.select(added);
+                let catalog = encode_catalog(&self.headers)?;
+                member_header::initialize_member_headers(&*added_io, &fresh)?;
+                for sb in &fresh {
+                    epochs::initialize(&*added_io, sb)?;
+                    added_io.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
+                    added_io.flush_device(&sb.disk_id)?;
+                }
+            }
+            let union_io = self.io.select(&union);
+            let next_ids = next
+                .members
+                .iter()
+                .map(|sb| sb.disk_id.clone())
+                .collect::<BTreeSet<_>>();
+            let target = Arc::new(super::ec_metadata::EcMetadataBackend::open(
+                union_io.clone(),
+                &next,
+                &next_ids,
+            )?);
+            let arena = target.arena();
+            let mut staged =
+                self.fs
+                    .stage_configuration_disjoint(vec![arena], &next.regions, target)?;
+            epochs::publish(&*union_io, &self.headers, &next)?;
+            let active = next
+                .members
+                .iter()
+                .map(|sb| sb.disk_id.clone())
+                .collect::<BTreeSet<_>>();
+            let backend = union.subset_claimed(&active)?;
+            staged.replace_claimed_backend(Arc::new(super::ec_metadata::EcMetadataBackend::open(
+                self.io.select(&backend),
+                &next,
+                &active,
+            )?));
+            self.fs = staged;
+            self.backend = backend;
+            self.epoch = next;
+            self.available = active.into_iter().collect();
+            self.layout.data_shards = k as usize;
+            self.layout.parity_shards = m as usize;
+            self.layout.devices = self.available.clone();
+            // The immediately previous shard bank stays as the spare until
+            // the new epoch is certified. Release any older non-genesis spare
+            // now so repeated growth does not accumulate reserved banks.
+            // Compaction callers reclaim explicitly so they can report the
+            // released bytes.
+            if !compact {
+                self.reclaim_ec_metadata_mounted()?;
+            }
             Ok(())
         })();
         if result.is_err() {

@@ -750,9 +750,27 @@ impl ManagedPool {
     /// An ambiguous reserve/publication failure still fences the handle.
     pub fn ensure_metadata_headroom(&mut self, pages: u64) -> Result<bool> {
         if self.uses_ec_metadata() {
-            // The pool-wide EC arena is fully addressed by fixed shard banks;
-            // there is no append-only per-member metadata tail to extend.
-            return Ok(false);
+            if self.available.len() != self.epoch.members.len() {
+                return Ok(false);
+            }
+            if self.fs.data_regions() != self.epoch.regions {
+                return Err(bad("invalid pending EC metadata transition"));
+            }
+            let Some(free) = self.fs.minimum_growth_free_pages()? else {
+                return Ok(false);
+            };
+            if free >= pages {
+                return Ok(false);
+            }
+            let block_size = self.fs.block_size();
+            let wanted = pages
+                .saturating_sub(free)
+                .saturating_mul(PAGE)
+                .max(2 * 1024 * 1024)
+                .div_ceil(block_size)
+                .saturating_mul(block_size);
+            self.extend_metadata_mounted(wanted)?;
+            return Ok(true);
         }
         if self.available.len() != self.epoch.members.len() {
             return Ok(false);
@@ -810,9 +828,7 @@ impl ManagedPool {
     }
     pub fn reclaim_metadata_mounted(&mut self) -> Result<u64> {
         if self.uses_ec_metadata() {
-            return Err(bad(
-                "EC metadata regions are fixed shard banks and cannot be reclaimed",
-            ));
+            return self.reclaim_ec_metadata_mounted();
         }
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
@@ -908,6 +924,80 @@ impl ManagedPool {
             epochs::publish(&*self.io.select(&self.backend), &self.headers, &next)?;
             self.fs
                 .replace_claimed_backend(wrap(self.io.select(&self.backend), &next.segments));
+            self.fs
+                .complete_segment_reclaim(next.number, &next.regions)?;
+            self.epoch = next;
+            Ok(released)
+        })();
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+
+    /// Release the previous EC shard bank after a staged re-encode. The
+    /// genesis metadata bank stays reserved (the data ledger cannot grow its
+    /// start downward yet), exactly as the non-EC path preserves the genesis
+    /// segment. Banks carved from the data tail are returned to data space.
+    pub fn reclaim_ec_metadata_mounted(&mut self) -> Result<u64> {
+        if self.available.len() != self.epoch.members.len()
+            || self.fs.data_regions() != self.epoch.regions
+        {
+            return Err(bad(
+                "reclaim requires a complete pool without a pending transition",
+            ));
+        }
+        self.fs.sync()?;
+        let mut next = self.epoch.clone();
+        let mut released = 0u64;
+        let mut drop_spares = BTreeSet::new();
+        for (layout, region) in next.segments.iter_mut().zip(&mut next.regions) {
+            let sb = next
+                .members
+                .iter()
+                .find(|sb| sb.disk_id == layout.disk_id)
+                .ok_or_else(|| bad("missing member header"))?;
+            let base = SegmentLayout::initial(sb)?;
+            if let Some(other) = next
+                .spare_segments
+                .iter_mut()
+                .find(|s| s.disk_id == layout.disk_id)
+            {
+                released = released
+                    .checked_add(other.release_inactive(&base, region)?)
+                    .ok_or_else(|| bad("reclaim total overflow"))?;
+                if other.bank(&base)? == 0 {
+                    *other = base;
+                } else {
+                    drop_spares.insert(layout.disk_id.clone());
+                }
+            }
+        }
+        next.spare_segments
+            .retain(|s| !drop_spares.contains(&s.disk_id));
+        if released == 0 {
+            return Ok(0);
+        }
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("reclaim epoch exhausted"))?;
+        next.previous = next.members.clone();
+        next.vote_reserves
+            .retain(|id, _| next.members.iter().any(|sb| &sb.disk_id == id));
+        next.replacements.clear();
+        next.source = Some((u64::MAX, [u8::MAX; 32]));
+        let needed = epochs::encoded_len(&next)?;
+        if !epochs::can_store(&next, needed) {
+            self.reserve_configuration_mounted(needed)?;
+            return self.reclaim_ec_metadata_mounted();
+        }
+        epochs::encode(&next, &self.headers)?;
+        self.fs
+            .prepare_segment_reclaim(next.number, &next.regions)?;
+        next.source = Some(self.fs.metadata_identity());
+        let result = (|| {
+            epochs::publish(&*self.io.select(&self.backend), &self.headers, &next)?;
             self.fs
                 .complete_segment_reclaim(next.number, &next.regions)?;
             self.epoch = next;
@@ -1058,6 +1148,19 @@ impl ManagedPool {
         Ok(self)
     }
     pub fn extend_metadata_mounted(&mut self, bytes: u64) -> Result<()> {
+        if self.uses_ec_metadata() {
+            if bytes == 0 || !bytes.is_multiple_of(PAGE) {
+                return Err(bad("EC metadata growth must be a positive 4 KiB multiple"));
+            }
+            return self.reconfigure_inner(
+                &[],
+                &[],
+                self.epoch.k,
+                self.epoch.m,
+                Some(bytes),
+                false,
+            );
+        }
         let result = self.extend_inner(bytes);
         if result.is_err() {
             self.fs.fence_configuration();
@@ -1067,7 +1170,7 @@ impl ManagedPool {
     fn extend_inner(&mut self, bytes: u64) -> Result<()> {
         if self.uses_ec_metadata() {
             return Err(bad(
-                "EC metadata regions are fully addressed and are not extended by segment",
+                "EC metadata must grow through the staged EC re-encode path",
             ));
         }
         if self.epoch.segments.is_empty()

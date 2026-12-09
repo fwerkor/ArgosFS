@@ -2436,6 +2436,61 @@ impl MetadataTree<TypedKey> {
         Ok(report)
     }
 
+    /// Transfer the certified logical DAG between two trees whose physical
+    /// storage is disjoint even though their logical arena identities overlap.
+    /// Used by EC metadata staging: the source EC backend still addresses the
+    /// old shard banks while the target backend addresses the new geometry.
+    /// The caller is responsible for proving the two physical regions cannot
+    /// alias (the staging plan carves the target from free data space).
+    pub(super) fn transfer_from_disjoint(&mut self, source: &mut Self) -> Result<CommitReport> {
+        if self.fenced
+            || source.fenced
+            || self.txid() != 0
+            || source.txid() == 0
+            || self.pool != source.pool
+        {
+            return Err(ArgosError::Conflict(
+                "certified graph transfer requires empty same-pool staging".into(),
+            ));
+        }
+        let source_backend = source.backend.clone();
+        source.ensure_certified_base(None)?;
+        self.ensure_certified_base(None)?;
+        let mut failures = BTreeMap::new();
+        let mut plans = Vec::new();
+        for (index, target) in self.members.iter().enumerate() {
+            let mut last = None;
+            let mut plan = None;
+            for old in &source.members {
+                if let Some(slot) = old.root_slot(source.current) {
+                    match target.prepare_repair_from(&*self.backend, &*source_backend, old, slot) {
+                        Ok(prepared) => {
+                            plan = Some(prepared);
+                            break;
+                        }
+                        Err(err) => last = Some(err.to_string()),
+                    }
+                }
+            }
+            if let Some(mut plan) = plan {
+                match target.stage_body(&*self.backend, &mut plan) {
+                    Ok(()) => plans.push((index, plan)),
+                    Err(err) => {
+                        failures.insert(target.arena.disk_id.clone(), err.to_string());
+                    }
+                }
+            } else {
+                failures.insert(
+                    target.arena.disk_id.clone(),
+                    last.unwrap_or_else(|| "no verified certified transfer source".into()),
+                );
+            }
+        }
+        let report = self.publish_plans(plans, failures, Some(source.current), None, None)?;
+        self.point_cache.get_mut().clear();
+        Ok(report)
+    }
+
     /// Pin the current catalog without copying its domain trees. This is
     /// an engine snapshot only; callers must separately pin data extents
     /// before offering a filesystem-level snapshot.
