@@ -461,10 +461,8 @@ impl EcMetadataBackend {
                     .map(|&(index, header)| {
                         let member = &self.members[index];
                         scope.spawn(move || {
-                            let payload = self
-                                .read_payload(member, block, generation)
-                                .ok()
-                                .flatten();
+                            let payload =
+                                self.read_payload(member, block, generation).ok().flatten();
                             match payload {
                                 Some(payload)
                                     if crate::util::digest(&payload) == header.shard_digest =>
