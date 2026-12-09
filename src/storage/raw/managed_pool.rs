@@ -170,6 +170,34 @@ fn geometry(headers: &[RawSuperblock]) -> Vec<DataRegion> {
         .collect()
 }
 
+/// Set a fresh member's metadata region and slide the allocator and data
+/// regions to follow it. Only valid before any metadata is written.
+fn set_metadata_length(sb: &mut RawSuperblock, target: u64) -> Result<()> {
+    let target = target / 4096 * 4096;
+    if target == sb.metadata.length {
+        return Ok(());
+    }
+    let allocator_offset = sb
+        .metadata
+        .offset
+        .checked_add(target)
+        .ok_or_else(|| bad("metadata arena offset overflow"))?;
+    let data_offset = allocator_offset
+        .checked_add(sb.allocator.length)
+        .ok_or_else(|| bad("metadata arena data offset overflow"))?;
+    if data_offset
+        .checked_add(4096)
+        .is_none_or(|end| end > sb.backup_superblock_offset)
+    {
+        return Err(bad("metadata arena does not fit member"));
+    }
+    sb.metadata.length = target;
+    sb.allocator.offset = allocator_offset;
+    sb.data.offset = data_offset;
+    sb.data.length = sb.backup_superblock_offset - data_offset;
+    Ok(())
+}
+
 pub struct ManagedPool {
     pub fs: ManagedFilesystem,
     pub pool_uuid: Uuid,
@@ -216,7 +244,7 @@ impl ManagedPool {
         label: &str,
         block_size: u64,
     ) -> Result<Self> {
-        Self::format_with_mode(kind, paths, k, m, label, block_size, false)
+        Self::format_with_mode(kind, paths, k, m, label, block_size, false, None)
     }
 
     /// Format a pool whose bulk metadata is erasure-coded instead of fully
@@ -229,9 +257,37 @@ impl ManagedPool {
         label: &str,
         block_size: u64,
     ) -> Result<Self> {
-        Self::format_with_mode(kind, paths, k, m, label, block_size, true)
+        Self::format_with_mode(kind, paths, k, m, label, block_size, true, None)
     }
 
+    /// Format either metadata layout with an explicit per-member metadata
+    /// region size. `arena_size` is the requested metadata bytes per member;
+    /// the resulting region is at least that large after the allocator map is
+    /// provisioned.
+    #[allow(clippy::too_many_arguments)] // format policy
+    pub fn format_with_block_size_and_arena(
+        kind: BackendKind,
+        paths: &[PathBuf],
+        k: u32,
+        m: u32,
+        label: &str,
+        block_size: u64,
+        ec_metadata: bool,
+        arena_size: Option<u64>,
+    ) -> Result<Self> {
+        Self::format_with_mode(
+            kind,
+            paths,
+            k,
+            m,
+            label,
+            block_size,
+            ec_metadata,
+            arena_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // format policy
     fn format_with_mode(
         kind: BackendKind,
         paths: &[PathBuf],
@@ -240,6 +296,7 @@ impl ManagedPool {
         label: &str,
         block_size: u64,
         ec_metadata: bool,
+        arena_size: Option<u64>,
     ) -> Result<Self> {
         if !ManagedFilesystem::supports_block_size(block_size) {
             return Err(bad(
@@ -270,27 +327,37 @@ impl ManagedPool {
             sb.required_feature_flags = epochs::FLAGS | segmented::FLAG;
             if ec_metadata {
                 sb.required_feature_flags |= REQUIRED_FEATURE_MANAGED_EC_METADATA;
-                // An EC metadata arena is fixed at format time and cannot be
-                // extended later (metadata extension is out of scope for the
-                // experimental format). Reserve the paged default of
-                // capacity/12, bounded to 64 MiB..4 GiB, instead of the small
-                // legacy capacity/64 region. On the 31 GB pool cards this is
-                // about 2.6 GiB per member; the legacy default filled up
-                // during a full Borg repository write.
-                let target = (d.capacity / 12)
-                    .clamp(64 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
-                    .min(d.capacity / 2)
-                    / 4096
-                    * 4096;
-                if target > sb.metadata.length {
-                    let delta = target - sb.metadata.length;
-                    if sb.data.length > delta + 4096 {
-                        sb.metadata.length = target;
-                        sb.allocator.offset += delta;
-                        sb.data.offset += delta;
-                        sb.data.length -= delta;
+            }
+            let target = match arena_size {
+                Some(bytes) => {
+                    if !bytes.is_multiple_of(4096) {
+                        return Err(bad("--arena-size must be 4 KiB aligned"));
                     }
+                    if bytes > d.capacity / 2 {
+                        return Err(bad(
+                            "--arena-size must leave at least half the member for data",
+                        ));
+                    }
+                    if bytes < 8 * 4096 {
+                        return Err(bad("--arena-size is too small"));
+                    }
+                    Some(bytes)
                 }
+                // The EC fixed-arena default is capacity/12, bounded to
+                // 64 MiB..4 GiB. On the 31 GB pool cards this is about
+                // 2.6 GiB per member; the legacy capacity/64 region filled
+                // during a full Borg repository write.
+                None if ec_metadata => Some(
+                    (d.capacity / 12)
+                        .clamp(64 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
+                        .min(d.capacity / 2)
+                        / 4096
+                        * 4096,
+                ),
+                None => None,
+            };
+            if let Some(target) = target {
+                set_metadata_length(&mut sb, target)?;
             }
             segmented::provision_header(&mut sb)?;
             headers.push(sb);

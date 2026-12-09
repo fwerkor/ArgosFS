@@ -131,9 +131,41 @@ impl DataRegion {
     }
     pub(crate) fn contains_region(&self, other: &Self) -> bool {
         self.disk_id == other.disk_id
-            && self.start == other.start
+            && self.start <= other.start
             && self.block_size == other.block_size
             && other.spans().all(|(a, b)| self.contains(a, b))
+    }
+    /// Extend this data region over already-freed physical extents, including
+    /// extents below the current start. Used to return a reclaimed EC genesis
+    /// metadata bank to data space.
+    pub(crate) fn grow_extents(&self, extents: &[(u64, u64)]) -> Result<Self> {
+        let mut spans = self
+            .spans()
+            .chain(extents.iter().copied())
+            .collect::<Vec<_>>();
+        spans.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in spans {
+            if start >= end {
+                return Err(invalid("invalid reclaimed data extent"));
+            }
+            if let Some(last) = merged.last_mut() {
+                if last.1 == start {
+                    last.1 = end;
+                    continue;
+                }
+                if start < last.1 {
+                    return Err(invalid("overlapping reclaimed data extent"));
+                }
+            }
+            merged.push((start, end));
+        }
+        let mut next = self.clone();
+        next.start = merged[0].0;
+        next.end = merged[0].1;
+        next.additional = merged.split_off(1);
+        next.validate_geometry()?;
+        Ok(next)
     }
     pub(crate) fn reclaim_extent(&mut self, offset: u64, length: u64) -> Result<()> {
         let end = offset

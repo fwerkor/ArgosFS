@@ -366,8 +366,13 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
             admitted_end
         };
         region.validate_geometry()?;
+        // A staged EC reclaim may return the genesis metadata area to data,
+        // lowering the data region start from `sb.data.offset` to
+        // `sb.metadata.offset`. The physical partition check below proves that
+        // the old bank is really gone; do not accept any other start.
+        let reclaimed_genesis = region.start == sb.metadata.offset;
         if region.disk_id != sb.disk_id
-            || region.start != sb.data.offset
+            || (region.start != sb.data.offset && !reclaimed_genesis)
             || region.block_size != PAGE
             || region.spans().any(|(_, end)| end > data_end)
         {
@@ -387,7 +392,10 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
             extents.extend(bank.segments.iter().copied());
             extents.push(bank.map);
         }
-        if active_bank != 0 && spare.is_none_or(|other| other.arena.offset != base.arena.offset) {
+        if active_bank != 0
+            && spare.is_none_or(|other| other.arena.offset != base.arena.offset)
+            && !reclaimed_genesis
+        {
             extents.extend(base.segments.iter().copied());
             extents.push(base.map);
         }
@@ -479,18 +487,27 @@ pub(super) fn plan_stage_minimum(
         if new_end > old_end {
             region.reclaim_extent(old_end, new_end - old_end)?;
         }
+        // A staged EC reclaim may have returned the genesis metadata bank to
+        // data space. In that case `base` is no longer a reserved metadata
+        // bank and must not be reused as an active bank without carving it
+        // back out of the data region.
+        let genesis_reclaimed = region.start < sb.data.offset;
         let mut target = if let Some(active) = old.segments.iter().find(|s| s.disk_id == sb.disk_id)
         {
             next.spare_segments.push(active.clone());
             let active_bank = active.bank(&base)?;
             let spare = old.spare_segments.iter().find(|s| s.disk_id == sb.disk_id);
-            if let Some(spare) = spare.filter(|s| s.max_pages == pages) {
+            let spare_is_genesis = spare.is_some_and(|spare| matches!(spare.bank(&base), Ok(0)));
+            if let Some(spare) = spare
+                .filter(|s| s.max_pages == pages)
+                .filter(|_| !(genesis_reclaimed && spare_is_genesis))
+            {
                 spare.clone()
             } else {
-                if let Some(spare) = spare {
+                if let Some(spare) = spare.filter(|_| !(genesis_reclaimed && spare_is_genesis)) {
                     spare.release_inactive(&base, &mut region)?;
                 }
-                if active_bank != 0 && pages == base.max_pages {
+                if active_bank != 0 && pages == base.max_pages && !genesis_reclaimed {
                     base
                 } else {
                     let bank = if active_bank == 1 { 2 } else { 1 };
@@ -935,10 +952,10 @@ impl ManagedPool {
         result
     }
 
-    /// Release the previous EC shard bank after a staged re-encode. The
-    /// genesis metadata bank stays reserved (the data ledger cannot grow its
-    /// start downward yet), exactly as the non-EC path preserves the genesis
-    /// segment. Banks carved from the data tail are returned to data space.
+    /// Release previous EC shard banks after a staged re-encode. The spare
+    /// bank may be the genesis bank or a bank carved from the data tail; both
+    /// are returned to data space by growing the region, including downward
+    /// over the genesis metadata area.
     pub fn reclaim_ec_metadata_mounted(&mut self) -> Result<u64> {
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
@@ -950,34 +967,43 @@ impl ManagedPool {
         self.fs.sync()?;
         let mut next = self.epoch.clone();
         let mut released = 0u64;
-        let mut drop_spares = BTreeSet::new();
-        for (layout, region) in next.segments.iter_mut().zip(&mut next.regions) {
-            let sb = next
-                .members
-                .iter()
-                .find(|sb| sb.disk_id == layout.disk_id)
-                .ok_or_else(|| bad("missing member header"))?;
-            let base = SegmentLayout::initial(sb)?;
-            if let Some(other) = next
+        let mut regions = Vec::with_capacity(next.regions.len());
+        for (layout, region) in next.segments.iter().zip(&next.regions) {
+            let mut extents = Vec::new();
+            for spare in next
                 .spare_segments
-                .iter_mut()
-                .find(|s| s.disk_id == layout.disk_id)
+                .iter()
+                .filter(|spare| spare.disk_id == layout.disk_id)
             {
-                released = released
-                    .checked_add(other.release_inactive(&base, region)?)
-                    .ok_or_else(|| bad("reclaim total overflow"))?;
-                if other.bank(&base)? == 0 {
-                    *other = base;
-                } else {
-                    drop_spares.insert(layout.disk_id.clone());
+                for segment in &spare.segments {
+                    if segment.length != 0 {
+                        extents.push((segment.offset, segment.offset + segment.length));
+                    }
+                }
+                if spare.map.length != 0 {
+                    extents.push((spare.map.offset, spare.map.offset + spare.map.length));
                 }
             }
+            if extents.is_empty() {
+                regions.push(region.clone());
+                continue;
+            }
+            let grown = region.grow_extents(&extents)?;
+            released = released
+                .checked_add(
+                    grown
+                        .capacity()?
+                        .checked_sub(region.capacity()?)
+                        .ok_or_else(|| bad("reclaimed region shrank"))?,
+                )
+                .ok_or_else(|| bad("reclaim total overflow"))?;
+            regions.push(grown);
         }
-        next.spare_segments
-            .retain(|s| !drop_spares.contains(&s.disk_id));
         if released == 0 {
             return Ok(0);
         }
+        next.regions = regions;
+        next.spare_segments.clear();
         next.number = next
             .number
             .checked_add(1)
@@ -1019,9 +1045,44 @@ impl ManagedPool {
     }
     pub fn reserve_configuration_mounted(&mut self, bytes: u64) -> Result<()> {
         if self.uses_ec_metadata() {
-            return Err(bad(
-                "EC metadata pools reserve configuration slots at format time",
-            ));
+            if bytes == 0 || !bytes.is_multiple_of(PAGE) {
+                return Err(bad(
+                    "EC configuration reserve must be a positive 4 KiB multiple",
+                ));
+            }
+            if self.available.len() != self.epoch.members.len()
+                || self.fs.data_regions() != self.epoch.regions
+            {
+                return Err(bad(
+                    "configuration reservation requires complete stable pool",
+                ));
+            }
+            for _ in 0..4 {
+                if self.epoch.members.iter().all(|sb| {
+                    (0..2)
+                        .all(|slot| epochs::slot_capacity(&self.epoch, &sb.disk_id, slot) >= bytes)
+                }) {
+                    return Ok(());
+                }
+                self.reconfigure_ec_inner(
+                    &[],
+                    &[],
+                    self.epoch.k,
+                    self.epoch.m,
+                    None,
+                    true,
+                    Some(bytes),
+                )?;
+            }
+            if self.epoch.members.iter().all(|sb| {
+                (0..2).all(|slot| epochs::slot_capacity(&self.epoch, &sb.disk_id, slot) >= bytes)
+            }) {
+                // The reservation is already certified; reclaiming the older
+                // staging bank is best-effort housekeeping.
+                let _ = self.reclaim_ec_metadata_mounted();
+                return Ok(());
+            }
+            return Err(bad("configuration payload reservation did not converge"));
         }
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
@@ -1086,7 +1147,7 @@ impl ManagedPool {
     }
     pub fn grow_members_mounted(&mut self) -> Result<u64> {
         if self.uses_ec_metadata() {
-            return Err(bad("EC metadata pools do not support member growth yet"));
+            return self.grow_members_ec();
         }
         if self.available.len() != self.epoch.members.len()
             || self.fs.data_regions() != self.epoch.regions
@@ -1135,6 +1196,86 @@ impl ManagedPool {
             self.fs = staged;
             self.backend = backend;
             self.epoch = next;
+            Ok(added)
+        })();
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+
+    /// EC member growth: admit the larger device capacity, stage a fresh
+    /// shard bank, and let the old bank return to data after publication.
+    fn grow_members_ec(&mut self) -> Result<u64> {
+        if self.available.len() != self.epoch.members.len()
+            || self.fs.data_regions() != self.epoch.regions
+        {
+            return Err(bad("member growth requires complete stable pool"));
+        }
+        let backend = self.backend.refresh_claimed_capacities()?;
+        let mut next = self.epoch.clone();
+        let mut added = 0u64;
+        for sb in &next.members {
+            let old = physical_end(&self.epoch, sb)?;
+            let new = backend.capacity(&sb.disk_id)? / PAGE * PAGE;
+            if new < old || new > MAX_PHYSICAL_BYTES {
+                return Err(bad("invalid physical capacity growth"));
+            }
+            if new > old {
+                added = added
+                    .checked_add(new - old)
+                    .ok_or_else(|| bad("growth total overflow"))?;
+                next.grown_ends.insert(sb.disk_id.clone(), new);
+            }
+        }
+        if added == 0 {
+            return Ok(0);
+        }
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("growth epoch exhausted"))?;
+        next.previous = self.epoch.members.clone();
+        next.replacements.clear();
+        next.source = Some(self.fs.metadata_identity());
+        let block_size = self.fs.block_size();
+        let old_logical = super::ec_metadata::EcMetadataBackend::logical_len_for(
+            &self.epoch,
+            self.epoch.k as usize,
+            block_size,
+        )?;
+        let minimum = super::ec_metadata::EcMetadataBackend::span_bytes_for_logical(
+            self.epoch.k as usize,
+            block_size,
+            old_logical,
+        )
+        .max(8 * PAGE)
+        .div_ceil(PAGE)
+            * PAGE;
+        plan_stage_minimum(&self.epoch, &mut next, minimum)?;
+        epochs::encode(&next, &self.headers)?;
+        let result = (|| {
+            let io = self.io.select(&backend);
+            let next_ids = next
+                .members
+                .iter()
+                .map(|sb| sb.disk_id.clone())
+                .collect::<BTreeSet<_>>();
+            let target = Arc::new(super::ec_metadata::EcMetadataBackend::open(
+                io.clone(),
+                &next,
+                &next_ids,
+            )?);
+            target.clear_headers()?;
+            let arena = target.arena();
+            let staged =
+                self.fs
+                    .stage_configuration_disjoint(vec![arena], &next.regions, target)?;
+            epochs::publish(&*io, &self.headers, &next)?;
+            self.fs = staged;
+            self.backend = backend;
+            self.epoch = next;
+            self.reclaim_ec_metadata_mounted()?;
             Ok(added)
         })();
         if result.is_err() {
