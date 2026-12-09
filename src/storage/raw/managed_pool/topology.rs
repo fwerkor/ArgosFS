@@ -92,7 +92,7 @@ impl ManagedPool {
         compact: bool,
     ) -> Result<()> {
         if self.uses_ec_metadata() {
-            return self.reconfigure_ec_inner(add, remove, k, m, metadata_bytes, compact);
+            return self.reconfigure_ec_inner(add, remove, k, m, metadata_bytes, compact, None);
         }
         if self.fs.data_regions() != self.epoch.regions {
             return Err(bad(
@@ -255,7 +255,8 @@ impl ManagedPool {
     /// backend. `metadata_bytes` is additional *logical* arena bytes for EC
     /// (unlike the per-member staging minimum used by the segmented path).
     /// The old bank stays in `spare_segments` until reclamation.
-    fn reconfigure_ec_inner(
+    #[allow(clippy::too_many_arguments)] // topology, growth, and vote-reserve mode
+    pub(super) fn reconfigure_ec_inner(
         &mut self,
         add: &[PathBuf],
         remove: &[String],
@@ -263,6 +264,7 @@ impl ManagedPool {
         m: u32,
         metadata_bytes: Option<u64>,
         compact: bool,
+        reserve_vote: Option<u64>,
     ) -> Result<()> {
         if self.fs.data_regions() != self.epoch.regions {
             return Err(bad(
@@ -280,6 +282,7 @@ impl ManagedPool {
                 && k == self.epoch.k
                 && m == self.epoch.m
                 && metadata_bytes.is_none()
+                && reserve_vote.is_none()
         {
             return Err(bad("invalid topology change set"));
         }
@@ -374,6 +377,9 @@ impl ManagedPool {
         // Its physical extent comes from free data space, so the old bank
         // remains intact until the new epoch is published.
         super::segmented::plan_stage_minimum(&self.epoch, &mut next, minimum)?;
+        if let Some(bytes) = reserve_vote {
+            super::segmented::plan_vote_storage(&mut next, bytes)?;
+        }
         next.source = Some(self.fs.metadata_identity());
         epochs::encode(&next, &self.headers)?;
         for usage in self.fs.capacity_usage()? {
@@ -408,6 +414,7 @@ impl ManagedPool {
                 &next,
                 &next_ids,
             )?);
+            target.clear_headers()?;
             let arena = target.arena();
             let mut staged =
                 self.fs

@@ -224,6 +224,7 @@ pub(super) fn mkfs(
     compression_level: i32,
     block_size: u64,
     ec_metadata: bool,
+    arena_size: Option<u64>,
     strict_durability: bool,
 ) -> Result<()> {
     let kind = storage.backend;
@@ -255,25 +256,16 @@ pub(super) fn mkfs(
     } else if image_size.is_some() {
         bail!("--image-size is only valid for loop images");
     }
-    let mut pool = if ec_metadata {
-        ManagedPool::format_ec_with_block_size(
-            kind,
-            &paths,
-            u32::try_from(k)?,
-            u32::try_from(m)?,
-            label,
-            block_size,
-        )?
-    } else {
-        ManagedPool::format_with_block_size(
-            kind,
-            &paths,
-            u32::try_from(k)?,
-            u32::try_from(m)?,
-            label,
-            block_size,
-        )?
-    };
+    let mut pool = ManagedPool::format_with_block_size_and_arena(
+        kind,
+        &paths,
+        u32::try_from(k)?,
+        u32::try_from(m)?,
+        label,
+        block_size,
+        ec_metadata,
+        arena_size,
+    )?;
     pool.fs
         .set_compression_policy(compression, compression_level)?;
     pool.fs.set_strict_durability(strict_durability)?;
@@ -300,6 +292,7 @@ pub(super) fn mkfs_host(
     force: bool,
     block_size: u64,
     ec_metadata: bool,
+    arena_size: Option<u64>,
     strict_durability: bool,
 ) -> Result<()> {
     if !(-7..=22).contains(&compression_level) {
@@ -321,11 +314,16 @@ pub(super) fn mkfs_host(
     }
     let bytes = member_bytes.unwrap_or(8 * 1024 * 1024 * 1024);
     let paths = crate::storage::raw::managed_pool::host_member_paths(root, count, bytes)?;
-    let mut pool = if ec_metadata {
-        ManagedPool::format_ec_with_block_size(BackendKind::Host, &paths, k, m, "host", block_size)?
-    } else {
-        ManagedPool::format_with_block_size(BackendKind::Host, &paths, k, m, "host", block_size)?
-    };
+    let mut pool = ManagedPool::format_with_block_size_and_arena(
+        BackendKind::Host,
+        &paths,
+        k,
+        m,
+        "host",
+        block_size,
+        ec_metadata,
+        arena_size,
+    )?;
     pool.fs
         .set_compression_policy(compression, compression_level)?;
     pool.fs.set_strict_durability(strict_durability)?;

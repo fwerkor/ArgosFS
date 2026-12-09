@@ -84,6 +84,7 @@ pub fn run() -> Result<()> {
             m,
             chunk_size,
             ec_metadata,
+            arena_size,
             compression,
             compression_level,
             strict_durability,
@@ -121,6 +122,7 @@ pub fn run() -> Result<()> {
                     compression_level,
                     chunk_size as u64,
                     ec_metadata,
+                    arena_size,
                     strict_durability,
                 )?;
                 return Ok(());
@@ -164,6 +166,7 @@ pub fn run() -> Result<()> {
                 force,
                 chunk_size as u64,
                 ec_metadata,
+                arena_size,
                 strict_durability,
             )?;
         }

@@ -427,6 +427,34 @@ impl EcMetadataBackend {
         Ok(minimum / (2 * stride) * block_size)
     }
 
+    /// Zero every shard header in a freshly staged arena. The staging bank may
+    /// be carved from data that once held an older EC bank, so stale but valid
+    /// headers must not make an unwritten block look partially initialized.
+    pub(super) fn clear_headers(&self) -> Result<()> {
+        const BATCH_BLOCKS: u64 = 256;
+        let blocks = self.logical_len / self.block_size;
+        let mut start = 0u64;
+        while start < blocks {
+            let end = (start + BATCH_BLOCKS).min(blocks);
+            let mut per_member: Vec<Vec<(u64, Vec<u8>)>> =
+                (0..self.members.len()).map(|_| Vec::new()).collect();
+            for block in start..end {
+                for bank in 0..2u64 {
+                    for member in &self.members {
+                        if !self.available.contains(&member.disk_id) {
+                            continue;
+                        }
+                        let offset = slot_offset(member, block, bank, self.shard_stride)?;
+                        per_member[member.index].push((offset, vec![0; HEADER_BYTES as usize]));
+                    }
+                }
+            }
+            self.write_member_batches(per_member)?;
+            start = end;
+        }
+        self.flush_members()
+    }
+
     fn is_meta(&self, id: &str) -> bool {
         id == EC_METADATA_ARENA_ID
     }
@@ -1469,6 +1497,138 @@ mod tests {
         assert_eq!(
             pool.fs.read_at("live", id, 0, 100).unwrap(),
             b"survives repeated growth"
+        );
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
+    fn ec_metadata_accepts_an_explicit_arena_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = 512 * 1024 * 1024;
+        let paths = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(capacity)
+                    .unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let too_large = ManagedPool::format_with_block_size_and_arena(
+            BackendKind::LoopBlock,
+            &paths,
+            2,
+            1,
+            "ec-arena",
+            64 * 1024,
+            true,
+            Some(capacity),
+        );
+        assert!(too_large.is_err());
+        let mut pool = ManagedPool::format_with_block_size_and_arena(
+            BackendKind::LoopBlock,
+            &paths,
+            2,
+            1,
+            "ec-arena",
+            64 * 1024,
+            true,
+            Some(96 * 1024 * 1024),
+        )
+        .unwrap();
+        assert!(
+            pool.metadata_backed_bytes()[0] >= 80 * 1024 * 1024,
+            "explicit arena was not honored: {:?}",
+            pool.metadata_backed_bytes()
+        );
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"explicit arena", &pool.layout)
+            .unwrap();
+        pool.fs.audit().unwrap();
+        drop(pool);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(
+            pool.fs.read_at("live", id, 0, 100).unwrap(),
+            b"explicit arena"
+        );
+    }
+
+    #[test]
+    fn ec_metadata_reserves_configuration_payloads() {
+        let (_dir, paths, mut pool) = fixture_with_capacity(2, 1, 512 * 1024 * 1024);
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"survives reserve", &pool.layout)
+            .unwrap();
+        pool.fs.sync().unwrap();
+        let epoch = pool.metadata_epoch();
+        let bytes = 2 * 1024 * 1024;
+        let pool = pool.reserve_configuration(bytes).unwrap();
+        assert!(pool.metadata_epoch() > epoch);
+        for sb in &pool.epoch.members {
+            for slot in 0..2 {
+                assert!(
+                    super::super::epochs::slot_capacity(&pool.epoch, &sb.disk_id, slot) >= bytes
+                );
+            }
+        }
+        assert_eq!(
+            pool.fs.read_at("live", id, 0, 100).unwrap(),
+            b"survives reserve"
+        );
+        pool.fs.audit().unwrap();
+        drop(pool);
+
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(
+            pool.fs.read_at("live", id, 0, 100).unwrap(),
+            b"survives reserve"
+        );
+        pool.fs.audit().unwrap();
+    }
+
+    #[test]
+    fn ec_metadata_admits_larger_members_and_reopens() {
+        let (_dir, paths, mut pool) = fixture();
+        let id = pool
+            .fs
+            .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", id, 0, b"survives device growth", &pool.layout)
+            .unwrap();
+        pool.fs.sync().unwrap();
+        for path in &paths {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(192 * 1024 * 1024)
+                .unwrap();
+        }
+        let epoch = pool.metadata_epoch();
+        let added = pool.grow_members_mounted().unwrap();
+        assert!(added > 0);
+        assert!(pool.metadata_epoch() > epoch);
+        assert_eq!(
+            pool.fs.read_at("live", id, 0, 100).unwrap(),
+            b"survives device growth"
+        );
+        pool.fs.audit().unwrap();
+        drop(pool);
+
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        assert_eq!(
+            pool.fs.read_at("live", id, 0, 100).unwrap(),
+            b"survives device growth"
         );
         pool.fs.audit().unwrap();
     }

@@ -98,6 +98,9 @@ pub(super) enum ManagedCommand {
         /// Store bulk metadata as pool-wide erasure-coded blocks.
         #[arg(long)]
         ec_metadata: bool,
+        /// Per-member metadata region size (for example 256MiB).
+        #[arg(long, value_name = "SIZE", value_parser = parse_byte_size_u64)]
+        arena_size: Option<u64>,
         #[arg(long)]
         encrypt_key_file: Option<PathBuf>,
     },
@@ -349,6 +352,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             label,
             chunk_size,
             ec_metadata,
+            arena_size,
             encrypt_key_file,
         } => {
             if storage.degraded || !storage.key_files.is_empty() {
@@ -365,25 +369,16 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 bail!("empty encryption passphrase");
             }
             let (kind, paths) = storage.paths();
-            let mut pool = if ec_metadata {
-                ManagedPool::format_ec_with_block_size(
-                    kind,
-                    paths,
-                    data_shards,
-                    parity_shards,
-                    &label,
-                    chunk_size,
-                )?
-            } else {
-                ManagedPool::format_with_block_size(
-                    kind,
-                    paths,
-                    data_shards,
-                    parity_shards,
-                    &label,
-                    chunk_size,
-                )?
-            };
+            let mut pool = ManagedPool::format_with_block_size_and_arena(
+                kind,
+                paths,
+                data_shards,
+                parity_shards,
+                &label,
+                chunk_size,
+                ec_metadata,
+                arena_size,
+            )?;
             if let Some(pass) = passphrase {
                 pool.fs.add_key_epoch(pass.trim_end_matches(['\r', '\n']))?;
             }
