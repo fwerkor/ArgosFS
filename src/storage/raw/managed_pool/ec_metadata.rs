@@ -246,10 +246,6 @@ impl EcMetadataBackend {
         Err(bad("short EC metadata shard read"))
     }
 
-    fn write_member(&self, member: &Member, offset: u64, buf: &[u8]) -> Result<()> {
-        Self::write_to(&*self.inner, member, offset, buf)
-    }
-
     fn write_to(
         backend: &dyn StorageBackend,
         member: &Member,
@@ -277,6 +273,40 @@ impl EcMetadataBackend {
             remaining = 0;
             if done == buf.len() {
                 return Ok(());
+            }
+        }
+        Err(bad("short EC metadata shard write"))
+    }
+
+    /// Map one logical shard range through the member's physical spans so a
+    /// batched write can address the same bytes as `write_to`.
+    fn physical_ranges<'a>(
+        member: &Member,
+        offset: u64,
+        buf: &'a [u8],
+    ) -> Result<Vec<(u64, &'a [u8])>> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| bad("EC metadata write overflow"))?;
+        if end > member.total {
+            return Err(bad("EC metadata shard write outside member region"));
+        }
+        let mut remaining = offset;
+        let mut done = 0usize;
+        let mut ranges = Vec::new();
+        for &(start, span_end) in &member.spans {
+            let length = span_end - start;
+            if remaining >= length {
+                remaining -= length;
+                continue;
+            }
+            let within = remaining;
+            let take = ((length - within) as usize).min(buf.len() - done);
+            ranges.push((start + within, &buf[done..done + take]));
+            done += take;
+            remaining = 0;
+            if done == buf.len() {
+                return Ok(ranges);
             }
         }
         Err(bad("short EC metadata shard write"))
@@ -416,20 +446,52 @@ impl EcMetadataBackend {
         candidates: &[(usize, Header)],
     ) -> Result<Option<(Vec<u8>, u64)>> {
         let mut shards = vec![None; self.k + self.m];
-        for &(index, header) in candidates {
-            if index >= shards.len() || header.shard != index {
-                continue;
+        let mut verified = 0usize;
+        let mut cursor = 0usize;
+        // Read only the k shards the codec needs, in parallel. If a shard is
+        // stale or unreadable, try the next candidate instead of reading every
+        // member on every block.
+        while verified < self.k && cursor < candidates.len() {
+            let take = (self.k - verified).min(candidates.len() - cursor);
+            let batch = &candidates[cursor..cursor + take];
+            let reads = std::thread::scope(|scope| {
+                let handles = batch
+                    .iter()
+                    .filter(|&&(index, header)| index < self.k + self.m && header.shard == index)
+                    .map(|&(index, header)| {
+                        let member = &self.members[index];
+                        scope.spawn(move || {
+                            let payload = self
+                                .read_payload(member, block, generation)
+                                .ok()
+                                .flatten();
+                            match payload {
+                                Some(payload)
+                                    if crate::util::digest(&payload) == header.shard_digest =>
+                                {
+                                    (index, Some(payload))
+                                }
+                                _ => (index, None),
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok())
+                    .collect::<Vec<_>>()
+            });
+            for (index, payload) in reads {
+                if let Some(payload) = payload {
+                    if shards[index].is_none() {
+                        shards[index] = Some(payload);
+                        verified += 1;
+                    }
+                }
             }
-            let member = &self.members[index];
-            let Some(payload) = self.read_payload(member, block, generation)? else {
-                continue;
-            };
-            if crate::util::digest(&payload) != header.shard_digest {
-                continue;
-            }
-            shards[index] = Some(payload);
+            cursor += take;
         }
-        if shards.iter().filter(|shard| shard.is_some()).count() < self.k {
+        if verified < self.k {
             return Ok(None);
         }
         let decoded = RsCodec::new(self.k, self.m)?.reconstruct(shards)?;
@@ -445,20 +507,58 @@ impl EcMetadataBackend {
     }
 
     fn read_block_disk(&self, block: u64) -> Result<Option<(Vec<u8>, u64)>> {
-        let mut groups = BTreeMap::<(u64, [u8; 32]), Vec<(usize, Header)>>::new();
-        for member in &self.members {
-            if !self.available.contains(&member.disk_id) {
-                continue;
-            }
-            for bank in 0..2u64 {
-                let generation = bank; // bank is derived from generation parity below
-                if let Some((header, _digest)) = self.read_header(member, block, generation)? {
-                    groups
-                        .entry((header.generation, header.block_digest))
-                        .or_default()
-                        .push((member.index, header));
+        // Read both bank headers on every available member in parallel. The
+        // newest generation must be chosen across members; a single-member
+        // probe could return a stale generation after a missed write.
+        let scanned = std::thread::scope(|scope| {
+            let handles = self
+                .members
+                .iter()
+                .filter(|member| self.available.contains(&member.disk_id))
+                .map(|member| {
+                    scope.spawn(move || -> Result<Vec<(usize, Header)>> {
+                        let mut found = Vec::new();
+                        for bank in 0..2u64 {
+                            if let Some((header, _digest)) =
+                                self.read_header(member, block, bank)?
+                            {
+                                found.push((member.index, header));
+                            }
+                        }
+                        Ok(found)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut first_error = None;
+            let mut found = Vec::new();
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(items)) => found.extend(items),
+                    Ok(Err(err)) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        if first_error.is_none() {
+                            first_error = Some(ArgosError::Invalid(
+                                "EC metadata header reader thread panicked".into(),
+                            ));
+                        }
+                    }
                 }
             }
+            match first_error {
+                Some(err) => Err(err),
+                None => Ok(found),
+            }
+        })?;
+        let mut groups = BTreeMap::<(u64, [u8; 32]), Vec<(usize, Header)>>::new();
+        for (index, header) in scanned {
+            groups
+                .entry((header.generation, header.block_digest))
+                .or_default()
+                .push((index, header));
         }
         let mut candidates = groups.into_iter().collect::<Vec<_>>();
         candidates.sort_by_key(|((generation, _), _)| std::cmp::Reverse(*generation));
@@ -568,20 +668,111 @@ impl EcMetadataBackend {
             .iter()
             .map(|(&block, dirty)| (block, dirty.bytes.clone(), dirty.generation))
             .collect::<Vec<_>>();
+        // Encode each dirty block once and group the shards by member. One
+        // batched write per member is much cheaper over USB than one small
+        // write per block per member, and the member writes can run in
+        // parallel because the shard offsets are independent.
+        let mut per_member: Vec<Vec<(u64, Vec<u8>)>> =
+            (0..self.members.len()).map(|_| Vec::new()).collect();
         for (block, bytes, generation) in &blocks {
             let shards = self.encode_block(bytes, *block, *generation)?;
-            for (member, shard) in self.members.iter().zip(shards) {
+            for (index, shard) in shards.into_iter().enumerate() {
+                let member = &self.members[index];
                 let offset = self.slot_offset(member, *block, *generation)?;
-                self.write_member(member, offset, &shard)?;
+                per_member[index].push((offset, shard));
             }
         }
-        self.inner.flush_all()?;
+        self.write_member_batches(&per_member)?;
+        self.flush_members()?;
         for (block, bytes, generation) in blocks {
             state.dirty.remove(&block);
             Self::cache_insert(state, block, bytes, generation);
         }
         state.dirty_bytes = 0;
         Ok(())
+    }
+
+    /// Write every member's shard batch concurrently. `write_batch` keeps the
+    /// per-member ranges ordered and lets the backend use its batched I/O path
+    /// instead of one small `write_at` per block.
+    fn write_member_batches(&self, per_member: &[Vec<(u64, Vec<u8>)>]) -> Result<()> {
+        let error = std::thread::scope(|scope| {
+            let handles = self
+                .members
+                .iter()
+                .zip(per_member.iter())
+                .filter(|(_, writes)| !writes.is_empty())
+                .map(|(member, writes)| {
+                    scope.spawn(move || -> Result<()> {
+                        let mut ranges = Vec::new();
+                        for (offset, data) in writes {
+                            ranges.extend(Self::physical_ranges(member, *offset, data)?);
+                        }
+                        self.inner.write_batch(&member.disk_id, &ranges)
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut first_error = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        if first_error.is_none() {
+                            first_error = Some(ArgosError::Invalid(
+                                "EC metadata writer thread panicked".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            first_error
+        });
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Flush the physical member devices concurrently. The EC backend wraps
+    /// exactly these members, so this is the `flush_all` equivalent without
+    /// the serial per-device `sync_all` loop.
+    fn flush_members(&self) -> Result<()> {
+        let error = std::thread::scope(|scope| {
+            let handles = self
+                .members
+                .iter()
+                .filter(|member| self.available.contains(&member.disk_id))
+                .map(|member| scope.spawn(move || self.inner.flush_device(&member.disk_id)))
+                .collect::<Vec<_>>();
+            let mut first_error = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                    Err(_) => {
+                        if first_error.is_none() {
+                            first_error = Some(ArgosError::Invalid(
+                                "EC metadata flush thread panicked".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            first_error
+        });
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn write_file(&self, offset: u64, data: &[u8]) -> Result<()> {
@@ -672,8 +863,14 @@ impl StorageBackend for EcMetadataBackend {
 
     fn flush_all(&self) -> Result<()> {
         let mut state = self.state.lock();
+        let had_dirty = !state.dirty.is_empty();
         self.flush_dirty(&mut state)?;
-        self.inner.flush_all()
+        if had_dirty {
+            // flush_dirty already flushed the member devices.
+            Ok(())
+        } else {
+            self.flush_members()
+        }
     }
 
     fn drop_cache(&self, device_id: &DeviceId, offset: u64, length: u64) -> Result<()> {
@@ -740,6 +937,20 @@ mod tests {
         )
         .unwrap();
         (dir, paths, pool)
+    }
+
+    #[test]
+    fn ec_metadata_reserves_a_large_initial_arena() {
+        let (_dir, _paths, pool) = fixture();
+        let backed = pool.metadata_backed_bytes();
+        assert!(!backed.is_empty());
+        // The 96 MiB fixture gets the legacy ~1.5 MiB metadata region without
+        // the EC-specific capacity/12 reservation.
+        assert!(
+            backed[0] >= 32 * 1024 * 1024,
+            "EC metadata arena is only {} bytes",
+            backed[0]
+        );
     }
 
     #[test]
