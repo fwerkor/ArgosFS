@@ -98,7 +98,9 @@ pub(super) enum ManagedCommand {
         /// Store bulk metadata as pool-wide erasure-coded blocks.
         #[arg(long)]
         ec_metadata: bool,
-        /// Per-member metadata region size (for example 256MiB).
+        /// Per-member metadata region size (for example 256MiB). The region
+        /// includes the self-contained allocator map, so large members need a
+        /// larger value than the useful backed metadata.
         #[arg(long, value_name = "SIZE", value_parser = parse_byte_size_u64)]
         arena_size: Option<u64>,
         #[arg(long)]

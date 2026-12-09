@@ -360,6 +360,16 @@ impl ManagedPool {
                 set_metadata_length(&mut sb, target)?;
             }
             segmented::provision_header(&mut sb)?;
+            if let Some(requested) = arena_size {
+                let map = segmented::SegmentLayout::initial(&sb)?.map.length;
+                let backed = sb.metadata.length.saturating_sub(map);
+                if backed < 16 * 1024 * 1024 {
+                    eprintln!(
+                        "argosfs: --arena-size {requested} leaves only {backed} bytes of backed metadata on {} (allocator map {map} bytes); use a larger value",
+                        sb.disk_id
+                    );
+                }
+            }
             headers.push(sb);
         }
         let epoch = epochs::Epoch::initial(&headers)?;
