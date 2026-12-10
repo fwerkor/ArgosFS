@@ -5,10 +5,11 @@ use argosfs::backend::StorageBackend;
 use argosfs::storage::raw::paged_metadata::objects::NamespaceKind;
 use argosfs::types::{BackendKind, Compression, FileBlock, VolumeConfig};
 use argosfs::{ArgosError, Volume};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -24,15 +25,51 @@ pub fn create(images: &[PathBuf], config: VolumeConfig, size: u64, label: &str) 
             .open(path)?
             .set_len(size)?;
     }
-    let fs = Volume::format(
+    let fs = Volume::format_with_block_size(
         BackendKind::LoopBlock,
         images,
         config.k as u32,
         config.m as u32,
         label,
+        config.chunk_size as u64,
     )?;
     fs.set_compression(config.compression, config.compression_level)?;
     Ok(fs)
+}
+
+/// Per-handle options are deliberately reapplied after opening a fixture.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Runtime {
+    pub cache_bytes: u64,
+    pub deferred_metadata: bool,
+}
+
+impl Runtime {
+    pub fn from_config(config: &VolumeConfig) -> Self {
+        Self {
+            cache_bytes: config.l2_cache_bytes,
+            deferred_metadata: config.defer_metadata_commit,
+        }
+    }
+
+    pub fn apply(self, fs: &Volume, dir: &Path) -> Result<()> {
+        if self.cache_bytes > 0 {
+            fs.transact(|pool| {
+                // Match the production frontend: do not cache decrypted payload.
+                if pool.fs.active_key_epoch()?.is_none() {
+                    pool.fs
+                        .set_block_cache(Arc::new(argosfs::cache::BlockCache::new(
+                            dir.join("block-cache"),
+                            0,
+                            self.cache_bytes,
+                        )));
+                }
+                Ok(())
+            })?;
+        }
+        fs.set_ztest_deferred_metadata(self.deferred_metadata)?;
+        Ok(())
+    }
 }
 
 pub fn open(images: &[PathBuf]) -> argosfs::Result<Volume> {
@@ -61,7 +98,8 @@ pub fn open_with_backend(
 pub fn blocks(fs: &Volume, ino: u64) -> argosfs::Result<Vec<FileBlock>> {
     let node = fs.attr_inode(ino)?;
     let mut blocks = Vec::new();
-    for offset in (0..node.size).step_by(65536) {
+    let block_size = fs.inspect(|p| Ok(p.fs.block_size()))?;
+    for offset in (0..node.size).step_by(block_size as usize) {
         if let Some(block) = fs.file_block(ino, offset)? {
             blocks.push(block);
         }
@@ -164,6 +202,7 @@ pub fn scrub(fs: &Volume, repair: bool) -> argosfs::Result<ScrubReport> {
 
 pub fn collect(fs: &Volume) -> argosfs::Result<()> {
     fs.transact(|pool| {
+        pool.fs.sync()?;
         for _ in 0..16384 {
             let audit = pool.fs.audit()?;
             if audit.retired_edges == 0 && audit.retired_placements == 0 {

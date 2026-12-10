@@ -21,6 +21,8 @@ pub struct Trace {
     pub profile: Option<Profile>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub directory_entries: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub topology_faults: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,9 +49,21 @@ pub enum Operation {
     Delete {
         slot: u8,
     },
+    Exchange {
+        a: u8,
+        b: u8,
+    },
+    Punch {
+        slot: u8,
+        offset: u16,
+        size: u16,
+    },
     Reopen,
     Shared,
     Links,
+    History {
+        seed: u64,
+    },
     Topology,
     Features {
         seed: u64,
@@ -78,15 +92,22 @@ impl Operation {
             Self::Truncate { .. } => "truncate",
             Self::Rename { .. } => "rename",
             Self::Delete { .. } => "delete",
+            Self::Exchange { .. } => "exchange",
+            Self::Punch { .. } => "punch",
             Self::Reopen => "reopen",
             Self::Shared => "shared",
             Self::Links => "links",
+            Self::History { .. } => "history",
             Self::Topology | Self::TopologyRound { .. } => "topology",
             Self::Features { .. } => "features",
             Self::Capacity { .. } => "capacity",
             Self::Atomic { .. } => "atomic",
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -103,12 +124,16 @@ impl Trace {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
             z ^ (z >> 31)
         };
-        let mut ops = vec![Operation::Shared, Operation::Links];
+        let mut ops = vec![
+            Operation::Shared,
+            Operation::Links,
+            Operation::History { seed },
+        ];
         for i in 0..count {
             let slot = (next() % 8) as u8;
             let size = (next() % 48_000) as u16;
             let pattern = next() as u8;
-            ops.push(match next() % 7 {
+            ops.push(match next() % 9 {
                 0 | 1 => Operation::Put {
                     slot,
                     size,
@@ -126,6 +151,15 @@ impl Trace {
                     to: (slot + 1 + (next() % 7) as u8) % 8,
                 },
                 5 => Operation::Delete { slot },
+                6 => Operation::Exchange {
+                    a: slot,
+                    b: (slot + 1 + (next() % 7) as u8) % 8,
+                },
+                7 => Operation::Punch {
+                    slot,
+                    offset: size,
+                    size: size % 8192 + 1,
+                },
                 _ => Operation::Reopen,
             });
             if i % 16 == 15 {
@@ -140,6 +174,10 @@ impl Trace {
             (crate::atomic::Mutation::Rename, 4),
             (crate::atomic::Mutation::Delete, 2),
             (crate::atomic::Mutation::Delete, 64),
+            (crate::atomic::Mutation::Exchange, 4),
+            (crate::atomic::Mutation::Punch, 8),
+            (crate::atomic::Mutation::SnapshotDelete, 4),
+            (crate::atomic::Mutation::Rollback, 4),
         ] {
             ops.push(Operation::Atomic { operation, cut });
         }
@@ -150,6 +188,7 @@ impl Trace {
             ops,
             profile: None,
             directory_entries: 0,
+            topology_faults: false,
         }
     }
 
@@ -391,12 +430,15 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
     } else {
         128 * 1024 * 1024
     };
+    let runtime = certified::Runtime::from_config(&config);
     let mut fs = certified::create(&images, config, image_size, "ztest-model")?;
     if trace.profile.is_some_and(Profile::encrypted) {
         fs.enable_encryption(crate::combinations::TEST_KEY)?;
     }
+    runtime.apply(&fs, &dir)?;
     fs.mkdir("/model", 0o755)?;
     let mut features: Option<Features> = None;
+    let mut history: Option<crate::history::History> = None;
     let mut expected = BTreeMap::<u8, Vec<u8>>::new();
     for (index, op) in trace.ops.iter().enumerate() {
         let result = (|| -> Result<()> {
@@ -453,9 +495,35 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
                         absent(fs.unlink_path(path(slot)))?;
                     }
                 }
+                Operation::Exchange { a, b } => {
+                    if expected.contains_key(&a) && expected.contains_key(&b) {
+                        fs.exchange_paths(path(a), path(b))?;
+                        if a != b {
+                            let left = expected.remove(&a).unwrap();
+                            let right = expected.insert(b, left).unwrap();
+                            expected.insert(a, right);
+                        }
+                    } else {
+                        absent(fs.exchange_paths(path(a), path(b)))?;
+                    }
+                }
+                Operation::Punch { slot, offset, size } => {
+                    if let Some(bytes) = expected.get_mut(&slot) {
+                        let ino = fs.resolve_path(path(slot), true)?;
+                        fs.transact(|p| {
+                            p.fs.punch_hole("live", ino, offset as u64, size as u64, &p.layout)
+                        })?;
+                        let start = (offset as usize).min(bytes.len());
+                        let end = (start + size as usize).min(bytes.len());
+                        bytes[start..end].fill(0);
+                    } else {
+                        absent(fs.resolve_path(path(slot), true))?;
+                    }
+                }
                 Operation::Reopen
                 | Operation::Topology
                 | Operation::TopologyRound { .. }
+                | Operation::History { .. }
                 | Operation::Features { .. }
                 | Operation::Capacity { .. }
                 | Operation::Atomic { .. } => {}
@@ -470,6 +538,7 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
             let txid = fs.txid();
             drop(fs);
             fs = certified::open(&images).context("reopen operation")?;
+            runtime.apply(&fs, &dir)?;
             ensure!(fs.txid() >= txid, "durable transaction ID regressed");
             verify(&fs, &expected).context("reopen operation")?;
             verify_clean(&fs).context("reopen operation")?;
@@ -484,25 +553,40 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
                 &dir,
                 seed,
                 index,
-                (mode, cut),
+                crate::topology::Plan {
+                    mode,
+                    cut,
+                    media_faults: trace.topology_faults,
+                },
                 |pool| {
                     verify(pool, &expected)?;
                     if let Some(features) = &features {
                         features.verify(pool)?;
                     }
+                    if let Some(history) = &history {
+                        history.verify(pool)?;
+                    }
                     Ok(())
                 },
             )
             .context("topology operation")?;
+            runtime.apply(&fs, &dir)?;
             verify(&fs, &expected).context("topology operation")?;
         } else if let Operation::Atomic { operation, cut } = *op {
             fs = crate::atomic::exercise(fs, &images, &dir, index, operation, cut)
                 .context("atomic operation")?;
+            runtime.apply(&fs, &dir)?;
             verify(&fs, &expected).context("atomic operation")?;
         } else if let Operation::Capacity { seed } = *op {
             let capacity_dir = dir.join(format!("capacity-{index:05}"));
             crate::combinations::capacity(&capacity_dir, seed).context("capacity operation")?;
             std::fs::remove_dir_all(capacity_dir)?;
+        } else if let Operation::History { seed } = *op {
+            if let Some(old) = history.take() {
+                old.remove(&fs)?;
+            }
+            history =
+                Some(crate::history::History::create(&fs, seed).context("history operation")?);
         } else if let Operation::Features { seed } = *op {
             if let Some(old) = features.take() {
                 old.remove(&fs).context("features operation cleanup")?;
@@ -516,6 +600,17 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
                 )
                 .context("features operation")?,
             );
+        }
+        if let Some(history) = &history {
+            if matches!(
+                op,
+                Operation::Reopen
+                    | Operation::Topology
+                    | Operation::TopologyRound { .. }
+                    | Operation::Atomic { .. }
+            ) {
+                history.verify(&fs).context("history operation")?;
+            }
         }
         if let Some(features) = &features {
             if matches!(
@@ -531,6 +626,9 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
                     .with_context(|| format!("{} operation feature state", op.kind()))?;
             }
         }
+    }
+    if let Some(history) = history {
+        history.remove(&fs).context("history cleanup")?;
     }
     if let Some(features) = features {
         features.remove(&fs).context("final feature cleanup")?;

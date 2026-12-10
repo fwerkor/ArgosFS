@@ -21,6 +21,7 @@ const ANCHOR: &str = "/atomic-anchor";
 const OLD: &[u8] = b"old target";
 const NEW: &[u8] = b"source data";
 const REPLACEMENT: &[u8] = b"replacement payload";
+const SNAP: &str = "atomic-snapshot";
 
 fn payload() -> Vec<u8> {
     (0..49152)
@@ -38,10 +39,17 @@ pub enum Mutation {
     Link,
     Quota,
     Xattr,
+    Exchange,
+    Punch,
+    SnapshotDelete,
+    Rollback,
+    MetadataGrow,
+    Collect,
+    Convert,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 15] = [
         Self::Rename,
         Self::Delete,
         Self::Overwrite,
@@ -50,6 +58,13 @@ impl Mutation {
         Self::Link,
         Self::Quota,
         Self::Xattr,
+        Self::Exchange,
+        Self::Punch,
+        Self::SnapshotDelete,
+        Self::Rollback,
+        Self::MetadataGrow,
+        Self::Collect,
+        Self::Convert,
     ];
 }
 
@@ -69,6 +84,8 @@ pub struct MutationConfig {
     eio: bool,
     #[serde(default)]
     clock_seconds: Option<u64>,
+    #[serde(default)]
+    media_seed: Option<u64>,
     events: PathBuf,
     synced: PathBuf,
 }
@@ -77,10 +94,22 @@ pub fn worker(config: MutationConfig) -> Result<()> {
     if let Some(seconds) = config.clock_seconds {
         argosfs::util::set_ztest_clock(seconds);
     }
+    let stats = Arc::new(FaultStats::default());
+    let fault_config = config
+        .media_seed
+        .map(|seed| FaultConfig {
+            seed,
+            read_error: 0.02,
+            write_error: 0.02,
+            metadata_write_fault_scale: 1.0,
+            reorder_pending: true,
+            ..FaultConfig::default()
+        })
+        .unwrap_or_default();
     let backend = Arc::new(
         FaultBackend::new(
-            FaultConfig::default(),
-            Arc::new(FaultStats::default()),
+            fault_config,
+            stats.clone(),
             Some(File::create(&config.events)?),
         )
         .with_deferred_boundary(RecoveryFault {
@@ -95,6 +124,9 @@ pub fn worker(config: MutationConfig) -> Result<()> {
         handle.clone() as Arc<dyn StorageBackend>
     })?;
     backend.enable_boundary();
+    if config.media_seed.is_some() {
+        backend.arm();
+    }
     let result = (|| -> argosfs::Result<()> {
         match config.operation {
             WorkerAction::Namespace(Mutation::Rename) => fs.rename_path(SOURCE, TARGET)?,
@@ -122,6 +154,29 @@ pub fn worker(config: MutationConfig) -> Result<()> {
             WorkerAction::Namespace(Mutation::Xattr) => {
                 fs.setxattr_inode(fs.resolve_path(SOURCE, true)?, "user.atomic", REPLACEMENT)?
             }
+            WorkerAction::Namespace(Mutation::Exchange) => fs.exchange_paths(SOURCE, TARGET)?,
+            WorkerAction::Namespace(Mutation::Punch) => {
+                let ino = fs.resolve_path(SOURCE, true)?;
+                fs.transact(|p| p.fs.punch_hole("live", ino, 4093, 8197, &p.layout))?;
+            }
+            WorkerAction::Namespace(Mutation::SnapshotDelete) => {
+                fs.transact(|p| p.fs.delete_view(SNAP))?
+            }
+            WorkerAction::Namespace(Mutation::Rollback) => {
+                fs.transact(|p| p.fs.rollback("live", SNAP))?
+            }
+            WorkerAction::Namespace(Mutation::MetadataGrow) => {
+                fs.transact(|p| p.extend_metadata_mounted(2 * 1024 * 1024))?
+            }
+            WorkerAction::Namespace(Mutation::Collect) => certified::collect(&fs)?,
+            WorkerAction::Namespace(Mutation::Convert) => fs.transact(|p| {
+                let report =
+                    p.fs.convert_plaintext(crate::combinations::TEST_KEY, p.layout.clone())?;
+                if report.failures != 0 {
+                    return Err(ArgosError::Message("conversion reported failures".into()));
+                }
+                Ok(())
+            })?,
             WorkerAction::Reshape { k, m } => {
                 certified::reshape(&fs, k, m)?;
             }
@@ -146,7 +201,9 @@ pub fn worker(config: MutationConfig) -> Result<()> {
                     | ArgosError::CommittedDurabilityLoss(_)
                     | ArgosError::ReadonlyRequired(_)
             );
-        if config.eio && device_failure && event_present(&config.events, "recovery_eio")? {
+        let injected = (config.eio && event_present(&config.events, "recovery_eio")?)
+            || (config.media_seed.is_some() && stats.snapshot().injected() > 0);
+        if device_failure && injected {
             eprintln!("maintenance rejected after injected EIO: {err}");
             return Ok(());
         }
@@ -189,8 +246,49 @@ pub(crate) fn run_interrupted(
     cut: u64,
     eio: bool,
 ) -> Result<(bool, Option<u64>)> {
-    let (injected, ack) = run_observed(images, dir, prefix, operation, cut, eio, None)?;
+    let (injected, ack) = run_observed(
+        images,
+        dir,
+        prefix,
+        operation,
+        Injection {
+            cut,
+            eio,
+            clock_seconds: None,
+            media_seed: None,
+        },
+    )?;
     Ok((injected, ack.map(|a| a.txid)))
+}
+
+pub(crate) fn run_media_faults(
+    images: &[PathBuf],
+    dir: &Path,
+    prefix: &str,
+    operation: WorkerAction,
+    seed: u64,
+) -> Result<(bool, Option<u64>)> {
+    let (injected, ack) = run_observed(
+        images,
+        dir,
+        prefix,
+        operation,
+        Injection {
+            cut: u64::MAX,
+            eio: false,
+            clock_seconds: None,
+            media_seed: Some(seed),
+        },
+    )?;
+    ensure!(injected, "media campaign reached no fault");
+    Ok((injected, ack.map(|a| a.txid)))
+}
+
+struct Injection {
+    cut: u64,
+    eio: bool,
+    clock_seconds: Option<u64>,
+    media_seed: Option<u64>,
 }
 
 fn run_observed(
@@ -198,16 +296,21 @@ fn run_observed(
     dir: &Path,
     prefix: &str,
     operation: WorkerAction,
-    cut: u64,
-    eio: bool,
-    clock_seconds: Option<u64>,
+    injection: Injection,
 ) -> Result<(bool, Option<SyncAck>)> {
+    let Injection {
+        cut,
+        eio,
+        clock_seconds,
+        media_seed,
+    } = injection;
     let config = MutationConfig {
         images: images.to_vec(),
         operation: operation.clone(),
         cut,
         eio,
         clock_seconds,
+        media_seed,
         events: dir.join(format!("{prefix}.events")),
         synced: dir.join(format!("{prefix}.synced")),
     };
@@ -242,14 +345,22 @@ fn run_observed(
         None
     };
     let kind = if eio { "recovery_eio" } else { "recovery_cut" };
-    let injected = event_present(&config.events, kind)?;
-    let acceptable = if eio {
+    let injected = if media_seed.is_some() {
+        fs::metadata(&config.events)?.len() > 0
+    } else {
+        event_present(&config.events, kind)?
+    };
+    let acceptable = if media_seed.is_some() || eio {
         status.success() && (injected || synced.is_some())
     } else {
         (status.success() && synced.is_some() && !injected)
             || (status.signal() == Some(libc::SIGKILL) && injected)
     };
-    ensure!(acceptable, "unexpected mutation exit {status}");
+    ensure!(
+        acceptable,
+        "unexpected mutation exit {status}: {}",
+        dir.join(format!("{prefix}.log")).display()
+    );
     eprintln!("ztest model: {prefix} {operation:?} cut={cut}, eio={eio}, injected={injected}, sync_ack={synced:?}");
     Ok((injected, synced))
 }
@@ -296,11 +407,15 @@ struct Prepared {
     source: u64,
     target: u64,
     before_txid: u64,
+    before_epoch: u64,
     clock_seconds: u64,
 }
 
 fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
-    let initial = if matches!(operation, Mutation::Range | Mutation::Truncate) {
+    let mut initial = if matches!(
+        operation,
+        Mutation::Range | Mutation::Truncate | Mutation::Punch
+    ) {
         payload()
     } else {
         NEW.to_vec()
@@ -316,7 +431,24 @@ fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
         fs.resolve_path("/", true)?,
         OsStr::new("atomic-anchor"),
     )?;
+    if matches!(operation, Mutation::SnapshotDelete | Mutation::Rollback) {
+        fs.transact(|p| p.fs.fork_view("live", SNAP, false).map(|_| ()))?;
+        if matches!(operation, Mutation::Rollback) {
+            initial = REPLACEMENT.to_vec();
+            fs.write_file(SOURCE, &initial, 0o644)?;
+        }
+    }
+    if matches!(operation, Mutation::Collect) {
+        fs.write_file("/atomic-garbage", &payload(), 0o600)?;
+        fs.transact(|p| {
+            p.fs.fork_view("live", "atomic-garbage-view", false)
+                .map(|_| ())
+        })?;
+        fs.unlink_path("/atomic-garbage")?;
+        fs.transact(|p| p.fs.delete_view("atomic-garbage-view"))?;
+    }
     fs.sync()?;
+    let before_epoch = fs.inspect(|p| Ok(p.metadata_epoch()))?;
     let before_txid = fs.txid();
     let clock_seconds = (argosfs::util::now_f64() as u64).saturating_add(1);
     drop(fs);
@@ -325,6 +457,7 @@ fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
         source,
         target,
         before_txid,
+        before_epoch,
         clock_seconds,
     })
 }
@@ -343,6 +476,7 @@ fn exercise_prepared(
         source,
         target,
         before_txid,
+        before_epoch,
         ..
     } = prepared;
     let (source, target, before_txid) = (*source, *target, *before_txid);
@@ -351,9 +485,12 @@ fn exercise_prepared(
         dir,
         &format!("mutation-{index:05}"),
         WorkerAction::Namespace(operation),
-        cut,
-        false,
-        clock_seconds,
+        Injection {
+            cut,
+            eio: false,
+            clock_seconds,
+            media_seed: None,
+        },
     )?;
     let synced = ack.map(|a| a.txid);
     let boundaries = ack.map(|a| a.boundaries);
@@ -366,6 +503,9 @@ fn exercise_prepared(
     let mut new_extra = None;
     let mut new_quota = None;
     let mut new_xattr = b"old".to_vec();
+    let old_snapshot =
+        matches!(operation, Mutation::SnapshotDelete | Mutation::Rollback).then(|| NEW.to_vec());
+    let mut new_snapshot = old_snapshot.clone();
     match operation {
         Mutation::Rename => {
             new_source = None;
@@ -389,6 +529,22 @@ fn exercise_prepared(
         Mutation::Link => new_extra = old_source.clone(),
         Mutation::Quota => new_quota = Some(65536),
         Mutation::Xattr => new_xattr = REPLACEMENT.to_vec(),
+        Mutation::Exchange => {
+            new_source = old_target.clone();
+            new_target = old_source.clone();
+        }
+        Mutation::Punch => {
+            let mut bytes = initial.clone();
+            bytes[4093..4093 + 8197].fill(0);
+            new_source = Some((source, bytes));
+            new_anchor = new_source.clone();
+        }
+        Mutation::SnapshotDelete => new_snapshot = None,
+        Mutation::Rollback => {
+            new_source = Some((source, NEW.to_vec()));
+            new_anchor = new_source.clone();
+        }
+        Mutation::MetadataGrow | Mutation::Collect | Mutation::Convert => {}
     }
     let observe = |fs: &Volume| -> Result<_> {
         Ok((
@@ -398,8 +554,60 @@ fn exercise_prepared(
             present(fs, "/atomic-extra")?,
             fs.directory_quota("/atomic-dir")?.0,
             fs.getxattr_inode(source, "user.atomic")?,
+            fs.inspect(|p| match p.fs.view_writable(SNAP) {
+                Ok(_) => Ok(Some(p.fs.read_at(SNAP, source, 0, NEW.len())?)),
+                Err(ArgosError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e),
+            })?,
         ))
     };
+    if matches!(operation, Mutation::Convert) {
+        // Conversion is a resumable sweep, not a single atomic transaction.
+        // A partially converted graph may reject normal plaintext reads.
+        // Complete the durable cursor before evaluating the external oracle.
+        // Once acknowledged, every live placement must already be encrypted.
+        let encrypted = |fs: &Volume| -> Result<bool> {
+            Ok(fs.inspect(|p| {
+                let mut cursor = None;
+                loop {
+                    let (objects, more) = p.fs.objects_page(cursor, 16)?;
+                    for object in objects {
+                        cursor = Some(object.id);
+                        if !object
+                            .placement
+                            .encoding
+                            .stripe_id
+                            .starts_with("managed-rs-enc-v1:")
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    if !more {
+                        return Ok(true);
+                    }
+                }
+            })?)
+        };
+        if synced.is_some() {
+            ensure!(encrypted(&fs)?, "acknowledged conversion left plaintext");
+        } else {
+            fs.transact(|p| {
+                let report = match p.fs.active_key_epoch()? {
+                    Some(epoch) => p.fs.resume_plaintext_conversion(epoch, p.layout.clone())?,
+                    None => {
+                        p.fs.convert_plaintext(crate::combinations::TEST_KEY, p.layout.clone())?
+                    }
+                };
+                if report.failures != 0 {
+                    return Err(ArgosError::Message("conversion recovery failed".into()));
+                }
+                Ok(())
+            })?;
+            ensure!(encrypted(&fs)?, "resumed conversion left plaintext");
+        }
+        fs.sync()?;
+    }
+
     let found = observe(&fs)?;
     let before = found
         == (
@@ -409,10 +617,17 @@ fn exercise_prepared(
             None,
             None,
             b"old".to_vec(),
+            old_snapshot,
         );
     let after = found
         == (
-            new_source, new_target, new_anchor, new_extra, new_quota, new_xattr,
+            new_source,
+            new_target,
+            new_anchor,
+            new_extra,
+            new_quota,
+            new_xattr,
+            new_snapshot,
         );
     ensure!(
         after || (synced.is_none() && before),
@@ -422,6 +637,21 @@ fn exercise_prepared(
         fs.txid() >= synced.unwrap_or(before_txid).max(before_txid),
         "durable transaction ID regressed"
     );
+
+    if matches!(operation, Mutation::MetadataGrow) {
+        let epoch = fs.inspect(|p| Ok(p.metadata_epoch()))?;
+        ensure!(
+            epoch >= *before_epoch && (synced.is_none() || epoch > *before_epoch),
+            "metadata growth lost acknowledged epoch"
+        );
+    }
+    if matches!(operation, Mutation::Collect) && synced.is_some() {
+        let audit = fs.inspect(|p| p.fs.audit())?;
+        ensure!(
+            audit.retired_edges == 0 && audit.retired_placements == 0,
+            "acknowledged collection left retired objects"
+        );
+    }
 
     // A crash can leave reclaimable allocations, but must not lose any
     // reachable state or leave corrupt structure after repair.
@@ -438,6 +668,9 @@ fn exercise_prepared(
 
     let fs = certified::open(images).context("reopen after mutation recovery")?;
     ensure!(observe(&fs)? == found, "recovery was not durable");
+    if found.6.is_some() {
+        fs.transact(|p| p.fs.delete_view(SNAP))?;
+    }
     if found.0.is_some() {
         fs.unlink_path(SOURCE)?;
     }

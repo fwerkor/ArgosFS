@@ -43,10 +43,9 @@ impl Profile {
                 config.chunk_size = 16 * 1024;
                 config.l2_cache_bytes = 512 * 1024;
                 config.defer_metadata_commit = true;
-                config.defer_data_flush = true;
             }
             Self::Encrypted => {
-                config.l2_cache_bytes = 512 * 1024;
+                config.l2_cache_bytes = 0;
                 config.k = 2;
                 config.m = 2;
             }
@@ -148,7 +147,9 @@ pub fn capacity(dir: &Path, seed: u64) -> Result<()> {
         l2_cache_bytes: 256 * 1024,
         ..Default::default()
     };
+    let runtime = certified::Runtime::from_config(&config);
     let fs = certified::create(&images, config, 32 * 1024 * 1024, "ztest-capacity")?;
+    runtime.apply(&fs, dir)?;
     let payload = bytes(seed, 512 * 1024);
     let mut names = Vec::new();
     let mut full = false;
@@ -179,6 +180,7 @@ pub fn capacity(dir: &Path, seed: u64) -> Result<()> {
     fs.sync()?;
     drop(fs);
     let fs = certified::open(&images)?;
+    runtime.apply(&fs, dir)?;
     for path in &names {
         ensure!(
             fs.read_file(path, false)? == payload,
@@ -193,6 +195,7 @@ pub fn capacity(dir: &Path, seed: u64) -> Result<()> {
     fs.sync()?;
     drop(fs);
     let fs = certified::open(&images)?;
+    runtime.apply(&fs, dir)?;
     for path in &names {
         ensure!(
             fs.read_file(path, false)? == payload,
@@ -203,6 +206,51 @@ pub fn capacity(dir: &Path, seed: u64) -> Result<()> {
         fs.read_file("/reused", false)? == payload,
         "reclaimed extent content mismatch"
     );
+    let committed_count = names.len() + 1;
+    let mut expected: std::collections::BTreeMap<_, _> = names
+        .into_iter()
+        .map(|path| (path, payload.clone()))
+        .collect();
+    expected.insert("/reused".to_string(), payload);
+    let mut fs = fs;
+    for round in 0..3 {
+        let victims: Vec<_> = expected
+            .keys()
+            .enumerate()
+            .filter(|(i, _)| (*i + round) % 3 == 0)
+            .take(12)
+            .map(|(_, path)| path.clone())
+            .collect();
+        ensure!(!victims.is_empty(), "no fragmentation victims");
+        let released: usize = victims.iter().map(|path| expected[path].len()).sum();
+        for path in &victims {
+            fs.unlink_path(path)?;
+            expected.remove(path);
+        }
+        certified::collect(&fs)?;
+        for (i, _) in victims.iter().enumerate() {
+            let path = format!("/fragment-{round}-{i}");
+            let size = (released / victims.len() / 2).max(4096);
+            let data = bytes(
+                seed ^ (round as u64 * 101 + i as u64 + 1),
+                size + (i % 3) * 31,
+            );
+            fs.write_file(&path, &data, 0o600)?;
+            expected.insert(path, data);
+        }
+        fs.sync()?;
+        drop(fs);
+        fs = certified::open(&images)?;
+        runtime.apply(&fs, dir)?;
+        for (path, bytes) in &expected {
+            ensure!(
+                fs.read_file(path, false)? == *bytes,
+                "fragmented allocator changed {path}"
+            );
+        }
+        certified::verify_clean(&fs)?;
+    }
+
     ensure!(
         matches!(fs.resolve_path(&first, false), Err(ArgosError::NotFound(_))),
         "deleted name reappeared"
@@ -210,7 +258,7 @@ pub fn capacity(dir: &Path, seed: u64) -> Result<()> {
     certified::verify_clean(&fs)?;
     eprintln!(
         "ztest capacity: {} committed files before ENOSPC, space reuse verified",
-        names.len() + 1
+        committed_count
     );
     Ok(())
 }

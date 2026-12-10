@@ -145,6 +145,9 @@ struct RunArgs {
     /// Artificial per-I/O delay ceiling, in microseconds.
     #[arg(long, default_value_t = 0)]
     max_latency_us: u64,
+    /// Percent chance of a device wedging until the supervisor kills the process.
+    #[arg(long, default_value_t = 0.0)]
+    hang_pct: f64,
 }
 
 #[derive(Parser)]
@@ -157,6 +160,9 @@ struct ModelArgs {
     operations: usize,
     #[arg(long)]
     topology: bool,
+    /// Inject seeded media faults during topology changes.
+    #[arg(long, requires = "topology", conflicts_with = "replay")]
+    topology_faults: bool,
     /// Combine feature checks with a varied pool configuration and repeated topology rounds.
     #[arg(long, value_enum, conflicts_with = "replay")]
     profile: Option<argosfs_ztest::combinations::Profile>,
@@ -190,7 +196,7 @@ struct SweepArgs {
     work_dir: PathBuf,
     #[arg(long, default_value_t = 512)]
     max_boundaries: u64,
-    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr.
+    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr,exchange,punch,snapshotdelete,rollback,metadatagrow,collect,convert.
     #[arg(long, value_delimiter = ',')]
     operations: Vec<String>,
 }
@@ -237,11 +243,12 @@ fn dispatch() -> Result<()> {
             let trace = if let Some(path) = args.replay {
                 serde_json::from_slice(&std::fs::read(path)?)?
             } else {
-                let trace = argosfs_ztest::model::Trace::generate(
+                let mut trace = argosfs_ztest::model::Trace::generate(
                     args.seed,
                     args.operations,
                     args.topology,
                 );
+                trace.topology_faults = args.topology_faults;
                 if let Some(profile) = args.profile {
                     let mut trace = trace.with_profile(profile, args.topology);
                     trace.directory_entries = args.directory_entries;
@@ -294,6 +301,7 @@ fn run_config(args: RunArgs) -> Result<RunConfig> {
     validate_pct("torn-write-pct", args.torn_write_pct)?;
     validate_pct("lost-write-pct", args.lost_write_pct)?;
     validate_pct("drop-flush-pct", args.drop_flush_pct)?;
+    validate_pct("hang-pct", args.hang_pct)?;
     if !args.metadata_write_fault_scale.is_finite()
         || !(0.0..=1.0).contains(&args.metadata_write_fault_scale)
     {
@@ -327,6 +335,7 @@ fn run_config(args: RunArgs) -> Result<RunConfig> {
         bit_rot_data_only: !args.bit_rot_metadata,
         metadata_write_fault_scale: args.metadata_write_fault_scale,
         max_latency_us: args.max_latency_us,
+        hang: args.hang_pct / 100.0,
         error_errno: libc::EIO,
     };
     let mut geometry = argosfs::types::VolumeConfig {

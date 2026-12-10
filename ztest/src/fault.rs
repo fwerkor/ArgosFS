@@ -20,7 +20,7 @@ use argosfs::error::{ArgosError, Result};
 use argosfs::storage::backend::{BackendCapabilities, BackendDeviceInfo, DeviceId, StorageBackend};
 use argosfs::types::{BackendKind, DiskStatus};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Error as IoError, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -69,6 +69,9 @@ pub struct FaultConfig {
     pub metadata_write_fault_scale: f64,
     /// Artificial per-operation delay, in microseconds. Zero disables it.
     pub max_latency_us: u64,
+    /// Probability that a device stops returning I/O until the child is killed.
+    #[serde(default)]
+    pub hang: f64,
     /// errno returned for injected read/write errors.
     pub error_errno: i32,
 }
@@ -94,6 +97,7 @@ impl Default for FaultConfig {
             bit_rot_data_only: true,
             metadata_write_fault_scale: 0.1,
             max_latency_us: 0,
+            hang: 0.0,
             error_errno: libc::EIO,
         }
     }
@@ -114,6 +118,7 @@ pub struct FaultStatsSnapshot {
     pub torn_write_bytes: u64,
     pub lost_writes: u64,
     pub dropped_flushes: u64,
+    pub hung_devices: u64,
     pub dropped_write_bytes: u64,
     pub pending_write_bytes: u64,
 }
@@ -129,6 +134,7 @@ impl FaultStatsSnapshot {
             + self.torn_writes
             + self.lost_writes
             + self.dropped_flushes
+            + self.hung_devices
     }
 }
 
@@ -147,6 +153,7 @@ pub struct FaultStats {
     torn_write_bytes: AtomicU64,
     lost_writes: AtomicU64,
     dropped_flushes: AtomicU64,
+    hung_devices: AtomicU64,
     dropped_write_bytes: AtomicU64,
     pending_write_bytes: AtomicU64,
 }
@@ -167,6 +174,7 @@ impl FaultStats {
             torn_write_bytes: self.torn_write_bytes.load(Ordering::Relaxed),
             lost_writes: self.lost_writes.load(Ordering::Relaxed),
             dropped_flushes: self.dropped_flushes.load(Ordering::Relaxed),
+            hung_devices: self.hung_devices.load(Ordering::Relaxed),
             dropped_write_bytes: self.dropped_write_bytes.load(Ordering::Relaxed),
             pending_write_bytes: self.pending_write_bytes.load(Ordering::Relaxed),
         }
@@ -241,7 +249,8 @@ pub struct FaultBackend {
     recovery_fault: Option<RecoveryFault>,
     recovery_io: AtomicU64,
     recovery_enabled: AtomicBool,
-    failed_member: Mutex<Option<DeviceId>>,
+    failed_members: Mutex<BTreeSet<DeviceId>>,
+    hung_members: Mutex<BTreeSet<DeviceId>>,
     failed_member_ios: AtomicU64,
 }
 
@@ -257,7 +266,8 @@ impl FaultBackend {
             recovery_fault: None,
             recovery_io: AtomicU64::new(0),
             recovery_enabled: AtomicBool::new(false),
-            failed_member: Mutex::new(None),
+            failed_members: Mutex::new(BTreeSet::new()),
+            hung_members: Mutex::new(BTreeSet::new()),
             failed_member_ios: AtomicU64::new(0),
         }
     }
@@ -287,11 +297,24 @@ impl FaultBackend {
 
     /// Simulate an unannounced member outage at the live backend seam.
     pub fn fail_member(&self, id: DeviceId) {
-        *self.failed_member.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
+        self.failed_members
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id);
     }
 
     pub fn restore_member(&self) {
-        *self.failed_member.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.failed_members
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub fn restore_one_member(&self, id: &str) {
+        self.failed_members
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
     }
 
     pub fn failed_member_ios(&self) -> u64 {
@@ -300,11 +323,10 @@ impl FaultBackend {
 
     fn check_member(&self, device: &str, offset: u64, bytes: usize) -> Result<()> {
         if self
-            .failed_member
+            .failed_members
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .as_deref()
-            == Some(device)
+            .contains(device)
         {
             self.failed_member_ios.fetch_add(1, Ordering::SeqCst);
             self.event("member_eio", device, offset, bytes);
@@ -421,6 +443,38 @@ impl FaultBackend {
         ArgosError::Io(IoError::from_raw_os_error(self.config.error_errno))
     }
 
+    fn maybe_hang(&self, id: &DeviceId, offset: u64, bytes: usize) {
+        if self.config.hang <= 0.0 || !self.is_armed() {
+            return;
+        }
+        let hung = {
+            let mut members = self.hung_members.lock().unwrap_or_else(|p| p.into_inner());
+            if members.contains(id) {
+                true
+            } else {
+                let selected = {
+                    let mut state = self.state();
+                    Self::device(&mut state, &self.config, id)
+                        .rng
+                        .chance(self.config.hang)
+                };
+                if selected {
+                    members.insert(id.clone());
+                    self.stats.hung_devices.fetch_add(1, Ordering::Relaxed);
+                    self.event("member_hang", id, offset, bytes);
+                }
+                selected
+            }
+        };
+        // Do not hold the shared RNG, pending-write or member lock while
+        // simulating a wedged device. The supervisor owns the kill deadline.
+        if hung {
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
     fn maybe_delay(&self, rng: &mut SplitMix64) {
         if self.config.max_latency_us == 0 {
             return;
@@ -453,6 +507,7 @@ impl FaultBackend {
         shard_read: bool,
     ) -> Result<()> {
         self.check_member(device_id, offset, buf.len())?;
+        self.maybe_hang(device_id, offset, buf.len());
         self.recovery_boundary(false, device_id, offset, buf.len())?;
         let inner = self.inner();
         if !self.is_armed() {
@@ -588,6 +643,7 @@ impl FaultBackend {
         shard_write: bool,
     ) -> Result<()> {
         self.check_member(device_id, offset, data.len())?;
+        self.maybe_hang(device_id, offset, data.len());
         self.recovery_boundary(true, device_id, offset, data.len())?;
         let inner = self.inner();
         if !self.is_armed() {
@@ -754,6 +810,7 @@ impl StorageBackend for FaultBackend {
 
     fn flush_device(&self, device_id: &DeviceId) -> Result<()> {
         self.check_member(device_id, 0, 0)?;
+        self.maybe_hang(device_id, 0, 0);
         self.recovery_boundary(true, device_id, 0, 0)?;
         let inner = self.inner();
         if !self.is_armed() {
@@ -789,10 +846,10 @@ impl StorageBackend for FaultBackend {
         if !self.is_armed()
             && !self.recovery_enabled.load(Ordering::SeqCst)
             && self
-                .failed_member
+                .failed_members
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .is_none()
+                .is_empty()
         {
             return inner.flush_all();
         }
@@ -1168,6 +1225,24 @@ mod tests {
         assert!(backend.flush_device(&id).is_err());
         assert_eq!(backend.failed_member_ios(), 3);
         assert_eq!(&inner.bytes(&id)[..3], b"old");
+    }
+
+    #[test]
+    fn multiple_member_outages_can_return_independently() {
+        let (backend, inner, _) = backend(quiet_config());
+        let a = "disk-0000".to_string();
+        let b = "disk-0001".to_string();
+        inner.devices.lock().unwrap().insert(b.clone(), vec![0; 64]);
+        backend.fail_member(a.clone());
+        backend.fail_member(b.clone());
+        assert!(backend.read_at(&a, 0, &mut [0; 1]).is_err());
+        assert!(backend.read_at(&b, 0, &mut [0; 1]).is_err());
+        backend.restore_one_member(&b);
+        assert!(backend.read_at(&a, 0, &mut [0; 1]).is_err());
+        backend.read_at(&b, 0, &mut [0; 1]).unwrap();
+        backend.restore_member();
+        backend.read_at(&a, 0, &mut [0; 1]).unwrap();
+        assert_eq!(backend.failed_member_ios(), 3);
     }
 
     #[test]

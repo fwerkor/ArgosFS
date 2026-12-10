@@ -128,7 +128,9 @@ physical I/O before recovery. Normal callers use `Volume::open`.
 
 - The workload uses the Rust volume API rather than a mounted FUSE session. It
   exercises the volume, journal, allocator, erasure codec, and repair paths, but
-  not kernel FUSE request scheduling.
+  not kernel FUSE request scheduling. Run with --hang-pct to model a permanently
+  non-returning member in a disposable child until SIGKILL; this does not
+  prove a kernel or USB deadline guard can cancel a physical I/O.
 - `SIGKILL` loses userspace buffers and the simulated volatile window, not the
   host page cache. A dropped flush models a missing barrier, not storage that
   silently lies about its cache contents. Use
@@ -156,6 +158,17 @@ cargo run --release -- model --work-dir /tmp/model-replay --replay /tmp/model-35
 cargo run --release -- model --work-dir /tmp/model-second --seed 357 --topology
 ```
 
+New traces retain a seeded history oracle over live data, a nested snapshot
+and a writable clone across ordinary operations, reopen, crash and topology
+changes. The history drill checks reflink/dedup sharing, copy-on-write isolation,
+view rollback/deletion, sparse reads beyond 4 GiB, hole punching, cross-directory
+rename/exchange/hard links, and key rotation/rekey/retirement on encrypted pools.
+The capacity profile also repeats mixed-size allocation and reclamation on a
+fragmented near-full pool. Configured block size and cache budgets are applied
+to actual fixtures; the deferred profile enables the real metadata overlay on
+foreground handles. The old independent data-flush flag is not a supported
+offline runtime setting.
+
 The model saves a versioned operation trace before execution; failed runs
 retain their pool and logs. With `--minimize`, a bounded delta debugger
 removes chunks of operations and accepts a reduction only when two fresh
@@ -175,8 +188,7 @@ also treats wrong data/read errors as fatal when no new fault has been
 observed since the last verified state; ambiguous scratch mutations remain
 exploratory and are not durable-data guarantees.
 
-Both metadata formats are exercised by pull-request smoke tests and the
-weekly randomized CI matrix. The model does not replace mounted FUSE tests.
+The model does not replace mounted FUSE tests. CI uses the default metadata format.
 
 ### Combined features and repeated topology transitions
 
@@ -190,15 +202,16 @@ bytes, link counts, permissions, ACLs, xattrs and logical quota usage. Optional
 | Profile | Initial configuration |
 |---|---|
 | `lz4-cache` | 2+2, LZ4, 32 KiB chunks, 512 KiB L2 |
-| `zstd-deferred` | 3+2, Zstd, 16 KiB chunks, L2, deferred metadata/data flush |
+| `zstd-deferred` | 3+2, Zstd, 16 KiB chunks, L2, deferred metadata overlay |
 | `uncompressed` | 4+1, no compression, 64 KiB chunks; independent real ENOSPC/reuse drill |
-| `encrypted` | 2+2, LZ4, encryption, L2; disposable fixture key, encrypted block assertions |
+| `encrypted` | 2+2, LZ4, encryption; decoded cache disabled, disposable fixture key, encrypted block assertions |
 
 With `--topology`, profiles interleave repeated transitions in the trace:
 member add, bounded reshape with a reopen before completion, explicit
 manual offline/online, bounded member rebalance and Autopilot, and then
-one of three member lifecycles (absent-member replacement, physical
-return after degraded writes, or online drain/removal). A foreground writer
+one of four member lifecycles (absent-member replacement, physical
+return after degraded writes, online drain/removal, or present-member replacement
+and physical capacity growth). A foreground writer
 and maintenance thread run concurrently against the same pool; the entire
 external oracle is checked at intermediate transitions, not just at the end.
 The workload uses only fresh image files in its work directory. Failed runs
@@ -223,9 +236,11 @@ recovery checks the external oracle before scrub, then verifies physical
 consistency after scrub. Older serialized traces without a cut remain valid.
 
 These profiles cover representative combinations, not an exhaustive Cartesian
-product. Full stochastic media faults across topology changes are not covered
-by the boundary drills; the separate `run` workload still exercises those media
-faults without dynamic membership. Loop images model process interruption,
+product. Use model --topology --topology-faults to opt into a seeded media fault
+campaign during reshape, retaining fault events and verifying the original
+oracle after reopen even when the worker fails. This flag is recorded in
+the trace; unexpected corruption errors remain failures. The separate
+run workload exercises media faults during ordinary I/O. Loop images model process interruption,
 not actual power loss or all possible hardware failures. The topology sequence
 is reproducible but OS scheduling is not.
 
@@ -238,12 +253,16 @@ Autopilot. Each shared-inode round checks its reads against legal intermediate
 states and its final bytes against all six serial orders of the three
 conflicting content mutations. The anchor hard link keeps that inode alive
 while another name is unlinked. Other files have exact independent oracles.
-It also checks hard-link quota accounting, encryption conversion of the
+It also injects simultaneous outages up to the parity budget, returns members
+individually, and checks hard-link quota accounting, encryption conversion of the
 already reshaped pool, key rejection, L2 overwrite coherence, hot-tier
 migration on the host backend, and actual ENOSPC followed by extent reuse.
 
 `sweep` exercises rename replacement, unlink, overwrite, cross-block range
-write, truncate, hard link, quota and xattr. For each transaction, complete
+write, truncate, hard link, quota, xattr, exchange, punch, snapshot deletion,
+rollback, metadata growth, GC and resumable plaintext conversion. Conversion
+is a multi-transaction sweep: acknowledged conversions must have no plaintext
+live placements, while interrupted conversions must preserve bytes and resume. For each transaction, complete
 baseline runs measure mutating I/O calls through sync. Each trial restores the
 same synchronized image bytes at the same paths, clears backend caches, and
 uses a fixed fixture-derived wall clock in the isolated mutation worker.
@@ -261,7 +280,7 @@ cargo run --release -- sweep --work-dir /tmp/sweep
 cargo run --release -- sweep --work-dir /tmp/sweep-other --operations delete,overwrite
 ```
 
-The PR smoke exercises both metadata formats; the weekly gate additionally
-runs every sweep operation and seeded multi-round mixed stress. Successful
+The PR smoke and weekly gate use the default format. The weekly gate runs
+namespace and maintenance crash sweeps and seeded multi-round mixed stress. Successful
 sweep trials delete their disposable images but retain configs and boundary
 logs; failures retain the affected images. Use a new work directory on replay.

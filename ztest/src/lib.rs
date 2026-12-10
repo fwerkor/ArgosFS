@@ -7,6 +7,7 @@ pub mod atomic;
 pub mod certified;
 pub mod combinations;
 pub mod fault;
+pub mod history;
 pub mod mixed;
 pub mod model;
 pub mod oracle;
