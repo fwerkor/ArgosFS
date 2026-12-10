@@ -30,7 +30,8 @@ topology test uses the corresponding production API while keeping the same
 post-replacement oracle. Replicated pools still exercise mounted replacement.
 Full EC feature-profile and mixed-outage campaigns can expose unsupported
 capabilities or recovery failures; they are not silently skipped or relaxed.
-See the CI matrix for the EC campaigns enabled by default.
+CI continues to exercise the default format; other formats can use the same
+commands independently during development.
 
 ## What it injects
 

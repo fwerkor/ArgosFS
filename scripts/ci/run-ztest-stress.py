@@ -20,8 +20,6 @@ def main():
     parser.add_argument("--variant", type=int, choices=(0, 1), required=True)
     parser.add_argument("--suite", choices=("model", "mixed", "run"), required=True)
     parser.add_argument("--profile", choices=PROFILES, required=True)
-    parser.add_argument("--metadata-format", choices=("replicated", "ec"), default="replicated")
-    parser.add_argument("--topology", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--seconds", type=int, default=1800)
     args = parser.parse_args()
     if args.seconds < 1 or not 0 <= args.seed <= MASK:
@@ -43,13 +41,10 @@ def main():
             cmd = [
                 str(args.bin.resolve()), args.suite,
                 "--work-dir", str(path), "--seed", str(iteration_seed),
-                "--metadata-format", args.metadata_format,
             ]
             if args.suite == "model":
-                cmd += ["--operations",
+                cmd += ["--topology", "--operations",
                         "16" if args.profile == "encrypted" else "256"]
-                if args.topology:
-                    cmd.append("--topology")
                 if args.profile != "baseline":
                     cmd += ["--profile", args.profile]
                     if args.profile != "encrypted":
