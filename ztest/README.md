@@ -9,7 +9,29 @@ It is intentionally a separate, workspace-excluded package. Nothing outside the
 small `#[doc(hidden)]` backend-open hook in ArgosFS needs to know it exists, so
 the harness can move to its own repository or distribution package later.
 
-All test pools use the production certified metadata engine. No alternate format is selected.
+All test pools use the production certified metadata engine. Select the
+metadata format independently of the workload profile with
+`--metadata-format replicated|ec` on `run`, `model`, `mixed`, or `sweep`.
+The default remains replicated. The same operations, oracle, fault injector
+and assertions run against either format; model traces record the format and
+replay/minimization preserve it (older traces default to replicated).
+Reopening always discovers the format from the actual pool.
+
+For example:
+
+```sh
+cargo run --release -- model --metadata-format ec --work-dir /tmp/ec-model --seed 356 --topology
+cargo run --release -- sweep --metadata-format ec --work-dir /tmp/ec-sweep --operations rename
+cargo run --release -- run --metadata-format ec --seed 356 --cycles 3
+```
+
+EC currently supports offline rather than mounted replacement; the common
+topology test uses the corresponding production API while keeping the same
+post-replacement oracle. Replicated pools still exercise mounted replacement.
+Full EC feature-profile and mixed-outage campaigns can expose unsupported
+capabilities or recovery failures; they are not silently skipped or relaxed.
+CI continues to exercise the default format; other formats can use the same
+commands independently during development.
 
 ## What it injects
 

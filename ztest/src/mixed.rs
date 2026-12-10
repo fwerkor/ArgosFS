@@ -1,7 +1,7 @@
 //! Concurrent foreground transactions and storage-management operations.
 //! Each round has a finite legal-state oracle, even when the order of
 //! conflicting writes is nondeterministic.
-use crate::certified::{self, verify_clean};
+use crate::certified::{self, verify_clean, MetadataFormat};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats};
 use anyhow::{ensure, Result};
 use argosfs::storage::backend::StorageBackend;
@@ -36,8 +36,13 @@ fn config(k: usize, m: usize) -> VolumeConfig {
     }
 }
 
-fn create(images: &[PathBuf], cfg: VolumeConfig, size: u64) -> Result<Volume> {
-    certified::create(images, cfg, size, "ztest-mixed")
+fn create(
+    images: &[PathBuf],
+    cfg: VolumeConfig,
+    size: u64,
+    format: MetadataFormat,
+) -> Result<Volume> {
+    certified::create(images, cfg, size, "ztest-mixed", format)
 }
 
 fn absent(fs: &Volume, path: &str) -> Result<()> {
@@ -298,10 +303,10 @@ fn reopen_check(fs: Volume, images: &[PathBuf], sentinel: &[u8], shared: &[u8]) 
     Ok(recovered)
 }
 
-fn mixed_pool(dir: &Path, seed: u64, rounds: usize) -> Result<()> {
+fn mixed_pool(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> Result<()> {
     fs::create_dir(dir)?;
     let mut images: Vec<_> = (0..5).map(|i| dir.join(format!("disk{i}.img"))).collect();
-    let mut fs = create(&images, config(3, 2), 2 * 1024 * 1024 * 1024)?;
+    let mut fs = create(&images, config(3, 2), 2 * 1024 * 1024 * 1024, format)?;
     let sentinel = bytes(seed, 96 * 1024);
     fs.write_file("/sentinel", &sentinel, 0o644)?;
     quota(&fs, seed)?;
@@ -427,10 +432,10 @@ fn mixed_pool(dir: &Path, seed: u64, rounds: usize) -> Result<()> {
     Ok(())
 }
 
-fn tiering(dir: &Path, seed: u64) -> Result<()> {
+fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     let paths =
         argosfs::storage::raw::managed_pool::host_member_paths(dir, 3, 2 * 1024 * 1024 * 1024)?;
-    let fs = Volume::format(BackendKind::Host, &paths, 2, 1, "ztest-tiering")?;
+    let fs = format.format(BackendKind::Host, &paths, 2, 1, "ztest-tiering")?;
     let data = bytes(seed, 98304);
     fs.write_file("/hot", &data, 0o644)?;
     for _ in 0..12 {
@@ -479,13 +484,13 @@ fn tiering(dir: &Path, seed: u64) -> Result<()> {
     Ok(())
 }
 
-fn full(dir: &Path, seed: u64) -> Result<()> {
+fn full(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     fs::create_dir(dir)?;
     let images: Vec<_> = (0..2).map(|i| dir.join(format!("disk{i}.img"))).collect();
     let mut cfg = config(1, 1);
     cfg.compression = Compression::None;
     cfg.chunk_size = 262144;
-    let fs = create(&images, cfg, 32 * 1024 * 1024)?;
+    let fs = create(&images, cfg, 32 * 1024 * 1024, format)?;
     let payload = bytes(seed, 1024 * 1024);
     let mut count = 0;
     for i in 0..64 {
@@ -544,13 +549,13 @@ fn full(dir: &Path, seed: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn run(dir: &Path, seed: u64, rounds: usize) -> Result<()> {
+pub fn run(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> Result<()> {
     ensure!(rounds > 0 && rounds <= 32, "rounds must be in 1..=32");
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
-    mixed_pool(&dir.join("mixed"), seed, rounds)?;
-    tiering(&dir.join("tiers"), seed)?;
-    full(&dir.join("full"), seed)?;
+    mixed_pool(&dir.join("mixed"), seed, rounds, format)?;
+    tiering(&dir.join("tiers"), seed, format)?;
+    full(&dir.join("full"), seed, format)?;
     println!("ztest mixed: {rounds} rounds, seed={seed}");
     Ok(())
 }
