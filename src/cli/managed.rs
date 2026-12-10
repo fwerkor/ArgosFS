@@ -96,8 +96,12 @@ pub(super) enum ManagedCommand {
         #[arg(long, default_value = "64KiB", value_parser = parse_byte_size_u64)]
         chunk_size: u64,
         /// Store bulk metadata as pool-wide erasure-coded blocks.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "block_tree")]
         ec_metadata: bool,
+        /// ZFS-style shared block allocation and erasure-coded BlockPtr metadata
+        /// tree. Data and metadata share the same per-member physical space.
+        #[arg(long, conflicts_with_all = ["ec_metadata", "arena_size"])]
+        block_tree: bool,
         /// Per-member metadata region size (for example 256MiB). The region
         /// includes the self-contained allocator map, so large members need a
         /// larger value than the useful backed metadata.
@@ -354,6 +358,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             label,
             chunk_size,
             ec_metadata,
+            block_tree,
             arena_size,
             encrypt_key_file,
         } => {
@@ -371,23 +376,37 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 bail!("empty encryption passphrase");
             }
             let (kind, paths) = storage.paths();
-            let mut pool = ManagedPool::format_with_block_size_and_arena(
-                kind,
-                paths,
-                data_shards,
-                parity_shards,
-                &label,
-                chunk_size,
-                ec_metadata,
-                arena_size,
-            )?;
+            let mut pool = if block_tree {
+                ManagedPool::format_block_tree(
+                    kind,
+                    paths,
+                    data_shards,
+                    parity_shards,
+                    &label,
+                    chunk_size,
+                )?
+            } else {
+                ManagedPool::format_with_block_size_and_arena(
+                    kind,
+                    paths,
+                    data_shards,
+                    parity_shards,
+                    &label,
+                    chunk_size,
+                    ec_metadata,
+                    arena_size,
+                )?
+            };
             if let Some(pass) = passphrase {
                 pool.fs.add_key_epoch(pass.trim_end_matches(['\r', '\n']))?;
             }
             pool.fs.sync()?;
             println!(
                 "{}",
-                json!({"pool_uuid":pool.pool_uuid,"format":"segmented"})
+                json!({
+                    "pool_uuid": pool.pool_uuid,
+                    "format": if block_tree { "block-tree" } else { "segmented" }
+                })
             );
         }
         ManagedCommand::Mount {
@@ -400,9 +419,12 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             control_socket,
             metrics_listen,
         } => {
-            let pool = storage.open()?;
+            let mut pool = storage.open()?;
             if write {
                 let layout = layout.resolve(&pool)?;
+                if pool.uses_block_tree() {
+                    pool.fs.set_metadata_write_layout(&layout)?;
+                }
                 crate::frontend::managed_writable::mount_pool(
                     pool,
                     view,

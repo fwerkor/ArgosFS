@@ -50,8 +50,21 @@ pub(super) struct Epoch {
 impl Epoch {
     pub fn initial(headers: &[RawSuperblock]) -> Result<Self> {
         let regions = geometry(headers);
-        let segments = super::segmented::initial(headers)?;
-        let active = segments.iter().map(|s| s.arena.clone()).collect();
+        let (segments, active) = if block_tree_enabled(headers) {
+            let active = headers
+                .iter()
+                .map(|sb| Arena {
+                    disk_id: sb.disk_id.clone(),
+                    offset: sb.metadata.offset,
+                    length: sb.metadata.length,
+                })
+                .collect();
+            (Vec::new(), active)
+        } else {
+            let segments = super::segmented::initial(headers)?;
+            let active = segments.iter().map(|s| s.arena.clone()).collect();
+            (segments, active)
+        };
         Ok(Self {
             number: 0,
             members: headers.to_vec(),

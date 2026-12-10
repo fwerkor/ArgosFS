@@ -72,6 +72,10 @@ pub const REQUIRED_FEATURE_MANAGED_ELASTIC_VOTES: u64 = 1 << 18;
 /// Bulk metadata is a pool-wide logical arena stored as erasure-coded blocks
 /// instead of a complete replica per member. Experimental opt-in format.
 pub const REQUIRED_FEATURE_MANAGED_EC_METADATA: u64 = 1 << 19;
+/// ZFS-style shared block allocation and self-describing erasure-coded
+/// `BlockPtr` metadata tree. Data and metadata share the same per-member
+/// physical allocator, scrub, rebuild, snapshot, and deferred-reclamation paths.
+pub const REQUIRED_FEATURE_MANAGED_BLOCK_TREE: u64 = 1 << 20;
 pub(crate) const FIXED_BACKUP_SUPERBLOCK_OFFSET: u64 = 8 * 1024;
 /// Bits 8..15 of optional feature flags identify the erasure-code wire format.
 /// Zero is the implicit legacy ID used by superblocks formatted before #259.
@@ -101,7 +105,8 @@ const SUPPORTED_REQUIRED_FEATURE_FLAGS: u64 = REQUIRED_FEATURE_DELTA_INTEGRITY
     | REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH
     | REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS
     | REQUIRED_FEATURE_MANAGED_ELASTIC_VOTES
-    | REQUIRED_FEATURE_MANAGED_EC_METADATA;
+    | REQUIRED_FEATURE_MANAGED_EC_METADATA
+    | REQUIRED_FEATURE_MANAGED_BLOCK_TREE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RawRegion {

@@ -54,6 +54,17 @@ pub struct ScrubProgress {
     #[serde(default)]
     pub repair_original: bool,
     pub last_error: Option<(u64, String)>,
+    /// Metadata block scrub counters for ZFS-style `BlockTree` pools.
+    #[serde(default)]
+    pub meta_scanned: u64,
+    #[serde(default)]
+    pub meta_damaged: u64,
+    #[serde(default)]
+    pub meta_repaired: u64,
+    #[serde(default)]
+    pub meta_failed: u64,
+    #[serde(default)]
+    pub meta_complete: bool,
 }
 pub(in crate::storage::raw::paged_metadata::objects) fn scrub_key() -> TypedKey {
     key(LIFECYCLE, b"managed-scrub/v1")
@@ -315,6 +326,11 @@ impl ManagedObjectGraph {
             repair_layout,
             repair_original,
             last_error: None,
+            meta_scanned: 0,
+            meta_damaged: 0,
+            meta_repaired: 0,
+            meta_failed: 0,
+            meta_complete: !self.graph.tree.is_block_tree(),
         };
         tx.put(scrub_key(), &progress)?;
         let changes = tx.finish()?;
@@ -338,6 +354,27 @@ impl ManagedObjectGraph {
         }
         if let Some(epoch) = progress.rekey_epoch {
             self.require_rekey_keys(epoch)?;
+        }
+        if self.graph.tree.is_block_tree() && !progress.meta_complete {
+            let meta =
+                self.scrub_metadata(progress.repair_layout.as_ref(), progress.repair_original)?;
+            progress.meta_scanned = progress
+                .meta_scanned
+                .checked_add(meta.scanned)
+                .ok_or_else(|| corrupt("metadata scrub counter overflow"))?;
+            progress.meta_damaged = progress
+                .meta_damaged
+                .checked_add(meta.damaged)
+                .ok_or_else(|| corrupt("metadata scrub counter overflow"))?;
+            progress.meta_repaired = progress
+                .meta_repaired
+                .checked_add(meta.repaired)
+                .ok_or_else(|| corrupt("metadata scrub counter overflow"))?;
+            progress.meta_failed = progress
+                .meta_failed
+                .checked_add(meta.failed)
+                .ok_or_else(|| corrupt("metadata scrub counter overflow"))?;
+            progress.meta_complete = true;
         }
         let page = self.scrub_page_until(
             progress.after,
@@ -447,6 +484,9 @@ impl ManagedObjectGraph {
         }
         let (encoding, _) = codec::encode(b"validate layout", &layout)?;
         self.ensure_layout_available(&encoding)?;
+        if self.graph.tree.is_block_tree() {
+            self.set_metadata_write_layout(&layout)?;
+        }
         let progress = EvacuationProgress {
             disk: disk.into(),
             layout,
@@ -496,11 +536,23 @@ impl ManagedObjectGraph {
             p.scanned = !more;
         }
         if p.scanned {
+            if self.graph.tree.is_block_tree() {
+                self.evacuate_metadata_from_member(&p.disk, &p.layout)?;
+            }
             if self.can_collect_placements() {
                 self.rotate()?;
                 self.collect_placements(budget.min(32))?;
             }
-            p.complete = self.graph.member_placements(&p.disk, None, 1)?.0.is_empty();
+            let data_empty = self.graph.member_placements(&p.disk, None, 1)?.0.is_empty();
+            let meta_empty = if self.graph.tree.is_block_tree() {
+                self.capacity_usage()?
+                    .into_iter()
+                    .find(|u| u.disk_id == p.disk)
+                    .is_some_and(|u| u.free == u.capacity)
+            } else {
+                true
+            };
+            p.complete = data_empty && meta_empty;
         }
         let mut tx = edit::Edit::new(&self.graph.tree)?;
         tx.put(evacuation_key(), &p)?;

@@ -2,6 +2,7 @@
 //! The ordered compound-key codec, quorum certificates and per-member
 //! persistent allocator are the sole production format. Publication
 //! flushes unreachable pages before certifying a new logical root.
+pub mod block_tree;
 mod member;
 mod metrics;
 pub(in crate::storage::raw) use member::reclaim_reserve_bytes;
@@ -251,6 +252,7 @@ pub struct MetadataTree<K: TreeKey> {
     configured_members: usize,
     quorum: usize,
     members: Vec<Member<K>>,
+    block_tree: Option<block_tree::BlockTree>,
     current: (u64, Hash),
     fenced: bool,
     /// A certified root can still be elected and read while no writable
@@ -481,6 +483,9 @@ impl MetadataTree<TypedKey> {
     }
 
     pub fn features(&self) -> Result<MetadataFeatures> {
+        if let Some(bt) = &self.block_tree {
+            return Ok(bt.features());
+        }
         self.members
             .iter()
             .find_map(|member| {
@@ -498,6 +503,12 @@ impl MetadataTree<TypedKey> {
             return Err(ArgosError::Conflict(
                 "feature activation requires a healthy drained writer".into(),
             ));
+        }
+        if let Some(bt) = self.block_tree.as_mut() {
+            let report = bt.enable_sha256_preference(sha256)?;
+            self.current = (report.txid, report.root_hash);
+            self.visible_revision = self.visible_revision.wrapping_add(1);
+            return Ok(());
         }
         self.ensure_certified_base(None)?;
         self.confirm_all(self.configured_members)?;
@@ -551,6 +562,124 @@ impl MetadataTree<TypedKey> {
         features: MetadataFeatures,
     ) -> Result<Self> {
         Self::format_selected_with_features(backend, pool, arenas, None, features)
+    }
+
+    /// Format a ZFS-style `BlockTree` metadata engine using shared per-member
+    /// block allocation and self-describing erasure-coded `BlockPtr`s.
+    pub fn format_block_tree(
+        backend: Arc<dyn StorageBackend>,
+        pool: [u8; 16],
+        arenas: Vec<Arena>,
+        write_layout: block_tree::ptr::BlockWriteLayout,
+    ) -> Result<Self> {
+        let bt = block_tree::BlockTree::format(backend.clone(), pool, arenas, write_layout)?;
+        Ok(Self::from_block_tree(backend, pool, bt))
+    }
+
+    /// Open a ZFS-style `BlockTree` metadata engine from its replicated root ring.
+    pub fn open_block_tree(
+        backend: Arc<dyn StorageBackend>,
+        pool: [u8; 16],
+        arenas: Vec<Arena>,
+        max_epoch: u64,
+        write_layout: block_tree::ptr::BlockWriteLayout,
+    ) -> Result<Self> {
+        let bt =
+            block_tree::BlockTree::open(backend.clone(), pool, arenas, max_epoch, write_layout)?;
+        Ok(Self::from_block_tree(backend, pool, bt))
+    }
+
+    fn from_block_tree(
+        backend: Arc<dyn StorageBackend>,
+        pool: [u8; 16],
+        bt: block_tree::BlockTree,
+    ) -> Self {
+        let namespace = block_tree::root::pool_namespace(pool);
+        let configured_members = bt.configured_members();
+        let quorum = configured_members / 2 + 1;
+        let current = bt.current_identity();
+        let readonly = bt.readonly().map(ToOwned::to_owned);
+        Self {
+            backend,
+            namespace,
+            pool,
+            configured_members,
+            quorum,
+            members: Vec::new(),
+            block_tree: Some(bt),
+            current,
+            fenced: false,
+            readonly,
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+            pending_ops: 0,
+            pending_inodes: BTreeMap::new(),
+            pending_inode_bytes: 0,
+            pending_entries: BTreeMap::new(),
+            pending_mappings: BTreeMap::new(),
+            pending_entry_bytes: 0,
+            materialize_inodes: None,
+            pending_payloads: Vec::new(),
+            pending_payload_bytes: 0,
+            deferred: false,
+            drain_verify_every: 1,
+            runtime_cache: false,
+            visible_revision: 0,
+            metrics: Arc::new(PerformanceMetrics::default()),
+            decoded_cache: parking_lot::Mutex::new(DecodedCache {
+                entries: BTreeMap::new(),
+                bytes: 0,
+            }),
+            point_budget: 0,
+            point_cache: parking_lot::Mutex::new(typed_cache::State::default()),
+            capacity_alerted: false,
+            last_failure_stage: None,
+            last_member_errors: BTreeMap::new(),
+        }
+    }
+
+    pub fn is_block_tree(&self) -> bool {
+        self.block_tree.is_some()
+    }
+
+    pub fn block_tree(&self) -> Option<&block_tree::BlockTree> {
+        self.block_tree.as_ref()
+    }
+
+    pub fn block_tree_mut(&mut self) -> Option<&mut block_tree::BlockTree> {
+        self.block_tree.as_mut()
+    }
+
+    pub(crate) fn metadata_owned_extents(&self) -> Result<Vec<crate::types::PhysicalExtent>> {
+        match &self.block_tree {
+            Some(bt) => bt.owned_extents(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn oldest_retained_root_txid(&self) -> Result<u64> {
+        if let Some(bt) = &self.block_tree {
+            return bt.oldest_retained_txid();
+        }
+        self.members
+            .iter()
+            .flat_map(|member| member.roots.iter().flatten().map(|root| root.txid))
+            .min()
+            .ok_or_else(|| wire::corrupt("missing retained metadata root"))
+    }
+
+    pub(crate) fn sync_block_tree_state(&mut self) {
+        if let Some(bt) = &self.block_tree {
+            self.backend = bt.backend().clone();
+            self.configured_members = bt.configured_members();
+            self.quorum = self.configured_members / 2 + 1;
+            self.current = bt.current_identity();
+            self.fenced = bt.fenced();
+            self.readonly = bt.readonly().map(ToOwned::to_owned);
+            self.point_cache.get_mut().clear();
+            self.decoded_cache.get_mut().clear();
+            self.visible_revision = self.visible_revision.wrapping_add(1);
+        }
     }
 }
 
@@ -666,6 +795,7 @@ impl<K: TreeKey> MetadataTree<K> {
             configured_members,
             quorum,
             members,
+            block_tree: None,
             current,
             fenced: false,
             readonly: None,
@@ -832,36 +962,36 @@ impl<K: TreeKey> MetadataTree<K> {
                     .div_ceil(PAGE_SIZE) as u64)
                     .saturating_mul(4),
             );
-        let roomy = self
-            .members
-            .iter()
-            .filter(|member| {
-                member
-                    .growth_free(&*self.backend, self.current)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|free| free >= pressure_pages)
-            })
-            .count()
-            >= self.quorum;
-        // Group size decides how often a publication pays the root and
-        // certificate barriers, so the limits scale with the metadata space
-        // actually available instead of a fixed request count. A quota of a
-        // few dozen operations means a streaming write certifies every few
-        // MiB, which costs more than the data itself. The ceiling stays far
-        // below the reserve so a group can never exhaust the arena mid-commit,
-        // and a pool that is genuinely short on pages keeps the tight limits.
-        let headroom_pages = self
-            .members
-            .iter()
-            .filter_map(|member| {
-                member
-                    .growth_free(&*self.backend, self.current)
-                    .ok()
-                    .flatten()
-            })
-            .min()
-            .unwrap_or(0);
+        let (roomy, headroom_pages) = if self.block_tree.is_some() {
+            // Shared-allocation block trees allocate from the whole pool's
+            // shared free space rather than a fixed per-member metadata arena.
+            (true, 16_384u64)
+        } else {
+            let roomy = self
+                .members
+                .iter()
+                .filter(|member| {
+                    member
+                        .growth_free(&*self.backend, self.current)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|free| free >= pressure_pages)
+                })
+                .count()
+                >= self.quorum;
+            let headroom_pages = self
+                .members
+                .iter()
+                .filter_map(|member| {
+                    member
+                        .growth_free(&*self.backend, self.current)
+                        .ok()
+                        .flatten()
+                })
+                .min()
+                .unwrap_or(0);
+            (roomy, headroom_pages)
+        };
         let pages_per_mapping = 2u64;
         let capacity_ops = headroom_pages
             .saturating_sub(pressure_pages)
@@ -1270,6 +1400,56 @@ impl<K: TreeKey> MetadataTree<K> {
             ));
         }
         self.check_writable()?;
+        if let Some(bt) = self.block_tree.as_mut() {
+            let commit_start = Instant::now();
+            let mut typed_changes = TreeChanges::<TypedKey>::new();
+            for (k, v) in changes {
+                let tk = k
+                    .as_typed_key()
+                    .ok_or_else(|| wire::corrupt("block tree requires typed keys"))?;
+                typed_changes.insert(tk.clone(), v.clone());
+            }
+            let typed_snapshot = match snapshot {
+                Some(SnapshotEdit::Create(k)) => Some(SnapshotEdit::Create(
+                    k.as_typed_key()
+                        .ok_or_else(|| wire::corrupt("block tree requires typed snapshot key"))?
+                        .clone(),
+                )),
+                Some(SnapshotEdit::Delete(k)) => Some(SnapshotEdit::Delete(
+                    k.as_typed_key()
+                        .ok_or_else(|| wire::corrupt("block tree requires typed snapshot key"))?
+                        .clone(),
+                )),
+                None => None,
+            };
+            let reclaim_budget = if changes.is_empty() && snapshot.is_none() {
+                0
+            } else {
+                block_tree::AUTO_RECLAIM_BATCH
+            };
+            let result = bt.commit(&typed_changes, typed_snapshot.as_ref(), reclaim_budget);
+            self.fenced = bt.fenced();
+            let report = result?;
+            self.current = (report.txid, report.root_hash);
+            if self.point_budget > 0 {
+                let cache = self.point_cache.get_mut();
+                if snapshot.is_some() {
+                    cache.clear();
+                } else {
+                    for key in changes.keys() {
+                        cache.remove(key);
+                    }
+                    // Shared allocator also mutates REGION (8) and FREE (9);
+                    // invalidate those domains from the point cache.
+                    cache.clear();
+                }
+            }
+            self.decoded_cache.get_mut().clear();
+            self.visible_revision = self.visible_revision.wrapping_add(1);
+            self.metrics
+                .observe(CommitPhase::Total, commit_start.elapsed());
+            return Ok(report);
+        }
         let commit_start = Instant::now();
         self.ensure_certified_base(allowed)?;
         let mut recovered = false;
@@ -1366,6 +1546,9 @@ impl<K: TreeKey> MetadataTree<K> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn replica_health(&self) -> ReplicaHealth {
+        if let Some(bt) = &self.block_tree {
+            return bt.replica_health();
+        }
         let mut current = 0;
         let mut certified = 0;
         let mut stale_members = Vec::new();
@@ -1590,6 +1773,9 @@ impl<K: TreeKey> MetadataTree<K> {
     }
 
     fn ensure_certified_base(&mut self, allowed: Option<&BTreeSet<String>>) -> Result<()> {
+        if let Some(bt) = self.block_tree.as_mut() {
+            return bt.ensure_certified_base();
+        }
         let holders = |tree: &Self| {
             tree.members
                 .iter()
@@ -1722,6 +1908,9 @@ impl<K: TreeKey> MetadataTree<K> {
     }
 
     pub(super) fn confirm_all(&mut self, count: usize) -> Result<()> {
+        if let Some(bt) = self.block_tree.as_mut() {
+            return bt.confirm_all(count);
+        }
         if self.members.len() != count
             || self
                 .members
@@ -1822,6 +2011,9 @@ impl<K: TreeKey> MetadataTree<K> {
             return Err(ArgosError::IndeterminateCommit(
                 "paged metadata writer must reopen".into(),
             ));
+        }
+        if let Some(bt) = self.block_tree.as_mut() {
+            return bt.repair_stale();
         }
         let mut report = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
@@ -2096,6 +2288,17 @@ impl<K: TreeKey> MetadataTree<K> {
     }
 
     fn get_uncached(&self, key: K) -> Result<Option<Vec<u8>>> {
+        if let Some(bt) = &self.block_tree {
+            if self.fenced {
+                return Err(ArgosError::IndeterminateCommit(
+                    "paged metadata reader must reopen".into(),
+                ));
+            }
+            let tk = key
+                .as_typed_key()
+                .ok_or_else(|| wire::corrupt("block tree requires typed key"))?;
+            return bt.get(tk);
+        }
         if K::PERSISTENT_ALLOCATOR {
             let window = ScanWindow {
                 start: Bound::Included(key.clone()),
@@ -2112,6 +2315,36 @@ impl<K: TreeKey> MetadataTree<K> {
     }
 
     fn scan_durable(&self, window: &ScanWindow<K>) -> Result<ScanPage<K>> {
+        if let Some(bt) = &self.block_tree {
+            if self.fenced {
+                return Err(ArgosError::IndeterminateCommit(
+                    "paged metadata reader must reopen".into(),
+                ));
+            }
+            let typed_window = ScanWindow {
+                start: map_bound_to_typed(&window.start)?,
+                end: map_bound_to_typed(&window.end)?,
+                max_records: window.max_records,
+                max_bytes: window.max_bytes,
+                order: window.order,
+            };
+            let page = bt.scan(&typed_window)?;
+            let records = page
+                .records
+                .into_iter()
+                .map(|(k, v)| {
+                    Ok((
+                        K::from_typed_key(k)
+                            .ok_or_else(|| wire::corrupt("block tree typed key mismatch"))?,
+                        v,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(ScanPage {
+                records,
+                more: page.more,
+            });
+        }
         self.read_current(|member, slot| member.scan(&*self.backend, slot, window))
     }
     /// Seek only the next visible record, without traversing additional
@@ -2168,9 +2401,14 @@ impl<K: TreeKey> MetadataTree<K> {
             }
         }
         while !window_empty(&bound) {
-            let Some((key, value)) =
+            let next = if self.block_tree.is_some() {
+                let mut single = bound.clone();
+                single.max_records = 1;
+                self.scan_durable(&single)?.records.into_iter().next()
+            } else {
                 self.read_current(|member, slot| member.seek_first(&*self.backend, slot, &bound))?
-            else {
+            };
+            let Some((key, value)) = next else {
                 break;
             };
             if !local.contains_key(&key) && !self.pending.contains_key(&key) {
@@ -2303,6 +2541,24 @@ impl<K: TreeKey> MetadataTree<K> {
                 "drain pending metadata before full traversal".into(),
             ));
         }
+        if let Some(bt) = &self.block_tree {
+            if self.fenced {
+                return Err(ArgosError::IndeterminateCommit(
+                    "paged metadata reader must reopen".into(),
+                ));
+            }
+            return bt
+                .records()?
+                .into_iter()
+                .map(|(k, v)| {
+                    Ok((
+                        K::from_typed_key(k)
+                            .ok_or_else(|| wire::corrupt("block tree typed key mismatch"))?,
+                        v,
+                    ))
+                })
+                .collect();
+        }
         self.read_current(|member, slot| member.records(&*self.backend, slot))
     }
 
@@ -2348,6 +2604,22 @@ impl SnapshotInfo {
             root_hash: bytes[8..].try_into().unwrap(),
         })
     }
+}
+
+fn map_bound_to_typed<K: TreeKey>(bound: &Bound<K>) -> Result<Bound<TypedKey>> {
+    Ok(match bound {
+        Bound::Included(k) => Bound::Included(
+            k.as_typed_key()
+                .ok_or_else(|| wire::corrupt("block tree requires typed key"))?
+                .clone(),
+        ),
+        Bound::Excluded(k) => Bound::Excluded(
+            k.as_typed_key()
+                .ok_or_else(|| wire::corrupt("block tree requires typed key"))?
+                .clone(),
+        ),
+        Bound::Unbounded => Bound::Unbounded,
+    })
 }
 
 fn snapshot_key(name: &str) -> Result<TypedKey> {
@@ -2530,6 +2802,10 @@ impl MetadataTree<TypedKey> {
     }
 
     pub fn snapshot_info(&self, name: &str) -> Result<Option<SnapshotInfo>> {
+        if let Some(bt) = &self.block_tree {
+            snapshot_key(name)?;
+            return bt.snapshot_info(name);
+        }
         self.get(snapshot_key(name)?)?
             .as_deref()
             .map(SnapshotInfo::decode)
@@ -2542,6 +2818,10 @@ impl MetadataTree<TypedKey> {
         window: &ScanWindow<TypedKey>,
     ) -> Result<ScanPage<TypedKey>> {
         window.validate()?;
+        if let Some(bt) = &self.block_tree {
+            snapshot_key(name)?;
+            return bt.scan_snapshot(name, window);
+        }
         let key = snapshot_key(name)?;
         self.read_current(|member, slot| member.scan_snapshot(&*self.backend, slot, &key, window))
     }
@@ -2552,6 +2832,12 @@ impl MetadataTree<TypedKey> {
         max_records: usize,
         max_bytes: usize,
     ) -> Result<(Vec<(String, SnapshotInfo)>, bool)> {
+        if let Some(bt) = &self.block_tree {
+            if let Some(name) = after {
+                snapshot_key(name)?;
+            }
+            return bt.snapshot_page(after, max_records, max_bytes);
+        }
         let prefix = TypedKey::new(SNAPSHOT_DOMAIN, &[])?;
         let page = self.scan(&ScanWindow {
             start: match after {
@@ -2580,6 +2866,9 @@ impl MetadataTree<TypedKey> {
     /// Minimum backed free pages across healthy current member allocators.
     /// None means a member needs repair or the tree lacks persistent allocation.
     pub fn minimum_backed_free_pages(&self) -> Result<Option<u64>> {
+        if self.block_tree.is_some() {
+            return Ok(None);
+        }
         if self.members.len() != self.configured_members {
             return Ok(None);
         }
@@ -2596,6 +2885,9 @@ impl MetadataTree<TypedKey> {
     /// Minimum ordinary allocation headroom, excluding the reclamation
     /// reserve. Using raw free pages here can miss an impending ENOSPC.
     pub(crate) fn minimum_growth_free_pages(&self) -> Result<Option<u64>> {
+        if self.block_tree.is_some() {
+            return Ok(None);
+        }
         if self.members.len() != self.configured_members {
             return Ok(None);
         }
@@ -2610,6 +2902,9 @@ impl MetadataTree<TypedKey> {
     }
 
     pub(crate) fn highest_referenced_pages(&self) -> Result<BTreeMap<String, u64>> {
+        if self.block_tree.is_some() {
+            return Ok(BTreeMap::new());
+        }
         if self.members.len() != self.configured_members {
             return Err(ArgosError::Invalid(
                 "reclaim requires complete membership".into(),
@@ -2629,6 +2924,10 @@ impl MetadataTree<TypedKey> {
     /// Full physical/semantic allocator audit; does not run on fast mount.
     /// Results are per member, including stale or corrupt members.
     pub fn audit_allocators(&self) -> BTreeMap<String, Result<()>> {
+        if let Some(bt) = &self.block_tree {
+            let check = bt.all_owned_blocks().map(|_| ());
+            return BTreeMap::from([("shared-block-tree".to_owned(), check)]);
+        }
         self.members
             .iter()
             .map(|member| {

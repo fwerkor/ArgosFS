@@ -46,6 +46,9 @@ impl ManagedPool {
         Ok(self)
     }
     pub fn compact_metadata_mounted(&mut self) -> Result<u64> {
+        if self.uses_block_tree() {
+            return self.reclaim_metadata_mounted();
+        }
         if self.uses_ec_metadata() {
             if self.available.len() != self.epoch.members.len()
                 || self.fs.data_regions() != self.epoch.regions
@@ -91,6 +94,10 @@ impl ManagedPool {
         metadata_bytes: Option<u64>,
         compact: bool,
     ) -> Result<()> {
+        if self.uses_block_tree() {
+            let _ = (metadata_bytes, compact);
+            return self.reconfigure_block_tree_inner(add, remove, k, m);
+        }
         if self.uses_ec_metadata() {
             return self.reconfigure_ec_inner(add, remove, k, m, metadata_bytes, compact, None);
         }
@@ -499,6 +506,210 @@ impl ManagedPool {
             if !compact {
                 self.reclaim_ec_metadata_mounted()?;
             }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.fs.fence_configuration();
+        }
+        result
+    }
+
+    /// Zero-rewrite ZFS-style topology change (add/remove/reshape) for
+    /// `BlockTree` pools. Existing metadata blocks keep their self-describing
+    /// `BlockPtr` layouts; only the `REGION`/`FREE` delta (~4 blocks) is
+    /// written and certified under the new joint epoch!
+    fn reconfigure_block_tree_inner(
+        &mut self,
+        add: &[PathBuf],
+        remove: &[String],
+        k: u32,
+        m: u32,
+    ) -> Result<()> {
+        if self.fs.data_regions() != self.epoch.regions {
+            return Err(bad(
+                "complete pending metadata extension before topology change",
+            ));
+        }
+        if self.available.len() != self.epoch.members.len() {
+            return Err(bad("topology change requires all current members"));
+        }
+        let removed = remove.iter().cloned().collect::<BTreeSet<_>>();
+        if removed.len() != remove.len()
+            || removed.iter().any(|id| !self.available.contains(id))
+            || (add.is_empty() && removed.is_empty() && k == self.epoch.k && m == self.epoch.m)
+        {
+            return Err(bad("invalid topology change set"));
+        }
+        let count = self.epoch.members.len() - removed.len() + add.len();
+        if !(1..=LIMIT).contains(&count)
+            || k == 0
+            || k.checked_add(m).map(|n| n as usize) != Some(count)
+        {
+            return Err(bad("new layout must use every selected member"));
+        }
+        self.fs.check_layout_transition()?;
+        self.fs.sync()?;
+        // Confirm removed devices have zero owned data AND metadata extents.
+        for usage in self.fs.capacity_usage()? {
+            if removed.contains(&usage.disk_id) && usage.free != usage.capacity {
+                return Err(bad("member must be fully evacuated before removal"));
+            }
+        }
+        let mut next = self.epoch.clone();
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("topology epoch exhausted"))?;
+        next.previous = self.epoch.members.clone();
+        next.replacements.clear();
+        next.source = Some(self.fs.metadata_identity());
+        let remove_regions: Vec<DataRegion> = next
+            .regions
+            .iter()
+            .filter(|r| removed.contains(&r.disk_id))
+            .cloned()
+            .collect();
+        next.members.retain(|sb| !removed.contains(&sb.disk_id));
+        next.grown_ends.retain(|id, _| !removed.contains(id));
+        next.k = k;
+        next.m = m;
+        let mut ids = Vec::new();
+        for path in add {
+            if next.next_disk_index > u64::from(u32::MAX) {
+                return Err(bad("managed member ID space exhausted"));
+            }
+            ids.push((format!("disk-{:04}", next.next_disk_index), path.clone()));
+            next.next_disk_index += 1;
+        }
+        let kind = self.backend.backend_kind();
+        let added = if ids.is_empty() {
+            None
+        } else {
+            Some(match kind {
+                BackendKind::LoopBlock => FileBlockBackend::open_loop_exclusive(ids)?,
+                BackendKind::Host => FileBlockBackend::open_host_exclusive(ids)?,
+                BackendKind::RawBlock => FileBlockBackend::open_raw_exclusive(ids)?,
+            })
+        };
+        let mut fresh = Vec::new();
+        let mut add_regions = Vec::new();
+        if let Some(added) = &added {
+            for d in added.list_devices()? {
+                let index = d
+                    .device_id
+                    .strip_prefix("disk-")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .ok_or_else(|| bad("invalid new member ID"))?;
+                let mut sb = RawSuperblock::new(
+                    self.pool_uuid,
+                    Uuid::new_v4(),
+                    d.device_id,
+                    index,
+                    k,
+                    m,
+                    self.fs.block_size(),
+                    d.capacity,
+                    self.headers[0].label.clone(),
+                )?;
+                sb.required_feature_flags = self.headers[0].required_feature_flags;
+                set_metadata_length(
+                    &mut sb,
+                    crate::storage::raw::paged_metadata::block_tree::ROOT_RING_SIZE,
+                )?;
+                add_regions.push(DataRegion {
+                    disk_id: sb.disk_id.clone(),
+                    start: sb.data.offset,
+                    end: sb.data.offset + sb.data.length,
+                    block_size: 4096,
+                    additional: Vec::new(),
+                });
+                fresh.push(sb);
+            }
+            member_header::preflight_empty(added, &fresh, false)?;
+        }
+        next.members.extend(fresh.iter().cloned());
+        next.members.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
+        next.segments.clear();
+        next.spare_segments.clear();
+        next.active = next
+            .members
+            .iter()
+            .map(|sb| Arena {
+                disk_id: sb.disk_id.clone(),
+                offset: sb.metadata.offset,
+                length: sb.metadata.length,
+            })
+            .collect();
+        let mut regions_by_id: BTreeMap<String, DataRegion> = self
+            .epoch
+            .regions
+            .iter()
+            .filter(|r| !removed.contains(&r.disk_id))
+            .map(|r| (r.disk_id.clone(), r.clone()))
+            .collect();
+        for r in &add_regions {
+            regions_by_id.insert(r.disk_id.clone(), r.clone());
+        }
+        next.regions = next
+            .members
+            .iter()
+            .map(|sb| {
+                regions_by_id
+                    .get(&sb.disk_id)
+                    .cloned()
+                    .ok_or_else(|| bad("missing next block-tree region"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        epochs::encode(&next, &self.headers)?;
+        let union = if let Some(added) = &added {
+            self.backend.join_claimed(added)?
+        } else {
+            self.backend.clone()
+        };
+        let result = (|| {
+            if let Some(added) = &added {
+                let added_io = self.io.select(added);
+                let catalog = encode_catalog(&self.headers)?;
+                member_header::initialize_member_headers(&*added_io, &fresh)?;
+                for sb in &fresh {
+                    epochs::initialize(&*added_io, sb)?;
+                    added_io.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
+                    added_io.flush_device(&sb.disk_id)?;
+                }
+            }
+            let union_io = self.io.select(&union);
+            let staged_root = self.fs.stage_block_tree_topology(
+                &*union_io,
+                next.number,
+                &next.active,
+                &add_regions,
+                &remove_regions,
+                &[],
+            )?;
+            epochs::publish(&*union_io, &self.headers, &next)?;
+            let active = next
+                .members
+                .iter()
+                .map(|sb| sb.disk_id.clone())
+                .collect::<BTreeSet<_>>();
+            let backend = union.subset_claimed(&active)?;
+            let next_available: Vec<String> = active.into_iter().collect();
+            let mut next_layout = self.layout.clone();
+            next_layout.data_shards = k as usize;
+            next_layout.parity_shards = m as usize;
+            next_layout.devices = next_available.clone();
+            self.fs.activate_block_tree_topology(
+                self.io.select(&backend),
+                next.number,
+                next.active.clone(),
+                next.regions.clone(),
+                staged_root,
+                &next_layout,
+            )?;
+            self.backend = backend;
+            self.epoch = next;
+            self.available = next_available;
+            self.layout = next_layout;
             Ok(())
         })();
         if result.is_err() {

@@ -28,6 +28,12 @@ pub trait TreeKey: sealed::Sealed + Clone + Ord + std::fmt::Debug + Send + Sync 
     }
     fn encode_key(&self, out: &mut Vec<u8>);
     fn decode_key(input: &mut &[u8]) -> Result<Self>;
+    fn as_typed_key(&self) -> Option<&super::TypedKey> {
+        None
+    }
+    fn from_typed_key(_key: super::TypedKey) -> Option<Self> {
+        None
+    }
 }
 mod sealed {
     pub trait Sealed {}
@@ -130,6 +136,12 @@ impl TreeKey for TypedKey {
         let key = Self(reader.take(len)?.to_vec());
         *input = reader.0;
         Ok(key)
+    }
+    fn as_typed_key(&self) -> Option<&super::TypedKey> {
+        Some(self)
+    }
+    fn from_typed_key(key: super::TypedKey) -> Option<Self> {
+        Some(key)
     }
 }
 

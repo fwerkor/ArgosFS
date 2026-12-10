@@ -254,8 +254,15 @@ fn is_ec_metadata_tree(tree: &TypedMetadata) -> bool {
 
 fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool) -> Result<()> {
     let ec = is_ec_metadata_tree(tree);
-    if (!degraded && tree.members.len() != tree.configured_members)
-        || (!ec && regions.len() != tree.configured_members)
+    let block_tree = tree.is_block_tree();
+    let present_members = if let Some(bt) = tree.block_tree() {
+        bt.present_members()
+    } else {
+        tree.members.len()
+    };
+    if (!degraded && present_members != tree.configured_members)
+        || (!ec && !block_tree && regions.len() != tree.configured_members)
+        || (block_tree && regions.len() != tree.configured_members)
         || (ec && regions.is_empty())
     {
         return Err(invalid(
@@ -274,7 +281,7 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
         if !seen.insert(&region.disk_id) {
             return Err(invalid("invalid managed data region geometry"));
         }
-        if ec {
+        if ec || block_tree {
             if let Some(device) = devices.get(&region.disk_id) {
                 if device.status != DiskStatus::Online
                     || region.spans().any(|(_, end)| end > device.capacity)
@@ -310,6 +317,7 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
         }
     }
     if !ec
+        && !block_tree
         && tree
             .members
             .iter()
@@ -736,6 +744,7 @@ impl ManagedObjectGraph {
             // payload space, bring that replica (including its allocator pair)
             // back to the certified base. Never reuse extents until it agrees.
             if !self.ec_metadata
+                && !tree.is_block_tree()
                 && tree.members.len() == tree.configured_members
                 && tree.members.iter().any(|member| {
                     member
@@ -1459,6 +1468,9 @@ impl ManagedObjectGraph {
     /// intervals change in the SAME certified transaction.
     pub fn can_collect_placements(&self) -> bool {
         let tree = &self.graph.tree;
+        if let Some(bt) = tree.block_tree() {
+            return !tree.fenced && bt.can_collect();
+        }
         !tree.fenced
             && tree.members.len() == tree.configured_members
             && tree
@@ -1479,13 +1491,7 @@ impl ManagedObjectGraph {
         // A repaired member may retain a much older alternate root even
         // after it certifies the newest generation. A numeric txid gap
         // alone does not prove that every old physical reader root rotated.
-        self.graph
-            .tree
-            .members
-            .iter()
-            .flat_map(|member| member.roots.iter().flatten().map(|root| root.txid))
-            .min()
-            .ok_or_else(|| corrupt("missing retained metadata root"))
+        self.graph.tree.oldest_retained_root_txid()
     }
 
     fn stage_collect_placements(
@@ -1533,6 +1539,14 @@ impl ManagedObjectGraph {
     }
 
     pub fn collect_placements(&mut self, budget: usize) -> Result<usize> {
+        self.collect_placements_with_meta_horizon(budget, u64::MAX)
+    }
+
+    pub(super) fn collect_placements_with_meta_horizon(
+        &mut self,
+        budget: usize,
+        meta_horizon: u64,
+    ) -> Result<usize> {
         if !(1..=32).contains(&budget) {
             return Err(invalid("placement GC budget must be 1..32"));
         }
@@ -1542,7 +1556,193 @@ impl ManagedObjectGraph {
         if done != 0 {
             self.graph.tree.commit(&tx.finish()?)?;
         }
-        Ok(done)
+        let meta_done = if let Some(bt) = self.graph.tree.block_tree_mut() {
+            let reclaimed = bt.collect_retired_metadata_up_to(budget, meta_horizon)?;
+            self.graph.tree.sync_block_tree_state();
+            reclaimed
+        } else {
+            0
+        };
+        Ok(done + meta_done)
+    }
+
+    /// Update the active write layout used for new COW metadata blocks in a
+    /// `BlockTree` pool (for example when writing with an explicit degraded or
+    /// evacuation layout).
+    pub(super) fn set_metadata_write_layout(&mut self, layout: &ObjectLayout) -> Result<()> {
+        let prefer_sha256 = {
+            #[cfg(feature = "sha256-checksums")]
+            {
+                self.graph.tree.features()?.compat & super::super::MetadataFeatures::PREFER_SHA256
+                    != 0
+            }
+            #[cfg(not(feature = "sha256-checksums"))]
+            {
+                false
+            }
+        };
+        let alg = {
+            #[cfg(feature = "sha256-checksums")]
+            if prefer_sha256 {
+                super::super::block_tree::ptr::BlockDigestAlg::Sha256
+            } else {
+                super::super::block_tree::ptr::BlockDigestAlg::Blake3
+            }
+            #[cfg(not(feature = "sha256-checksums"))]
+            {
+                let _ = prefer_sha256;
+                super::super::block_tree::ptr::BlockDigestAlg::Blake3
+            }
+        };
+        let bt_layout =
+            super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(layout, alg);
+        if let Some(bt) = self.graph.tree.block_tree_mut() {
+            bt.set_write_layout(bt_layout)?;
+        }
+        Ok(())
+    }
+
+    /// Scrub every live metadata block in a `BlockTree` pool, verifying shard
+    /// and Merkle digests and repairing damaged shards from parity.
+    pub fn scrub_metadata(
+        &mut self,
+        repair_layout: Option<&ObjectLayout>,
+        repair_original: bool,
+    ) -> Result<super::super::block_tree::MetadataScrubReport> {
+        let alg = {
+            #[cfg(feature = "sha256-checksums")]
+            if self.graph.tree.features()?.compat & super::super::MetadataFeatures::PREFER_SHA256
+                != 0
+            {
+                super::super::block_tree::ptr::BlockDigestAlg::Sha256
+            } else {
+                super::super::block_tree::ptr::BlockDigestAlg::Blake3
+            }
+            #[cfg(not(feature = "sha256-checksums"))]
+            {
+                super::super::block_tree::ptr::BlockDigestAlg::Blake3
+            }
+        };
+        let bt_layout = repair_layout
+            .map(|l| super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(l, alg));
+        let Some(bt) = self.graph.tree.block_tree_mut() else {
+            return Ok(Default::default());
+        };
+        let report = bt.scrub_metadata(bt_layout.as_ref(), repair_original)?;
+        self.graph.tree.sync_block_tree_state();
+        Ok(report)
+    }
+
+    pub(super) fn rebuild_member_metadata_shards(
+        &self,
+        disk: &str,
+        target_arena: super::super::Arena,
+        destination: &dyn crate::backend::StorageBackend,
+        copy_source: bool,
+    ) -> Result<ReplacementReport> {
+        let Some(bt) = self.graph.tree.block_tree() else {
+            return Err(invalid("metadata shard rebuild requires a block-tree pool"));
+        };
+        bt.rebuild_member_metadata_shards(disk, target_arena, destination, copy_source)
+    }
+
+    pub(super) fn evacuate_metadata_from_member(
+        &mut self,
+        disk: &str,
+        layout: &ObjectLayout,
+    ) -> Result<u64> {
+        let alg = {
+            #[cfg(feature = "sha256-checksums")]
+            if self.graph.tree.features()?.compat & super::super::MetadataFeatures::PREFER_SHA256
+                != 0
+            {
+                super::super::block_tree::ptr::BlockDigestAlg::Sha256
+            } else {
+                super::super::block_tree::ptr::BlockDigestAlg::Blake3
+            }
+            #[cfg(not(feature = "sha256-checksums"))]
+            {
+                super::super::block_tree::ptr::BlockDigestAlg::Blake3
+            }
+        };
+        let bt_layout =
+            super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(layout, alg);
+        let Some(bt) = self.graph.tree.block_tree_mut() else {
+            return Ok(0);
+        };
+        let moved = bt.evacuate_metadata_from_member(disk, &bt_layout)?;
+        self.graph.tree.sync_block_tree_state();
+        Ok(moved)
+    }
+
+    pub(super) fn live_metadata_block_layouts(&self) -> Result<BTreeSet<(u16, u16, Vec<String>)>> {
+        match self.graph.tree.block_tree() {
+            Some(bt) => bt.live_block_layouts(),
+            None => Ok(BTreeSet::new()),
+        }
+    }
+
+    pub(super) fn stage_block_tree_topology(
+        &self,
+        union_backend: &dyn crate::backend::StorageBackend,
+        next_epoch: u64,
+        next_arenas: &[super::super::Arena],
+        add_regions: &[DataRegion],
+        remove_regions: &[DataRegion],
+        grow_regions: &[(DataRegion, DataRegion)],
+    ) -> Result<super::super::block_tree::root::BlockRoot> {
+        let bt = self
+            .graph
+            .tree
+            .block_tree()
+            .ok_or_else(|| invalid("not a block-tree pool"))?;
+        bt.stage_topology_transition(
+            union_backend,
+            next_epoch,
+            next_arenas,
+            add_regions,
+            remove_regions,
+            grow_regions,
+        )
+    }
+
+    pub(super) fn activate_block_tree_topology(
+        &mut self,
+        new_backend: Arc<dyn crate::backend::StorageBackend>,
+        next_epoch: u64,
+        next_arenas: Vec<super::super::Arena>,
+        next_regions: Vec<DataRegion>,
+        next_root: super::super::block_tree::root::BlockRoot,
+        next_layout: &ObjectLayout,
+    ) -> Result<()> {
+        let alg = {
+            #[cfg(feature = "sha256-checksums")]
+            if next_root.features.compat & super::super::MetadataFeatures::PREFER_SHA256 != 0 {
+                super::super::block_tree::ptr::BlockDigestAlg::Sha256
+            } else {
+                super::super::block_tree::ptr::BlockDigestAlg::Blake3
+            }
+            #[cfg(not(feature = "sha256-checksums"))]
+            {
+                super::super::block_tree::ptr::BlockDigestAlg::Blake3
+            }
+        };
+        let bt_layout =
+            super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(next_layout, alg);
+        let bt = self
+            .graph
+            .tree
+            .block_tree_mut()
+            .ok_or_else(|| invalid("not a block-tree pool"))?;
+        bt.activate_topology(new_backend, next_epoch, next_arenas, next_root, bt_layout)?;
+        self.graph.tree.sync_block_tree_state();
+        self.regions = next_regions
+            .into_iter()
+            .map(|r| (r.disk_id.clone(), r))
+            .collect();
+        self.available_members = self.regions.keys().cloned().collect();
+        self.degraded = false;
+        Ok(())
     }
 
     /// Reclaim eligible namespace, block-tree and physical placement records
@@ -1560,9 +1760,14 @@ impl ManagedObjectGraph {
         } else {
             0
         };
-        let done = nodes + placements;
+        let mut done = nodes + placements;
         if done != 0 {
             self.graph.tree.commit(&tx.finish()?)?;
+        }
+        if let Some(bt) = self.graph.tree.block_tree_mut() {
+            let meta = bt.collect_retired_metadata(16)?;
+            self.graph.tree.sync_block_tree_state();
+            done += meta;
         }
         Ok(done)
     }

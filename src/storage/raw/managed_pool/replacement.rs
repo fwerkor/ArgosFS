@@ -49,9 +49,9 @@ impl ManagedPool {
         &mut self,
         replacements: Vec<(String, PathBuf)>,
     ) -> Result<ReplacementReport> {
-        if self.uses_ec_metadata() {
+        if self.uses_ec_metadata() || self.uses_block_tree() {
             return Err(bad(
-                "mounted replacement is not supported on EC metadata pools; unmount and use the offline command",
+                "mounted replacement is not supported on EC/block-tree metadata pools; unmount and use the offline command",
             ));
         }
         self.fs.check_layout_transition()?;
@@ -199,11 +199,29 @@ impl ManagedPool {
         let destination_meta = super::segmented::wrap(destination_io.clone(), &next.segments);
         let source_backend = self.fs.metadata_backend();
         let ec_metadata = self.uses_ec_metadata();
+        let block_tree = self.uses_block_tree();
         let physical_source = ec_metadata.then(|| self.io.select(&self.backend));
         let available = self.available.iter().cloned().collect::<BTreeSet<_>>();
         let mut report = ReplacementReport::default();
         for id in &ids {
-            if ec_metadata {
+            if block_tree {
+                let arena = next
+                    .active
+                    .iter()
+                    .find(|arena| &arena.disk_id == id)
+                    .cloned()
+                    .ok_or_else(|| bad("replacement block-tree root ring is missing"))?;
+                let meta_report = self.fs.rebuild_member_metadata_shards(
+                    id,
+                    arena,
+                    &*destination_io,
+                    mode == SlotReplaceMode::Present,
+                )?;
+                report.bytes = report
+                    .bytes
+                    .checked_add(meta_report.bytes)
+                    .ok_or_else(|| bad("replacement byte count overflow"))?;
+            } else if ec_metadata {
                 let source = physical_source
                     .as_ref()
                     .ok_or_else(|| bad("replacement physical source is missing"))?;

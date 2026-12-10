@@ -849,6 +849,84 @@ impl ManagedFilesystem {
     ) -> Result<ReplacementReport> {
         self.inner.copy_member_shards(disk, destination)
     }
+    pub fn set_metadata_write_layout(&mut self, layout: &ObjectLayout) -> Result<()> {
+        self.inner.set_metadata_write_layout(layout)
+    }
+    pub fn scrub_metadata(
+        &mut self,
+        repair_layout: Option<&ObjectLayout>,
+        repair_original: bool,
+    ) -> Result<super::super::super::block_tree::MetadataScrubReport> {
+        self.flush_pending_metadata()?;
+        self.inner.scrub_metadata(repair_layout, repair_original)
+    }
+    pub(in crate::storage::raw) fn rebuild_member_metadata_shards(
+        &self,
+        disk: &str,
+        target_arena: super::super::super::Arena,
+        destination: &dyn StorageBackend,
+        copy_source: bool,
+    ) -> Result<ReplacementReport> {
+        self.inner
+            .rebuild_member_metadata_shards(disk, target_arena, destination, copy_source)
+    }
+    pub fn live_metadata_block_layouts(&self) -> Result<BTreeSet<(u16, u16, Vec<String>)>> {
+        self.inner.live_metadata_block_layouts()
+    }
+    pub(in crate::storage::raw) fn stage_block_tree_topology(
+        &mut self,
+        union_backend: &dyn StorageBackend,
+        next_epoch: u64,
+        next_arenas: &[super::super::super::Arena],
+        add_regions: &[DataRegion],
+        remove_regions: &[DataRegion],
+        grow_regions: &[(DataRegion, DataRegion)],
+    ) -> Result<super::super::super::block_tree::root::BlockRoot> {
+        self.flush_pending_metadata()?;
+        self.inner.stage_block_tree_topology(
+            union_backend,
+            next_epoch,
+            next_arenas,
+            add_regions,
+            remove_regions,
+            grow_regions,
+        )
+    }
+    pub(in crate::storage::raw) fn activate_block_tree_topology(
+        &mut self,
+        new_backend: Arc<dyn StorageBackend>,
+        next_epoch: u64,
+        next_arenas: Vec<super::super::super::Arena>,
+        next_regions: Vec<DataRegion>,
+        next_root: super::super::super::block_tree::root::BlockRoot,
+        next_layout: &ObjectLayout,
+    ) -> Result<()> {
+        self.inner.activate_block_tree_topology(
+            new_backend,
+            next_epoch,
+            next_arenas,
+            next_regions,
+            next_root,
+            next_layout,
+        )
+    }
+    pub fn metadata_create_snapshot(
+        &mut self,
+        name: &str,
+    ) -> Result<super::super::super::SnapshotInfo> {
+        self.flush_pending_metadata()?;
+        self.inner.graph.tree.create_snapshot(name)
+    }
+    pub fn metadata_delete_snapshot(&mut self, name: &str) -> Result<()> {
+        self.flush_pending_metadata()?;
+        self.inner.graph.tree.delete_snapshot(name).map(|_| ())
+    }
+    pub fn metadata_snapshot_info(
+        &self,
+        name: &str,
+    ) -> Result<Option<super::super::super::SnapshotInfo>> {
+        self.inner.graph.tree.snapshot_info(name)
+    }
     pub(in crate::storage::raw) fn stage_replacement(
         &mut self,
         arenas: Vec<super::super::super::Arena>,
@@ -2593,6 +2671,9 @@ impl ManagedFilesystem {
         if writes.is_empty() {
             return Ok(());
         }
+        if self.inner.degraded && self.inner.graph.tree.is_block_tree() {
+            self.inner.set_metadata_write_layout(layout)?;
+        }
         if writes.len() > Self::MAX_COMPOUND_WRITES
             || writes
                 .iter()
@@ -3129,6 +3210,15 @@ impl ManagedFilesystem {
     pub fn collect_placements(&mut self, budget: usize) -> Result<usize> {
         self.flush_pending_metadata()?;
         self.inner.collect_placements(budget)
+    }
+    pub(in crate::storage::raw) fn collect_placements_with_meta_horizon(
+        &mut self,
+        budget: usize,
+        meta_horizon: u64,
+    ) -> Result<usize> {
+        self.flush_pending_metadata()?;
+        self.inner
+            .collect_placements_with_meta_horizon(budget, meta_horizon)
     }
     pub fn audit(&self) -> Result<audit::AuditReport> {
         self.inner.audit()
