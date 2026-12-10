@@ -189,6 +189,11 @@ jobs:
             "$bin" model --work-dir "$root/combined-$seed" --seed "$seed" --operations 72 --topology --profile zstd-deferred --directory-entries 12
           done
           "$bin" model --work-dir "$root/capacity" --seed 356 --operations 0 --profile uncompressed
+          "$bin" model --metadata-format ec --work-dir "$root/ec-model" --seed 356 --operations 16
+          "$bin" model --work-dir "$root/ec-replay" --replay "$root/ec-model/trace.json"
+          # 4+2 after reshape retains the required spare for degraded EC writes.
+          "$bin" model --metadata-format ec --work-dir "$root/ec-topology" --seed 356 --operations 0 --topology --profile uncompressed
+          "$bin" run --metadata-format ec --work-dir "$root/ec-recovery" --seed 356 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0 --reorder-pending --recovery-cuts 2 --recovery-eios 1
           for seed in 356 357; do
             "$bin" run --work-dir "$root/recovery-$seed" --seed "$seed" --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0 --reorder-pending --recovery-cuts 2 --recovery-eios 1
           done

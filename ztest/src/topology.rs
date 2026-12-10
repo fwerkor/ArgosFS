@@ -335,10 +335,7 @@ pub fn exercise(
         }
         let replacement = dir.join(format!("replace-{index:05}.img"));
         new_image(&replacement, device.capacity)?;
-        fs.transact(|p| {
-            p.replace_missing_mounted(&device.device_id, replacement.clone())
-                .map(|_| ())
-        })?;
+        fs = certified::replace_missing(fs, &device.device_id, replacement.clone())?;
         images
             .iter_mut()
             .filter(|p| **p == device.path)

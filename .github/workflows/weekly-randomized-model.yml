@@ -193,7 +193,7 @@ jobs:
           if-no-files-found: ignore
 
   ztest-matrix:
-    name: ztest (${{ matrix.suite.mode }}, ${{ matrix.suite.profile }}, seed variant ${{ matrix.variant }}, ${{ matrix.seed }})
+    name: ztest (${{ matrix.suite.mode }}, ${{ matrix.suite.profile }}, ${{ matrix.suite.format || 'replicated' }}, seed variant ${{ matrix.variant }}, ${{ matrix.seed }})
     needs: [prepare-matrix, shared-host-build]
     runs-on: ubuntu-24.04
     # Each shard runs for at least 30 minutes, then finishes its current
@@ -205,6 +205,9 @@ jobs:
         variant: [0, 1]
         suite:
           - {mode: model, profile: baseline}
+          # EC full topology/mixed campaigns currently expose open format gaps.
+          # Keep the exact-state and crash checks enabled without changing the oracle.
+          - {mode: model, profile: baseline, format: ec, no_topology: true}
           - {mode: model, profile: lz4-cache}
           - {mode: model, profile: zstd-deferred}
           - {mode: model, profile: uncompressed}
@@ -230,28 +233,31 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           PROFILE: ${{ matrix.suite.profile }}
           SUITE: ${{ matrix.suite.mode }}
+          FORMAT: ${{ matrix.suite.format || 'replicated' }}
+          TOPOLOGY: ${{ matrix.suite.no_topology && '--no-topology' || '--topology' }}
         run: |
           python3 scripts/ci/run-ztest-stress.py \
             --bin "$PWD/ztest/target/release/argosfs-ztest" \
             --work-dir "$RUNNER_TEMP/ztest" \
             --seed "$SEED" --variant "$VARIANT" \
-            --suite "$SUITE" --profile "$PROFILE" --seconds 1800
+            --suite "$SUITE" --profile "$PROFILE" --metadata-format "$FORMAT" "$TOPOLOGY" --seconds 1800
       - name: Upload trace and recovery artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: weekly-ztest-${{ matrix.suite.mode }}-${{ matrix.suite.profile }}-${{ matrix.variant }}-${{ matrix.seed }}
+          name: weekly-ztest-${{ matrix.suite.mode }}-${{ matrix.suite.profile }}-${{ matrix.suite.format || 'replicated' }}-${{ matrix.variant }}-${{ matrix.seed }}
           path: ${{ runner.temp }}/ztest
           if-no-files-found: ignore
 
   ztest-crash-sweep:
-    name: ztest exhaustive observed crash boundaries (${{ matrix.operations }})
+    name: ztest exhaustive observed crash boundaries (${{ matrix.format }}, ${{ matrix.operations }})
     needs: [prepare-matrix, shared-host-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
+        format: [replicated, ec]
         operations: ["rename,delete,overwrite,range", "truncate,link,quota,xattr"]
     steps:
       - uses: actions/checkout@v7
@@ -265,9 +271,10 @@ jobs:
       - name: Enumerate crash boundaries
         env:
           OPERATIONS: ${{ matrix.operations }}
+          FORMAT: ${{ matrix.format }}
         run: |
           bin="$PWD/ztest/target/release/argosfs-ztest"
-          "$bin" sweep --work-dir "$RUNNER_TEMP/ztest-sweep" --operations "$OPERATIONS"
+          "$bin" sweep --metadata-format "$FORMAT" --work-dir "$RUNNER_TEMP/ztest-sweep" --operations "$OPERATIONS"
       - name: Upload crash boundary logs
         if: always()
         uses: actions/upload-artifact@v7
