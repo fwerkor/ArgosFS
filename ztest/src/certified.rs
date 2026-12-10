@@ -91,7 +91,9 @@ pub fn create(
 pub fn replace_missing(fs: Volume, disk: &str, path: PathBuf) -> Result<Volume> {
     if fs.inspect(|pool| Ok(pool.uses_ec_metadata()))? {
         let (pool, _) = fs.into_pool()?.replace_missing(disk, path)?;
-        Ok(Volume::from_pool(pool))
+        let fs = Volume::from_pool(pool);
+        fs.unlock(crate::combinations::TEST_KEY)?;
+        Ok(fs)
     } else {
         fs.transact(|pool| pool.replace_missing_mounted(disk, path).map(|_| ()))?;
         Ok(fs)
