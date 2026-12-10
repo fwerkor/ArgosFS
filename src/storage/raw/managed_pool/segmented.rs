@@ -280,6 +280,9 @@ pub(super) fn initial(headers: &[RawSuperblock]) -> Result<Vec<SegmentLayout>> {
 }
 pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Result<()> {
     let headers = &epoch.members;
+    if block_tree_enabled(headers) {
+        return validate_block_tree(epoch);
+    }
     if epoch
         .grown_ends
         .keys()
@@ -430,6 +433,82 @@ pub(super) fn validate(epoch: &epochs::Epoch, _headers: &[RawSuperblock]) -> Res
         }
         if cursor != data_end {
             return Err(bad("unaccounted metadata reserve"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_block_tree(epoch: &epochs::Epoch) -> Result<()> {
+    let headers = &epoch.members;
+    if epoch
+        .grown_ends
+        .keys()
+        .any(|id| !headers.iter().any(|sb| &sb.disk_id == id))
+        || !epoch.segments.is_empty()
+        || !epoch.spare_segments.is_empty()
+        || epoch.active.len() != headers.len()
+        || epoch.regions.len() != headers.len()
+    {
+        return Err(bad("block-tree epoch geometry mismatch"));
+    }
+    for (sb, (arena, region)) in headers.iter().zip(epoch.active.iter().zip(&epoch.regions)) {
+        if arena.disk_id != sb.disk_id
+            || arena.offset != sb.metadata.offset
+            || arena.length != sb.metadata.length
+            || arena.length < crate::storage::raw::paged_metadata::block_tree::ROOT_RING_SIZE
+        {
+            return Err(bad("invalid block-tree root ring arena"));
+        }
+        let original_data_end = sb
+            .data
+            .offset
+            .checked_add(sb.data.length)
+            .ok_or_else(|| bad("data end overflow"))?;
+        let original_end = genesis_end(sb)?;
+        let admitted_end = physical_end(epoch, sb)?;
+        let data_end = if admitted_end == original_end {
+            original_data_end
+        } else {
+            admitted_end
+        };
+        region.validate_geometry()?;
+        if region.disk_id != sb.disk_id
+            || region.start != sb.data.offset
+            || region.block_size != PAGE
+            || region.spans().any(|(_, end)| end > data_end)
+        {
+            return Err(bad("invalid block-tree shared data region"));
+        }
+        let mut extents: Vec<RawRegion> = region
+            .spans()
+            .map(|(start, end)| RawRegion {
+                offset: start,
+                length: end - start,
+            })
+            .collect();
+        if let Some(reserves) = epoch.vote_reserves.get(&sb.disk_id) {
+            extents.extend(reserves.iter().flatten().copied());
+        }
+        extents.sort_by_key(|r| r.offset);
+        let mut cursor = sb.data.offset;
+        for extent in extents {
+            if cursor == original_data_end && admitted_end > original_end {
+                cursor = original_end;
+            }
+            let end = extent
+                .offset
+                .checked_add(extent.length)
+                .ok_or_else(|| bad("block-tree region overflow"))?;
+            if extent.offset != cursor
+                || cursor < original_data_end && end > original_data_end
+                || end > data_end
+            {
+                return Err(bad("block-tree physical partition mismatch"));
+            }
+            cursor = end;
+        }
+        if cursor != data_end {
+            return Err(bad("unaccounted block-tree capacity"));
         }
     }
     Ok(())
@@ -766,6 +845,11 @@ impl ManagedPool {
     /// A missing or fragmented data tail is not itself a fencing condition.
     /// An ambiguous reserve/publication failure still fences the handle.
     pub fn ensure_metadata_headroom(&mut self, pages: u64) -> Result<bool> {
+        if self.uses_block_tree() {
+            // Shared block allocation draws metadata blocks dynamically from
+            // the pool's unified DataRegion free space; no arena growth needed.
+            return Ok(false);
+        }
         if self.uses_ec_metadata() {
             if self.available.len() != self.epoch.members.len() {
                 return Ok(false);
@@ -844,6 +928,23 @@ impl ManagedPool {
         Ok(self)
     }
     pub fn reclaim_metadata_mounted(&mut self) -> Result<u64> {
+        if self.uses_block_tree() {
+            if self.available.len() != self.epoch.members.len() {
+                return Err(bad("reclaim requires a complete pool"));
+            }
+            let horizon = self.fs.txid();
+            self.fs.rotate()?;
+            self.fs.sync()?;
+            let mut total = 0u64;
+            loop {
+                let done = self.fs.collect_placements_with_meta_horizon(32, horizon)?;
+                if done == 0 {
+                    break;
+                }
+                total = total.saturating_add(done as u64);
+            }
+            return Ok(total);
+        }
         if self.uses_ec_metadata() {
             return self.reclaim_ec_metadata_mounted();
         }
@@ -1141,11 +1242,76 @@ impl ManagedPool {
     /// header identities, backup region, payload offsets and active
     /// metadata bank remain unchanged until a joint quorum certifies the
     /// staged root and its enlarged allocator geometry.
+    fn grow_members_block_tree(&mut self) -> Result<u64> {
+        if self.available.len() != self.epoch.members.len()
+            || self.fs.data_regions() != self.epoch.regions
+        {
+            return Err(bad("member growth requires complete stable pool"));
+        }
+        let backend = self.backend.refresh_claimed_capacities()?;
+        let mut next = self.epoch.clone();
+        let mut added = 0u64;
+        let mut grow_pairs = Vec::new();
+        for (sb, region) in next.members.iter().zip(next.regions.iter_mut()) {
+            let old_end = physical_end(&self.epoch, sb)?;
+            let new_end = backend.capacity(&sb.disk_id)? / PAGE * PAGE;
+            if new_end < old_end || new_end > MAX_PHYSICAL_BYTES {
+                return Err(bad("invalid physical capacity growth"));
+            }
+            if new_end > old_end {
+                let old_region = region.clone();
+                let grown = region.grow_extents(&[(old_end, new_end)])?;
+                grown.validate_geometry()?;
+                added = added
+                    .checked_add(new_end - old_end)
+                    .ok_or_else(|| bad("growth total overflow"))?;
+                next.grown_ends.insert(sb.disk_id.clone(), new_end);
+                *region = grown.clone();
+                grow_pairs.push((old_region, grown));
+            }
+        }
+        if added == 0 {
+            return Ok(0);
+        }
+        next.number = next
+            .number
+            .checked_add(1)
+            .ok_or_else(|| bad("growth epoch exhausted"))?;
+        next.previous = self.epoch.members.clone();
+        next.replacements.clear();
+        next.source = Some(self.fs.metadata_identity());
+        epochs::encode(&next, &self.headers)?;
+        let union_io = self.io.select(&backend);
+        let staged_root = self.fs.stage_block_tree_topology(
+            &*union_io,
+            next.number,
+            &next.active,
+            &[],
+            &[],
+            &grow_pairs,
+        )?;
+        epochs::publish(&*union_io, &self.headers, &next)?;
+        self.fs.activate_block_tree_topology(
+            union_io,
+            next.number,
+            next.active.clone(),
+            next.regions.clone(),
+            staged_root,
+            &self.layout,
+        )?;
+        self.backend = backend;
+        self.epoch = next;
+        Ok(added)
+    }
+
     pub fn grow_members(mut self) -> Result<Self> {
         self.grow_members_mounted()?;
         Ok(self)
     }
     pub fn grow_members_mounted(&mut self) -> Result<u64> {
+        if self.uses_block_tree() {
+            return self.grow_members_block_tree();
+        }
         if self.uses_ec_metadata() {
             return self.grow_members_ec();
         }
@@ -1332,6 +1498,12 @@ impl ManagedPool {
         Ok(self)
     }
     pub fn extend_metadata_mounted(&mut self, bytes: u64) -> Result<()> {
+        if self.uses_block_tree() {
+            // Shared-allocation block-tree pools already allocate metadata
+            // dynamically from the full shared pool space.
+            let _ = bytes;
+            return Ok(());
+        }
         if self.uses_ec_metadata() {
             if bytes == 0 || !bytes.is_multiple_of(PAGE) {
                 return Err(bad("EC metadata growth must be a positive 4 KiB multiple"));

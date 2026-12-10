@@ -379,14 +379,7 @@ impl ManagedObjectGraph {
         self.graph
             .tree
             .confirm_all(self.graph.tree.configured_members)?;
-        if self
-            .graph
-            .tree
-            .members
-            .iter()
-            .flat_map(|m| m.roots.iter().flatten())
-            .any(|root| root.txid < checked)
-        {
+        if self.graph.tree.oldest_retained_root_txid()? < checked {
             return Err(ArgosError::Conflict(
                 "older recovery root still retained".into(),
             ));

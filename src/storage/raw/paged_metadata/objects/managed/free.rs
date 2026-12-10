@@ -303,6 +303,20 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
             .or_default()
             .push((range, false));
     }
+    for extent in tree.metadata_owned_extents()? {
+        let region = regions
+            .get(&extent.disk_id)
+            .ok_or_else(|| corrupt("metadata extent has no region"))?;
+        let range = Range {
+            offset: extent.offset,
+            length: extent.length,
+        };
+        validate_range(region, range)?;
+        partition
+            .entry(region.disk_id.clone())
+            .or_default()
+            .push((range, false));
+    }
     for (id, region) in regions {
         let mut ranges = partition.remove(&id).unwrap_or_default();
         ranges.sort_by_key(|(range, _)| range.offset);
