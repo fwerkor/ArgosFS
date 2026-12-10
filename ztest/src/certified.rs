@@ -21,6 +21,7 @@ pub enum MetadataFormat {
     #[default]
     Replicated,
     Ec,
+    BlockTree,
 }
 
 impl MetadataFormat {
@@ -29,10 +30,16 @@ impl MetadataFormat {
     }
 
     pub fn verify(self, fs: &Volume) -> Result<()> {
-        ensure!(
-            fs.inspect(|pool| Ok(pool.uses_ec_metadata()))? == (self == Self::Ec),
-            "fixture metadata format mismatch"
-        );
+        let actual = fs.inspect(|pool| {
+            Ok(if pool.uses_block_tree() {
+                Self::BlockTree
+            } else if pool.uses_ec_metadata() {
+                Self::Ec
+            } else {
+                Self::Replicated
+            })
+        })?;
+        ensure!(actual == self, "fixture metadata format mismatch");
         Ok(())
     }
 
@@ -52,6 +59,9 @@ impl MetadataFormat {
                 Volume::format_with_block_size(kind, paths, k, m, label, block_size)?
             }
             MetadataFormat::Ec => Volume::from_pool(ManagedPool::format_ec_with_block_size(
+                kind, paths, k, m, label, block_size,
+            )?),
+            MetadataFormat::BlockTree => Volume::from_pool(ManagedPool::format_block_tree(
                 kind, paths, k, m, label, block_size,
             )?),
         };
@@ -132,7 +142,7 @@ impl Runtime {
 /// Exercise the supported replacement API without duplicating the topology
 /// oracle. Replicated pools retain coverage of the mounted replacement path.
 pub fn replace_missing(fs: Volume, disk: &str, path: PathBuf) -> Result<Volume> {
-    if fs.inspect(|pool| Ok(pool.uses_ec_metadata()))? {
+    if fs.inspect(|pool| Ok(pool.uses_ec_metadata() || pool.uses_block_tree()))? {
         let (pool, _) = fs.into_pool()?.replace_missing(disk, path)?;
         let fs = Volume::from_pool(pool);
         fs.unlock(crate::combinations::TEST_KEY)?;
@@ -263,6 +273,17 @@ pub fn scrub(fs: &Volume, repair: bool) -> argosfs::Result<ScrubReport> {
                     "scrub made no progress".into(),
                 ));
             }
+        }
+        if pool.uses_block_tree() {
+            let meta = pool.fs.scrub_metadata(None, repair)?;
+            result.damaged += meta.damaged as usize;
+            result.repaired += meta.repaired as usize;
+            result.unrecoverable_files += meta.failed as usize;
+            result.errors.extend(
+                meta.failures
+                    .iter()
+                    .map(|(id, err)| format!("metadata block {id}: {err}")),
+            );
         }
         if repair {
             pool.fs.sync()?;

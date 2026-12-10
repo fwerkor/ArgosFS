@@ -1427,7 +1427,21 @@ impl<K: TreeKey> MetadataTree<K> {
             } else {
                 block_tree::AUTO_RECLAIM_BATCH
             };
-            let result = bt.commit(&typed_changes, typed_snapshot.as_ref(), reclaim_budget);
+            // Deletions, unlinks, rmdirs, truncates, and view removals either
+            // delete a key (None) or enqueue into the RETIRE domain (21); allow
+            // them to consume the reclamation reserve so a full pool can always
+            // free space.
+            let allow_meta_reserve = allow_reserve
+                || self.current.0 == 0
+                || changes.values().any(Option::is_none)
+                || changes.keys().any(|k| k.domain_id() == Some(21))
+                || matches!(snapshot, Some(SnapshotEdit::Delete(_)));
+            let result = bt.commit(
+                &typed_changes,
+                typed_snapshot.as_ref(),
+                reclaim_budget,
+                allow_meta_reserve,
+            );
             self.fenced = bt.fenced();
             let report = result?;
             self.current = (report.txid, report.root_hash);
