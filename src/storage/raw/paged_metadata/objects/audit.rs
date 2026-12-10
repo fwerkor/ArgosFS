@@ -462,12 +462,25 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
         }
         previous = Some(extent);
     }
+    let mut unavailable = None;
     for (disk, result) in tree.audit_allocators() {
-        if let Err(err) = result {
-            return Err(corrupt(&format!(
-                "member-local physical allocator audit failed on {disk}: {err}"
-            )));
+        match result {
+            Ok(()) => {}
+            Err(err @ (ArgosError::CorruptedMetadata(_) | ArgosError::Checksum(_))) => {
+                return Err(corrupt(&format!(
+                    "member-local physical allocator audit failed on {disk}: {err}"
+                )));
+            }
+            // An unreadable member is not evidence of corruption. Preserve
+            // the original error (including errno) for the caller, but do
+            // not let it mask a verified corruption on another member.
+            Err(err) => {
+                unavailable.get_or_insert(err);
+            }
         }
+    }
+    if let Some(err) = unavailable {
+        return Err(err);
     }
     let (free_extents, free_bytes) = if state.managed {
         super::managed::audit_free(tree, &allocator_records, &placement)?

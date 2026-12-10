@@ -203,6 +203,39 @@ fn managed_objects_snapshot_clone_relocation_and_reuse_real_data() {
 }
 
 #[test]
+fn managed_allocator_audit_distinguishes_io_failure_from_corruption() {
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 4);
+    let faults = Arc::new(FaultBackend::new(backend.clone()));
+    let graph = ManagedObjectGraph::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let expected = graph.audit().unwrap();
+    faults.set_errno_offline("disk-0002", true);
+    assert!(
+        matches!(graph.audit(), Err(ArgosError::Io(err)) if err.raw_os_error() == Some(libc::EIO))
+    );
+    faults.set_errno_offline("disk-0002", false);
+    assert_eq!(graph.audit().unwrap(), expected);
+
+    faults.offline.lock().insert("disk-0002".into());
+    assert!(matches!(graph.audit(), Err(ArgosError::MissingDevice(id)) if id == "disk-0002"));
+    faults.offline.lock().clear();
+    assert_eq!(graph.audit().unwrap(), expected);
+
+    // Damage only the third replica, while the second cannot be read.
+    // A real integrity failure must not be hidden by an earlier I/O error.
+    backend
+        .write_at(&"disk-0002".into(), 0, &vec![0; ARENA_LEN as usize])
+        .unwrap();
+    faults.set_errno_offline("disk-0001", true);
+    assert!(
+        matches!(graph.audit(), Err(ArgosError::CorruptedMetadata(msg)) if msg.contains("disk-0002"))
+    );
+}
+
+#[test]
 fn managed_objects_certificate_failure_recovery_keeps_allocator_and_payload_atomic() {
     let (_dir, backend, arenas, regions) = fixture_managed(3, 4);
     let faults = Arc::new(FaultBackend::new(backend));
