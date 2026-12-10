@@ -1,6 +1,6 @@
 //! Feature combinations with an external logical-state oracle. No failures are
 //! accepted merely because a maintenance operation happened concurrently.
-use crate::certified;
+use crate::certified::{self, MetadataFormat};
 use anyhow::{ensure, Result};
 use argosfs::types::{Compression, PosixAcl, PosixAclEntry, PosixAclTag, VolumeConfig};
 use argosfs::{ArgosError, Volume};
@@ -136,7 +136,7 @@ fn quota_race(fs: &Volume, seed: u64) -> Result<()> {
 
 /// Small, independent pool with real allocator exhaustion, not a quota error.
 /// Keep already committed files in the oracle through failure and remount.
-pub fn capacity(dir: &Path, seed: u64) -> Result<()> {
+pub fn capacity(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     std::fs::create_dir(dir)?;
     let images: Vec<_> = (0..3).map(|i| dir.join(format!("disk-{i}.img"))).collect();
     let config = VolumeConfig {
@@ -148,7 +148,7 @@ pub fn capacity(dir: &Path, seed: u64) -> Result<()> {
         ..Default::default()
     };
     let runtime = certified::Runtime::from_config(&config);
-    let fs = certified::create(&images, config, 32 * 1024 * 1024, "ztest-capacity")?;
+    let fs = certified::create(&images, config, 32 * 1024 * 1024, "ztest-capacity", format)?;
     runtime.apply(&fs, dir)?;
     let payload = bytes(seed, 512 * 1024);
     let mut names = Vec::new();

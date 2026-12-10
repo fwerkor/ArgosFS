@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use argosfs_ztest::certified::MetadataFormat;
 use argosfs_ztest::fault::FaultConfig;
 use argosfs_ztest::supervisor::{run, RunConfig};
 use argosfs_ztest::workload::{run_worker, WorkerConfig};
@@ -39,6 +40,9 @@ enum Command {
 
 #[derive(Parser)]
 struct RunArgs {
+    /// Metadata format of the test pool.
+    #[arg(long, value_enum, default_value = "replicated")]
+    metadata_format: MetadataFormat,
     /// New directory for images, logs, and the oracle (must not exist). Removed on success unless --keep-work-dir.
     #[arg(long)]
     work_dir: Option<PathBuf>,
@@ -152,6 +156,14 @@ struct RunArgs {
 
 #[derive(Parser)]
 struct ModelArgs {
+    /// Stored in the trace; replay uses the recorded format.
+    #[arg(
+        long,
+        value_enum,
+        default_value = "replicated",
+        conflicts_with = "replay"
+    )]
+    metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
     #[arg(long, default_value_t = 1, value_parser = parse_seed)]
@@ -182,6 +194,8 @@ struct ModelArgs {
 
 #[derive(Parser)]
 struct MixedArgs {
+    #[arg(long, value_enum, default_value = "replicated")]
+    metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
     #[arg(long, default_value_t = 1, value_parser = parse_seed)]
@@ -192,6 +206,8 @@ struct MixedArgs {
 
 #[derive(Parser)]
 struct SweepArgs {
+    #[arg(long, value_enum, default_value = "replicated")]
+    metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
     #[arg(long, default_value_t = 512)]
@@ -221,7 +237,9 @@ fn dispatch() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
         }
-        Command::Mixed(args) => argosfs_ztest::mixed::run(&args.work_dir, args.seed, args.rounds),
+        Command::Mixed(args) => {
+            argosfs_ztest::mixed::run(&args.work_dir, args.seed, args.rounds, args.metadata_format)
+        }
         Command::Sweep(args) => {
             use argosfs_ztest::atomic::Mutation;
             let ops = if args.operations.is_empty() {
@@ -237,7 +255,12 @@ fn dispatch() -> Result<()> {
                     })
                     .collect::<Result<Vec<_>>>()?
             };
-            argosfs_ztest::atomic::sweep(&args.work_dir, args.max_boundaries, &ops)
+            argosfs_ztest::atomic::sweep(
+                &args.work_dir,
+                args.max_boundaries,
+                &ops,
+                args.metadata_format,
+            )
         }
         Command::Model(args) => {
             let trace = if let Some(path) = args.replay {
@@ -249,6 +272,7 @@ fn dispatch() -> Result<()> {
                     args.topology,
                 );
                 trace.topology_faults = args.topology_faults;
+                trace.metadata_format = args.metadata_format;
                 if let Some(profile) = args.profile {
                     let mut trace = trace.with_profile(profile, args.topology);
                     trace.directory_entries = args.directory_entries;
@@ -350,6 +374,7 @@ fn run_config(args: RunArgs) -> Result<RunConfig> {
         profile.configure(&mut geometry);
     }
     Ok(RunConfig {
+        metadata_format: args.metadata_format,
         work_dir: args.work_dir,
         keep_work_dir: args.keep_work_dir,
         cycles: args.cycles,

@@ -2,7 +2,7 @@
 //! reconstructing the retired whole-volume metadata model.
 use anyhow::{ensure, Result};
 use argosfs::backend::StorageBackend;
-use argosfs::storage::raw::paged_metadata::objects::NamespaceKind;
+use argosfs::storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::NamespaceKind};
 use argosfs::types::{BackendKind, Compression, FileBlock, VolumeConfig};
 use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,64 @@ use std::{
     sync::Arc,
 };
 
-pub fn create(images: &[PathBuf], config: VolumeConfig, size: u64, label: &str) -> Result<Volume> {
+/// Storage format is orthogonal to workload profiles and fault schedules.
+/// Keep format selection at pool creation; reopens discover it from disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum MetadataFormat {
+    #[default]
+    Replicated,
+    Ec,
+}
+
+impl MetadataFormat {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Replicated
+    }
+
+    pub fn verify(self, fs: &Volume) -> Result<()> {
+        ensure!(
+            fs.inspect(|pool| Ok(pool.uses_ec_metadata()))? == (self == Self::Ec),
+            "fixture metadata format mismatch"
+        );
+        Ok(())
+    }
+
+    pub fn format(
+        self,
+        kind: BackendKind,
+        paths: &[PathBuf],
+        k: u32,
+        m: u32,
+        label: &str,
+        block_size: u64,
+    ) -> Result<Volume> {
+        // Use the same block size as the existing replicated fixture, so changing
+        // format alone does not also change the workload's physical geometry.
+        let fs = match self {
+            MetadataFormat::Replicated => {
+                Volume::format_with_block_size(kind, paths, k, m, label, block_size)?
+            }
+            MetadataFormat::Ec => Volume::from_pool(ManagedPool::format_ec_with_block_size(
+                kind, paths, k, m, label, block_size,
+            )?),
+        };
+        self.verify(&fs)?;
+        ensure!(
+            fs.inspect(|pool| Ok(pool.fs.block_size()))? == block_size,
+            "fixture block size mismatch"
+        );
+        Ok(fs)
+    }
+}
+
+pub fn create(
+    images: &[PathBuf],
+    config: VolumeConfig,
+    size: u64,
+    label: &str,
+    format: MetadataFormat,
+) -> Result<Volume> {
     ensure!(
         images.len() == config.k + config.m,
         "certified layout must use every member"
@@ -25,7 +82,7 @@ pub fn create(images: &[PathBuf], config: VolumeConfig, size: u64, label: &str) 
             .open(path)?
             .set_len(size)?;
     }
-    let fs = Volume::format_with_block_size(
+    let fs = format.format(
         BackendKind::LoopBlock,
         images,
         config.k as u32,
@@ -69,6 +126,20 @@ impl Runtime {
         }
         fs.set_ztest_deferred_metadata(self.deferred_metadata)?;
         Ok(())
+    }
+}
+
+/// Exercise the supported replacement API without duplicating the topology
+/// oracle. Replicated pools retain coverage of the mounted replacement path.
+pub fn replace_missing(fs: Volume, disk: &str, path: PathBuf) -> Result<Volume> {
+    if fs.inspect(|pool| Ok(pool.uses_ec_metadata()))? {
+        let (pool, _) = fs.into_pool()?.replace_missing(disk, path)?;
+        let fs = Volume::from_pool(pool);
+        fs.unlock(crate::combinations::TEST_KEY)?;
+        Ok(fs)
+    } else {
+        fs.transact(|pool| pool.replace_missing_mounted(disk, path).map(|_| ()))?;
+        Ok(fs)
     }
 }
 

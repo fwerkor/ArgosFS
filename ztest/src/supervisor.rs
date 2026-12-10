@@ -1,7 +1,7 @@
 //! Supervisor: create a pool, repeatedly kill a workload child, and verify
 //! crash recovery plus parity repair from a host-side oracle.
 
-use crate::certified;
+use crate::certified::{self, MetadataFormat};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats, RecoveryFault};
 use crate::oracle::Oracle;
 use crate::workload::{
@@ -25,6 +25,7 @@ const SENTINEL_SIGKILL: i32 = libc::SIGKILL;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RunOutcome {
+    pub metadata_format: MetadataFormat,
     pub seed: u64,
     pub cycles: usize,
     pub elapsed_seconds: f64,
@@ -55,6 +56,7 @@ pub struct ParityDrillReport {
 
 #[derive(Clone, Debug)]
 pub struct RunConfig {
+    pub metadata_format: MetadataFormat,
     pub work_dir: Option<PathBuf>,
     pub keep_work_dir: bool,
     pub cycles: usize,
@@ -149,8 +151,14 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     }
     let runtime = certified::Runtime::from_config(&volume_config);
     {
-        let fs = certified::create(&images, volume_config, config.image_size, "argosfs-ztest")
-            .context("create certified ztest loop pool")?;
+        let fs = certified::create(
+            &images,
+            volume_config,
+            config.image_size,
+            "argosfs-ztest",
+            config.metadata_format,
+        )
+        .context("create certified ztest loop pool")?;
         if config
             .profile
             .is_some_and(crate::combinations::Profile::encrypted)
@@ -318,6 +326,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     };
 
     let outcome = RunOutcome {
+        metadata_format: config.metadata_format,
         seed,
         cycles: cycles_done,
         elapsed_seconds: started.elapsed().as_secs_f64(),
@@ -1013,6 +1022,7 @@ mod tests {
                 },
                 32 * 1024 * 1024,
                 "argosfs-ztest-unit",
+                MetadataFormat::Replicated,
             )
             .unwrap();
             ensure_dir(&fs, "/committed").unwrap();
@@ -1095,6 +1105,7 @@ mod tests {
             },
             32 * 1024 * 1024,
             "argosfs-ztest-unit",
+            MetadataFormat::Replicated,
         )
         .unwrap();
         ensure_dir(&fs, "/committed").unwrap();
@@ -1215,6 +1226,7 @@ mod tests {
                 },
                 32 * 1024 * 1024,
                 "argosfs-ztest-unit",
+                MetadataFormat::Replicated,
             )
             .unwrap();
             ensure_dir(&fs, "/committed").unwrap();

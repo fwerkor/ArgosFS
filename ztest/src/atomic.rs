@@ -690,7 +690,12 @@ fn exercise_prepared(
 
 /// Each trial restores the same synchronized image fixture, avoiding state
 /// left by earlier cuts and irrelevant changes in serialized metadata layout.
-pub fn sweep(dir: &Path, max_boundaries: u64, operations: &[Mutation]) -> Result<()> {
+pub fn sweep(
+    dir: &Path,
+    max_boundaries: u64,
+    operations: &[Mutation],
+    format: certified::MetadataFormat,
+) -> Result<()> {
     use argosfs::types::{Compression, VolumeConfig};
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -718,7 +723,7 @@ pub fn sweep(dir: &Path, max_boundaries: u64, operations: &[Mutation]) -> Result
             l2_cache_bytes: 0,
             ..VolumeConfig::default()
         };
-        let fs = certified::create(&images, config, 128 * 1024 * 1024, "ztest-sweep")?;
+        let fs = certified::create(&images, config, 128 * 1024 * 1024, "ztest-sweep", format)?;
         let prepared = prepare(fs, operation)?;
         fs::rename(&active, &template)?;
         let trial = |cut: u64, name: &str| -> Result<(bool, Option<u64>)> {

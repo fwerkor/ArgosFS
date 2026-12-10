@@ -1,6 +1,6 @@
 //! Reproducible, fault-free semantic workload with exact external state.
 //! Fault-free is deliberate: an arbitrary I/O failure cannot excuse a mismatch.
-use crate::certified::{self, verify_clean};
+use crate::certified::{self, verify_clean, MetadataFormat};
 use crate::combinations::{Features, Profile};
 use anyhow::{ensure, Context, Result};
 use argosfs::types::{Compression, VolumeConfig};
@@ -16,6 +16,8 @@ use std::sync::Barrier;
 pub struct Trace {
     pub version: u32,
     pub seed: u64,
+    #[serde(default, skip_serializing_if = "MetadataFormat::is_default")]
+    pub metadata_format: MetadataFormat,
     pub ops: Vec<Operation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Profile>,
@@ -185,6 +187,7 @@ impl Trace {
         Self {
             version: 2,
             seed,
+            metadata_format: MetadataFormat::default(),
             ops,
             profile: None,
             directory_entries: 0,
@@ -431,7 +434,13 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
         128 * 1024 * 1024
     };
     let runtime = certified::Runtime::from_config(&config);
-    let mut fs = certified::create(&images, config, image_size, "ztest-model")?;
+    let mut fs = certified::create(
+        &images,
+        config,
+        image_size,
+        "ztest-model",
+        trace.metadata_format,
+    )?;
     if trace.profile.is_some_and(Profile::encrypted) {
         fs.enable_encryption(crate::combinations::TEST_KEY)?;
     }
@@ -579,7 +588,8 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
             verify(&fs, &expected).context("atomic operation")?;
         } else if let Operation::Capacity { seed } = *op {
             let capacity_dir = dir.join(format!("capacity-{index:05}"));
-            crate::combinations::capacity(&capacity_dir, seed).context("capacity operation")?;
+            crate::combinations::capacity(&capacity_dir, seed, trace.metadata_format)
+                .context("capacity operation")?;
             std::fs::remove_dir_all(capacity_dir)?;
         } else if let Operation::History { seed } = *op {
             if let Some(old) = history.take() {
@@ -634,6 +644,10 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
         features.remove(&fs).context("final feature cleanup")?;
     }
     fs.sync()?;
+    trace
+        .metadata_format
+        .verify(&fs)
+        .context("final invariant")?;
     verify_clean(&fs).context("final invariant")?;
     Ok(())
 }
@@ -759,6 +773,22 @@ mod tests {
                 _ => false,
             }));
         }
+    }
+
+    #[test]
+    fn metadata_format_survives_trace_replay() {
+        let mut trace = Trace::generate(356, 16, false);
+        let old = serde_json::to_value(&trace).unwrap();
+        assert!(old.get("metadata_format").is_none());
+        assert_eq!(
+            serde_json::from_value::<Trace>(old)
+                .unwrap()
+                .metadata_format,
+            MetadataFormat::Replicated
+        );
+        trace.metadata_format = MetadataFormat::Ec;
+        let decoded: Trace = serde_json::from_slice(&serde_json::to_vec(&trace).unwrap()).unwrap();
+        assert_eq!(decoded.metadata_format, MetadataFormat::Ec);
     }
 
     #[test]
