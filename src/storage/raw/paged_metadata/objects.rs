@@ -22,6 +22,7 @@ mod file_block_wire;
 mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
+pub(in crate::storage::raw::paged_metadata) use managed::block_tree_reclaim_reserve;
 pub use managed::{
     ConversionReport, DataRegion, DataUsage, EvacuationProgress, FileCreate, InodeUpdate,
     ManagedFilesystem, ManagedObjectGraph, ObjectLayout, ReplacementReport, ScrubFailure,

@@ -784,6 +784,7 @@ impl BlockTree {
         changes: &TreeChanges<TypedKey>,
         snapshot: Option<&SnapshotEdit<TypedKey>>,
         reclaim_budget: usize,
+        allow_reserve: bool,
     ) -> Result<CommitReport> {
         self.check_writable()?;
         if changes.keys().any(|k| {
@@ -797,6 +798,12 @@ impl BlockTree {
             ));
         }
         self.ensure_certified_base()?;
+        // If all configured members are present but one returned stale from a
+        // prior outage/crash, resync its 256 KiB root ring so deferred
+        // reclamation can resume immediately instead of staying stalled.
+        if self.members.len() == self.configured_members && !self.can_collect() {
+            let _ = self.repair_stale();
+        }
         let can_reclaim = self.can_collect();
         let oldest_retained = if can_reclaim {
             self.oldest_retained_txid()?
@@ -813,6 +820,7 @@ impl BlockTree {
             &layout,
             self.epoch,
             self.current.features,
+            allow_reserve,
         )?;
         self.execute_plan(plan)
     }
@@ -843,12 +851,12 @@ impl BlockTree {
         if count == 0 {
             return Ok(0);
         }
-        self.commit(&TreeChanges::new(), None, count)?;
+        self.commit(&TreeChanges::new(), None, count, true)?;
         Ok(count)
     }
 
     pub fn rotate(&mut self) -> Result<CommitReport> {
-        self.commit(&TreeChanges::new(), None, 0)
+        self.commit(&TreeChanges::new(), None, 0, true)
     }
 
     pub fn enable_sha256_preference(&mut self, prefer: bool) -> Result<CommitReport> {
@@ -882,6 +890,7 @@ impl BlockTree {
                 &layout,
                 self.epoch,
                 features,
+                true,
             )?;
             self.execute_plan(plan)
         }
@@ -986,6 +995,7 @@ impl BlockTree {
             logical_hash: self.current.logical_hash,
         };
         for member in &mut self.members {
+            let was_stale = member.root_slot(id).is_none();
             let needs = match member.root_slot(id) {
                 Some(slot) => !member.is_certified(slot),
                 None => true,
@@ -994,12 +1004,23 @@ impl BlockTree {
                 continue;
             }
             let slot = member.root_slot(id).unwrap_or_else(|| member.next_slot(id));
-            let res = member
+            let mut res = member
                 .write_root(&*self.backend, self.namespace, slot, self.current.clone())
-                .and_then(|()| member.write_cert(&*self.backend, self.namespace, slot, cert))
+                .and_then(|()| member.write_cert(&*self.backend, self.namespace, slot, cert));
+            // A stale member's alternate root slot still holds an ancient txid
+            // that would pin `oldest_retained_txid` and block deferred
+            // reclamation across the pool. Once `slot` is durable and
+            // certified, advance `1 - slot` to the current root too.
+            if was_stale && res.is_ok() {
+                let other = 1 - slot;
+                res = member
+                    .write_root(&*self.backend, self.namespace, other, self.current.clone())
+                    .and_then(|()| member.write_cert(&*self.backend, self.namespace, other, cert));
+            }
+            let res = res
                 .map(|()| CommitIo {
                     pages_read: 0,
-                    pages_written: 2,
+                    pages_written: if was_stale { 4 } else { 2 },
                 })
                 .map_err(|e| e.to_string());
             report.insert(member.arena.disk_id.clone(), res);
@@ -1047,6 +1068,7 @@ impl BlockTree {
         write_layout: &BlockWriteLayout,
         target_epoch: u64,
         new_features: MetadataFeatures,
+        allow_reserve: bool,
     ) -> Result<PlannedCommit> {
         write_layout.validate()?;
         let new_txid = self
@@ -1201,6 +1223,33 @@ impl BlockTree {
                     .collect();
                 (Some(by_block), None)
             };
+            if reserved_extents.is_some() || slab_alloc.is_some() {
+                for disk in &write_layout.devices {
+                    let usage = space.usage(disk)?;
+                    let reserve =
+                        crate::storage::raw::paged_metadata::objects::block_tree_reclaim_reserve(
+                            usage.capacity,
+                        );
+                    // Ordinary growth stops at `reserve / 2`. When a member is
+                    // offline (`!can_reclaim`), even deletion commits cannot
+                    // recycle retired blocks yet, so keep an emergency floor
+                    // (`reserve / 4`) untouched for clean post-recovery GC!
+                    let min_free = if !allow_reserve {
+                        reserve / 2
+                    } else if !can_reclaim && self.current.txid > 0 {
+                        reserve / 4
+                    } else {
+                        0
+                    };
+                    if min_free > 0 && usage.free < min_free {
+                        return Err(ArgosError::DiskFull {
+                            disk_id: disk.clone(),
+                            required: min_free.saturating_sub(usage.free),
+                            available: usage.free,
+                        });
+                    }
+                }
+            }
             let space_changes = space.into_changes();
 
             let mut full_changes = pass_base;
@@ -1496,6 +1545,7 @@ impl BlockTree {
     /// (~4 blocks instead of rewriting the entire metadata tree!), writes the
     /// staged root tagged with `next_epoch` to the inactive root slots, and
     /// returns the staged root ready to be certified after `epochs::publish`.
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_topology_transition(
         &self,
         union_backend: &dyn StorageBackend,
@@ -1504,6 +1554,7 @@ impl BlockTree {
         add_regions: &[DataRegion],
         remove_regions: &[DataRegion],
         grow_regions: &[(DataRegion, DataRegion)],
+        extra_changes: &TreeChanges<TypedKey>,
     ) -> Result<BlockRoot> {
         self.check_writable()?;
         let empty = TreeChanges::new();
@@ -1518,7 +1569,10 @@ impl BlockTree {
         for (old, new) in grow_regions {
             space.grow_region(old, new)?;
         }
-        let region_changes = space.into_changes();
+        let mut region_changes = space.into_changes();
+        for (k, v) in extra_changes {
+            region_changes.insert(k.clone(), v.clone());
+        }
         // Write the tiny ~4-block diff using the CURRENT (surviving) write layout
         // so that if we crash before `epochs::publish`, `old_epoch` ignores the
         // future-epoch root and all existing blocks remain untouched!
@@ -1559,6 +1613,7 @@ impl BlockTree {
             &stage_layout,
             next_epoch,
             self.current.features,
+            true,
         )?;
         Self::persist_staged_blocks(union_backend, &plan.staged)?;
         // Write the staged root (tagged with `next_epoch`) to every new member's

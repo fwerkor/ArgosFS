@@ -478,24 +478,30 @@ impl ManagedFilesystem {
         disk: &str,
         layout: ObjectLayout,
     ) -> Result<EvacuationProgress> {
+        self.flush_pending_metadata()?;
         self.inner.start_evacuation(disk, layout)
     }
     pub fn evacuation_progress(&self) -> Result<Option<EvacuationProgress>> {
         self.inner.evacuation_progress()
     }
     pub fn evacuation_step(&mut self, budget: usize) -> Result<EvacuationProgress> {
+        self.flush_pending_metadata()?;
         self.inner.evacuation_step(budget)
     }
     pub fn cancel_evacuation(&mut self) -> Result<()> {
+        self.flush_pending_metadata()?;
         self.inner.cancel_evacuation()
     }
     pub fn start_rekey(&mut self, layout: ObjectLayout) -> Result<ScrubProgress> {
+        self.flush_pending_metadata()?;
         self.inner.start_rekey(layout)
     }
     pub fn start_scrub(&mut self, repair: Option<ObjectLayout>) -> Result<ScrubProgress> {
+        self.flush_pending_metadata()?;
         self.inner.start_scrub(repair)
     }
     pub(crate) fn start_scrub_original(&mut self) -> Result<ScrubProgress> {
+        self.flush_pending_metadata()?;
         self.inner.start_scrub_original()
     }
     pub fn scrub_progress(&self) -> Result<Option<ScrubProgress>> {
@@ -510,9 +516,11 @@ impl ManagedFilesystem {
         end: u64,
         budget: usize,
     ) -> Result<ScrubPage> {
+        self.flush_pending_metadata()?;
         self.inner.verify_recent_page(after, end, budget)
     }
     pub fn scrub_step(&mut self, budget: usize) -> Result<(ScrubProgress, ScrubPage)> {
+        self.flush_pending_metadata()?;
         self.inner.scrub_step(budget)
     }
     pub(crate) fn scrub_step_with_limit(
@@ -520,6 +528,7 @@ impl ManagedFilesystem {
         budget: usize,
         max_damaged: Option<u64>,
     ) -> Result<(ScrubProgress, ScrubPage)> {
+        self.flush_pending_metadata()?;
         self.inner.scrub_step_with_limit(budget, max_damaged)
     }
     pub fn scrub_page(
@@ -528,9 +537,13 @@ impl ManagedFilesystem {
         budget: usize,
         repair: Option<&ObjectLayout>,
     ) -> Result<ScrubPage> {
+        if repair.is_some() {
+            self.flush_pending_metadata()?;
+        }
         self.inner.scrub_page(after, budget, repair)
     }
     pub fn reencode_object(&mut self, id: u64, layout: &ObjectLayout) -> Result<()> {
+        self.flush_pending_metadata()?;
         self.inner.reencode_object(id, layout)
     }
     pub fn objects_page(&self, after: Option<u64>, budget: usize) -> Result<(Vec<Object>, bool)> {

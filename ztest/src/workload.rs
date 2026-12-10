@@ -302,6 +302,11 @@ fn chaos_loop(fs: Volume, config: WorkerConfig, thread_index: usize, stats: Arc<
                         Ok(_) if strict => {
                             panic!("scratch content mismatch without intervening fault: {path}")
                         }
+                        Err(argosfs::ArgosError::IndeterminateCommit(_)) if before > 0 => {
+                            // An earlier injected fault fenced the handle (e.g. during
+                            // deferred payload readback); wait for supervisor SIGKILL.
+                            model.remove(&path);
+                        }
                         Err(err) if strict => {
                             panic!("scratch read failed without intervening fault: {path}: {err}")
                         }

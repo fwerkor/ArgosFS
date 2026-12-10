@@ -238,6 +238,10 @@ where
         })
     }
 
+    pub(crate) fn usage(&self, disk: &str) -> Result<DataUsage> {
+        self.require(&usage_key(disk)?)
+    }
+
     fn region(&self, disk: &str) -> Result<DataRegion> {
         self.require(&region_key(disk)?)
     }

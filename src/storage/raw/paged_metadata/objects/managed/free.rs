@@ -91,6 +91,13 @@ fn insert(tx: &mut edit::Edit<'_>, region: &DataRegion, range: Range) -> Result<
     Ok(())
 }
 
+/// Slop space reserved on each member of a shared-allocation `BlockTree` pool
+/// so ordinary data/growth writes return ENOSPC before consuming the last
+/// blocks needed for COW deletions, unlinks, and deferred reclamation.
+pub(in crate::storage::raw::paged_metadata) fn block_tree_reclaim_reserve(capacity: u64) -> u64 {
+    (capacity / 32).clamp(2 * 1024 * 1024, 32 * 1024 * 1024)
+}
+
 pub(super) fn allocate(
     tx: &mut edit::Edit<'_>,
     region: &DataRegion,
@@ -103,6 +110,18 @@ pub(super) fn allocate(
         .map(|n| n / block * block)
         .filter(|n| *n != 0)
         .ok_or_else(|| invalid("managed allocation size overflow"))?;
+    if tx.tree.is_block_tree() {
+        let usage: DataUsage = tx.require(usage_key(&region.disk_id)?)?;
+        let reserve = block_tree_reclaim_reserve(usage.capacity);
+        let available = usage.free.saturating_sub(reserve);
+        if length > available {
+            return Err(ArgosError::DiskFull {
+                disk_id: region.disk_id.clone(),
+                required: length,
+                available,
+            });
+        }
+    }
     let prefix = prefix(&region.disk_id, b'S')?;
     let start = Bound::Included(size_key(&region.disk_id, length, 0)?);
     let end = prefix

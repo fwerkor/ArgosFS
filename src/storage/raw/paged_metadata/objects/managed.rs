@@ -25,6 +25,7 @@ mod replacement;
 mod shard_read;
 pub use codec::ObjectLayout;
 pub(super) use free::audit_free;
+pub(in crate::storage::raw::paged_metadata) use free::block_tree_reclaim_reserve;
 pub(super) use maintenance::{evacuation_key, scrub_key};
 pub use maintenance::{EvacuationProgress, ScrubFailure, ScrubPage, ScrubProgress};
 pub use replacement::ReplacementReport;
@@ -1691,6 +1692,14 @@ impl ManagedObjectGraph {
         remove_regions: &[DataRegion],
         grow_regions: &[(DataRegion, DataRegion)],
     ) -> Result<super::super::block_tree::root::BlockRoot> {
+        let mut extra = TypedChanges::new();
+        let next_ids: BTreeSet<&str> = next_arenas.iter().map(|a| a.disk_id.as_str()).collect();
+        if self
+            .evacuation_progress()?
+            .is_some_and(|p| !next_ids.contains(p.disk.as_str()))
+        {
+            extra.insert(evacuation_key(), None);
+        }
         let bt = self
             .graph
             .tree
@@ -1703,6 +1712,7 @@ impl ManagedObjectGraph {
             add_regions,
             remove_regions,
             grow_regions,
+            &extra,
         )
     }
 
