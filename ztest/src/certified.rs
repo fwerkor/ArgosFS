@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -43,16 +43,23 @@ impl MetadataFormat {
         k: u32,
         m: u32,
         label: &str,
+        block_size: u64,
     ) -> Result<Volume> {
         // Use the same block size as the existing replicated fixture, so changing
         // format alone does not also change the workload's physical geometry.
         let fs = match self {
-            MetadataFormat::Replicated => Volume::format(kind, paths, k, m, label)?,
+            MetadataFormat::Replicated => {
+                Volume::format_with_block_size(kind, paths, k, m, label, block_size)?
+            }
             MetadataFormat::Ec => Volume::from_pool(ManagedPool::format_ec_with_block_size(
-                kind, paths, k, m, label, 65536,
+                kind, paths, k, m, label, block_size,
             )?),
         };
         self.verify(&fs)?;
+        ensure!(
+            fs.inspect(|pool| Ok(pool.fs.block_size()))? == block_size,
+            "fixture block size mismatch"
+        );
         Ok(fs)
     }
 }
@@ -81,9 +88,45 @@ pub fn create(
         config.k as u32,
         config.m as u32,
         label,
+        config.chunk_size as u64,
     )?;
     fs.set_compression(config.compression, config.compression_level)?;
     Ok(fs)
+}
+
+/// Per-handle options are deliberately reapplied after opening a fixture.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Runtime {
+    pub cache_bytes: u64,
+    pub deferred_metadata: bool,
+}
+
+impl Runtime {
+    pub fn from_config(config: &VolumeConfig) -> Self {
+        Self {
+            cache_bytes: config.l2_cache_bytes,
+            deferred_metadata: config.defer_metadata_commit,
+        }
+    }
+
+    pub fn apply(self, fs: &Volume, dir: &Path) -> Result<()> {
+        if self.cache_bytes > 0 {
+            fs.transact(|pool| {
+                // Match the production frontend: do not cache decrypted payload.
+                if pool.fs.active_key_epoch()?.is_none() {
+                    pool.fs
+                        .set_block_cache(Arc::new(argosfs::cache::BlockCache::new(
+                            dir.join("block-cache"),
+                            0,
+                            self.cache_bytes,
+                        )));
+                }
+                Ok(())
+            })?;
+        }
+        fs.set_ztest_deferred_metadata(self.deferred_metadata)?;
+        Ok(())
+    }
 }
 
 /// Exercise the supported replacement API without duplicating the topology
@@ -126,7 +169,8 @@ pub fn open_with_backend(
 pub fn blocks(fs: &Volume, ino: u64) -> argosfs::Result<Vec<FileBlock>> {
     let node = fs.attr_inode(ino)?;
     let mut blocks = Vec::new();
-    for offset in (0..node.size).step_by(65536) {
+    let block_size = fs.inspect(|p| Ok(p.fs.block_size()))?;
+    for offset in (0..node.size).step_by(block_size as usize) {
         if let Some(block) = fs.file_block(ino, offset)? {
             blocks.push(block);
         }
@@ -229,6 +273,7 @@ pub fn scrub(fs: &Volume, repair: bool) -> argosfs::Result<ScrubReport> {
 
 pub fn collect(fs: &Volume) -> argosfs::Result<()> {
     fs.transact(|pool| {
+        pool.fs.sync()?;
         for _ in 0..16384 {
             let audit = pool.fs.audit()?;
             if audit.retired_edges == 0 && audit.retired_placements == 0 {

@@ -459,6 +459,14 @@ impl ManagedFilesystem {
     ) -> Result<ConversionReport> {
         self.inner.convert_plaintext(passphrase, layout)
     }
+    /// Resume the existing plaintext conversion epoch after reopening.
+    pub fn resume_plaintext_conversion(
+        &mut self,
+        epoch: u64,
+        layout: ObjectLayout,
+    ) -> Result<ConversionReport> {
+        self.inner.convert_with_layout(epoch, layout)
+    }
     pub fn retire_key_epoch(&mut self, epoch: u64) -> Result<()> {
         self.inner.retire_key_epoch(epoch)
     }

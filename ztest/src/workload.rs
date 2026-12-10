@@ -23,6 +23,8 @@ pub struct WorkerConfig {
     pub files_per_epoch: usize,
     pub keep_epochs: usize,
     pub fault: FaultConfig,
+    #[serde(default)]
+    pub runtime: crate::certified::Runtime,
     pub ready: PathBuf,
 }
 
@@ -132,6 +134,13 @@ pub fn run_worker(config: WorkerConfig) -> Result<()> {
     ensure_dir(&fs, "/scratch")?;
     fs.sync()?;
     bootstrap_oracle(&fs, &config)?;
+    config.runtime.apply(
+        &fs,
+        config
+            .oracle
+            .parent()
+            .context("missing fixture directory")?,
+    )?;
     fault.arm();
 
     let committer_fs = fs.clone();

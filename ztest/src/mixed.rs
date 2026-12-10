@@ -306,7 +306,10 @@ fn reopen_check(fs: Volume, images: &[PathBuf], sentinel: &[u8], shared: &[u8]) 
 fn mixed_pool(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> Result<()> {
     fs::create_dir(dir)?;
     let mut images: Vec<_> = (0..5).map(|i| dir.join(format!("disk{i}.img"))).collect();
-    let mut fs = create(&images, config(3, 2), 2 * 1024 * 1024 * 1024, format)?;
+    let cfg = config(3, 2);
+    let runtime = certified::Runtime::from_config(&cfg);
+    let mut fs = create(&images, cfg, 2 * 1024 * 1024 * 1024, format)?;
+    runtime.apply(&fs, dir)?;
     let sentinel = bytes(seed, 96 * 1024);
     fs.write_file("/sentinel", &sentinel, 0o644)?;
     quota(&fs, seed)?;
@@ -343,6 +346,36 @@ fn mixed_pool(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> R
             wrapper.set_inner(inner);
             wrapper.clone() as Arc<dyn StorageBackend>
         })?;
+        runtime.apply(&fs, dir)?;
+        let parity = fs.inspect(|p| Ok(p.layout.parity_shards))?;
+        let failed: Vec<_> = (0..parity)
+            .map(|i| {
+                devices[(seed as usize + round + i) % devices.len()]
+                    .device_id
+                    .clone()
+            })
+            .collect();
+        let before = backend.failed_member_ios();
+        for id in &failed {
+            backend.fail_member(id.clone());
+        }
+        let report = certified::scrub(&fs, false);
+        for id in failed.iter().rev() {
+            backend.restore_one_member(id);
+            let report = certified::scrub(&fs, false)?;
+            ensure!(
+                report.unrecoverable_files == 0,
+                "returning members lost data"
+            );
+        }
+        let report = report?;
+        ensure!(
+            report.unrecoverable_files == 0
+                && report.damaged > 0
+                && backend.failed_member_ios() > before,
+            "parity-budget outage did not exercise recoverable damage"
+        );
+        verify(&fs)?;
         // A real single-member outage is observable through the storage path.
         // Foreground transactions that encounter the unavailable shard retry
         // only after that specific fault is cleared; no generic EIO exemption.
@@ -371,6 +404,7 @@ fn mixed_pool(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> R
         // The decorator holds the original exclusive device lease.
         drop(backend);
         fs = reopen_check(fs, &images, &sentinel, &state)?;
+        runtime.apply(&fs, dir)?;
         // Use the certified topology rounds for persistent departure,
         // replacement, return, grow/shrink, snapshot and epoch interruption.
         fs = crate::topology::exercise(
@@ -379,18 +413,21 @@ fn mixed_pool(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> R
             dir,
             seed.wrapping_add(round as u64),
             round,
-            (
-                Some(crate::topology::Mode::round(round)),
-                Some(2 + round as u64 % 4),
-            ),
+            crate::topology::Plan {
+                mode: Some(crate::topology::Mode::round(round)),
+                cut: Some(2 + round as u64 % 4),
+                media_faults: false,
+            },
             verify,
         )?;
+        runtime.apply(&fs, dir)?;
         let state = race(&fs, seed, round * 4 + 1, &sentinel, None, || {
             certified::rebalance(&fs, None, 16)?;
             autopilot(&fs)?;
             Ok(())
         })?;
         fs = reopen_check(fs, &images, &sentinel, &state)?;
+        runtime.apply(&fs, dir)?;
         // Finish the active scrub before the next topology round.
         fs.transact(|p| {
             if p.fs.scrub_progress()?.is_some_and(|s| !s.complete) {
@@ -435,7 +472,12 @@ fn mixed_pool(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> R
 fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     let paths =
         argosfs::storage::raw::managed_pool::host_member_paths(dir, 3, 2 * 1024 * 1024 * 1024)?;
-    let fs = format.format(BackendKind::Host, &paths, 2, 1, "ztest-tiering")?;
+    let fs = format.format(BackendKind::Host, &paths, 2, 1, "ztest-tiering", 65536)?;
+    let runtime = certified::Runtime {
+        cache_bytes: 2 * 1024 * 1024,
+        deferred_metadata: false,
+    };
+    runtime.apply(&fs, dir)?;
     let data = bytes(seed, 98304);
     fs.write_file("/hot", &data, 0o644)?;
     for _ in 0..12 {
@@ -444,6 +486,15 @@ fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
             "read returned stale data"
         );
     }
+    ensure!(
+        fs.inspect(|p| Ok(p
+            .fs
+            .block_cache_stats()
+            .and_then(|s| s.get("l2_hits").and_then(|v| v.as_u64()))
+            .unwrap_or(0)))?
+            > 0,
+        "L2 coherence test never exercised a cache hit"
+    );
     let policy = argosfs::autopilot::TierPolicy {
         policies: argosfs::autopilot::PlacementPolicy {
             hot_max_bytes: Some(128 * 1024),
@@ -476,6 +527,7 @@ fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     fs.sync()?;
     drop(fs);
     let fs = Volume::open(BackendKind::Host, &paths, false)?;
+    runtime.apply(&fs, dir)?;
     ensure!(
         fs.read_file("/hot", true)? == newer,
         "tiered file changed after reopen"
@@ -490,7 +542,9 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     let mut cfg = config(1, 1);
     cfg.compression = Compression::None;
     cfg.chunk_size = 262144;
+    let runtime = certified::Runtime::from_config(&cfg);
     let fs = create(&images, cfg, 32 * 1024 * 1024, format)?;
+    runtime.apply(&fs, dir)?;
     let payload = bytes(seed, 1024 * 1024);
     let mut count = 0;
     for i in 0..64 {

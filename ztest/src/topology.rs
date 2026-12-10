@@ -19,10 +19,16 @@ pub enum Mode {
     Missing,
     Returning,
     OnlineDrain,
+    Present,
 }
 impl Mode {
     pub fn round(index: usize) -> Self {
-        [Self::Missing, Self::Returning, Self::OnlineDrain][index % 3]
+        [
+            Self::Missing,
+            Self::Returning,
+            Self::OnlineDrain,
+            Self::Present,
+        ][index % 4]
     }
 }
 
@@ -131,16 +137,27 @@ fn shrink(fs: &Volume, disk: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Plan {
+    pub mode: Option<Mode>,
+    pub cut: Option<u64>,
+    pub media_faults: bool,
+}
+
 pub fn exercise(
     mut fs: Volume,
     images: &mut Vec<PathBuf>,
     dir: &Path,
     seed: u64,
     index: usize,
-    plan: (Option<Mode>, Option<u64>),
+    plan: Plan,
     verify: impl Fn(&Volume) -> Result<()>,
 ) -> Result<Volume> {
-    let (mode, cut) = plan;
+    let Plan {
+        mode,
+        cut,
+        media_faults,
+    } = plan;
     let mode = mode.unwrap_or(Mode::Missing);
     check_members(&fs, images)?;
     verify(&fs)?;
@@ -213,26 +230,58 @@ pub fn exercise(
         "rejected layout changed epoch"
     );
     verify(&fs)?;
-    if let Some(cut) = cut {
+    if media_faults {
         let durable = fs.txid();
         drop(fs);
-        let (interrupted, ack) = atomic::run_interrupted(
+        let attempted = atomic::run_media_faults(
             images,
             dir,
-            &format!("reshape-{index:05}"),
+            &format!("reshape-media-{index:05}"),
             atomic::WorkerAction::Reshape {
                 k: target.0,
                 m: target.1,
             },
-            cut,
-            false,
-        )?;
+            seed,
+        );
+        let ack = attempted.as_ref().ok().and_then(|(_, ack)| *ack);
         fs = reopen(
             images,
             ack.unwrap_or(durable).max(durable),
-            "after interrupted epoch publication",
+            "after stochastic reshape faults",
         )?;
-        ensure!(interrupted || ack.is_some(), "no reshape outcome");
+        verify(&fs)?;
+        verify_snapshot(&fs, inode, &snapshot, &original)?;
+        ensure!(
+            fs.read_file(SENTINEL, true)? == expected,
+            "media faults changed acknowledged data"
+        );
+        // Even a rejected or unexpected worker exit must preserve the old
+        // external oracle. Do not silently accept a corruption/error result.
+        attempted?;
+    }
+    if let Some(cut) = cut {
+        let current = fs.inspect(|p| Ok((p.layout.data_shards, p.layout.parity_shards)))?;
+        if !media_faults || current != target {
+            let durable = fs.txid();
+            drop(fs);
+            let (interrupted, ack) = atomic::run_interrupted(
+                images,
+                dir,
+                &format!("reshape-{index:05}"),
+                atomic::WorkerAction::Reshape {
+                    k: target.0,
+                    m: target.1,
+                },
+                cut,
+                false,
+            )?;
+            fs = reopen(
+                images,
+                ack.unwrap_or(durable).max(durable),
+                "after interrupted epoch publication",
+            )?;
+            ensure!(interrupted || ack.is_some(), "no reshape outcome");
+        }
         verify(&fs)?;
         verify_snapshot(&fs, inode, &snapshot, &original)?;
         let current = fs.inspect(|p| Ok((p.layout.data_shards, p.layout.parity_shards)))?;
@@ -261,7 +310,7 @@ pub fn exercise(
             "after reencode EIO",
         )?;
         ensure!(injected || ack.is_some(), "no rebalance outcome");
-    } else {
+    } else if fs.inspect(|p| Ok((p.layout.data_shards, p.layout.parity_shards)))? != target {
         certified::reshape(&fs, target.0, target.1)?;
     }
     verify(&fs)?;
@@ -283,7 +332,30 @@ pub fn exercise(
             .collect::<Vec<_>>();
         Ok(originals[(seed as usize) % originals.len()].clone())
     })?;
-    if !matches!(mode, Mode::OnlineDrain) {
+    if matches!(mode, Mode::Present) {
+        let replacement = dir.join(format!("replace-{index:05}.img"));
+        new_image(&replacement, device.capacity)?;
+        fs.sync()?;
+        let durable = fs.txid();
+        let (pool, _) = fs
+            .into_pool()?
+            .replace_present(&device.device_id, replacement.clone())?;
+        fs = Volume::from_pool(pool);
+        fs.unlock(crate::combinations::TEST_KEY)?;
+        images
+            .iter_mut()
+            .filter(|p| **p == device.path)
+            .for_each(|p| *p = replacement.clone());
+        check_members(&fs, images)?;
+        verify(&fs)?;
+        verify_snapshot(&fs, inode, &snapshot, &original)?;
+        fs.sync()?;
+        drop(fs);
+        let mut stale = images.clone();
+        stale.push(device.path.clone());
+        ensure!(certified::open(&stale).is_err(), "replaced member admitted");
+        fs = reopen(images, durable, "present replacement")?;
+    } else if !matches!(mode, Mode::OnlineDrain) {
         let parked = dir.join(format!("parked-{index:05}.img"));
         let durable = fs.txid();
         drop(fs);
@@ -366,6 +438,22 @@ pub fn exercise(
         "evacuation changed live bytes"
     );
     verify_snapshot(&fs, inode, &snapshot, &original)?;
+    if matches!(mode, Mode::Present) {
+        fs.sync()?;
+        let durable = fs.txid();
+        drop(fs);
+        // Grow every member without moving existing bytes; the allocator
+        // must expose the added capacity after a certified transition.
+        for path in images.iter() {
+            let file = OpenOptions::new().write(true).open(path)?;
+            file.set_len(file.metadata()?.len() + 16 * 1024 * 1024)?;
+        }
+        fs = reopen(images, durable, "before capacity growth")?;
+        let grew = fs.transact(|p| p.grow_members_mounted())?;
+        ensure!(grew > 0, "member growth made no space available");
+        verify(&fs)?;
+        verify_snapshot(&fs, inode, &snapshot, &original)?;
+    }
     fs.transact(|p| {
         p.compact_metadata_mounted()?;
         p.reclaim_metadata_mounted()?;

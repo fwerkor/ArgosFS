@@ -149,6 +149,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     if let Some(profile) = config.profile {
         profile.configure(&mut volume_config);
     }
+    let runtime = certified::Runtime::from_config(&volume_config);
     {
         let fs = certified::create(
             &images,
@@ -181,6 +182,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
         files_per_epoch: config.files_per_epoch,
         keep_epochs: config.keep_epochs,
         fault,
+        runtime,
         ready: work_dir.join("worker.ready"),
     };
     Oracle::default().save(&oracle_path)?;
@@ -556,7 +558,8 @@ fn verify_recovery(
             .resolve_path(path, true)
             .with_context(|| format!("resolve committed path {path}"))?;
         let size = fs.attr_inode(ino)?.size;
-        for offset in (0..size).step_by(65536) {
+        let block_size = fs.inspect(|p| Ok(p.fs.block_size()))?;
+        for offset in (0..size).step_by(block_size as usize) {
             if let Some(object) = fs.file_object(ino, offset)? {
                 oracle_objects
                     .entry(object.id)
