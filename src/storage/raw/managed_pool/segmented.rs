@@ -845,6 +845,11 @@ impl ManagedPool {
     /// A missing or fragmented data tail is not itself a fencing condition.
     /// An ambiguous reserve/publication failure still fences the handle.
     pub fn ensure_metadata_headroom(&mut self, pages: u64) -> Result<bool> {
+        // A deferred group is admitted against the current geometry. Its
+        // publication must finish before reclamation or segment expansion.
+        if self.fs.has_pending_metadata() {
+            return Ok(false);
+        }
         if self.uses_block_tree() {
             // Shared block allocation draws metadata blocks dynamically from
             // the pool's unified DataRegion free space; no arena growth needed.
@@ -895,6 +900,25 @@ impl ManagedPool {
         };
         if free >= pages {
             return Ok(false);
+        }
+        // Reclaim eligible retired roots before spending more data space on
+        // metadata segments. Waiting until all data capacity has been taken
+        // leaves too little staging space even for reclamation transactions.
+        if !self.fs.has_pending_metadata() {
+            for _ in 0..4 {
+                match self.fs.maintenance_step() {
+                    Ok(0) | Err(ArgosError::DiskFull { .. }) => break,
+                    Ok(_) => {}
+                    Err(error) => return Err(error),
+                }
+                if self
+                    .fs
+                    .minimum_growth_free_pages()?
+                    .is_some_and(|n| n >= pages)
+                {
+                    return Ok(false);
+                }
+            }
         }
         let max_append = self
             .epoch

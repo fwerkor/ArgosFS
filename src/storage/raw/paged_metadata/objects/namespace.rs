@@ -575,6 +575,13 @@ impl Edit<'_> {
         )
     }
     pub(super) fn ns_release(&mut self, ptr: &NsRef) -> Result<()> {
+        self.ns_release_bounded(ptr, &mut 0)
+    }
+    // Once a retired root passes its generation barrier, release outgoing
+    // edges in the same certified edit. Shared descendants retain their
+    // other references; the previous physical root remains intact.
+    // Bound the descent and enqueue any edges beyond this budget.
+    pub(super) fn ns_release_bounded(&mut self, ptr: &NsRef, budget: &mut usize) -> Result<()> {
         let ledger = self.ns_ledger(ptr)?;
         let refs = ledger
             .refs
@@ -601,9 +608,11 @@ impl Edit<'_> {
         if let NsBody::Branch(children) = &node.body {
             for child in children {
                 if transient {
-                    // This outgoing reference existed only in the
-                    // unpublished overlay, even when the child is old.
+                    // This edge never belonged to a certified parent.
                     self.ns_release(child)?;
+                } else if *budget > 0 {
+                    *budget -= 1;
+                    self.ns_release_bounded(child, budget)?;
                 } else {
                     self.ns_retire(child.clone())?;
                 }

@@ -1810,17 +1810,31 @@ impl ManagedObjectGraph {
         } else {
             None
         };
-        let mut tx = edit::Edit::new(&self.graph.tree)?;
-        let nodes = ObjectGraph::stage_collect_nodes(&mut tx, 32)?;
-        let placements = if let Some(oldest) = oldest {
-            self.stage_collect_placements(&mut tx, oldest, 16)?
-        } else {
-            0
+        let (mut nodes_budget, mut placements_budget) = (32, 16);
+        let mut done = loop {
+            let mut tx = edit::Edit::new(&self.graph.tree)?;
+            let nodes = ObjectGraph::stage_collect_nodes(&mut tx, nodes_budget)?;
+            let placements = if let Some(oldest) = oldest {
+                self.stage_collect_placements(&mut tx, oldest, placements_budget)?
+            } else {
+                0
+            };
+            if nodes + placements == 0 {
+                break 0;
+            }
+            match self.graph.tree.commit(&tx.finish()?) {
+                Ok(_) => break nodes + placements,
+                Err(ArgosError::DiskFull { .. })
+                    if !self.graph.tree.fenced && (nodes_budget > 1 || placements_budget > 1) =>
+                {
+                    // Prepare failed without publication. Retry a smaller edit
+                    // rather than giving up on reclamation at the space limit.
+                    nodes_budget = (nodes_budget / 2).max(1);
+                    placements_budget = (placements_budget / 2).max(1);
+                }
+                Err(error) => return Err(error),
+            }
         };
-        let mut done = nodes + placements;
-        if done != 0 {
-            self.graph.tree.commit(&tx.finish()?)?;
-        }
         if let Some(bt) = self.graph.tree.block_tree_mut() {
             let meta = bt.collect_retired_metadata(16)?;
             self.graph.tree.sync_block_tree_state();

@@ -69,6 +69,8 @@ type InodeChanges = BTreeMap<(String, u64), Option<objects::NamespaceInode>>;
 type InodeMaterializer<K> = fn(&MetadataTree<K>) -> Result<ForegroundChanges<K>>;
 
 struct ForegroundChanges<K: TreeKey> {
+    // Namespace COW removals can retire nodes without deleting physical keys.
+    reclaim: bool,
     changes: TreeChanges<K>,
     discarded: BTreeSet<K>,
     verified: DecodedCache<K>,
@@ -241,6 +243,7 @@ struct PendingUndo<K: TreeKey> {
     bytes: usize,
     inode_bytes: usize,
     ops: usize,
+    reclaim: bool,
     payload_len: usize,
     payload_bytes: usize,
 }
@@ -263,6 +266,7 @@ pub struct MetadataTree<K: TreeKey> {
     pending: TreeChanges<K>,
     pending_bytes: usize,
     pending_ops: usize,
+    pending_reclaim_only: bool,
     pending_inodes: BTreeMap<(String, u64), objects::NamespaceInode>,
     pending_inode_bytes: usize,
     pending_entries: BTreeMap<EntryKey, u64>,
@@ -615,6 +619,7 @@ impl MetadataTree<TypedKey> {
             pending: BTreeMap::new(),
             pending_bytes: 0,
             pending_ops: 0,
+            pending_reclaim_only: false,
             pending_inodes: BTreeMap::new(),
             pending_inode_bytes: 0,
             pending_entries: BTreeMap::new(),
@@ -805,6 +810,7 @@ impl<K: TreeKey> MetadataTree<K> {
             pending: BTreeMap::new(),
             pending_bytes: 0,
             pending_ops: 0,
+            pending_reclaim_only: false,
             pending_inodes: BTreeMap::new(),
             pending_inode_bytes: 0,
             pending_entries: BTreeMap::new(),
@@ -892,6 +898,7 @@ impl<K: TreeKey> MetadataTree<K> {
     #[cfg(test)]
     pub(crate) fn commit_foreground(&mut self, changes: TreeChanges<K>) -> Result<()> {
         self.commit_foreground_edit(ForegroundChanges {
+            reclaim: false,
             changes,
             discarded: BTreeSet::new(),
             verified: DecodedCache::default(),
@@ -1076,6 +1083,7 @@ impl<K: TreeKey> MetadataTree<K> {
             bytes: self.pending_bytes,
             inode_bytes: self.pending_inode_bytes,
             ops: self.pending_ops,
+            reclaim: self.pending_reclaim_only,
             payload_len: self.pending_payloads.len(),
             payload_bytes: self.pending_payload_bytes,
         }
@@ -1121,6 +1129,7 @@ impl<K: TreeKey> MetadataTree<K> {
         self.pending_bytes = undo.bytes;
         self.pending_inode_bytes = undo.inode_bytes;
         self.pending_ops = undo.ops;
+        self.pending_reclaim_only = undo.reclaim;
         self.pending_payloads.truncate(undo.payload_len);
         self.pending_payload_bytes = undo.payload_bytes;
         self.visible_revision = self.visible_revision.wrapping_add(1);
@@ -1134,6 +1143,7 @@ impl<K: TreeKey> MetadataTree<K> {
         payloads: Vec<payload::PendingPayload>,
     ) -> Result<()> {
         let ForegroundChanges {
+            reclaim,
             changes,
             discarded,
             verified,
@@ -1163,7 +1173,7 @@ impl<K: TreeKey> MetadataTree<K> {
                     "unexpected deferred payloads in strict mode".into(),
                 ));
             }
-            self.commit(&changes)?;
+            self.commit_with_snapshot_mode(&changes, None, None, reclaim)?;
             self.admit_verified(verified);
             return Ok(());
         }
@@ -1247,6 +1257,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 .saturating_add(payload.bytes.len());
             self.pending_payloads.push(payload);
         }
+        self.pending_reclaim_only = reclaim && (self.pending_ops == 0 || self.pending_reclaim_only);
         self.pending_ops += 1;
         self.visible_revision = self.visible_revision.wrapping_add(1);
         Ok(())
@@ -1297,7 +1308,10 @@ impl<K: TreeKey> MetadataTree<K> {
                 .materialize_inodes
                 .ok_or_else(|| wire::corrupt("missing inode materializer"))
                 .and_then(|materialize| materialize(self))
-                .and_then(|edit| {
+                .and_then(|mut edit| {
+                    // Materialization is part of the existing group, not a
+                    // separate growth operation.
+                    edit.reclaim = self.pending_reclaim_only;
                     materialized_undo = Some(self.pending_undo(&edit));
                     self.stage_foreground(edit, Vec::new())
                 });
@@ -1322,6 +1336,7 @@ impl<K: TreeKey> MetadataTree<K> {
         let payload_bytes = std::mem::take(&mut self.pending_payload_bytes);
         let pending_bytes = std::mem::take(&mut self.pending_bytes);
         let pending_ops = std::mem::take(&mut self.pending_ops);
+        let reclaim = std::mem::take(&mut self.pending_reclaim_only);
         let visible_cache = std::mem::take(self.decoded_cache.get_mut());
         // A payload verification error is never treated as a metadata-space
         // condition. Only the commit planner can return recoverable DiskFull.
@@ -1347,6 +1362,7 @@ impl<K: TreeKey> MetadataTree<K> {
             self.pending_payload_bytes = payload_bytes;
             self.pending_bytes = pending_bytes;
             self.pending_ops = pending_ops;
+            self.pending_reclaim_only = reclaim;
             *self.decoded_cache.get_mut() = visible_cache;
             if let Some(undo) = materialized_undo {
                 self.restore_pending(undo);
@@ -1356,7 +1372,7 @@ impl<K: TreeKey> MetadataTree<K> {
         }
         self.pending_payload_replay = false;
         let result = match verified {
-            Ok(()) => match self.commit(&changes) {
+            Ok(()) => match self.commit_with_snapshot_mode(&changes, None, None, reclaim) {
                 Err(error @ (ArgosError::DiskFull { .. } | ArgosError::ReadonlyRequired(_)))
                     if !self.fenced =>
                 {
@@ -1365,6 +1381,7 @@ impl<K: TreeKey> MetadataTree<K> {
                     self.pending_payload_bytes = payload_bytes;
                     self.pending_bytes = pending_bytes;
                     self.pending_ops = pending_ops;
+                    self.pending_reclaim_only = reclaim;
                     *self.decoded_cache.get_mut() = visible_cache;
                     if let Some(undo) = materialized_undo {
                         self.restore_pending(undo);

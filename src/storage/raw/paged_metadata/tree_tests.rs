@@ -1503,6 +1503,7 @@ fn deferred_background_enospc_retains_pending_work() {
     // failure must preserve the visible workset rather than fence/discard it.
     tree.stage_foreground(
         ForegroundChanges {
+            reclaim: false,
             changes: TypedChanges::from([
                 (key(2), Some(vec![2])),
                 (key(3), Some(vec![7; 2 * 1024 * 1024])),
@@ -1551,6 +1552,7 @@ fn deferred_entry_workset_undo_restores_accepted_names() {
         length: 512,
     };
     let initial = ForegroundChanges {
+        reclaim: false,
         changes: TypedChanges::new(),
         discarded: BTreeSet::new(),
         verified: DecodedCache::default(),
@@ -1563,6 +1565,7 @@ fn deferred_entry_workset_undo_restores_accepted_names() {
     let bytes = tree.pending_entry_bytes;
     let ops = tree.pending_ops;
     let update = ForegroundChanges {
+        reclaim: false,
         changes: TypedChanges::new(),
         discarded: BTreeSet::new(),
         verified: DecodedCache::default(),
