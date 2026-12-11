@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 pub(crate) const ROOT_RING_SIZE: u64 = ROOT_RING_BYTES;
 const NODE_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const AUTO_RECLAIM_BATCH: usize = 32;
+pub(crate) const AUTO_RECLAIM_BATCH: usize = 512;
 
 fn corrupt(message: impl Into<String>) -> ArgosError {
     ArgosError::CorruptedMetadata(message.into())
@@ -785,6 +785,7 @@ impl BlockTree {
         snapshot: Option<&SnapshotEdit<TypedKey>>,
         reclaim_budget: usize,
         allow_reserve: bool,
+        metrics: &crate::storage::raw::paged_metadata::PerformanceMetrics,
     ) -> Result<CommitReport> {
         self.check_writable()?;
         if changes.keys().any(|k| {
@@ -811,6 +812,7 @@ impl BlockTree {
             0
         };
         let layout = self.write_layout.clone();
+        let prepare_start = std::time::Instant::now();
         let plan = self.plan_commit(
             changes,
             snapshot,
@@ -822,7 +824,11 @@ impl BlockTree {
             self.current.features,
             allow_reserve,
         )?;
-        self.execute_plan(plan)
+        metrics.observe(
+            crate::storage::raw::paged_metadata::CommitPhase::Prepare,
+            prepare_start.elapsed(),
+        );
+        self.execute_plan_with_metrics(plan, Some(metrics))
     }
 
     /// Reclaim up to `budget` eligible retired metadata blocks back into `FREE`.
@@ -851,12 +857,14 @@ impl BlockTree {
         if count == 0 {
             return Ok(0);
         }
-        self.commit(&TreeChanges::new(), None, count, true)?;
+        let noop = crate::storage::raw::paged_metadata::PerformanceMetrics::default();
+        self.commit(&TreeChanges::new(), None, count, true, &noop)?;
         Ok(count)
     }
 
     pub fn rotate(&mut self) -> Result<CommitReport> {
-        self.commit(&TreeChanges::new(), None, 0, true)
+        let noop = crate::storage::raw::paged_metadata::PerformanceMetrics::default();
+        self.commit(&TreeChanges::new(), None, 0, true, &noop)
     }
 
     pub fn enable_sha256_preference(&mut self, prefer: bool) -> Result<CommitReport> {
@@ -1442,7 +1450,33 @@ impl BlockTree {
     }
 
     fn execute_plan(&mut self, plan: PlannedCommit) -> Result<CommitReport> {
+        self.execute_plan_with_metrics(plan, None)
+    }
+
+    fn execute_plan_with_metrics(
+        &mut self,
+        plan: PlannedCommit,
+        metrics: Option<&crate::storage::raw::paged_metadata::PerformanceMetrics>,
+    ) -> Result<CommitReport> {
+        if let Some(m) = metrics {
+            let logical_pages: usize = plan
+                .staged
+                .iter()
+                .map(|(ptr, _)| (ptr.logical_size as usize).div_ceil(4096))
+                .sum();
+            m.add_metadata_body_pages(
+                crate::storage::raw::paged_metadata::MetadataBodyPageKind::Logical,
+                logical_pages,
+            );
+        }
+        let body_start = std::time::Instant::now();
         let blocks_written = Self::persist_staged_blocks(&*self.backend, &plan.staged)?;
+        if let Some(m) = metrics {
+            m.observe(
+                crate::storage::raw::paged_metadata::CommitPhase::Body,
+                body_start.elapsed(),
+            );
+        }
         let old_id = self.current.identity();
         let new_root = plan.root;
         let cert = BlockCert {
@@ -1455,13 +1489,56 @@ impl BlockTree {
         let mut committed_slots = Vec::new();
         let mut ambiguous = BTreeSet::new();
 
-        // Phase 1: publish new root to inactive slot on every available member.
-        for (idx, member) in self.members.iter_mut().enumerate() {
-            let slot = member.next_slot(old_id);
-            match member.write_root(&*self.backend, self.namespace, slot, new_root.clone()) {
+        // Phase 1: publish new root to inactive slot on every available member
+        // in parallel (one parallel flush barrier instead of N serial fsyncs).
+        let backend = &*self.backend;
+        let namespace = self.namespace;
+        let root_start = std::time::Instant::now();
+        let root_results: Vec<(usize, usize, String, Result<()>)> = if self.members.len() <= 1 {
+            self.members
+                .iter_mut()
+                .enumerate()
+                .map(|(idx, member)| {
+                    let slot = member.next_slot(old_id);
+                    let disk = member.arena.disk_id.clone();
+                    let res = member.write_root(backend, namespace, slot, new_root.clone());
+                    (idx, slot, disk, res)
+                })
+                .collect()
+        } else {
+            let root_ref = &new_root;
+            std::thread::scope(|scope| {
+                let handles = self
+                    .members
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(idx, member)| {
+                        let slot = member.next_slot(old_id);
+                        let disk = member.arena.disk_id.clone();
+                        let root_clone = root_ref.clone();
+                        scope.spawn(move || {
+                            let res = member.write_root(backend, namespace, slot, root_clone);
+                            (idx, slot, disk, res)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("block tree root write worker panicked"))
+                    .collect()
+            })
+        };
+        if let Some(m) = metrics {
+            m.observe(
+                crate::storage::raw::paged_metadata::CommitPhase::Root,
+                root_start.elapsed(),
+            );
+        }
+        for (idx, slot, disk, res) in root_results {
+            match res {
                 Ok(()) => {
                     committed.insert(
-                        member.arena.disk_id.clone(),
+                        disk,
                         CommitIo {
                             pages_read: 0,
                             pages_written: blocks_written + 1,
@@ -1470,7 +1547,7 @@ impl BlockTree {
                     committed_slots.push((idx, slot));
                 }
                 Err(err) => {
-                    failures.insert(member.arena.disk_id.clone(), err.to_string());
+                    failures.insert(disk, err.to_string());
                     ambiguous.insert(idx);
                 }
             }
@@ -1484,19 +1561,58 @@ impl BlockTree {
             )));
         }
 
-        // Phase 2: certify new root on quorum.
+        // Phase 2: certify new root on quorum in parallel.
+        let slot_by_idx: BTreeMap<usize, usize> = committed_slots.into_iter().collect();
+        let cert_start = std::time::Instant::now();
+        let cert_results: Vec<(String, Result<()>)> = if slot_by_idx.len() <= 1 {
+            self.members
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(idx, member)| {
+                    let slot = *slot_by_idx.get(&idx)?;
+                    let disk = member.arena.disk_id.clone();
+                    let res = member.write_cert(backend, namespace, slot, cert);
+                    Some((disk, res))
+                })
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles = self
+                    .members
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(idx, member)| {
+                        let slot = *slot_by_idx.get(&idx)?;
+                        let disk = member.arena.disk_id.clone();
+                        Some(scope.spawn(move || {
+                            let res = member.write_cert(backend, namespace, slot, cert);
+                            (disk, res)
+                        }))
+                    })
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("block tree cert write worker panicked"))
+                    .collect()
+            })
+        };
+        if let Some(m) = metrics {
+            m.observe(
+                crate::storage::raw::paged_metadata::CommitPhase::Certificate,
+                cert_start.elapsed(),
+            );
+        }
         let mut certified = 0usize;
-        for &(idx, slot) in &committed_slots {
-            let member = &mut self.members[idx];
-            match member.write_cert(&*self.backend, self.namespace, slot, cert) {
+        for (disk, res) in cert_results {
+            match res {
                 Ok(()) => {
                     certified += 1;
-                    if let Some(io) = committed.get_mut(&member.arena.disk_id) {
+                    if let Some(io) = committed.get_mut(&disk) {
                         io.pages_written += 1;
                     }
                 }
                 Err(err) => {
-                    failures.insert(member.arena.disk_id.clone(), err.to_string());
+                    failures.insert(disk, err.to_string());
                 }
             }
         }
@@ -2292,14 +2408,16 @@ impl<'a> TreeBuilder<'a> {
         self.next_block_id = block_id
             .checked_add(1)
             .ok_or_else(|| corrupt("metadata block ID exhausted"))?;
+        let dry_run = self.reserved_extents.is_none() && self.slab_alloc.is_none();
         let (logical_bytes, logical_digest) = node.encode(self.layout.digest_alg)?;
-        let encoded = ptr::encode_block(
+        let encoded = ptr::encode_block_mode(
             &logical_bytes,
             logical_digest,
             block_id,
             self.txid,
             self.layout,
             &self.tree.pool,
+            dry_run,
         )?;
         let ext_len = encoded.extent_len();
         let idx = self.needed_lens.len();

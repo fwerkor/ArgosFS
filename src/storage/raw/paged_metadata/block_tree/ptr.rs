@@ -475,6 +475,29 @@ pub fn encode_block(
     layout: &BlockWriteLayout,
     pool: &[u8; 16],
 ) -> Result<EncodedBlock> {
+    encode_block_mode(
+        logical_bytes,
+        logical_digest,
+        block_id,
+        birth_txid,
+        layout,
+        pool,
+        false,
+    )
+}
+
+/// Same as `encode_block`, except when `dry_run` is true (sizing pass before
+/// physical extents are reserved) skip Reed-Solomon parity generation and
+/// per-shard hashing while computing the exact `shard_size` and `extent_len`.
+pub fn encode_block_mode(
+    logical_bytes: &[u8],
+    logical_digest: [u8; 32],
+    block_id: u64,
+    birth_txid: u64,
+    layout: &BlockWriteLayout,
+    pool: &[u8; 16],
+    dry_run: bool,
+) -> Result<EncodedBlock> {
     layout.validate()?;
     if logical_bytes.is_empty() || logical_bytes.len() > MAX_BLOCK_PAYLOAD {
         return Err(invalid("metadata block payload out of bounds"));
@@ -507,20 +530,25 @@ pub fn encode_block(
     let k = layout.k;
     let m = layout.m;
     let shard_size = encoded.len().div_ceil(k);
-    let shards = if k == 1 && m == 0 {
-        vec![encoded]
+    let (shards, shard_digests) = if dry_run {
+        (vec![Vec::new(); k + m], vec![[0u8; 32]; k + m])
     } else {
-        encoded.resize(shard_size * k, 0);
-        let data_shards = encoded
-            .chunks_exact(shard_size)
-            .map(<[u8]>::to_vec)
+        let shards = if k == 1 && m == 0 {
+            vec![encoded]
+        } else {
+            encoded.resize(shard_size * k, 0);
+            let data_shards = encoded
+                .chunks_exact(shard_size)
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>();
+            RsCodec::new(k, m)?.encode(&data_shards)?
+        };
+        let shard_digests = shards
+            .iter()
+            .map(|s| layout.digest_alg.digest(s))
             .collect::<Vec<_>>();
-        RsCodec::new(k, m)?.encode(&data_shards)?
+        (shards, shard_digests)
     };
-    let shard_digests = shards
-        .iter()
-        .map(|s| layout.digest_alg.digest(s))
-        .collect::<Vec<_>>();
     Ok(EncodedBlock {
         block_id,
         birth_txid,
