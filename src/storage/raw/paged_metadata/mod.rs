@@ -964,8 +964,10 @@ impl<K: TreeKey> MetadataTree<K> {
             );
         let (roomy, headroom_pages) = if self.block_tree.is_some() {
             // Shared-allocation block trees allocate from the whole pool's
-            // shared free space rather than a fixed per-member metadata arena.
-            (true, 16_384u64)
+            // shared free space rather than a fixed per-member metadata arena;
+            // use a generous headroom estimate so deferred write batches match
+            // large-arena pools instead of draining every few MiB.
+            (true, 1_048_576u64)
         } else {
             let roomy = self
                 .members
@@ -1441,6 +1443,7 @@ impl<K: TreeKey> MetadataTree<K> {
                 typed_snapshot.as_ref(),
                 reclaim_budget,
                 allow_meta_reserve,
+                &self.metrics,
             );
             self.fenced = bt.fenced();
             let report = result?;
