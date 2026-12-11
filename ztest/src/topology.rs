@@ -142,6 +142,7 @@ pub struct Plan {
     pub mode: Option<Mode>,
     pub cut: Option<u64>,
     pub media_faults: bool,
+    pub heterogeneous: bool,
 }
 
 pub fn exercise(
@@ -157,6 +158,7 @@ pub fn exercise(
         mode,
         cut,
         media_faults,
+        heterogeneous,
     } = plan;
     let mode = mode.unwrap_or(Mode::Missing);
     check_members(&fs, images)?;
@@ -183,7 +185,14 @@ pub fn exercise(
         ))
     })?;
     let added = dir.join(format!("grow-{index:05}.img"));
-    new_image(&added, size)?;
+    new_image(
+        &added,
+        if heterogeneous {
+            crate::geometry::larger_member(size, seed)
+        } else {
+            size
+        },
+    )?;
     fs.transact(|p| {
         p.reconfigure_mounted(
             std::slice::from_ref(&added),
@@ -334,7 +343,14 @@ pub fn exercise(
     })?;
     if matches!(mode, Mode::Present) {
         let replacement = dir.join(format!("replace-{index:05}.img"));
-        new_image(&replacement, device.capacity)?;
+        new_image(
+            &replacement,
+            if heterogeneous {
+                crate::geometry::larger_member(device.capacity, seed)
+            } else {
+                device.capacity
+            },
+        )?;
         fs.sync()?;
         let durable = fs.txid();
         let (pool, _) = fs
@@ -406,7 +422,14 @@ pub fn exercise(
             fs = reopen(&available, durable, "second departure")?;
         }
         let replacement = dir.join(format!("replace-{index:05}.img"));
-        new_image(&replacement, device.capacity)?;
+        new_image(
+            &replacement,
+            if heterogeneous {
+                crate::geometry::larger_member(device.capacity, seed)
+            } else {
+                device.capacity
+            },
+        )?;
         fs = certified::replace_missing(fs, &device.device_id, replacement.clone())?;
         images
             .iter_mut()
@@ -442,9 +465,13 @@ pub fn exercise(
         fs.sync()?;
         let durable = fs.txid();
         drop(fs);
-        // Grow every member without moving existing bytes; the allocator
-        // must expose the added capacity after a certified transition.
-        for path in images.iter() {
+        // Grow only one member in heterogeneous rounds (all in legacy rounds).
+        // The allocator must expose the added capacity after publication.
+        let selected = (seed % images.len() as u64) as usize;
+        for (i, path) in images.iter().enumerate() {
+            if heterogeneous && i != selected {
+                continue;
+            }
             let file = OpenOptions::new().write(true).open(path)?;
             file.set_len(file.metadata()?.len() + 16 * 1024 * 1024)?;
         }

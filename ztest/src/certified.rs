@@ -81,11 +81,22 @@ pub fn create(
     label: &str,
     format: MetadataFormat,
 ) -> Result<Volume> {
+    let sizes = vec![size; images.len()];
+    create_sized(images, config, &sizes, label, format)
+}
+
+pub fn create_sized(
+    images: &[PathBuf],
+    config: VolumeConfig,
+    sizes: &[u64],
+    label: &str,
+    format: MetadataFormat,
+) -> Result<Volume> {
     ensure!(
-        images.len() == config.k + config.m,
+        images.len() == config.k + config.m && images.len() == sizes.len(),
         "certified layout must use every member"
     );
-    for path in images {
+    for (path, &size) in images.iter().zip(sizes) {
         OpenOptions::new()
             .create_new(true)
             .write(true)

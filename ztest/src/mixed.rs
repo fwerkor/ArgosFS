@@ -3,6 +3,7 @@
 //! conflicting writes is nondeterministic.
 use crate::certified::{self, verify_clean, MetadataFormat};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats};
+use crate::geometry::{Geometry, GeometryMode};
 use anyhow::{ensure, Result};
 use argosfs::storage::backend::StorageBackend;
 use argosfs::{ArgosError, BackendKind, Compression, StorageTier, Volume, VolumeConfig};
@@ -34,15 +35,6 @@ fn config(k: usize, m: usize) -> VolumeConfig {
         l2_cache_bytes: 2 * 1024 * 1024,
         ..VolumeConfig::default()
     }
-}
-
-fn create(
-    images: &[PathBuf],
-    cfg: VolumeConfig,
-    size: u64,
-    format: MetadataFormat,
-) -> Result<Volume> {
-    certified::create(images, cfg, size, "ztest-mixed", format)
 }
 
 fn absent(fs: &Volume, path: &str) -> Result<()> {
@@ -303,12 +295,22 @@ fn reopen_check(fs: Volume, images: &[PathBuf], sentinel: &[u8], shared: &[u8]) 
     Ok(recovered)
 }
 
-fn mixed_pool(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> Result<()> {
+fn mixed_pool(
+    dir: &Path,
+    seed: u64,
+    rounds: usize,
+    format: MetadataFormat,
+    geometry: &Geometry,
+    heterogeneous: bool,
+) -> Result<()> {
     fs::create_dir(dir)?;
-    let mut images: Vec<_> = (0..5).map(|i| dir.join(format!("disk{i}.img"))).collect();
-    let cfg = config(3, 2);
+    let mut images: Vec<_> = (0..geometry.image_sizes.len())
+        .map(|i| dir.join(format!("disk{i}.img")))
+        .collect();
+    let cfg = config(geometry.k, geometry.m);
     let runtime = certified::Runtime::from_config(&cfg);
-    let mut fs = create(&images, cfg, 2 * 1024 * 1024 * 1024, format)?;
+    let mut fs =
+        certified::create_sized(&images, cfg, &geometry.image_sizes, "ztest-mixed", format)?;
     runtime.apply(&fs, dir)?;
     let sentinel = bytes(seed, 96 * 1024);
     fs.write_file("/sentinel", &sentinel, 0o644)?;
@@ -417,6 +419,7 @@ fn mixed_pool(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> R
                 mode: Some(crate::topology::Mode::round(round)),
                 cut: Some(2 + round as u64 % 4),
                 media_faults: false,
+                heterogeneous,
             },
             verify,
         )?;
@@ -536,14 +539,19 @@ fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     Ok(())
 }
 
-fn full(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
+fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> Result<()> {
     fs::create_dir(dir)?;
     let images: Vec<_> = (0..2).map(|i| dir.join(format!("disk{i}.img"))).collect();
     let mut cfg = config(1, 1);
     cfg.compression = Compression::None;
     cfg.chunk_size = 262144;
     let runtime = certified::Runtime::from_config(&cfg);
-    let fs = create(&images, cfg, 32 * 1024 * 1024, format)?;
+    let sizes = if heterogeneous {
+        [32 * 1024 * 1024, 128 * 1024 * 1024]
+    } else {
+        [32 * 1024 * 1024; 2]
+    };
+    let fs = certified::create_sized(&images, cfg, &sizes, "ztest-mixed", format)?;
     runtime.apply(&fs, dir)?;
     let payload = bytes(seed, 1024 * 1024);
     let mut count = 0;
@@ -564,6 +572,16 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
         }
     }
     ensure!(count > 0 && count < 64, "space exhaustion was not reached");
+    if heterogeneous {
+        let usage = fs.inspect(|p| p.fs.capacity_usage())?;
+        // A full-width mirror cannot allocate another MiB if its smaller
+        // member lacks space, even when its larger member has plenty left.
+        ensure!(
+            usage.iter().any(|d| d.free < payload.len() as u64)
+                && usage.iter().any(|d| d.free >= 16 * 1024 * 1024),
+            "expected asymmetric data-space exhaustion: {usage:?}"
+        );
+    }
     for i in 0..count {
         ensure!(
             fs.read_file(format!("/fill-{i}"), false)? == payload,
@@ -603,13 +621,34 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     Ok(())
 }
 
-pub fn run(dir: &Path, seed: u64, rounds: usize, format: MetadataFormat) -> Result<()> {
+pub fn run(
+    dir: &Path,
+    seed: u64,
+    rounds: usize,
+    format: MetadataFormat,
+    mode: Option<GeometryMode>,
+) -> Result<()> {
     ensure!(rounds > 0 && rounds <= 32, "rounds must be in 1..=32");
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
-    mixed_pool(&dir.join("mixed"), seed, rounds, format)?;
+    let geometry = mode
+        .map(|mode| Geometry::generate(seed, mode))
+        .unwrap_or_else(|| Geometry::uniform(3, 2, 2 * 1024 * 1024 * 1024));
+    geometry.validate()?;
+    fs::write(
+        dir.join("geometry.json"),
+        serde_json::to_vec_pretty(&geometry)?,
+    )?;
+    mixed_pool(
+        &dir.join("mixed"),
+        seed,
+        rounds,
+        format,
+        &geometry,
+        mode.is_some(),
+    )?;
     tiering(&dir.join("tiers"), seed, format)?;
-    full(&dir.join("full"), seed, format)?;
+    full(&dir.join("full"), seed, format, mode.is_some())?;
     println!("ztest mixed: {rounds} rounds, seed={seed}");
     Ok(())
 }

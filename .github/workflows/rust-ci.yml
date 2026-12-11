@@ -170,7 +170,7 @@ jobs:
           cargo clippy --manifest-path ztest/Cargo.toml --locked --all-targets -- -D warnings
           cargo test --manifest-path ztest/Cargo.toml --locked
           cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 356 --cycles 2 --duration-secs 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
-          cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 357 --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
+          cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 357 --geometry wide --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
 
       - name: Check strict ztest model and interrupted recovery
         run: |
@@ -179,9 +179,9 @@ jobs:
           root="$RUNNER_TEMP/ztest-extended"
           mkdir -p "$root"
           "$bin" model --work-dir "$root/model-357" --seed 357 --operations 32 --topology
-          "$bin" model --work-dir "$root/model-356" --seed 356 --operations 32 --topology
+          "$bin" model --work-dir "$root/model-356" --seed 356 --operations 32 --topology --geometry compact
           "$bin" model --work-dir "$root/replay" --replay "$root/model-356/trace.json"
-          "$bin" mixed --work-dir "$root/mixed-357" --seed 357 --rounds 1
+          "$bin" mixed --work-dir "$root/mixed-357" --seed 357 --rounds 1 --geometry wide
           "$bin" mixed --work-dir "$root/mixed-356" --seed 356 --rounds 1
           "$bin" sweep --work-dir "$root/sweep-other" --operations delete,overwrite
           "$bin" sweep --work-dir "$root/sweep" --operations rename,range

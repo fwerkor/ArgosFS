@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use argosfs_ztest::certified::MetadataFormat;
 use argosfs_ztest::fault::FaultConfig;
+use argosfs_ztest::geometry::{Geometry, GeometryMode};
 use argosfs_ztest::supervisor::{run, RunConfig};
 use argosfs_ztest::workload::{run_worker, WorkerConfig};
 use clap::{Parser, Subcommand};
@@ -68,6 +69,9 @@ struct RunArgs {
     m: usize,
     #[arg(long, default_value = "64MiB", value_parser = parse_bytes)]
     image_size: u64,
+    /// Seeded heterogeneous disk sizes and stripe widths, independent of the feature profile.
+    #[arg(long, value_enum, conflicts_with_all = ["devices", "k", "m", "image_size"])]
+    geometry: Option<GeometryMode>,
     #[arg(long, default_value_t = 32 * 1024)]
     chunk_size: usize,
     #[arg(long, default_value_t = 4)]
@@ -188,6 +192,9 @@ struct ModelArgs {
     directory_entries: usize,
     #[arg(long)]
     replay: Option<PathBuf>,
+    /// Record seed-derived heterogeneous geometry in the model trace.
+    #[arg(long, value_enum, conflicts_with = "replay")]
+    geometry: Option<GeometryMode>,
     #[arg(long)]
     minimize: bool,
 }
@@ -202,6 +209,9 @@ struct MixedArgs {
     seed: u64,
     #[arg(long, default_value_t = 2)]
     rounds: usize,
+    /// Seed-derived heterogeneous geometry for the concurrent pool.
+    #[arg(long, value_enum)]
+    geometry: Option<GeometryMode>,
 }
 
 #[derive(Parser)]
@@ -237,9 +247,13 @@ fn dispatch() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
         }
-        Command::Mixed(args) => {
-            argosfs_ztest::mixed::run(&args.work_dir, args.seed, args.rounds, args.metadata_format)
-        }
+        Command::Mixed(args) => argosfs_ztest::mixed::run(
+            &args.work_dir,
+            args.seed,
+            args.rounds,
+            args.metadata_format,
+            args.geometry,
+        ),
         Command::Sweep(args) => {
             use argosfs_ztest::atomic::Mutation;
             let ops = if args.operations.is_empty() {
@@ -273,6 +287,9 @@ fn dispatch() -> Result<()> {
                 );
                 trace.topology_faults = args.topology_faults;
                 trace.metadata_format = args.metadata_format;
+                trace.geometry = args
+                    .geometry
+                    .map(|mode| Geometry::generate(args.seed, mode));
                 if let Some(profile) = args.profile {
                     let mut trace = trace.with_profile(profile, args.topology);
                     trace.directory_entries = args.directory_entries;
@@ -389,6 +406,7 @@ fn run_config(args: RunArgs) -> Result<RunConfig> {
         k: geometry.k,
         m: geometry.m,
         image_size: args.image_size,
+        geometry: args.geometry,
         chunk_size: geometry.chunk_size,
         threads: args.threads,
         max_file_bytes: args.max_file_bytes,
