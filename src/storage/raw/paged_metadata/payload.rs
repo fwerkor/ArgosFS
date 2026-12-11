@@ -104,6 +104,36 @@ fn read_back_sorted(
     Ok(())
 }
 
+/// A raw EIO is not proof of a member outage: require an independent
+/// failed read before treating an unpublished payload failure as retryable.
+pub(super) fn classify_member_error(
+    backend: &dyn StorageBackend,
+    disk: &String,
+    error: ArgosError,
+) -> ArgosError {
+    if matches!(error, ArgosError::Io(_)) && error.is_fatal_device_error() {
+        let offset = crate::storage::raw::format::PRIMARY_SUPERBLOCK_OFFSET;
+        let _ = backend.drop_cache(disk, offset, 4096);
+        if backend
+            .read_at(disk, offset, &mut [0; 4096])
+            .is_err_and(|probe| probe.is_fatal_device_error())
+        {
+            return ArgosError::DeviceFailed {
+                disk_id: disk.clone(),
+                reason: error.to_string(),
+            };
+        }
+    }
+    error
+}
+
+pub(super) fn member_unavailable(error: &ArgosError) -> bool {
+    matches!(
+        error,
+        ArgosError::DeviceFailed { .. } | ArgosError::MissingDevice(_)
+    )
+}
+
 /// Verify the dirty payload of one deferred group.
 ///
 /// `every` follows the same policy as the write path: the first extent on
@@ -115,6 +145,7 @@ pub(super) fn verify_pending(
     backend: &dyn StorageBackend,
     payloads: &[PendingPayload],
     every: usize,
+    replay: bool,
 ) -> Result<()> {
     let mut batches = BTreeMap::<&String, Vec<(u64, u64, &[u8])>>::new();
     for p in payloads {
@@ -124,11 +155,24 @@ pub(super) fn verify_pending(
             .push((p.offset, p.length, &p.bytes));
     }
     let persist = |disk: &String, batch: &[(u64, u64, &[u8])]| {
-        if every == 0 {
-            backend.flush_device(disk)
-        } else {
-            verify_batch_sampled(backend, disk, batch, every)
-        }
+        let result = (|| {
+            if replay {
+                // A failed buffered flush may have discarded dirty pages and
+                // a later flush alone may succeed. Reissue the retained bytes
+                // to the still-private extents and verify them before publishing.
+                let writes = batch
+                    .iter()
+                    .map(|(offset, _, data)| (*offset, *data))
+                    .collect::<Vec<_>>();
+                backend.write_shard_batch(disk, &writes)?;
+                verify_batch(backend, disk, batch)
+            } else if every == 0 {
+                backend.flush_device(disk)
+            } else {
+                verify_batch_sampled(backend, disk, batch, every)
+            }
+        })();
+        result.map_err(|error| classify_member_error(backend, disk, error))
     };
     if batches.len() <= 1 {
         for (disk, batch) in batches {
@@ -147,7 +191,12 @@ pub(super) fn verify_pending(
                 Err(ArgosError::Message("managed data verifier panicked".into()))
             });
             if let Err(e) = result {
-                first.get_or_insert(e);
+                if first
+                    .as_ref()
+                    .is_none_or(|previous| member_unavailable(previous) && !member_unavailable(&e))
+                {
+                    first = Some(e);
+                }
             }
         }
         first.map_or(Ok(()), Err)

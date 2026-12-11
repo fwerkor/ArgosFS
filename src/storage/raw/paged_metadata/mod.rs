@@ -271,6 +271,8 @@ pub struct MetadataTree<K: TreeKey> {
     materialize_inodes: Option<InodeMaterializer<K>>,
     pending_payloads: Vec<payload::PendingPayload>,
     pending_payload_bytes: usize,
+    // A pre-publication device outage requires replay, not just another flush.
+    pending_payload_replay: bool,
     deferred: bool,
     /// Readback stride for a drained deferred payload group. Set by the
     /// caller that owns the write-verification policy.
@@ -621,6 +623,7 @@ impl MetadataTree<TypedKey> {
             materialize_inodes: None,
             pending_payloads: Vec::new(),
             pending_payload_bytes: 0,
+            pending_payload_replay: false,
             deferred: false,
             drain_verify_every: 1,
             runtime_cache: false,
@@ -810,6 +813,7 @@ impl<K: TreeKey> MetadataTree<K> {
             materialize_inodes: None,
             pending_payloads: Vec::new(),
             pending_payload_bytes: 0,
+            pending_payload_replay: false,
             deferred: false,
             drain_verify_every: 1,
             runtime_cache: false,
@@ -1030,10 +1034,13 @@ impl<K: TreeKey> MetadataTree<K> {
         let undo = self.pending_undo(&edit);
         self.stage_foreground(edit, payloads)?;
         let result = self.flush_pending();
-        if matches!(
-            result,
-            Err(ArgosError::DiskFull { .. } | ArgosError::ReadonlyRequired(_))
-        ) && !self.fenced
+        if !self.fenced
+            && (matches!(
+                result,
+                Err(ArgosError::DiskFull { .. } | ArgosError::ReadonlyRequired(_))
+            ) || result.as_ref().is_err_and(|error| {
+                self.pending_payload_replay && payload::member_unavailable(error)
+            }))
         {
             // The newly submitted operation was not acknowledged. Keep the
             // previously accepted overlay, including its staged payloads.
@@ -1323,9 +1330,31 @@ impl<K: TreeKey> MetadataTree<K> {
         let verify_start = Instant::now();
         // Certify the referencing metadata only after every affected payload
         // member has flushed, even when foreground readback is disabled.
-        let verified = payload::verify_pending(&*self.backend, &payloads, self.drain_verify_every);
+        let verified = payload::verify_pending(
+            &*self.backend,
+            &payloads,
+            self.drain_verify_every,
+            self.pending_payload_replay,
+        );
         self.metrics
             .observe(CommitPhase::PayloadVerify, verify_start.elapsed());
+        // Only a positively identified member outage before metadata
+        // publication is retryable. Retain the visible group, so reads of
+        // previously certified or acknowledged data do not become fenced.
+        if verified.as_ref().is_err_and(payload::member_unavailable) {
+            self.pending = changes;
+            self.pending_payloads = payloads;
+            self.pending_payload_bytes = payload_bytes;
+            self.pending_bytes = pending_bytes;
+            self.pending_ops = pending_ops;
+            *self.decoded_cache.get_mut() = visible_cache;
+            if let Some(undo) = materialized_undo {
+                self.restore_pending(undo);
+            }
+            self.pending_payload_replay = true;
+            return verified;
+        }
+        self.pending_payload_replay = false;
         let result = match verified {
             Ok(()) => match self.commit(&changes) {
                 Err(error @ (ArgosError::DiskFull { .. } | ArgosError::ReadonlyRequired(_)))
