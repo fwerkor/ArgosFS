@@ -656,6 +656,12 @@ impl Scheduler {
                 }
                 return Ok(());
             }
+            if progress.repair_original && !self.healthy {
+                // A repair_original scrub requires every original member to be
+                // online; pause stepping it while degraded so it does not spam
+                // failed repair attempts against an offline member.
+                return Ok(());
+            }
             let repairs = progress.repair_layout.is_some() || progress.repair_original;
             let budget = if repairs { write_budget } else { read_budget };
             if budget != 0 {
@@ -838,6 +844,74 @@ mod tests {
             }
         }
         assert!(state.fs.scrub_progress().unwrap().unwrap().complete);
+    }
+
+    #[test]
+    fn degraded_mount_pauses_active_repair_original_scrub() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("m{i}.img"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(64 * 1024 * 1024)
+                    .unwrap();
+                path
+            })
+            .collect();
+        let mut pool = ManagedPool::format_block_tree(
+            BackendKind::LoopBlock,
+            &paths,
+            2,
+            1,
+            "degraded-scrub-pause",
+            65536,
+        )
+        .unwrap();
+        let ino = pool
+            .fs
+            .create("live", 1, b"data.bin", NamespaceKind::File, 0o644, 0, 0)
+            .unwrap();
+        pool.fs
+            .write_at("live", ino, 0, &vec![0x5a; 16384], &pool.layout)
+            .unwrap();
+        pool.fs.sync().unwrap();
+        // Start a repair_original scrub while healthy (as Autopilot does),
+        // leaving it incomplete before a member goes offline.
+        let started = pool.fs.start_scrub_original().unwrap();
+        assert!(started.repair_original && !started.complete);
+        drop(pool);
+
+        let degraded = ManagedPool::open(BackendKind::LoopBlock, &paths[..2], true).unwrap();
+        let mut layout = degraded.layout.clone();
+        layout.data_shards = 2;
+        layout.parity_shards = 0;
+        layout.devices = degraded.available.clone();
+        let mount = ManagedWritable::new_inner(
+            MountedFilesystem::Pool(Box::new(degraded)),
+            "live".into(),
+            layout,
+        )
+        .unwrap();
+        let mut policy = AutopilotPolicy::default();
+        policy.scrub.interval_seconds = Some(SCRUB_INTERVAL);
+        policy.background_io.max_read_mib_s = Some(10.0);
+        policy.background_io.max_write_mib_s = Some(10.0);
+        let mut scheduler = Scheduler::new(policy);
+        let now = Instant::now() + OBSERVE_INTERVAL;
+        scheduler.io = IoCredits::new(now);
+        let mut state = mount.state.write();
+        for second in 0..10 {
+            scheduler
+                .tick(&mut state, now + Duration::from_secs(second))
+                .unwrap();
+        }
+        let progress = state.fs.scrub_progress().unwrap().unwrap();
+        assert!(!progress.complete);
+        assert!(!progress.halted);
+        assert_eq!(progress.damaged, 0);
+        assert_eq!(progress.failed, 0);
+        assert_eq!(progress.scanned, 0);
     }
 
     #[test]
