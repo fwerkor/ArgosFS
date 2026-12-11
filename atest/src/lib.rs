@@ -1,4 +1,4 @@
-//! Support library for the ArgosFS ztest harness.
+//! Support library for the ArgosFS atest harness.
 //!
 //! The crate is intentionally outside the main Cargo workspace so it can be
 //! split into its own package or repository without touching ArgosFS internals.

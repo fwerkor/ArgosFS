@@ -6,28 +6,28 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(feature = "ztest-clock")]
-static ZTEST_CLOCK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+#[cfg(feature = "atest-clock")]
+static ATEST_CLOCK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
-/// Set the logical wall clock in a disposable, single-operation ztest worker.
+/// Set the logical wall clock in a disposable, single-operation atest worker.
 /// Normal builds have no override; even opt-in builds use the real clock
 /// unless the worker explicitly calls this function before mounting.
-#[cfg(feature = "ztest-clock")]
+#[cfg(feature = "atest-clock")]
 #[doc(hidden)]
-pub fn set_ztest_clock(seconds: u64) {
-    ZTEST_CLOCK
+pub fn set_atest_clock(seconds: u64) {
+    ATEST_CLOCK
         .set(seconds)
-        .expect("ztest clock already initialized");
+        .expect("atest clock already initialized");
 }
 
-#[cfg(feature = "ztest-clock")]
-pub(crate) fn ztest_clock() -> Option<u64> {
-    ZTEST_CLOCK.get().copied()
+#[cfg(feature = "atest-clock")]
+pub(crate) fn atest_clock() -> Option<u64> {
+    ATEST_CLOCK.get().copied()
 }
 
 pub fn now_f64() -> f64 {
-    #[cfg(feature = "ztest-clock")]
-    if let Some(seconds) = ZTEST_CLOCK.get() {
+    #[cfg(feature = "atest-clock")]
+    if let Some(seconds) = ATEST_CLOCK.get() {
         return *seconds as f64;
     }
     SystemTime::now()

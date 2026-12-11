@@ -147,10 +147,10 @@ pub fn run_worker(config: WorkerConfig) -> Result<()> {
     let committer_oracle = config.oracle.clone();
     let committer_config = config.clone();
     std::thread::Builder::new()
-        .name("ztest-committer".to_string())
+        .name("atest-committer".to_string())
         .spawn(move || {
             if let Err(err) = committed_loop(committer_fs, committer_oracle, committer_config) {
-                eprintln!("ztest committer failed: {err:#}");
+                eprintln!("atest committer failed: {err:#}");
                 std::process::abort();
             }
         })?;
@@ -160,7 +160,7 @@ pub fn run_worker(config: WorkerConfig) -> Result<()> {
         let config = config.clone();
         let stats = stats.clone();
         std::thread::Builder::new()
-            .name(format!("ztest-chaos-{thread_index}"))
+            .name(format!("atest-chaos-{thread_index}"))
             .spawn(move || chaos_loop(fs, config, thread_index, stats))?;
     }
 
@@ -214,7 +214,7 @@ fn committed_loop(fs: Volume, oracle_path: PathBuf, config: WorkerConfig) -> Res
                 }
             }
             Err(err) => {
-                eprintln!("ztest: epoch {epoch} not published: {err:#}");
+                eprintln!("atest: epoch {epoch} not published: {err:#}");
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
@@ -312,7 +312,7 @@ fn chaos_loop(fs: Volume, config: WorkerConfig, thread_index: usize, stats: Arc<
                         }
                         result => {
                             eprintln!(
-                                "ztest: ambiguous scratch result for {path}: {}",
+                                "atest: ambiguous scratch result for {path}: {}",
                                 if result.is_ok() {
                                     "content mismatch"
                                 } else {

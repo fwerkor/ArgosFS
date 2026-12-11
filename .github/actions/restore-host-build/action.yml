@@ -5,7 +5,7 @@ inputs:
     description: Architecture of the producer
     required: true
   profile:
-    description: Cargo profile or ztest
+    description: Cargo profile or atest
     required: true
   lib-tests:
     description: Also restore the matching library test executable
@@ -22,8 +22,8 @@ runs:
         PROFILE: ${{ inputs.profile }}
       run: |
         tar -xzf "$RUNNER_TEMP/ci-host-$PROFILE/host-build.tar.gz" -C "$GITHUB_WORKSPACE"
-        if [[ "$PROFILE" == ztest ]]; then
-          test -x ztest/target/release/argosfs-ztest
+        if [[ "$PROFILE" == atest ]]; then
+          test -x atest/target/release/atest
         else
           test -x "target/$PROFILE/argosfs"
         fi

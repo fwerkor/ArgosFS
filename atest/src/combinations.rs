@@ -10,12 +10,12 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Barrier;
 
-pub const TEST_KEY: &str = "ztest-disposable-pool-key";
+pub const TEST_KEY: &str = "atest-disposable-pool-key";
 const DIR: &str = "/features";
 const A: &str = "/features/a";
 const B: &str = "/features/b";
 const LIMIT: u64 = 128 * 1024;
-const XATTR: &str = "user.ztest";
+const XATTR: &str = "user.atest";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -148,7 +148,7 @@ pub fn capacity(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
         ..Default::default()
     };
     let runtime = certified::Runtime::from_config(&config);
-    let fs = certified::create(&images, config, 32 * 1024 * 1024, "ztest-capacity", format)?;
+    let fs = certified::create(&images, config, 32 * 1024 * 1024, "atest-capacity", format)?;
     runtime.apply(&fs, dir)?;
     let payload = bytes(seed, 512 * 1024);
     let mut names = Vec::new();
@@ -257,7 +257,7 @@ pub fn capacity(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     );
     certified::verify_clean(&fs)?;
     eprintln!(
-        "ztest capacity: {} committed files before ENOSPC, space reuse verified",
+        "atest capacity: {} committed files before ENOSPC, space reuse verified",
         committed_count
     );
     Ok(())

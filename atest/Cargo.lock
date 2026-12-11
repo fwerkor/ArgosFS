@@ -107,7 +107,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "argosfs-ztest"
+name = "argosfs-atest"
 version = "0.1.0"
 dependencies = [
  "anyhow",

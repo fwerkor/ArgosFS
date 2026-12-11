@@ -5,7 +5,7 @@
 The workflow is Actions → **Release** → **Run workflow**, on **main**.
 The workflow automatically reads Cargo.toml's version and derives its vX.Y.Z tag. It
 intentionally does **not** change project versions: update Cargo.toml and
-Cargo.lock (including the fuzz and ztest lockfiles) in a reviewed PR before shipping a new version. Enable **Publish AUR source and binary packages** only when the AUR account is ready.
+Cargo.lock (including the fuzz and atest lockfiles) in a reviewed PR before shipping a new version. Enable **Publish AUR source and binary packages** only when the AUR account is ready.
 
 Each run enforces the following order:
 

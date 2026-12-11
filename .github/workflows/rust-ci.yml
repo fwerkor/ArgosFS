@@ -164,19 +164,19 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-      - name: Check standalone ztest harness
+      - name: Check standalone atest harness
         run: |
-          cargo fmt --manifest-path ztest/Cargo.toml -- --check
-          cargo clippy --manifest-path ztest/Cargo.toml --locked --all-targets -- -D warnings
-          cargo test --manifest-path ztest/Cargo.toml --locked
-          cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 356 --cycles 2 --duration-secs 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
-          cargo run --manifest-path ztest/Cargo.toml --locked -- run --seed 357 --geometry wide --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
+          cargo fmt --manifest-path atest/Cargo.toml -- --check
+          cargo clippy --manifest-path atest/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path atest/Cargo.toml --locked
+          cargo run --manifest-path atest/Cargo.toml --locked -- run --seed 356 --cycles 2 --duration-secs 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
+          cargo run --manifest-path atest/Cargo.toml --locked -- run --seed 357 --geometry wide --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0
 
-      - name: Check strict ztest model and interrupted recovery
+      - name: Check strict atest model and interrupted recovery
         run: |
-          cargo build --manifest-path ztest/Cargo.toml --locked
-          bin="$(cargo metadata --manifest-path ztest/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/argosfs-ztest"
-          root="$RUNNER_TEMP/ztest-extended"
+          cargo build --manifest-path atest/Cargo.toml --locked
+          bin="$(cargo metadata --manifest-path atest/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/atest"
+          root="$RUNNER_TEMP/atest-extended"
           mkdir -p "$root"
           "$bin" model --work-dir "$root/model-357" --seed 357 --operations 32 --topology
           "$bin" model --work-dir "$root/model-356" --seed 356 --operations 32 --topology --geometry compact
@@ -193,12 +193,12 @@ jobs:
             "$bin" run --work-dir "$root/recovery-$seed" --seed "$seed" --cycles 2 --kill-after-ms-min 400 --kill-after-ms-max 600 --min-faults 0 --read-error-pct 0 --read-flip-pct 0 --bit-rot-pct 0 --write-error-pct 0 --write-eio-after-pct 0 --write-bit-rot-pct 0 --torn-write-pct 0 --lost-write-pct 0 --drop-flush-pct 0 --reorder-pending --recovery-cuts 2 --recovery-eios 1
           done
 
-      - name: Upload extended ztest failure artifacts
+      - name: Upload extended atest failure artifacts
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: ztest-extended-failure
-          path: ${{ runner.temp }}/ztest-extended
+          name: atest-extended-failure
+          path: ${{ runner.temp }}/atest-extended
           if-no-files-found: ignore
 
       - name: Build documentation with warnings denied
@@ -282,8 +282,8 @@ jobs:
         if: matrix.arch == 'x86_64'
         env:
           ARGOSFS_MANAGED_NAMESPACE_FILES: '10000'
-          ARGOSFS_MANAGED_ZTEST_STEPS: '512'
-          ARGOSFS_MANAGED_ZTEST_SEED: '12345'
+          ARGOSFS_MANAGED_ATEST_STEPS: '512'
+          ARGOSFS_MANAGED_ATEST_SEED: '12345'
         run: |
           cargo test --release --locked --test managed_pool managed_large_actual_namespace_cold_open_and_snapshot -- --ignored --exact --nocapture
           cargo test --release --locked --lib managed_randomized_snapshot_fault_recovery_workload -- --ignored --nocapture

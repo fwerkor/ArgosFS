@@ -106,9 +106,9 @@ impl Volume {
             .map_err(|_| ArgosError::Conflict("other volume handles still hold the lease".into()))
     }
 
-    #[cfg(feature = "ztest-clock")]
+    #[cfg(feature = "atest-clock")]
     #[doc(hidden)]
-    pub fn set_ztest_deferred_metadata(&self, enabled: bool) -> Result<()> {
+    pub fn set_atest_deferred_metadata(&self, enabled: bool) -> Result<()> {
         self.transact(|pool| pool.fs.set_deferred_metadata(enabled))
     }
 

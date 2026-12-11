@@ -1,6 +1,6 @@
 //! Certified equivalents of the retired journal replay/commit-base regressions.
 //! Physical crash boundaries and replica corruption are separately exercised
-//! by the managed-object tests, ztest and the mounted SIGKILL qualification.
+//! by the managed-object tests, atest and the mounted SIGKILL qualification.
 use argosfs::{BackendKind, Compression, Volume};
 use std::path::PathBuf;
 use tempfile::TempDir;

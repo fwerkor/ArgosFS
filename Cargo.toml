@@ -19,7 +19,7 @@ path = "src/bin/argosfs.rs"
 
 [features]
 # Explicit opt-in for the standalone crash-sweep harness only.
-ztest-clock = []
+atest-clock = []
 # Optional second algorithm for exercising certified digest evolution.
 sha256-checksums = ["dep:sha2"]
 
@@ -57,6 +57,6 @@ codegen-units = 1
 strip = "symbols"
 
 [workspace]
-# The standalone libFuzzer package and the out-of-tree ztest harness are not
+# The standalone libFuzzer package and the out-of-tree atest harness are not
 # workspace members.
-exclude = ["fuzz", "ztest"]
+exclude = ["fuzz", "atest"]

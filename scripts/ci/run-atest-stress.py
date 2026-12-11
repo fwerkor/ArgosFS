@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run complete, independently seeded ztest workloads to a monotonic deadline."""
+"""Run complete, independently seeded atest workloads to a monotonic deadline."""
 import argparse
 import json
 from pathlib import Path
@@ -61,7 +61,7 @@ def main():
                 ]
             record = {"iteration": iteration, "seed": iteration_seed, "command": cmd}
             journal.write(json.dumps({**record, "status": "started"}) + "\n")
-            print(f"ztest campaign: {cmd}", flush=True)
+            print(f"atest campaign: {cmd}", flush=True)
             # Complete every recovery/oracle check; a failed child fails the shard.
             if args.suite == "run":
                 result = subprocess.run(cmd, check=False, stdout=subprocess.PIPE, text=True)
@@ -84,7 +84,7 @@ def main():
                 # The supervisor itself has already stressed the same pool for
                 # at least the requested duration without resetting its state.
                 break
-    print(f"ztest campaign: {iteration} verified iterations in "
+    print(f"atest campaign: {iteration} verified iterations in "
           f"{time.monotonic() - start:.1f} seconds", flush=True)
 
 

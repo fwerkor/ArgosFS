@@ -121,7 +121,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     };
     let work_dir = match &config.work_dir {
         Some(path) => path.clone(),
-        None => std::env::temp_dir().join(format!("argosfs-ztest-{seed:016x}")),
+        None => std::env::temp_dir().join(format!("argosfs-atest-{seed:016x}")),
     };
     // Never delete a user-supplied directory, even when it is empty.
     // Atomic creation also rejects symlinks and concurrent runs.
@@ -132,7 +132,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
         )
     })?;
     let work_dir = fs::canonicalize(&work_dir)?;
-    eprintln!("ztest: seed {seed}, work dir {}", work_dir.display());
+    eprintln!("atest: seed {seed}, work dir {}", work_dir.display());
     let geometry = match config.geometry {
         Some(mode) => Geometry::generate(seed, mode),
         None => Geometry::uniform(config.k, config.m, config.image_size),
@@ -142,7 +142,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
         work_dir.join("geometry.json"),
         serde_json::to_vec_pretty(&geometry)?,
     )?;
-    eprintln!("ztest: geometry {}", serde_json::to_string(&geometry)?);
+    eprintln!("atest: geometry {}", serde_json::to_string(&geometry)?);
     let images = (0..geometry.image_sizes.len())
         .map(|index| work_dir.join(format!("disk{index}.img")))
         .collect::<Vec<_>>();
@@ -156,7 +156,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
         compression: Compression::Lz4,
         compression_level: 0,
         l2_cache_bytes: 0,
-        fsname: "argosfs-ztest".to_string(),
+        fsname: "argosfs-atest".to_string(),
         ..VolumeConfig::default()
     };
     if let Some(profile) = config.profile {
@@ -170,10 +170,10 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
             &images,
             volume_config,
             &geometry.image_sizes,
-            "argosfs-ztest",
+            "argosfs-atest",
             config.metadata_format,
         )
-        .context("create certified ztest loop pool")?;
+        .context("create certified atest loop pool")?;
         if config
             .profile
             .is_some_and(crate::combinations::Profile::encrypted)
@@ -202,7 +202,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     };
     Oracle::default().save(&oracle_path)?;
 
-    let executable = std::env::current_exe().context("locate ztest executable")?;
+    let executable = std::env::current_exe().context("locate atest executable")?;
     let mut rng = SupervisorRng::new(seed ^ 0x5A5A_1234_DEAD_BEEF);
     let mut cycles_done = 0usize;
     let mut recovery_interruptions = 0;
@@ -241,7 +241,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()
-            .with_context(|| format!("spawn ztest worker for cycle {cycle}"))?;
+            .with_context(|| format!("spawn atest worker for cycle {cycle}"))?;
 
         // Do not count a crash during boot as a mounted-workload cycle.
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
@@ -264,8 +264,8 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
         }
         let kill_after = rng.between(config.kill_after_min, config.kill_after_max);
         std::thread::sleep(kill_after);
-        child.kill().context("kill ztest worker")?;
-        let status = child.wait().context("wait for ztest worker")?;
+        child.kill().context("kill atest worker")?;
+        let status = child.wait().context("wait for atest worker")?;
         if status.signal() != Some(SENTINEL_SIGKILL) {
             let details = fs::read_to_string(&log_path).unwrap_or_default();
             bail!("cycle {cycle}: worker exited before SIGKILL with {status:?}\n{details}");
@@ -321,7 +321,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
         }
         cycles_done += 1;
         eprintln!(
-            "ztest: cycle {cycle} killed after {} ms, recovered and verified",
+            "atest: cycle {cycle} killed after {} ms, recovered and verified",
             kill_after.as_millis()
         );
     }
@@ -523,7 +523,7 @@ fn with_cleanup_retries<T>(
             Ok(()) => return Ok(value),
             Err(err) if attempt < attempts && is_recoverable_cleanup_error(&err) => {
                 eprintln!(
-                    "ztest: disposable-state cleanup attempt {attempt}/{attempts} failed: {err:#}"
+                    "atest: disposable-state cleanup attempt {attempt}/{attempts} failed: {err:#}"
                 );
             }
             Err(err) => return Err(err),
@@ -1033,11 +1033,11 @@ mod tests {
                     m: 2,
                     chunk_size: 4096,
                     compression: Compression::None,
-                    fsname: "argosfs-ztest-unit".to_string(),
+                    fsname: "argosfs-atest-unit".to_string(),
                     ..VolumeConfig::default()
                 },
                 32 * 1024 * 1024,
-                "argosfs-ztest-unit",
+                "argosfs-atest-unit",
                 MetadataFormat::Replicated,
             )
             .unwrap();
@@ -1116,11 +1116,11 @@ mod tests {
                 m: 2,
                 chunk_size: 4096,
                 compression: Compression::None,
-                fsname: "argosfs-ztest-unit".to_string(),
+                fsname: "argosfs-atest-unit".to_string(),
                 ..VolumeConfig::default()
             },
             32 * 1024 * 1024,
-            "argosfs-ztest-unit",
+            "argosfs-atest-unit",
             MetadataFormat::Replicated,
         )
         .unwrap();
@@ -1237,11 +1237,11 @@ mod tests {
                     m: 2,
                     chunk_size: 4096,
                     compression: Compression::None,
-                    fsname: "argosfs-ztest-unit".to_string(),
+                    fsname: "argosfs-atest-unit".to_string(),
                     ..VolumeConfig::default()
                 },
                 32 * 1024 * 1024,
-                "argosfs-ztest-unit",
+                "argosfs-atest-unit",
                 MetadataFormat::Replicated,
             )
             .unwrap();
