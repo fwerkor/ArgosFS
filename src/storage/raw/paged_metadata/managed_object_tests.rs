@@ -3695,6 +3695,74 @@ fn managed_unpublished_payload_member_outage_preserves_accepted_work() {
 }
 
 #[test]
+fn managed_deferred_flush_outage_replays_private_payloads_without_fencing_reads() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
+    let faults = Arc::new(FaultBackend::new(backend.clone()));
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 2,
+        parity_shards: 1,
+        devices: (0..3).map(|i| format!("disk-{i:04}")).collect(),
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let file = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let other = fs
+        .create("live", 1, b"other", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", file, 0, b"original", &layout).unwrap();
+    fs.set_deferred_metadata(true).unwrap();
+    fs.set_write_verification(super::super::objects::WriteVerification::Background);
+    fs.write_at("live", other, 0, b"accepted", &layout).unwrap();
+    let before = fs.txid();
+    let object = fs.file_object("live", other, 0).unwrap().unwrap();
+    let shard = object
+        .placement
+        .encoding
+        .shards
+        .iter()
+        .find(|s| s.disk_id == "disk-0001")
+        .unwrap();
+    let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+        panic!("missing extent")
+    };
+    // Buffered writes may be accepted before an EIO at flush, and the failed
+    // writeback may lose the dirty bytes. Simulate that on the private extent.
+    backend
+        .write_at(&extent.disk_id, extent.offset, &vec![0; shard.size])
+        .unwrap();
+    faults.set_errno_offline("disk-0001", true);
+    let err = fs.sync().unwrap_err();
+    assert!(matches!(err, ArgosError::DeviceFailed { .. }), "{err:?}");
+    assert!(!fs.configuration_fenced());
+    assert_eq!(fs.txid(), before);
+    assert_eq!(fs.read_at("live", file, 0, 8).unwrap(), b"original");
+    assert_eq!(fs.read_at("live", other, 0, 8).unwrap(), b"accepted");
+    assert!(fs.sync().is_err());
+    assert_eq!(fs.txid(), before);
+    faults.set_errno_offline("disk-0001", false);
+    fs.sync().unwrap();
+    let mut recovered = vec![0; shard.size];
+    backend
+        .read_at(&extent.disk_id, extent.offset, &mut recovered)
+        .unwrap();
+    assert!(crate::util::digest_hex(&recovered) == shard.sha256);
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("live", file, 0, 8).unwrap(), b"original");
+    assert_eq!(fs.read_at("live", other, 0, 8).unwrap(), b"accepted");
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_payload_outage_does_not_mask_another_device_io_failure() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
