@@ -76,6 +76,17 @@ impl ManagedPool {
         replacements: Vec<(String, PathBuf)>,
         mode: SlotReplaceMode,
     ) -> Result<(Self, ReplacementReport)> {
+        // An active plain background scrub (e.g. started by Autopilot before a
+        // member failed) must not deadlock slot-preserving member replacement:
+        // slot replacement preserves member IDs, offsets, and layouts. Active
+        // rekey, plaintext-conversion, and evacuation sweeps remain blocked.
+        if self
+            .fs
+            .scrub_progress()?
+            .is_some_and(|p| !p.complete && !p.converting && p.rekey_epoch.is_none())
+        {
+            self.fs.cancel_scrub()?;
+        }
         self.fs.check_layout_transition()?;
         if self.fs.data_regions() != self.epoch.regions {
             return Err(bad(

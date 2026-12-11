@@ -771,3 +771,59 @@ fn block_tree_evacuation_preserves_view_snapshots() {
     );
     reopened.fs.audit().unwrap();
 }
+
+#[test]
+fn block_tree_replace_missing_cancels_active_plain_scrub() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = images(&dir, "scrubrep", 3, 64);
+    let mut pool = ManagedPool::format_block_tree(
+        BackendKind::LoopBlock,
+        &paths,
+        2,
+        1,
+        "scrub-rep-pool",
+        65536,
+    )
+    .unwrap();
+
+    for i in 0..8u64 {
+        let ino = pool
+            .fs
+            .create(
+                "live",
+                1,
+                format!("f-{i}").as_bytes(),
+                NamespaceKind::File,
+                0o644,
+                0,
+                0,
+            )
+            .unwrap();
+        let data = vec![(i as u8).wrapping_add(1); 16384];
+        pool.fs
+            .write_at("live", ino, 0, &data, &pool.layout)
+            .unwrap();
+    }
+    pool.fs.sync().unwrap();
+
+    // Start a plain background scrub and advance only 1 step so it stays incomplete.
+    pool.fs.start_scrub(None).unwrap();
+    let (progress, _) = pool.fs.scrub_step(1).unwrap();
+    assert!(!progress.complete);
+    drop(pool);
+
+    // Lose disk-0000 while the background scrub is incomplete, then replace it.
+    let degraded = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+    let replacement = blank_image(&dir, "scrubrep-new0.img", 64);
+    let (rebuilt, report) = degraded
+        .replace_missing("disk-0000", replacement.clone())
+        .unwrap();
+    assert!(report.bytes > 0);
+    assert!(rebuilt.fs.scrub_progress().unwrap().is_none());
+    rebuilt.fs.audit().unwrap();
+    drop(rebuilt);
+
+    paths[0] = replacement;
+    let reopened = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    reopened.fs.audit().unwrap();
+}

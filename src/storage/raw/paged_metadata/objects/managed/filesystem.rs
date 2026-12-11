@@ -488,6 +488,10 @@ impl ManagedFilesystem {
         self.flush_pending_metadata()?;
         self.inner.evacuation_step(budget)
     }
+    pub fn cancel_scrub(&mut self) -> Result<()> {
+        self.flush_pending_metadata()?;
+        self.inner.cancel_scrub()
+    }
     pub fn cancel_evacuation(&mut self) -> Result<()> {
         self.flush_pending_metadata()?;
         self.inner.cancel_evacuation()
