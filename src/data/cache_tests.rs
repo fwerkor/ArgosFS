@@ -872,3 +872,66 @@ fn clear_invalidates_queued_l2_admissions() {
     assert_eq!(cache.disk_footprint().unwrap(), (0, 0));
     assert!(cache.get("secret", None).is_none());
 }
+
+#[test]
+fn l2_evict_floor_skips_below_sample_cold_writes_and_preserves_reusable_sample() {
+    let dir = tempdir().unwrap();
+    let block_size = 1024usize;
+    let limit = 64 * block_size as u64;
+    let cache = BlockCache::new(dir.path(), 0, limit);
+    let payload = vec![0x42u8; block_size];
+
+    // Cold scan 8x larger than L2 capacity (512 blocks into 64-block cache).
+    for i in 0..512usize {
+        cache.put(&format!("scan:{i}"), &payload).unwrap();
+    }
+    let stats = cache.stats();
+    let writes = stats["l2_writes"].as_u64().unwrap();
+    let filtered = stats["l2_admission_filtered"].as_u64().unwrap();
+    let evictions = stats["l2_evictions"].as_u64().unwrap();
+    assert!(
+        filtered >= 200,
+        "expected floor filter to reject most low-priority cold admissions, got filtered={filtered}, writes={writes}"
+    );
+    assert!(
+        writes < 320,
+        "expected floor filter to cut L2 disk writes well below 512, got {writes}"
+    );
+    assert!(
+        evictions < 260,
+        "expected floor filter to cut L2 evictions sharply, got {evictions}"
+    );
+    assert!(stats["l2_bytes"].as_u64().unwrap() <= limit);
+
+    // Second pass must still hit the retained priority sample.
+    let hits = (0..512usize)
+        .filter(|i| cache.get(&format!("scan:{i}"), None).is_some())
+        .count();
+    assert!(
+        hits >= 48,
+        "expected reusable priority sample to survive, got {hits} hits"
+    );
+}
+
+#[test]
+fn async_l2_miss_short_circuits_via_loaded_index() {
+    let dir = tempdir().unwrap();
+    let mut cache = BlockCache::new_async(dir.path(), 0, 1024 * 1024);
+    cache.put("present", b"hello").unwrap();
+    // Wait for async write to finish and verify index is loaded.
+    drop(cache.writer.take());
+    // Re-attach an async writer handle to exercise the mounted-async path.
+    let (sender, _receiver) = mpsc::sync_channel(L2_QUEUE_ITEMS);
+    cache.writer = Some(L2Writer {
+        sender: Some(sender),
+        thread: None,
+    });
+    assert_eq!(cache.get("present", None).unwrap(), b"hello");
+    for i in 0..100 {
+        assert!(cache.get(&format!("absent:{i}"), None).is_none());
+    }
+    let stats = cache.stats();
+    assert_eq!(stats["l2_hits"], 1);
+    assert_eq!(stats["misses"], 100);
+    assert_eq!(stats["l2_read_bytes"], 5);
+}

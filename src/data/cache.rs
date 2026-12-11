@@ -130,6 +130,7 @@ struct CacheInner {
     l2_index: BTreeMap<PathBuf, L2Entry>,
     l2_clock: u64,
     l2_evict_seed: u64,
+    l2_evict_floor: u64,
     l2_window_requests: u64,
     l2_window_hits: u64,
     l2_low_reuse_windows: u8,
@@ -140,6 +141,7 @@ struct CacheInner {
     l2_writes: u64,
     l2_errors: u64,
     l2_admission_frozen: u64,
+    l2_admission_filtered: u64,
     l2_admission_oversize: u64,
     l2_evictions: u64,
     l2_loaded_items: u64,
@@ -225,6 +227,7 @@ impl CacheInner {
                 // sample and biases residency towards the tail of the scan.
                 if self.l2_hot_bytes > 0 {
                     self.l2_evict_seed = self.l2_evict_seed.wrapping_add(1);
+                    self.l2_evict_floor = 0;
                     for entry in self.l2_index.values_mut() {
                         entry.reused = false;
                     }
@@ -480,11 +483,31 @@ impl BlockCache {
             inner.misses = inner.misses.saturating_add(1);
             return None;
         }
+        // Mounted async caches own their L2 directory exclusively; once the
+        // index is loaded, avoid a host filesystem open() + double lock on
+        // every cold cache miss.
+        if self.writer.is_some() && inner.l2_loaded {
+            let path = self.l2_path(key);
+            if !inner.l2_index.contains_key(&path) {
+                inner.misses = inner.misses.saturating_add(1);
+                inner.record_l2_lookup(false);
+                return None;
+            }
+        }
         let generation = inner.begin_l2_read(key);
         drop(inner);
 
         let _ = self.load_l2_index();
         let path = self.l2_path(key);
+        if self.writer.is_some() {
+            let mut inner = self.inner.lock();
+            if inner.l2_loaded && !inner.l2_index.contains_key(&path) {
+                inner.finish_l2_read(key, generation);
+                inner.misses = inner.misses.saturating_add(1);
+                inner.record_l2_lookup(false);
+                return None;
+            }
+        }
         // Disk I/O and all cryptographic work are done outside the global
         // cache lock. Immutable bytes cannot be mutated after admission.
         let candidate = std::fs::read(&path).ok().map(|data| {
@@ -567,6 +590,29 @@ impl BlockCache {
         if data.len() as u64 > self.l2_limit {
             inner.l2_admission_oversize += 1;
             return Ok(());
+        }
+        // Fast-path admission filter before queueing to the async L2 writer:
+        // skip keys that are frozen or already below the current priority
+        // sample's eviction floor so cold scans do not copy and churn 64 KiB
+        // files on disk only to unlink them immediately.
+        if self.writer.is_some() && inner.l2_loaded {
+            let path = self.l2_path(key);
+            if !inner.l2_index.contains_key(&path) {
+                let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
+                if inner.l2_freeze_stream
+                    && inner.l2_bytes.saturating_add(data.len() as u64) > self.l2_limit
+                {
+                    inner.l2_admission_frozen += 1;
+                    return Ok(());
+                }
+                if inner.l2_evict_floor > 0
+                    && inner.l2_bytes.saturating_add(data.len() as u64) > target
+                    && eviction_score(&path, inner.l2_evict_seed) <= inner.l2_evict_floor
+                {
+                    inner.l2_admission_filtered += 1;
+                    return Ok(());
+                }
+            }
         }
         let generation = inner.begin_l2_read(key);
         if let Some(writer) = &self.writer {
@@ -662,6 +708,10 @@ impl BlockCache {
                 json!(inner.l2_admission_frozen),
             ),
             (
+                "l2_admission_filtered".to_string(),
+                json!(inner.l2_admission_filtered),
+            ),
+            (
                 "l2_admission_oversize".to_string(),
                 json!(inner.l2_admission_oversize),
             ),
@@ -731,6 +781,7 @@ impl BlockCache {
             inner.l2_index.clear();
             inner.l2_bytes = 0;
             inner.l2_hot_bytes = 0;
+            inner.l2_evict_floor = 0;
             inner.l2_freeze_stream = false;
             inner.l2_window_requests = 0;
             inner.l2_window_hits = 0;
@@ -773,6 +824,14 @@ impl BlockCache {
                     inner.l2_admission_frozen += 1;
                     return Ok(());
                 }
+                let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
+                if inner.l2_evict_floor > 0
+                    && inner.l2_bytes.saturating_add(data.len() as u64) > target
+                    && eviction_score(&path, inner.l2_evict_seed) <= inner.l2_evict_floor
+                {
+                    inner.l2_admission_filtered += 1;
+                    return Ok(());
+                }
             }
         }
         let temporary = stage_cache_block(&path, data)?;
@@ -810,7 +869,7 @@ impl BlockCache {
         }
         inner.l2_writes += 1;
         drop(inner);
-        self.prune_l2()
+        self.prune_l2_locked()
     }
 
     fn load_l2_index(&self) -> Result<()> {
@@ -879,54 +938,70 @@ impl BlockCache {
         Ok(())
     }
 
+    #[cfg(test)]
     fn prune_l2(&self) -> Result<()> {
+        let _publication = self.l2_publication.lock();
+        self.prune_l2_locked()
+    }
+
+    fn prune_l2_locked(&self) -> Result<()> {
         self.load_l2_index()?;
-        let mut inner = self.inner.lock();
-        if inner.l2_bytes <= self.l2_limit {
-            return Ok(());
-        }
-        // Prune with hysteresis so a scan does not sort and evict on every
-        // admission. Cold entries are evicted in a deterministic hash order
-        // (a stable priority sample within each reuse epoch), while
-        // entries that have already been reused are kept until no cold entry
-        // remains. This lets a second sequential pass hit a useful sample of
-        // the first pass instead of finding only an already-evicted LRU tail.
-        let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
-        let seed = inner.l2_evict_seed;
-        let mut cold = Vec::new();
-        let mut hot = Vec::new();
-        for (path, entry) in &inner.l2_index {
-            if entry.reused {
-                hot.push((entry.touched, path.clone()));
-            } else {
-                cold.push((eviction_score(path, seed), path.clone()));
+        let victims = {
+            let mut inner = self.inner.lock();
+            if inner.l2_bytes <= self.l2_limit {
+                return Ok(());
             }
-        }
-        cold.sort_unstable();
-        hot.sort_unstable();
-        for (_, path) in cold.into_iter().chain(hot) {
-            if inner.l2_bytes <= target {
-                break;
+            // Prune with hysteresis so a scan does not sort and evict on every
+            // admission. Cold entries are evicted in a deterministic hash order
+            // (a stable priority sample within each reuse epoch), while
+            // entries that have already been reused are kept until no cold entry
+            // remains. This lets a second sequential pass hit a useful sample of
+            // the first pass instead of finding only an already-evicted LRU tail.
+            let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
+            let seed = inner.l2_evict_seed;
+            let mut cold = Vec::new();
+            let mut hot = Vec::new();
+            for (path, entry) in &inner.l2_index {
+                if entry.reused {
+                    hot.push((entry.touched, path.clone()));
+                } else {
+                    cold.push((eviction_score(path, seed), path.clone()));
+                }
             }
+            cold.sort_unstable();
+            hot.sort_unstable();
+            let mut victims = Vec::new();
+            for (score, path) in cold {
+                if inner.l2_bytes <= target {
+                    break;
+                }
+                if let Some(entry) = inner.l2_index.remove(&path) {
+                    inner.l2_evictions += 1;
+                    inner.l2_bytes = inner.l2_bytes.saturating_sub(entry.size);
+                    inner.l2_evict_floor = inner.l2_evict_floor.max(score);
+                    victims.push(path);
+                }
+            }
+            for (_, path) in hot {
+                if inner.l2_bytes <= target {
+                    break;
+                }
+                if let Some(entry) = inner.l2_index.remove(&path) {
+                    inner.l2_evictions += 1;
+                    inner.l2_bytes = inner.l2_bytes.saturating_sub(entry.size);
+                    inner.l2_hot_bytes = inner.l2_hot_bytes.saturating_sub(entry.size);
+                    victims.push(path);
+                }
+            }
+            victims
+        };
+        // Unlink evicted cache blocks outside `self.inner` so foreground reads
+        // and puts never stall behind thousands of host filesystem unlinks.
+        // `self.l2_publication` remains held, serializing against put_l2/clear.
+        for path in victims {
             match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    if let Some(entry) = inner.l2_index.remove(&path) {
-                        inner.l2_evictions += 1;
-                        inner.l2_bytes = inner.l2_bytes.saturating_sub(entry.size);
-                        if entry.reused {
-                            inner.l2_hot_bytes = inner.l2_hot_bytes.saturating_sub(entry.size);
-                        }
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    if let Some(entry) = inner.l2_index.remove(&path) {
-                        inner.l2_evictions += 1;
-                        inner.l2_bytes = inner.l2_bytes.saturating_sub(entry.size);
-                        if entry.reused {
-                            inner.l2_hot_bytes = inner.l2_hot_bytes.saturating_sub(entry.size);
-                        }
-                    }
-                }
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err.into()),
             }
         }
