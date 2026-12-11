@@ -285,6 +285,7 @@ impl<'a> Edit<'a> {
             self.put_cached(lifecycle_key(), state)?;
         }
         Ok(super::super::ForegroundChanges {
+            reclaim: false,
             changes: self.changes,
             discarded: self.discarded,
             verified: self.verified,

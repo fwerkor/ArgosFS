@@ -2261,7 +2261,8 @@ impl ManagedFilesystem {
         let id = ns::child(&tx, view, parent, name)?
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))?;
         Self::remove_link(&mut tx, view, parent, name, id, preserve)?;
-        let changes = tx.finish_foreground()?;
+        let mut changes = tx.finish_foreground()?;
+        changes.reclaim = true;
         self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(())
     }
@@ -2425,7 +2426,8 @@ impl ManagedFilesystem {
         tx.remove_inode_blocks(view, id, 0)?;
         tx.ns_set(view, NsKey::Inode(id), None)?;
         tx.ns_set(view, NsKey::Orphan(id), None)?;
-        let changes = tx.finish_foreground()?;
+        let mut changes = tx.finish_foreground()?;
+        changes.reclaim = true;
         self.inner.graph.tree.commit_foreground_edit(changes)?;
         Ok(true)
     }
@@ -3113,7 +3115,8 @@ impl ManagedFilesystem {
         } else {
             tx.stage_file_inode(view, inode.clone())?;
         }
-        let changes = tx.finish_foreground()?;
+        let mut changes = tx.finish_foreground()?;
+        changes.reclaim = shrink;
         self.inner.graph.tree.commit_foreground_edit(changes)?;
         if changed {
             self.stat(view, ino)

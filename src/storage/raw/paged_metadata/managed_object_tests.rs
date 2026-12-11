@@ -3637,6 +3637,50 @@ fn managed_deferred_overwrites_bridge_canonical_holes_and_preserve_snapshot() {
 }
 
 #[test]
+fn managed_namespace_removal_can_use_metadata_reclamation_reserve() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind};
+    for deferred in [false, true] {
+        let (_dir, backend, mut arenas, regions) = fixture_managed(3, 2048);
+        // Limit metadata independently of available data space.
+        for arena in &mut arenas {
+            arena.length = 1024 * 1024;
+        }
+        let mut fs = ManagedFilesystem::initialize(
+            TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+            regions,
+        )
+        .unwrap();
+        let scratch = fs
+            .create("live", 1, b"scratch", NamespaceKind::Directory, 0o700, 0, 0)
+            .unwrap();
+        let mut full = false;
+        for n in 0..1000 {
+            let name = format!("file-{n:04}-{}", "x".repeat(200));
+            match fs.create("live", 1, name.as_bytes(), NamespaceKind::File, 0o600, 0, 0) {
+                Ok(_) => {}
+                Err(ArgosError::DiskFull { .. }) => {
+                    full = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected growth error: {error:?}"),
+            }
+        }
+        assert!(full, "fixture must reach the metadata growth limit");
+        assert!(!fs.configuration_fenced());
+        assert_eq!(fs.lookup("live", 1, b"scratch").unwrap(), Some(scratch));
+        fs.set_deferred_metadata(deferred).unwrap();
+        fs.unlink("live", 1, b"scratch").unwrap();
+        fs.sync().unwrap();
+        assert_eq!(fs.lookup("live", 1, b"scratch").unwrap(), None);
+        drop(fs);
+        let fs =
+            ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+        assert_eq!(fs.lookup("live", 1, b"scratch").unwrap(), None);
+        fs.audit().unwrap();
+    }
+}
+
+#[test]
 fn managed_unpublished_payload_member_outage_preserves_accepted_work() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     for (deferred, raw_errno) in [(false, false), (true, false), (false, true), (true, true)] {
