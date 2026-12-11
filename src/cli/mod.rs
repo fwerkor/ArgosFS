@@ -1221,7 +1221,7 @@ fn attach_read_caches(
     let memory_limit = std::env::var("ARGOSFS_MEMORY_CACHE_BYTES")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(crate::cache::DEFAULT_MEMORY_LIMIT);
+        .unwrap_or_else(crate::cache::default_memory_limit);
     let cache = std::sync::Arc::new(crate::cache::BlockCache::new_async(
         root,
         memory_limit,

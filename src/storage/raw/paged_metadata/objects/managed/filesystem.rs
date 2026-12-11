@@ -326,7 +326,10 @@ impl ManagedFilesystem {
         let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
         let mut fs = Self::initialize(TypedMetadata::format(backend, pool, arenas)?, regions)?;
         fs.leased = true;
-        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
+        fs.inner
+            .graph
+            .tree
+            .set_point_cache_budget(128 * 1024 * 1024);
         Ok(fs)
     }
     pub fn open_exclusive_loop(
@@ -337,7 +340,10 @@ impl ManagedFilesystem {
         let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
         let mut fs = Self::open(TypedMetadata::open(backend, pool, arenas)?)?;
         fs.leased = true;
-        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
+        fs.inner
+            .graph
+            .tree
+            .set_point_cache_budget(128 * 1024 * 1024);
         Ok(fs)
     }
     /// The caller supplies the complete configured arena set and acquires
@@ -351,7 +357,10 @@ impl ManagedFilesystem {
         let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
         let mut fs = Self::open_degraded(TypedMetadata::open(backend, pool, arenas)?)?;
         fs.leased = true;
-        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
+        fs.inner
+            .graph
+            .tree
+            .set_point_cache_budget(128 * 1024 * 1024);
         Ok(fs)
     }
     pub(in crate::storage::raw) fn initialize_leased(
@@ -361,7 +370,10 @@ impl ManagedFilesystem {
     ) -> Result<Self> {
         let mut fs = Self::initialize_with_block_size(tree, regions, block_size)?;
         fs.leased = true;
-        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
+        fs.inner
+            .graph
+            .tree
+            .set_point_cache_budget(128 * 1024 * 1024);
         Ok(fs)
     }
     pub(in crate::storage::raw) fn open_leased(
@@ -370,7 +382,10 @@ impl ManagedFilesystem {
     ) -> Result<Self> {
         let mut fs = Self::open_mode(tree, degraded)?;
         fs.leased = true;
-        fs.inner.graph.tree.set_point_cache_budget(16 * 1024 * 1024);
+        fs.inner
+            .graph
+            .tree
+            .set_point_cache_budget(128 * 1024 * 1024);
         Ok(fs)
     }
     pub(crate) fn fence_configuration(&mut self) {
