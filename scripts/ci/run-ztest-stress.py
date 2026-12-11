@@ -41,6 +41,7 @@ def main():
             cmd = [
                 str(args.bin.resolve()), args.suite,
                 "--work-dir", str(path), "--seed", str(iteration_seed),
+                "--geometry", "compact" if args.variant == 0 else "wide",
             ]
             if args.suite == "model":
                 cmd += ["--topology", "--operations",
@@ -76,6 +77,7 @@ def main():
             # Successful mixed workloads retain entire pool images; keep the replay
             # manifest, but not those images. Failures retain all diagnostic files.
             if args.suite == "mixed":
+                shutil.copyfile(path / "geometry.json", root / f"{path.name}-geometry.json")
                 shutil.rmtree(path)
             iteration += 1
             if args.suite == "run":

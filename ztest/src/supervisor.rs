@@ -3,6 +3,7 @@
 
 use crate::certified::{self, MetadataFormat};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats, RecoveryFault};
+use crate::geometry::{Geometry, GeometryMode};
 use crate::oracle::Oracle;
 use crate::workload::{
     cleanup_unpublished_checked, ensure_dir, remove_tree_checked, verify_oracle, WorkerConfig,
@@ -27,6 +28,7 @@ const SENTINEL_SIGKILL: i32 = libc::SIGKILL;
 pub struct RunOutcome {
     pub metadata_format: MetadataFormat,
     pub seed: u64,
+    pub geometry: Geometry,
     pub cycles: usize,
     pub elapsed_seconds: f64,
     pub work_dir: PathBuf,
@@ -67,6 +69,7 @@ pub struct RunConfig {
     pub k: usize,
     pub m: usize,
     pub image_size: u64,
+    pub geometry: Option<GeometryMode>,
     pub chunk_size: usize,
     pub threads: usize,
     pub max_file_bytes: usize,
@@ -130,7 +133,17 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     })?;
     let work_dir = fs::canonicalize(&work_dir)?;
     eprintln!("ztest: seed {seed}, work dir {}", work_dir.display());
-    let images = (0..config.devices)
+    let geometry = match config.geometry {
+        Some(mode) => Geometry::generate(seed, mode),
+        None => Geometry::uniform(config.k, config.m, config.image_size),
+    };
+    geometry.validate()?;
+    fs::write(
+        work_dir.join("geometry.json"),
+        serde_json::to_vec_pretty(&geometry)?,
+    )?;
+    eprintln!("ztest: geometry {}", serde_json::to_string(&geometry)?);
+    let images = (0..geometry.image_sizes.len())
         .map(|index| work_dir.join(format!("disk{index}.img")))
         .collect::<Vec<_>>();
     let oracle_path = work_dir.join("oracle.json");
@@ -149,12 +162,14 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     if let Some(profile) = config.profile {
         profile.configure(&mut volume_config);
     }
+    volume_config.k = geometry.k;
+    volume_config.m = geometry.m;
     let runtime = certified::Runtime::from_config(&volume_config);
     {
-        let fs = certified::create(
+        let fs = certified::create_sized(
             &images,
             volume_config,
-            config.image_size,
+            &geometry.image_sizes,
             "argosfs-ztest",
             config.metadata_format,
         )
@@ -328,6 +343,7 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     let outcome = RunOutcome {
         metadata_format: config.metadata_format,
         seed,
+        geometry,
         cycles: cycles_done,
         elapsed_seconds: started.elapsed().as_secs_f64(),
         work_dir: work_dir.clone(),

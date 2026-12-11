@@ -113,7 +113,9 @@ For a time-based stress campaign, add `--duration-secs 1800`. The same pool
 continues through crash/recovery cycles until both the elapsed time and the
 minimum `--cycles` count are reached. The current cycle and the final parity
 drill must complete successfully; hitting a deadline never counts as a pass.
-Use `--profile` to select the tested topology, compression and encryption.
+Use `--profile` to select compression, caching, encryption and the default
+stripe layout. Override the default layout independently with
+`--geometry compact|wide` on `run`, `model` and `mixed`.
 Weekly CI assigns independent 30-minute campaigns to each seed/profile for
 model and crash workloads, and to the mixed workload. Model and mixed
 campaigns complete whole iterations with fresh replayable seeds; crash
@@ -136,8 +138,42 @@ to all I/O; `--discard-pending-on-drop-flush` makes a
 dropped flush also discard volatile writes, modelling a cache that lies about
 what it persisted.
 
-The default layout is a 3+2 pool on five 64 MiB loop images. `--devices`, `--k`,
-`--m`, `--image-size`, and `--chunk-size` are configurable.
+The default standalone crash layout is a 3+2 pool on five 64 MiB loop
+images. `--devices`, `--k`, `--m`, `--image-size`, and `--chunk-size`
+are configurable.
+
+### Heterogeneous geometry
+
+Weekly campaigns reuse their two existing seed variants to exercise:
+
+| Geometry | Starting data + parity | Per-member logical size |
+|---|---|---|
+| `compact` | 2+1, 3+1, 3+2, 4+2 | 512 MiB–2 GiB |
+| `wide` | 5+2, 6+2, 7+3, 8+3, 9+3 | 1–4 GiB |
+
+Each seed selects a layout and independently selects member capacities,
+with at least two distinct sizes. The images are sparse, so logical
+capacity is not reserved on the runner. Real writes still consume disk
+space. Geometry is independent of the fault and feature profile;
+explicit manual run geometry and `--geometry` are mutually exclusive.
+Model traces store the exact initial layout and capacities so replay and
+minimization do not regenerate them; old traces retain their previous
+uniform geometry. Crash summaries and failure artifacts include geometry,
+and mixed campaigns retain a geometry manifest even after deleting
+successful pool images. The seed also determines the added/replacement
+member's larger capacity and which member grows during topology rounds.
+Small capacity fixtures remain in place; heterogeneous mixed rounds
+exercise a 32 MiB + 128 MiB mirror reaching local ENOSPC while another
+member still has free space, then verify reuse and remount durability.
+
+For example:
+
+```sh
+cargo run --release -- run --seed 357 --geometry wide --profile zstd-deferred
+cargo run --release -- model --seed 356 --geometry compact --topology --work-dir /tmp/hetero-model
+cargo run --release -- model --replay /tmp/hetero-model/trace.json --work-dir /tmp/hetero-replay
+cargo run --release -- mixed --seed 357 --geometry wide --rounds 2 --work-dir /tmp/hetero-mixed
+```
 
 ## Why the core hook exists
 

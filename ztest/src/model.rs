@@ -14,6 +14,8 @@ use std::sync::Barrier;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Trace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<crate::geometry::Geometry>,
     pub version: u32,
     pub seed: u64,
     #[serde(default, skip_serializing_if = "MetadataFormat::is_default")]
@@ -186,6 +188,7 @@ impl Trace {
         ops.push(Operation::Reopen);
         Self {
             version: 2,
+            geometry: None,
             seed,
             metadata_format: MetadataFormat::default(),
             ops,
@@ -421,9 +424,6 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
     if let Some(profile) = trace.profile {
         profile.configure(&mut config);
     }
-    let mut images: Vec<_> = (0..config.k + config.m)
-        .map(|i| dir.join(format!("disk{i}.img")))
-        .collect();
     let image_size = if trace
         .ops
         .iter()
@@ -433,11 +433,21 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
     } else {
         128 * 1024 * 1024
     };
+    let geometry = trace
+        .geometry
+        .clone()
+        .unwrap_or_else(|| crate::geometry::Geometry::uniform(config.k, config.m, image_size));
+    geometry.validate()?;
+    config.k = geometry.k;
+    config.m = geometry.m;
+    let mut images: Vec<_> = (0..geometry.image_sizes.len())
+        .map(|i| dir.join(format!("disk{i}.img")))
+        .collect();
     let runtime = certified::Runtime::from_config(&config);
-    let mut fs = certified::create(
+    let mut fs = certified::create_sized(
         &images,
         config,
-        image_size,
+        &geometry.image_sizes,
         "ztest-model",
         trace.metadata_format,
     )?;
@@ -566,6 +576,7 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
                     mode,
                     cut,
                     media_faults: trace.topology_faults,
+                    heterogeneous: trace.geometry.is_some(),
                 },
                 |pool| {
                     verify(pool, &expected)?;
@@ -743,10 +754,15 @@ mod tests {
     fn combined_trace_preserves_profiles_and_topology_modes() {
         let mut trace = Trace::generate(356, 72, true).with_profile(Profile::ZstdDeferred, true);
         trace.directory_entries = 12;
+        trace.geometry = Some(crate::geometry::Geometry::generate(
+            356,
+            crate::geometry::GeometryMode::Wide,
+        ));
         let encoded = serde_json::to_vec(&trace).unwrap();
         let decoded: Trace = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(serde_json::to_vec(&decoded).unwrap(), encoded);
         assert_eq!(decoded.directory_entries, 12);
+        assert_eq!(decoded.geometry, trace.geometry);
         let cuts: Vec<_> = decoded
             .ops
             .iter()
@@ -780,6 +796,7 @@ mod tests {
         let mut trace = Trace::generate(356, 16, false);
         let old = serde_json::to_value(&trace).unwrap();
         assert!(old.get("metadata_format").is_none());
+        assert!(old.get("geometry").is_none());
         assert_eq!(
             serde_json::from_value::<Trace>(old)
                 .unwrap()
