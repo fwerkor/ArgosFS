@@ -320,6 +320,10 @@ pub(super) enum ManagedCommand {
         #[command(flatten)]
         storage: Selector,
     },
+    CancelScrub {
+        #[command(flatten)]
+        storage: Selector,
+    },
     AddKeyEpoch {
         #[command(flatten)]
         storage: Selector,
@@ -658,6 +662,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             serde_json::to_string_pretty(&storage.open()?.fs.evacuation_progress()?)?
         ),
         ManagedCommand::CancelEvacuation { storage } => storage.open()?.fs.cancel_evacuation()?,
+        ManagedCommand::CancelScrub { storage } => storage.open()?.fs.cancel_scrub()?,
         ManagedCommand::AddKeyEpoch {
             storage,
             passphrase_file,

@@ -560,6 +560,24 @@ impl ManagedObjectGraph {
         self.graph.tree.commit(&changes)?;
         Ok(p)
     }
+    /// Cancel an active plain scrub cursor (e.g. an Autopilot background scrub
+    /// interrupted by a member failure). Refuses to cancel an active rekey or
+    /// plaintext-conversion sweep.
+    pub fn cancel_scrub(&mut self) -> Result<()> {
+        let Some(p) = self.scrub_progress()? else {
+            return Ok(());
+        };
+        if !p.complete && (p.converting || p.rekey_epoch.is_some()) {
+            return Err(ArgosError::Conflict(
+                "cannot cancel an active rekey or plaintext-conversion sweep".into(),
+            ));
+        }
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
+        tx.remove(scrub_key());
+        let changes = tx.finish()?;
+        self.graph.tree.commit(&changes)?;
+        Ok(())
+    }
     /// Explicitly allow allocations on this member again. Existing moved
     /// objects are not moved back; any pending retired space remains owned.
     pub fn cancel_evacuation(&mut self) -> Result<()> {
