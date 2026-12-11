@@ -127,7 +127,17 @@ pub(super) fn allocate(
     let end = prefix
         .prefix_end()
         .map_or(Bound::Unbounded, Bound::Excluded);
-    let Some((key, bytes)) = tx.seek(start, end, ScanOrder::Ascending)? else {
+    // On shared-allocator (--block-tree) pools, carve data from the START of
+    // the largest free extent instead of best-fit so sequential data writes
+    // stay contiguous at the low end of each disk and never jump into small
+    // reclaimed metadata holes at the high end (which would scatter PLACEMENT
+    // leaves and fragment FREE).
+    let order = if tx.tree.is_block_tree() {
+        ScanOrder::Descending
+    } else {
+        ScanOrder::Ascending
+    };
+    let Some((key, bytes)) = tx.seek(start, end, order)? else {
         return Err(ArgosError::DiskFull {
             disk_id: region.disk_id.clone(),
             required: length,

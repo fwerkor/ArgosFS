@@ -410,10 +410,12 @@ where
     }
 
     /// Allocate extents for a batch of block shard lengths on `disk`.
-    /// Uses best-fit (`ScanOrder::Ascending` from `total`) and carves from the
-    /// END of the chosen range so freed metadata holes are immediately reused
-    /// while permanent data blocks (carved from the START) stay tightly packed.
-    /// Falls back to individual best-fit allocations when free space is fragmented.
+    /// Scans free extents from HIGHEST offset downward (`O:` descending) and
+    /// carves from the END of each chosen range.  Because data blocks carve
+    /// from the START of the largest free region (low offsets growing up) and
+    /// metadata carves from the HIGHEST offsets downward, reclaimed metadata
+    /// holes at the high end are immediately 100% refilled on the next commit
+    /// instead of accumulating fragments in `FREE`.
     pub(crate) fn allocate_batch(
         &mut self,
         disk: &str,
@@ -422,43 +424,58 @@ where
         if lengths.is_empty() {
             return Ok(Vec::new());
         }
-        let total = lengths.iter().try_fold(0u64, |acc, &len| {
-            acc.checked_add(len)
-                .ok_or_else(|| ArgosError::Invalid("shared batch allocation overflow".into()))
-        })?;
         let region = self.region(disk)?;
-        let prefix = free_prefix(disk, b'S')?;
-        let start = Bound::Included(free_size_key(disk, total, 0)?);
-        let end = prefix
+        let prefix = free_prefix(disk, b'O')?;
+        let start = Bound::Included(prefix.clone());
+        let mut cursor = prefix
             .prefix_end()
             .map_or(Bound::Unbounded, Bound::Excluded);
-        if let Some((_, bytes)) = self.seek(start, end, ScanOrder::Ascending)? {
-            let range: FreeRange = decode_record(&bytes)?;
-            if range.length >= total {
-                let alloc_offset = range.offset + range.length - total;
-                self.remove_free_range(disk, range)?;
-                if range.length > total {
-                    self.insert_free_range(
-                        &region,
-                        FreeRange {
-                            offset: range.offset,
-                            length: range.length - total,
-                        },
-                    )?;
-                }
-                self.change_free(&region, total, false)?;
-                let mut cursor = alloc_offset;
-                let mut out = Vec::with_capacity(lengths.len());
-                for &len in lengths {
-                    out.push((cursor, len));
-                    cursor += len;
-                }
-                return Ok(out);
-            }
-        }
-        // Fragmented fallback: allocate each block shard individually.
         let mut out = Vec::with_capacity(lengths.len());
-        for &len in lengths {
+        let mut next_idx = 0usize;
+        while next_idx < lengths.len() {
+            let Some((_, bytes)) =
+                self.seek(start.clone(), cursor.clone(), ScanOrder::Descending)?
+            else {
+                break;
+            };
+            let range: FreeRange = decode_record(&bytes)?;
+            cursor = Bound::Excluded(free_offset_key(disk, range.offset)?);
+            let mut batch_end = next_idx;
+            let mut take = 0u64;
+            while batch_end < lengths.len() {
+                let next_take = take.checked_add(lengths[batch_end]).ok_or_else(|| {
+                    ArgosError::Invalid("shared batch allocation overflow".into())
+                })?;
+                if next_take > range.length {
+                    break;
+                }
+                take = next_take;
+                batch_end += 1;
+            }
+            if batch_end == next_idx {
+                continue;
+            }
+            self.remove_free_range(disk, range)?;
+            if range.length > take {
+                self.insert_free_range(
+                    &region,
+                    FreeRange {
+                        offset: range.offset,
+                        length: range.length - take,
+                    },
+                )?;
+            }
+            self.change_free(&region, take, false)?;
+            let mut alloc_offset = range.offset + range.length - take;
+            for &len in &lengths[next_idx..batch_end] {
+                out.push((alloc_offset, len));
+                alloc_offset += len;
+            }
+            next_idx = batch_end;
+        }
+        // Fallback if any skipped tiny high-offset holes or fragmentation left
+        // unplaced blocks (also produces a clean DiskFull if out of space).
+        for &len in &lengths[next_idx..] {
             let offset = self.allocate_one(disk, len)?;
             out.push((offset, len));
         }

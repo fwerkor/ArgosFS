@@ -1439,30 +1439,72 @@ impl BlockTree {
         if staged.is_empty() {
             return Ok(0);
         }
-        let mut by_disk: BTreeMap<&String, Vec<(u64, &[u8])>> = BTreeMap::new();
+        type ExtentWrite<'a> = (u64, u64, &'a [u8]);
+        let mut by_disk: BTreeMap<&String, Vec<ExtentWrite<'_>>> = BTreeMap::new();
         for (ptr, shards) in staged {
             for (shard_ptr, bytes) in ptr.shards.iter().zip(shards) {
-                by_disk
-                    .entry(&shard_ptr.disk_id)
-                    .or_default()
-                    .push((shard_ptr.offset, bytes.as_slice()));
+                by_disk.entry(&shard_ptr.disk_id).or_default().push((
+                    shard_ptr.offset,
+                    shard_ptr.length,
+                    bytes.as_slice(),
+                ));
             }
         }
+        let write_disk = |disk: &String, mut entries: Vec<(u64, u64, &[u8])>| -> Result<()> {
+            entries.sort_unstable_by_key(|(off, _, _)| *off);
+            const MAX_RUN: usize = 4 * 1024 * 1024;
+            let mut buf = Vec::new();
+            let mut i = 0usize;
+            while i < entries.len() {
+                let (run_start, first_len, _) = entries[i];
+                let mut run_end = run_start.saturating_add(first_len);
+                let mut j = i + 1;
+                while j < entries.len() {
+                    let (next_off, next_len, _) = entries[j];
+                    let Some(new_end) = next_off.checked_add(next_len) else {
+                        break;
+                    };
+                    if next_off != run_end || (new_end - run_start) as usize > MAX_RUN {
+                        break;
+                    }
+                    run_end = new_end;
+                    j += 1;
+                }
+                let run_bytes = (run_end - run_start) as usize;
+                // Zero-pad each shard to its full 4 KiB-aligned extent length
+                // and coalesce adjacent extents into a single sequential write
+                // so block devices avoid partial-page read-modify-write I/O.
+                if run_bytes > 0
+                    && entries[i..j]
+                        .iter()
+                        .all(|(_, ext_len, data)| data.len() as u64 <= *ext_len)
+                {
+                    buf.clear();
+                    buf.resize(run_bytes, 0);
+                    for &(off, _, data) in &entries[i..j] {
+                        let rel = (off - run_start) as usize;
+                        buf[rel..rel + data.len()].copy_from_slice(data);
+                    }
+                    backend.write_shard_batch(disk, &[(run_start, buf.as_slice())])?;
+                } else {
+                    let writes: Vec<(u64, &[u8])> = entries[i..j]
+                        .iter()
+                        .map(|&(off, _, data)| (off, data))
+                        .collect();
+                    backend.write_shard_batch(disk, &writes)?;
+                }
+                i = j;
+            }
+            backend.flush_device(disk)
+        };
         let results: Vec<Result<()>> = if by_disk.len() == 1 {
-            let (disk, writes) = by_disk.into_iter().next().unwrap();
-            vec![backend
-                .write_shard_batch(disk, &writes)
-                .and_then(|()| backend.flush_device(disk))]
+            let (disk, entries) = by_disk.into_iter().next().unwrap();
+            vec![write_disk(disk, entries)]
         } else {
             std::thread::scope(|scope| {
                 let handles = by_disk
                     .into_iter()
-                    .map(|(disk, writes)| {
-                        scope.spawn(move || {
-                            backend.write_shard_batch(disk, &writes)?;
-                            backend.flush_device(disk)
-                        })
-                    })
+                    .map(|(disk, entries)| scope.spawn(move || write_disk(disk, entries)))
                     .collect::<Vec<_>>();
                 handles
                     .into_iter()
