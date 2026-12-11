@@ -914,11 +914,58 @@ impl ManagedObjectGraph {
             }
             let backend = &*tree.backend;
             let persist = |disk: &String, batch: &[(u64, u64, P)]| -> Result<()> {
-                let writes = batch
+                let mut entries: Vec<(u64, u64, &[u8])> = batch
                     .iter()
-                    .map(|(offset, _, data)| (*offset, data.as_ref()))
-                    .collect::<Vec<_>>();
-                let result = backend.write_shard_batch(disk, &writes).and_then(|()| {
+                    .map(|(offset, length, data)| (*offset, *length, data.as_ref()))
+                    .collect();
+                entries.sort_unstable_by_key(|(off, _, _)| *off);
+                let write_res = (|| -> Result<()> {
+                    const MAX_RUN: usize = 4 * 1024 * 1024;
+                    let mut buf = Vec::new();
+                    let mut i = 0usize;
+                    while i < entries.len() {
+                        let (run_start, first_len, _) = entries[i];
+                        let mut run_end = run_start.saturating_add(first_len);
+                        let mut j = i + 1;
+                        while j < entries.len() {
+                            let (next_off, next_len, _) = entries[j];
+                            let Some(new_end) = next_off.checked_add(next_len) else {
+                                break;
+                            };
+                            if next_off != run_end || (new_end - run_start) as usize > MAX_RUN {
+                                break;
+                            }
+                            run_end = new_end;
+                            j += 1;
+                        }
+                        let run_bytes = (run_end - run_start) as usize;
+                        // Pad each shard to its full 4 KiB-aligned extent and
+                        // coalesce adjacent extents into one sequential write so
+                        // block devices avoid partial-page read-modify-write I/O.
+                        if run_bytes > 0
+                            && entries[i..j]
+                                .iter()
+                                .all(|(_, ext_len, data)| data.len() as u64 <= *ext_len)
+                        {
+                            buf.clear();
+                            buf.resize(run_bytes, 0);
+                            for &(off, _, data) in &entries[i..j] {
+                                let rel = (off - run_start) as usize;
+                                buf[rel..rel + data.len()].copy_from_slice(data);
+                            }
+                            backend.write_shard_batch(disk, &[(run_start, buf.as_slice())])?;
+                        } else {
+                            let writes: Vec<(u64, &[u8])> = entries[i..j]
+                                .iter()
+                                .map(|&(off, _, data)| (off, data))
+                                .collect();
+                            backend.write_shard_batch(disk, &writes)?;
+                        }
+                        i = j;
+                    }
+                    Ok(())
+                })();
+                let result = write_res.and_then(|()| {
                     if !defer {
                         // Sample by position in this device's batch so the
                         // first extent of every device is always read back and
