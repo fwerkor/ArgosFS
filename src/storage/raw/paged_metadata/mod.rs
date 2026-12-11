@@ -1362,6 +1362,7 @@ impl<K: TreeKey> MetadataTree<K> {
             self.pending_payload_bytes = payload_bytes;
             self.pending_bytes = pending_bytes;
             self.pending_ops = pending_ops;
+            self.pending_reclaim_only = reclaim;
             *self.decoded_cache.get_mut() = visible_cache;
             if let Some(undo) = materialized_undo {
                 self.restore_pending(undo);

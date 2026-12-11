@@ -845,6 +845,11 @@ impl ManagedPool {
     /// A missing or fragmented data tail is not itself a fencing condition.
     /// An ambiguous reserve/publication failure still fences the handle.
     pub fn ensure_metadata_headroom(&mut self, pages: u64) -> Result<bool> {
+        // A deferred group is admitted against the current geometry. Its
+        // publication must finish before reclamation or segment expansion.
+        if self.fs.has_pending_metadata() {
+            return Ok(false);
+        }
         if self.uses_block_tree() {
             // Shared block allocation draws metadata blocks dynamically from
             // the pool's unified DataRegion free space; no arena growth needed.

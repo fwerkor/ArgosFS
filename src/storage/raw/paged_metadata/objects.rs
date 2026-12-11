@@ -39,6 +39,7 @@ const NODE_REF: u16 = 22;
 const LIFECYCLE: u16 = 23;
 const PLACEMENT: u16 = 12;
 const FANOUT: usize = 32;
+const GC_NAMESPACE_DESCENDANTS_PER_EDGE: usize = 32;
 const MAX_LEVEL: u8 = 16;
 const SCAN_BYTES: usize = super::wire::MAX_VALUE + 4096;
 
@@ -1078,7 +1079,8 @@ impl ObjectGraph {
                     if record.eligible_after > tx.tree.txid() {
                         break;
                     }
-                    tx.ns_release(&record.root)?;
+                    let mut descendants = GC_NAMESPACE_DESCENDANTS_PER_EDGE;
+                    tx.ns_release_bounded(&record.root, &mut descendants)?;
                 }
                 tx.remove(key);
                 done += 1;

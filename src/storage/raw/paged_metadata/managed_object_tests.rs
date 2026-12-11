@@ -3637,6 +3637,52 @@ fn managed_deferred_overwrites_bridge_canonical_holes_and_preserve_snapshot() {
 }
 
 #[test]
+fn managed_namespace_gc_consumes_mature_subtrees_without_requeue_amplification() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind};
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 2048);
+    let mut fs = ManagedFilesystem::initialize(
+        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let names = (0..128)
+        .map(|i| format!("file-{i:04}").into_bytes())
+        .collect::<Vec<_>>();
+    let ids = fs
+        .create_empty_files("live", 1, &names, 0o600, 0, 0)
+        .unwrap();
+    for _ in 0..64 {
+        if fs.maintenance_step().unwrap() == 0 {
+            break;
+        }
+    }
+    assert_eq!(fs.audit().unwrap().retired_edges, 0);
+    fs.fork_view("live", "saved", false).unwrap();
+    fs.create("live", 1, b"one", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.create("live", 1, b"two", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.rotate().unwrap();
+    assert_eq!(fs.audit().unwrap().retired_edges, 2);
+    assert_eq!(fs.collect_nodes(1).unwrap(), 1);
+    assert_eq!(fs.audit().unwrap().retired_edges, 1);
+    assert_eq!(fs.collect_nodes(1).unwrap(), 1);
+    // The old collector published a separate retirement for every child of
+    // this mature internal root, growing the queue instead of reclaiming it.
+    assert_eq!(fs.audit().unwrap().retired_edges, 0);
+    fs.sync().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    for (name, id) in names.iter().zip(ids) {
+        assert_eq!(fs.lookup("live", 1, name).unwrap(), Some(id));
+        assert_eq!(fs.lookup("saved", 1, name).unwrap(), Some(id));
+    }
+    assert!(fs.lookup("live", 1, b"two").unwrap().is_some());
+    assert_eq!(fs.lookup("saved", 1, b"two").unwrap(), None);
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_namespace_removal_can_use_metadata_reclamation_reserve() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind};
     for deferred in [false, true] {
