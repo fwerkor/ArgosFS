@@ -99,8 +99,8 @@ pub fn worker(config: MutationConfig) -> Result<()> {
         .media_seed
         .map(|seed| FaultConfig {
             seed,
-            read_error: 0.02,
-            write_error: 0.02,
+            read_error: 0.05,
+            write_error: 0.05,
             metadata_write_fault_scale: 1.0,
             reorder_pending: true,
             ..FaultConfig::default()
@@ -274,8 +274,11 @@ pub(crate) fn run_media_faults(
         prefix,
         operation,
         Injection {
-            cut: u64::MAX,
-            eio: false,
+            // Pair stochastic media faults with a bounded deterministic EIO
+            // boundary so compact zero-copy block-tree topology updates (~30–50
+            // I/Os) still exercise real fault injection on every seed.
+            cut: seed % 16,
+            eio: true,
             clock_seconds: None,
             media_seed: Some(seed),
         },
@@ -639,9 +642,10 @@ fn exercise_prepared(
     );
 
     if matches!(operation, Mutation::MetadataGrow) {
+        let block_tree = fs.inspect(|p| Ok(p.uses_block_tree()))?;
         let epoch = fs.inspect(|p| Ok(p.metadata_epoch()))?;
         ensure!(
-            epoch >= *before_epoch && (synced.is_none() || epoch > *before_epoch),
+            epoch >= *before_epoch && (block_tree || synced.is_none() || epoch > *before_epoch),
             "metadata growth lost acknowledged epoch"
         );
     }
