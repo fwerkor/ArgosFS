@@ -33,12 +33,12 @@ use crate::storage::raw::paged_metadata::{
 };
 use crate::types::PhysicalExtent;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
 pub(crate) const ROOT_RING_SIZE: u64 = ROOT_RING_BYTES;
-const NODE_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const NODE_CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const AUTO_RECLAIM_BATCH: usize = 512;
 
 fn corrupt(message: impl Into<String>) -> ArgosError {
@@ -54,38 +54,62 @@ pub struct MetadataScrubReport {
     pub failures: Vec<(u64, String)>,
 }
 
+type NodeCacheKey = (u64, [u8; 32]);
+
+struct NodeCacheEntry {
+    charge: usize,
+    tick: u64,
+    node: Arc<BlockNode>,
+}
+
 #[derive(Default)]
 struct NodeCache {
-    entries: BTreeMap<(u64, [u8; 32]), (usize, BlockNode)>,
-    order: VecDeque<(u64, [u8; 32])>,
+    entries: BTreeMap<NodeCacheKey, NodeCacheEntry>,
+    order: BTreeMap<u64, NodeCacheKey>,
+    clock: u64,
     bytes: usize,
 }
 
 impl NodeCache {
-    fn get(&self, key: &(u64, [u8; 32])) -> Option<BlockNode> {
-        self.entries.get(key).map(|(_, node)| node.clone())
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
     }
 
-    fn insert(&mut self, key: (u64, [u8; 32]), charge: usize, node: BlockNode) {
+    fn get(&mut self, key: &NodeCacheKey) -> Option<Arc<BlockNode>> {
+        let old_tick = self.entries.get(key)?.tick;
+        self.order.remove(&old_tick);
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.tick = tick;
+        let node = Arc::clone(&entry.node);
+        self.order.insert(tick, *key);
+        Some(node)
+    }
+
+    fn insert(&mut self, key: NodeCacheKey, charge: usize, node: Arc<BlockNode>) {
         if charge > NODE_CACHE_BUDGET_BYTES || self.entries.contains_key(&key) {
             return;
         }
         while self.bytes.saturating_add(charge) > NODE_CACHE_BUDGET_BYTES {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
-            if let Some((old_charge, _)) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(old_charge);
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(old.charge);
             }
         }
+        let tick = self.next_tick();
         self.bytes = self.bytes.saturating_add(charge);
-        self.order.push_back(key);
-        self.entries.insert(key, (charge, node));
+        self.order.insert(tick, key);
+        self.entries
+            .insert(key, NodeCacheEntry { charge, tick, node });
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.clock = 0;
         self.bytes = 0;
     }
 }
@@ -208,7 +232,7 @@ impl BlockTree {
         // Verify root block readability on open when non-empty.
         if let Some(root_ptr) = &tree.current.tree {
             let node = tree.read_node(root_ptr)?;
-            if !matches!(node, BlockNode::Catalog(_)) {
+            if !matches!(&*node, BlockNode::Catalog(_)) {
                 return Err(corrupt("block tree root is not a catalog node"));
             }
         }
@@ -339,46 +363,57 @@ impl BlockTree {
         Ok(())
     }
 
-    fn read_node(&self, ptr: &BlockPtr) -> Result<BlockNode> {
+    fn read_node(&self, ptr: &BlockPtr) -> Result<Arc<BlockNode>> {
         let cache_key = (ptr.block_id, ptr.payload_digest);
         if let Some(node) = self.cache.lock().get(&cache_key) {
             return Ok(node);
         }
         let shards = ptr::read_shards(&*self.backend, ptr, Some(&self.available), false)?;
         let bytes = ptr::decode_block(ptr, shards, &self.keys, &self.pool)?;
-        let node = BlockNode::decode(&bytes, ptr.digest_alg, ptr.logical_digest)?;
-        self.cache
-            .lock()
-            .insert(cache_key, bytes.len().saturating_add(256), node.clone());
+        let node = Arc::new(BlockNode::decode(
+            &bytes,
+            ptr.digest_alg,
+            ptr.logical_digest,
+        )?);
+        self.cache.lock().insert(
+            cache_key,
+            bytes.len().saturating_add(256),
+            Arc::clone(&node),
+        );
         Ok(node)
     }
 
-    fn read_value(&self, value: BlockValue) -> Result<Vec<u8>> {
+    fn read_node_owned(&self, ptr: &BlockPtr) -> Result<BlockNode> {
+        Ok((*self.read_node(ptr)?).clone())
+    }
+
+    fn read_value(&self, value: &BlockValue) -> Result<Vec<u8>> {
         match value {
-            BlockValue::Inline(bytes) => Ok(bytes),
+            BlockValue::Inline(bytes) => Ok(bytes.clone()),
             BlockValue::Snapshot { txid, root } => {
                 let mut out = txid.to_le_bytes().to_vec();
                 out.extend_from_slice(&root.logical_digest);
                 Ok(out)
             }
             BlockValue::Blob { len, first } => {
-                let mut out = Vec::with_capacity(len);
-                let mut next = Some(first);
+                let mut out = Vec::with_capacity(*len);
+                let mut next = Some(first.clone());
                 while let Some(ptr) = next {
+                    let node = self.read_node(&ptr)?;
                     let BlockNode::Blob {
                         next: following,
                         data,
-                    } = self.read_node(&ptr)?
+                    } = &*node
                     else {
                         return Err(corrupt("metadata blob pointer does not refer to blob node"));
                     };
-                    if out.len().saturating_add(data.len()) > len {
+                    if out.len().saturating_add(data.len()) > *len {
                         return Err(corrupt("metadata blob overflow length mismatch"));
                     }
-                    out.extend_from_slice(&data);
-                    next = following;
+                    out.extend_from_slice(data);
+                    next = following.clone();
                 }
-                if out.len() != len {
+                if out.len() != *len {
                     return Err(corrupt("metadata blob total length mismatch"));
                 }
                 Ok(out)
@@ -394,7 +429,8 @@ impl BlockTree {
         let Some(root_ptr) = root else {
             return Ok(None);
         };
-        let BlockNode::Catalog(domains) = self.read_node(root_ptr)? else {
+        let root_node = self.read_node(root_ptr)?;
+        let BlockNode::Catalog(domains) = &*root_node else {
             return Err(corrupt("block tree root is not a catalog"));
         };
         let domain = key.domain();
@@ -402,11 +438,13 @@ impl BlockTree {
             return Ok(None);
         };
         let mut ptr = domains[idx].1.clone();
+        drop(root_node);
         loop {
-            match self.read_node(&ptr)? {
+            let node = self.read_node(&ptr)?;
+            match &*node {
                 BlockNode::Leaf(entries) => {
                     return match entries.binary_search_by(|(k, _)| k.cmp(key)) {
-                        Ok(pos) => self.read_value(entries[pos].1.clone()).map(Some),
+                        Ok(pos) => self.read_value(&entries[pos].1).map(Some),
                         Err(_) => Ok(None),
                     };
                 }
@@ -487,7 +525,7 @@ impl BlockTree {
             .collect::<Vec<_>>();
         while let Some(task) = pending.pop() {
             let node = self.read_node(&task.ptr)?;
-            if task.catalog != matches!(node, BlockNode::Catalog(_))
+            if task.catalog != matches!(&*node, BlockNode::Catalog(_))
                 || (!task.catalog
                     && (node.level().is_none()
                         || task.level.is_some_and(|lvl| node.level() != Some(lvl))
@@ -498,7 +536,7 @@ impl BlockTree {
             {
                 return Err(corrupt("block tree scan height or upper key mismatch"));
             }
-            match node {
+            match &*node {
                 BlockNode::Catalog(roots) => {
                     let domain_start = match &window.start {
                         Bound::Included(k) | Bound::Excluded(k) => Some(k.domain()),
@@ -509,17 +547,17 @@ impl BlockTree {
                         Bound::Unbounded => None,
                     };
                     let next = roots
-                        .into_iter()
+                        .iter()
                         .filter(|(d, _)| {
                             domain_start.is_none_or(|min| *d >= min)
                                 && domain_end.is_none_or(|max| *d <= max)
                         })
                         .map(|(d, ptr)| Task {
-                            ptr,
+                            ptr: ptr.clone(),
                             level: None,
                             lower: None,
                             upper: None,
-                            domain: Some(d),
+                            domain: Some(*d),
                             catalog: false,
                         })
                         .collect::<Vec<_>>();
@@ -536,20 +574,20 @@ impl BlockTree {
                         if task.domain.is_some() && Some(max.domain()) != task.domain {
                             return Err(corrupt("block branch outside catalog domain"));
                         }
-                        if lower.as_ref().is_some_and(|k| k >= &max) {
+                        if lower.as_ref().is_some_and(|k| k >= max) {
                             return Err(corrupt("block scan overlapping branch range"));
                         }
-                        if !below_start(&max) && !lower.as_ref().is_some_and(past_end) {
+                        if !below_start(max) && !lower.as_ref().is_some_and(past_end) {
                             next.push(Task {
-                                ptr,
-                                level: Some(level - 1),
+                                ptr: ptr.clone(),
+                                level: Some(*level - 1),
                                 lower: lower.clone(),
                                 upper: Some(max.clone()),
                                 domain: task.domain,
                                 catalog: false,
                             });
                         }
-                        lower = Some(max);
+                        lower = Some(max.clone());
                     }
                     if descending {
                         pending.extend(next);
@@ -557,7 +595,7 @@ impl BlockTree {
                         pending.extend(next.into_iter().rev());
                     }
                 }
-                BlockNode::Leaf(mut entries) => {
+                BlockNode::Leaf(entries) => {
                     if task.domain.is_some()
                         && entries.iter().any(|(k, _)| Some(k.domain()) != task.domain)
                     {
@@ -566,23 +604,26 @@ impl BlockTree {
                     if task.lower.as_ref().is_some_and(|l| &entries[0].0 <= l) {
                         return Err(corrupt("block scan overlapping leaf range"));
                     }
-                    if descending {
-                        entries.reverse();
-                    }
-                    for (key, value) in entries {
-                        if below_start(&key) {
+                    let indices: Vec<usize> = if descending {
+                        (0..entries.len()).rev().collect()
+                    } else {
+                        (0..entries.len()).collect()
+                    };
+                    for idx in indices {
+                        let (key, value) = &entries[idx];
+                        if below_start(key) {
                             if descending {
                                 return Ok(result);
                             }
                             continue;
                         }
-                        if past_end(&key) {
+                        if past_end(key) {
                             if descending {
                                 continue;
                             }
                             return Ok(result);
                         }
-                        let val_len = match &value {
+                        let val_len = match value {
                             BlockValue::Inline(b) => b.len(),
                             BlockValue::Blob { len, .. } => *len,
                             BlockValue::Snapshot { .. } => 40,
@@ -597,7 +638,7 @@ impl BlockTree {
                         }
                         let data = self.read_value(value)?;
                         bytes = bytes.saturating_add(cost);
-                        result.records.push((key, data));
+                        result.records.push((key.clone(), data));
                     }
                 }
                 BlockNode::Blob { .. } => {
@@ -613,25 +654,27 @@ impl BlockTree {
         let Some(root_ptr) = self.current.tree.as_ref() else {
             return Ok(out);
         };
-        let BlockNode::Catalog(domains) = self.read_node(root_ptr)? else {
+        let root_node = self.read_node(root_ptr)?;
+        let BlockNode::Catalog(domains) = &*root_node else {
             return Err(corrupt("block tree root is not a catalog"));
         };
         for (domain, ptr) in domains {
             if matches!(
-                domain,
+                *domain,
                 SNAPSHOT_DOMAIN | SNAPSHOT_PIN_DOMAIN | META_RETIRE_DOMAIN
             ) {
                 continue;
             }
-            let mut stack = vec![ptr];
+            let mut stack = vec![ptr.clone()];
             while let Some(cur) = stack.pop() {
-                match self.read_node(&cur)? {
+                let node = self.read_node(&cur)?;
+                match &*node {
                     BlockNode::Branch { children, .. } => {
-                        stack.extend(children.into_iter().rev().map(|(_, p)| p));
+                        stack.extend(children.iter().rev().map(|(_, p)| p.clone()));
                     }
                     BlockNode::Leaf(entries) => {
                         for (k, v) in entries {
-                            out.insert(k, self.read_value(v)?);
+                            out.insert(k.clone(), self.read_value(v)?);
                         }
                     }
                     _ => return Err(corrupt("unexpected node in records walk")),
@@ -684,15 +727,18 @@ impl BlockTree {
         let Some(root_ptr) = self.current.tree.as_ref() else {
             return Ok(None);
         };
-        let BlockNode::Catalog(domains) = self.read_node(root_ptr)? else {
+        let root_node = self.read_node(root_ptr)?;
+        let BlockNode::Catalog(domains) = &*root_node else {
             return Err(corrupt("block tree root is not a catalog"));
         };
         let Ok(idx) = domains.binary_search_by_key(&SNAPSHOT_DOMAIN, |(d, _)| *d) else {
             return Ok(None);
         };
         let mut ptr = domains[idx].1.clone();
+        drop(root_node);
         loop {
-            match self.read_node(&ptr)? {
+            let node = self.read_node(&ptr)?;
+            match &*node {
                 BlockNode::Leaf(entries) => {
                     return match entries.binary_search_by(|(k, _)| k.cmp(snap_key)) {
                         Ok(pos) => match &entries[pos].1 {
@@ -1713,7 +1759,7 @@ impl BlockTree {
                 cache.insert(
                     (ptr.block_id, ptr.payload_digest),
                     ptr.logical_size as usize + 256,
-                    node,
+                    Arc::new(node),
                 );
             }
         }
@@ -2554,8 +2600,8 @@ impl<'a> TreeBuilder<'a> {
         while let Some(ptr) = cur {
             let node = self.tree.read_node(&ptr)?;
             self.killed.insert(ptr.block_id, ptr);
-            match node {
-                BlockNode::Blob { next, .. } => cur = next,
+            match &*node {
+                BlockNode::Blob { next, .. } => cur = next.clone(),
                 _ => return Err(corrupt("blob chain points to non-blob node")),
             }
         }
@@ -2573,7 +2619,7 @@ impl<'a> TreeBuilder<'a> {
         while let Some(ptr) = cur {
             let hit = targets.contains(&ptr.block_id);
             any_hit |= hit;
-            let node = self.tree.read_node(&ptr)?;
+            let node = self.tree.read_node_owned(&ptr)?;
             match node {
                 BlockNode::Blob { next, data } => {
                     chain.push((ptr, data));
@@ -2599,7 +2645,7 @@ impl<'a> TreeBuilder<'a> {
         targets: &BTreeSet<u64>,
     ) -> Result<(BlockPtr, bool)> {
         let self_hit = targets.contains(&ptr.block_id);
-        let node = self.tree.read_node(ptr)?;
+        let node = self.tree.read_node_owned(ptr)?;
         match node {
             BlockNode::Catalog(domains) => {
                 let mut changed = self_hit;
@@ -2697,8 +2743,8 @@ impl<'a> TreeBuilder<'a> {
         rewrite_targets: &BTreeSet<u64>,
     ) -> Result<Option<BlockPtr>> {
         let mut before: BTreeMap<u16, BlockPtr> = match root {
-            Some(ptr) => match self.tree.read_node(ptr)? {
-                BlockNode::Catalog(domains) => domains.into_iter().collect(),
+            Some(ptr) => match &*self.tree.read_node(ptr)? {
+                BlockNode::Catalog(domains) => domains.iter().cloned().collect(),
                 _ => return Err(corrupt("block tree root is not a catalog")),
             },
             None => BTreeMap::new(),
@@ -2953,7 +2999,7 @@ impl<'a> TreeBuilder<'a> {
         edits: &[(&TypedKey, Option<EditVal<'_>>)],
         rewrite_targets: &BTreeSet<u64>,
     ) -> Result<Vec<(TypedKey, BlockPtr)>> {
-        let node = self.tree.read_node(&ptr)?;
+        let node = self.tree.read_node_owned(&ptr)?;
         match node {
             BlockNode::Leaf(entries) => {
                 // Merge sorted existing entries with sorted edits.

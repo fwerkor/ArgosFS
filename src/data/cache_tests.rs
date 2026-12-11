@@ -935,3 +935,37 @@ fn async_l2_miss_short_circuits_via_loaded_index() {
     assert_eq!(stats["misses"], 100);
     assert_eq!(stats["l2_read_bytes"], 5);
 }
+
+#[test]
+fn l1_and_l2_priority_scores_are_complements_and_auto_memory_is_bounded() {
+    let dir = tempdir().unwrap();
+    let cache = BlockCache::new(dir.path(), DEFAULT_MEMORY_LIMIT, DEFAULT_L2_LIMIT);
+    for i in 0..64 {
+        let key = format!("object:{i}:digest");
+        let l1 = l1_eviction_score(&key);
+        let l2 = eviction_score(&cache.l2_path(&key), 0);
+        assert_eq!(l1, !l2);
+    }
+    let auto = default_memory_limit();
+    assert!(auto >= DEFAULT_MEMORY_LIMIT);
+    assert!(auto <= MAX_AUTO_MEMORY_LIMIT);
+}
+
+#[test]
+fn large_l1_keeps_reusable_sample_across_oversized_scan() {
+    let dir = tempdir().unwrap();
+    // 64 MiB L1 with 1 MiB blocks (64-block capacity), scanned with 160 blocks (2.5x).
+    let cache = BlockCache::new(dir.path(), DEFAULT_MEMORY_LIMIT, 0);
+    let block = vec![0x55u8; 1024 * 1024];
+    for i in 0..160usize {
+        cache.put(&format!("obj:{i}"), &block).unwrap();
+    }
+    assert!(cache.stats()["memory_bytes"].as_u64().unwrap() <= DEFAULT_MEMORY_LIMIT as u64);
+    let hits = (0..160usize)
+        .filter(|i| cache.get(&format!("obj:{i}"), None).is_some())
+        .count();
+    assert!(
+        hits >= 48,
+        "expected scan-resistant L1 to retain a reusable sample, got {hits} hits"
+    );
+}

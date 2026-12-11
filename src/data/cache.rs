@@ -13,11 +13,35 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-/// Default bounded in-memory tier for a mounted pool.
+/// Default bounded in-memory tier floor (and fallback when host RAM is unknown).
 pub(crate) const DEFAULT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+/// Upper bound for automatic in-memory L1 sizing from host RAM.
+pub(crate) const MAX_AUTO_MEMORY_LIMIT: usize = 8 * 1024 * 1024 * 1024;
 /// Default disposable on-disk tier. The mount path still honors
 /// `ARGOSFS_L2_CACHE_BYTES` and `ARGOSFS_DISABLE_L2_CACHE`.
-pub(crate) const DEFAULT_L2_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_L2_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Choose a mounted pool's default L1 RAM budget from host memory
+/// (`MemTotal / 4`, clamped to `64 MiB .. 8 GiB`). Callers still honor
+/// `ARGOSFS_MEMORY_CACHE_BYTES` when set explicitly.
+pub(crate) fn default_memory_limit() -> usize {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kib) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    let quarter = (kib.saturating_mul(1024) / 4) as usize;
+                    return quarter.clamp(DEFAULT_MEMORY_LIMIT, MAX_AUTO_MEMORY_LIMIT);
+                }
+            }
+        }
+    }
+    DEFAULT_MEMORY_LIMIT
+}
 
 /// Base directory for raw-device L2 caches. Root uses `/var/cache/argosfs/blocks`;
 /// unprivileged pools use the user's cache directory.
@@ -82,16 +106,20 @@ struct MemoryItem {
     blake3: String,
     legacy_sha256: Option<String>,
     last_used: u64,
+    l1_score: u64,
+    reused: bool,
 }
 
 impl MemoryItem {
-    fn new(data: Arc<[u8]>, last_used: u64) -> Self {
+    fn new(data: Arc<[u8]>, last_used: u64, l1_score: u64) -> Self {
         let blake3 = crate::util::content_hash_hex(&data);
         Self {
             data,
             blake3,
             legacy_sha256: None,
             last_used,
+            l1_score,
+            reused: false,
         }
     }
 
@@ -121,6 +149,7 @@ struct CacheInner {
     // A VecDeque::retain scan on every hit used to become O(cache entries).
     order: BTreeMap<u64, String>,
     lru_clock: u64,
+    l1_evict_floor: u64,
     // Track only in-flight L2 keys. Unrelated admissions must not invalidate
     // another key's verified L2 read, and tombstones cannot grow unbounded.
     inflight_l2: BTreeMap<String, InflightL2>,
@@ -268,20 +297,66 @@ impl CacheInner {
     }
 
     fn insert_memory(&mut self, key: &str, mut item: MemoryItem, limit: usize) {
-        if limit == 0 {
+        if limit == 0 || item.data.len() > limit {
             return;
         }
+        let scan_resistant = limit >= DEFAULT_MEMORY_LIMIT;
+        let target = limit.saturating_sub(limit / 16).max(1);
+        if scan_resistant
+            && !self.items.contains_key(key)
+            && self.l1_evict_floor > 0
+            && self.bytes.saturating_add(item.data.len()) > target
+            && item.l1_score <= self.l1_evict_floor
+        {
+            return;
+        }
+        let was_reused = self.items.get(key).is_some_and(|old| old.reused);
         self.remove_memory(key);
         item.last_used = self.next_tick();
+        item.reused |= was_reused;
         let tick = item.last_used;
         self.bytes = self.bytes.saturating_add(item.data.len());
         self.items.insert(key.to_owned(), item);
         self.order.insert(tick, key.to_owned());
-        while self.bytes > limit {
-            let Some((_, oldest)) = self.order.pop_first() else {
+        if self.bytes <= limit {
+            return;
+        }
+        if !scan_resistant {
+            while self.bytes > limit {
+                let Some((_, oldest)) = self.order.pop_first() else {
+                    break;
+                };
+                self.remove_memory(&oldest);
+            }
+            return;
+        }
+        // Scan-resistant batch eviction for large mounted L1 caches: evict
+        // lowest-priority cold items first (raising l1_evict_floor so L1 keeps
+        // a stable RAM sample disjoint from L2 across multi-pass scans), then
+        // fall back to LRU among reused items.
+        let mut cold = Vec::new();
+        let mut hot = Vec::new();
+        for (k, entry) in &self.items {
+            if entry.reused {
+                hot.push((entry.last_used, k.clone()));
+            } else {
+                cold.push((entry.l1_score, k.clone()));
+            }
+        }
+        cold.sort_unstable();
+        hot.sort_unstable();
+        for (score, victim) in cold {
+            if self.bytes <= target {
                 break;
-            };
-            self.remove_memory(&oldest);
+            }
+            self.remove_memory(&victim);
+            self.l1_evict_floor = self.l1_evict_floor.max(score);
+        }
+        for (_, victim) in hot {
+            if self.bytes <= target {
+                break;
+            }
+            self.remove_memory(&victim);
         }
     }
 }
@@ -308,6 +383,18 @@ fn eviction_score(path: &Path, seed: u64) -> u64 {
     path.file_name().hash(&mut hasher);
     seed.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Bitwise complement of L2's seed-0 `eviction_score` for `key`, so a large
+/// scan-resistant L1 RAM cache and the on-disk L2 cache retain **disjoint**
+/// samples of a working set larger than either tier alone.
+fn l1_eviction_score(key: &str) -> u64 {
+    let digest = digest_hex(key.as_bytes());
+    let name = format!("{digest}.blk");
+    let mut hasher = DefaultHasher::new();
+    Some(std::ffi::OsStr::new(&name)).hash(&mut hasher);
+    0u64.hash(&mut hasher);
+    !hasher.finish()
 }
 
 // Bound both queued jobs and their total retained payload.
@@ -471,6 +558,7 @@ impl BlockCache {
         let mut inner = self.inner.lock();
         if let Some(item) = inner.items.get_mut(key) {
             if item.matches(expected_sha) {
+                item.reused = true;
                 let data = Arc::clone(&item.data);
                 inner.hits = inner.hits.saturating_add(1);
                 inner.touch(key);
@@ -513,7 +601,12 @@ impl BlockCache {
         let candidate = std::fs::read(&path).ok().map(|data| {
             self.l2_read_bytes
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
-            let mut item = MemoryItem::new(Arc::from(data), 0);
+            let score = if self.memory_limit >= DEFAULT_MEMORY_LIMIT {
+                l1_eviction_score(key)
+            } else {
+                0
+            };
+            let mut item = MemoryItem::new(Arc::from(data), 0, score);
             let valid = item.matches(expected_sha);
             (item, valid)
         });
@@ -578,7 +671,27 @@ impl BlockCache {
             return Ok(());
         }
         let data: Arc<[u8]> = Arc::from(data);
-        let admission = (self.memory_limit > 0).then(|| MemoryItem::new(Arc::clone(&data), 0));
+        let l1_score = if self.memory_limit >= DEFAULT_MEMORY_LIMIT {
+            l1_eviction_score(key)
+        } else {
+            0
+        };
+        let want_l1 = if self.memory_limit == 0 || data.len() > self.memory_limit {
+            false
+        } else if self.memory_limit >= DEFAULT_MEMORY_LIMIT {
+            let inner = self.inner.lock();
+            let target = self
+                .memory_limit
+                .saturating_sub(self.memory_limit / 16)
+                .max(1);
+            inner.items.contains_key(key)
+                || inner.l1_evict_floor == 0
+                || inner.bytes.saturating_add(data.len()) <= target
+                || l1_score > inner.l1_evict_floor
+        } else {
+            true
+        };
+        let admission = want_l1.then(|| MemoryItem::new(Arc::clone(&data), 0, l1_score));
         let mut inner = self.inner.lock();
         inner.note_key_mutation(key);
         if let Some(item) = admission {
@@ -778,6 +891,7 @@ impl BlockCache {
             inner.items.clear();
             inner.order.clear();
             inner.bytes = 0;
+            inner.l1_evict_floor = 0;
             inner.l2_index.clear();
             inner.l2_bytes = 0;
             inner.l2_hot_bytes = 0;
