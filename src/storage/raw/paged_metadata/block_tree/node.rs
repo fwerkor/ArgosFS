@@ -10,7 +10,8 @@ use crate::error::{ArgosError, Result};
 use crate::storage::raw::paged_metadata::wire::{TreeKey, TypedKey, MAX_LEVEL, MAX_VALUE};
 
 pub(crate) const NODE_MAGIC: &[u8; 8] = b"ARGBN004";
-pub(crate) const NODE_CAPACITY: usize = 64 * 1024;
+pub(crate) const LEAF_CAPACITY: usize = 16 * 1024;
+pub(crate) const BRANCH_CAPACITY: usize = 64 * 1024;
 pub(crate) const INLINE_MAX: usize = 4096;
 pub(crate) const BLOB_MAX: usize = 60 * 1024;
 const HEADER_LEN: usize = 16;
@@ -107,13 +108,17 @@ impl BlockNode {
             Self::Catalog(r) => r.len(),
             Self::Blob { .. } => 1,
         };
-        // Always allow a 1-entry/1-child node (or a 2-child branch on huge
-        // 256-member layouts) to fit even if its BlockPtrs are large; normal
-        // pools fit dozens to hundreds of entries within 64 KiB.
+        // Always allow a 1-entry/1-child node to fit even if its BlockPtrs are
+        // large; leaves target 16 KiB to minimize COW write amplification and
+        // branches target 64 KiB for high fanout.
         if count <= 1 {
             return true;
         }
-        HEADER_LEN + self.encoded_body_len() <= NODE_CAPACITY
+        let limit = match self {
+            Self::Leaf(_) => LEAF_CAPACITY,
+            _ => BRANCH_CAPACITY,
+        };
+        HEADER_LEN + self.encoded_body_len() <= limit
     }
 
     pub fn combine(self, other: Self) -> Result<Self> {

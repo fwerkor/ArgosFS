@@ -1170,6 +1170,33 @@ impl BlockTree {
 
         let max_snap_txid = active_snaps.iter().map(|(t, _)| *t).max();
 
+        // Pre-coalesce reclaimed metadata extents per disk in memory so
+        // adjacent retired blocks from previous commits become a single
+        // contiguous `FREE` release instead of hundreds of individual seeks.
+        let mut coalesced_reclaims: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+        for (_, retired) in &reclaim_blocks {
+            for shard in &retired.ptr.shards {
+                coalesced_reclaims
+                    .entry(shard.disk_id.clone())
+                    .or_default()
+                    .push((shard.offset, shard.length));
+            }
+        }
+        for spans in coalesced_reclaims.values_mut() {
+            spans.sort_unstable_by_key(|&(off, _)| off);
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+            for &(off, len) in spans.iter() {
+                if let Some(last) = merged.last_mut() {
+                    if last.0 + last.1 == off {
+                        last.1 += len;
+                        continue;
+                    }
+                }
+                merged.push((off, len));
+            }
+            *spans = merged;
+        }
+
         // Converging fixpoint loop:
         // Passes 0..3 seek exact-fit placement (zero slack).
         // If a FREE leaf boundary or compression boundary prevents exact-fit
@@ -1192,10 +1219,10 @@ impl BlockTree {
                 |w| self.scan(w).map(|p| p.records),
                 &pass_base,
             );
-            // Release reclaimed metadata blocks' shard extents back into `FREE`.
-            for (_, retired) in &reclaim_blocks {
-                for shard in &retired.ptr.shards {
-                    space.release_one(&shard.disk_id, shard.offset, shard.length)?;
+            // Release coalesced reclaimed metadata extents back into `FREE`.
+            for (disk, spans) in &coalesced_reclaims {
+                for &(offset, length) in spans {
+                    space.release_one(disk, offset, length)?;
                 }
             }
             let (reserved_extents, slab_alloc) = if let Some(slab_total) = fixed_slab {
@@ -2690,12 +2717,26 @@ impl<'a> TreeBuilder<'a> {
             }
         }
 
-        // Apply domain changes AND targeted rewrites in one clean pass per domain.
-        let all_domains: BTreeSet<u16> = roots
+        // Apply domain changes AND targeted rewrites in one clean pass per
+        // domain. Place cold user/object domains first and hot internal
+        // allocator/retire domains (REGION=8, FREE=9, META_RETIRE=15) last
+        // right before the Catalog so hot blocks sit contiguously at the tail
+        // of each commit slab and coalesce cleanly when replaced on the next
+        // commit without stranding cold leaves in the middle of FREE!
+        let mut all_domains: Vec<u16> = roots
             .keys()
             .copied()
             .chain(by_domain.keys().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
+        all_domains.sort_by_key(|&d| {
+            let hot = matches!(
+                d,
+                alloc::REGION_DOMAIN | alloc::FREE_DOMAIN | META_RETIRE_DOMAIN
+            );
+            (hot, d)
+        });
         for domain in all_domains {
             let domain_changes = by_domain.remove(&domain);
             let existing = roots.get(&domain).cloned();

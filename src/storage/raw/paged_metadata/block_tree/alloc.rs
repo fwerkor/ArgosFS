@@ -12,7 +12,6 @@ use crate::storage::raw::paged_metadata::typed::{decode_record, encode_binary_re
 use crate::storage::raw::paged_metadata::wire::TypedKey;
 use crate::storage::raw::paged_metadata::{ScanOrder, ScanWindow, TreeChanges};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::ops::Bound;
 
 pub(crate) const REGION_DOMAIN: u16 = 8;
@@ -209,22 +208,48 @@ where
             }
         }
 
-        // Find the best visible entry across `base_overlay` and `local`.
-        let mut overlay_keys = BTreeMap::<&TypedKey, Option<&Vec<u8>>>::new();
-        for (k, v) in self.base_overlay.range((start.clone(), end.clone())) {
-            overlay_keys.insert(k, v.as_ref());
-        }
-        for (k, v) in self.local.range((start, end)) {
-            overlay_keys.insert(k, v.as_ref());
-        }
-        let best_overlay = match order {
-            ScanOrder::Ascending => overlay_keys
-                .into_iter()
-                .find_map(|(k, v)| v.map(|bytes| (k.clone(), bytes.clone()))),
-            ScanOrder::Descending => overlay_keys
-                .into_iter()
+        // Find the best visible entry across `base_overlay` and `local` in
+        // O(log N) without copying the whole range into a temporary map.
+        let best_local = match order {
+            ScanOrder::Ascending => self
+                .local
+                .range((start.clone(), end.clone()))
+                .find_map(|(k, v)| v.as_ref().map(|bytes| (k.clone(), bytes.clone()))),
+            ScanOrder::Descending => self
+                .local
+                .range((start.clone(), end.clone()))
                 .rev()
-                .find_map(|(k, v)| v.map(|bytes| (k.clone(), bytes.clone()))),
+                .find_map(|(k, v)| v.as_ref().map(|bytes| (k.clone(), bytes.clone()))),
+        };
+        let best_base_ov = match order {
+            ScanOrder::Ascending => self.base_overlay.range((start, end)).find_map(|(k, v)| {
+                if self.local.contains_key(k) {
+                    None
+                } else {
+                    v.as_ref().map(|bytes| (k.clone(), bytes.clone()))
+                }
+            }),
+            ScanOrder::Descending => {
+                self.base_overlay
+                    .range((start, end))
+                    .rev()
+                    .find_map(|(k, v)| {
+                        if self.local.contains_key(k) {
+                            None
+                        } else {
+                            v.as_ref().map(|bytes| (k.clone(), bytes.clone()))
+                        }
+                    })
+            }
+        };
+        let best_overlay = match (best_local, best_base_ov) {
+            (Some(a), Some(b)) => match order {
+                ScanOrder::Ascending => Some(if a.0 <= b.0 { a } else { b }),
+                ScanOrder::Descending => Some(if a.0 >= b.0 { a } else { b }),
+            },
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
 
         Ok(match (best_base, best_overlay) {
