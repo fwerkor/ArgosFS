@@ -1,23 +1,23 @@
 [package]
-name = "argosfs-ztest"
+name = "argosfs-atest"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
-description = "ztest-style randomized crash and fault-injection stress harness for ArgosFS"
+description = "Randomized crash and fault-injection stress harness for ArgosFS"
 publish = false
 
 [lib]
-name = "argosfs_ztest"
+name = "argosfs_atest"
 path = "src/lib.rs"
 
 [[bin]]
-name = "argosfs-ztest"
+name = "atest"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
-argosfs = { path = "..", features = ["ztest-clock"] }
+argosfs = { path = "..", features = ["atest-clock"] }
 blake3 = "1.5"
 clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"

@@ -94,7 +94,7 @@ jobs:
             echo "- Seed source: ${{ steps.seeds.outputs.source }}"
             echo "- Core seeds: ${{ steps.seeds.outputs.seeds }}"
             echo "- FUSE seeds: ${{ steps.seeds.outputs.fuse_seeds }}"
-            echo "- FUSE block-fault and ztest seeds: ${{ steps.seeds.outputs.fault_seeds }}"
+            echo "- FUSE block-fault and atest seeds: ${{ steps.seeds.outputs.fault_seeds }}"
             echo "- Full CapOS QEMU matrix: x86_64, arm64"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -109,7 +109,7 @@ jobs:
     name: Shared host builds
     uses: ./.github/workflows/ci-build-host.yml
     with:
-      matrix: '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04","profile":"release","lib_tests":true},{"arch":"arm64","runner":"ubuntu-24.04-arm","profile":"release","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"debug","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"ztest","lib_tests":false}]}'
+      matrix: '{"include":[{"arch":"x86_64","runner":"ubuntu-24.04","profile":"release","lib_tests":true},{"arch":"arm64","runner":"ubuntu-24.04-arm","profile":"release","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"debug","lib_tests":false},{"arch":"x86_64","runner":"ubuntu-24.04","profile":"atest","lib_tests":false}]}'
 
   performance-validation:
     name: Full performance validation
@@ -175,12 +175,12 @@ jobs:
       - name: Long certified snapshot and fault recovery
         if: matrix.arch == 'x86_64' && (matrix.seed == fromJSON(needs.prepare-matrix.outputs.seeds)[0] || matrix.seed == fromJSON(needs.prepare-matrix.outputs.seeds)[1] || matrix.seed == fromJSON(needs.prepare-matrix.outputs.seeds)[2])
         env:
-          ARGOSFS_MANAGED_ZTEST_STEPS: '16384'
+          ARGOSFS_MANAGED_ATEST_STEPS: '16384'
           WEEKLY_SEED: ${{ matrix.seed }}
         run: |
           # The managed workload uses a nonzero decimal u64; weekly manifests use hex.
-          ARGOSFS_MANAGED_ZTEST_SEED=$(python3 -c 'import os; print(int(os.environ["WEEKLY_SEED"], 16) or 1)')
-          export ARGOSFS_MANAGED_ZTEST_SEED
+          ARGOSFS_MANAGED_ATEST_SEED=$(python3 -c 'import os; print(int(os.environ["WEEKLY_SEED"], 16) or 1)')
+          export ARGOSFS_MANAGED_ATEST_SEED
           target/release/ci-lib-tests --list | grep -E "::managed_randomized_snapshot_fault_recovery_workload: test$"
           target/release/ci-lib-tests managed_randomized_snapshot_fault_recovery_workload --ignored --nocapture
 
@@ -192,8 +192,8 @@ jobs:
           path: ${{ runner.temp }}/weekly-core-${{ matrix.arch }}-${{ matrix.seed }}
           if-no-files-found: ignore
 
-  ztest-matrix:
-    name: ztest (${{ matrix.suite.mode }}, ${{ matrix.suite.profile }}, seed variant ${{ matrix.variant }}, ${{ matrix.seed }})
+  atest-matrix:
+    name: atest (${{ matrix.suite.mode }}, ${{ matrix.suite.profile }}, seed variant ${{ matrix.variant }}, ${{ matrix.seed }})
     needs: [prepare-matrix, shared-host-build]
     runs-on: ubuntu-24.04
     # Each shard runs for at least 30 minutes, then finishes its current
@@ -219,11 +219,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
-      - name: Restore shared ztest executables
+      - name: Restore shared atest executables
         uses: ./.github/actions/restore-host-build
         with:
           arch: x86_64
-          profile: ztest
+          profile: atest
       - name: Thirty-minute verified stress campaign
         env:
           SEED: ${{ matrix.seed }}
@@ -231,21 +231,21 @@ jobs:
           PROFILE: ${{ matrix.suite.profile }}
           SUITE: ${{ matrix.suite.mode }}
         run: |
-          python3 scripts/ci/run-ztest-stress.py \
-            --bin "$PWD/ztest/target/release/argosfs-ztest" \
-            --work-dir "$RUNNER_TEMP/ztest" \
+          python3 scripts/ci/run-atest-stress.py \
+            --bin "$PWD/atest/target/release/atest" \
+            --work-dir "$RUNNER_TEMP/atest" \
             --seed "$SEED" --variant "$VARIANT" \
             --suite "$SUITE" --profile "$PROFILE" --seconds 1800
       - name: Upload trace and recovery artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: weekly-ztest-${{ matrix.suite.mode }}-${{ matrix.suite.profile }}-${{ matrix.variant }}-${{ matrix.seed }}
-          path: ${{ runner.temp }}/ztest
+          name: weekly-atest-${{ matrix.suite.mode }}-${{ matrix.suite.profile }}-${{ matrix.variant }}-${{ matrix.seed }}
+          path: ${{ runner.temp }}/atest
           if-no-files-found: ignore
 
-  ztest-crash-sweep:
-    name: ztest exhaustive observed crash boundaries (${{ matrix.operations }})
+  atest-crash-sweep:
+    name: atest exhaustive observed crash boundaries (${{ matrix.operations }})
     needs: [prepare-matrix, shared-host-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -257,23 +257,23 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install system dependencies
         run: scripts/ci/install-deps.sh
-      - name: Restore shared ztest executables
+      - name: Restore shared atest executables
         uses: ./.github/actions/restore-host-build
         with:
           arch: x86_64
-          profile: ztest
+          profile: atest
       - name: Enumerate crash boundaries
         env:
           OPERATIONS: ${{ matrix.operations }}
         run: |
-          bin="$PWD/ztest/target/release/argosfs-ztest"
-          "$bin" sweep --work-dir "$RUNNER_TEMP/ztest-sweep" --operations "$OPERATIONS"
+          bin="$PWD/atest/target/release/atest"
+          "$bin" sweep --work-dir "$RUNNER_TEMP/atest-sweep" --operations "$OPERATIONS"
       - name: Upload crash boundary logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: weekly-ztest-sweep-${{ strategy.job-index }}
-          path: ${{ runner.temp }}/ztest-sweep
+          name: weekly-atest-sweep-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/atest-sweep
           if-no-files-found: ignore
 
   fuse-posix-matrix:
@@ -526,8 +526,8 @@ jobs:
     needs:
       - prepare-matrix
       - core-randomized-matrix
-      - ztest-matrix
-      - ztest-crash-sweep
+      - atest-matrix
+      - atest-crash-sweep
       - fuse-posix-matrix
       - fuse-block-fault-matrix
       - coverage-guided-fuzz
@@ -551,7 +551,7 @@ jobs:
           }
           if failed:
               raise SystemExit(f"weekly chaos gates did not all pass: {failed}")
-          print("weekly core, ztest, FUSE, storage-fault, coverage-fuzz, QEMU, and full performance matrices passed")
+          print("weekly core, atest, FUSE, storage-fault, coverage-fuzz, QEMU, and full performance matrices passed")
           PY
 
   open-issue-on-failure:
@@ -584,7 +584,7 @@ jobs:
           - FUSE seeds: $FUSE_SEEDS
           - FUSE block-fault seeds: $FAULT_SEEDS
 
-          The required gate covers the direct core reference model on x86_64 and arm64, strict ztest model, concurrent storage maintenance, and exhaustive observed transaction crash boundaries on the certified metadata engine, mounted FUSE randomized/POSIX compatibility, FUSE plus real device-mapper faults, sharded coverage-guided libFuzzer campaigns, the full CapOS QEMU matrix on x86_64 and arm64, and completion of the full performance benchmark. Download the seed manifest and the failing shard artifacts for exact replay parameters and logs.
+          The required gate covers the direct core reference model on x86_64 and arm64, strict atest model, concurrent storage maintenance, and exhaustive observed transaction crash boundaries on the certified metadata engine, mounted FUSE randomized/POSIX compatibility, FUSE plus real device-mapper faults, sharded coverage-guided libFuzzer campaigns, the full CapOS QEMU matrix on x86_64 and arm64, and completion of the full performance benchmark. Download the seed manifest and the failing shard artifacts for exact replay parameters and logs.
           EOF
           )"
           if [ -n "$existing" ]; then

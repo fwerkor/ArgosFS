@@ -55,13 +55,13 @@ lifecycle gate. It creates a three-device pool, imports a dataset, adds a new
 device, drains and removes an old device, replaces another device, reshapes the
 pool, scrubs/fscks it, exports the dataset, and checks byte-for-byte equality.
 
-## Randomized crash/fault ztest
+## Randomized crash/fault atest
 
-`ztest/` is a separate, workspace-excluded package with its own `Cargo.toml`.
-It is the ztest-style continuous stress tool:
+`atest/` is a separate, workspace-excluded package with its own `Cargo.toml`.
+It provides the `atest` continuous stress tool:
 
 ```bash
-cd ztest
+cd atest
 cargo test
 cargo run --release -- run --cycles 20 --min-faults 50
 ```
@@ -76,7 +76,7 @@ requires scrub to reconstruct it without losing the file. Strict oracle
 verification is the default; any unrecoverable committed file fails the run.
 For exploratory runs only, `--allow-expected-loss` enables heuristic attribution
 of over-budget losses and retirement of affected paths. The event log alone
-cannot prove that a fault still affects the current extent. See `ztest/README.md`
+cannot prove that a fault still affects the current extent. See `atest/README.md`
 for the fault model and tuning flags.
 
 The wrapper uses `ArgosFs::open_loop_with_backend`/`open_raw_with_backend`, a

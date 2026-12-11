@@ -310,7 +310,7 @@ fn mixed_pool(
     let cfg = config(geometry.k, geometry.m);
     let runtime = certified::Runtime::from_config(&cfg);
     let mut fs =
-        certified::create_sized(&images, cfg, &geometry.image_sizes, "ztest-mixed", format)?;
+        certified::create_sized(&images, cfg, &geometry.image_sizes, "atest-mixed", format)?;
     runtime.apply(&fs, dir)?;
     let sentinel = bytes(seed, 96 * 1024);
     fs.write_file("/sentinel", &sentinel, 0o644)?;
@@ -475,7 +475,7 @@ fn mixed_pool(
 fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     let paths =
         argosfs::storage::raw::managed_pool::host_member_paths(dir, 3, 2 * 1024 * 1024 * 1024)?;
-    let fs = format.format(BackendKind::Host, &paths, 2, 1, "ztest-tiering", 65536)?;
+    let fs = format.format(BackendKind::Host, &paths, 2, 1, "atest-tiering", 65536)?;
     let runtime = certified::Runtime {
         cache_bytes: 2 * 1024 * 1024,
         deferred_metadata: false,
@@ -551,7 +551,7 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> R
     } else {
         [32 * 1024 * 1024; 2]
     };
-    let fs = certified::create_sized(&images, cfg, &sizes, "ztest-mixed", format)?;
+    let fs = certified::create_sized(&images, cfg, &sizes, "atest-mixed", format)?;
     runtime.apply(&fs, dir)?;
     let payload = bytes(seed, 1024 * 1024);
     let mut count = 0;
@@ -617,7 +617,7 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> R
             "ENOSPC damaged durable file"
         );
     }
-    eprintln!("ztest mixed: ENOSPC after {count} MiB and space reuse verified");
+    eprintln!("atest mixed: ENOSPC after {count} MiB and space reuse verified");
     Ok(())
 }
 
@@ -649,7 +649,7 @@ pub fn run(
     )?;
     tiering(&dir.join("tiers"), seed, format)?;
     full(&dir.join("full"), seed, format, mode.is_some())?;
-    println!("ztest mixed: {rounds} rounds, seed={seed}");
+    println!("atest mixed: {rounds} rounds, seed={seed}");
     Ok(())
 }
 

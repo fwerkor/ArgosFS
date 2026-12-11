@@ -2599,14 +2599,14 @@ fn managed_randomized_snapshot_fault_recovery_workload() {
         live: Vec::new(),
         views: BTreeMap::new(),
     };
-    let steps = std::env::var("ARGOSFS_MANAGED_ZTEST_STEPS")
+    let steps = std::env::var("ARGOSFS_MANAGED_ATEST_STEPS")
         .ok()
-        .map(|s| s.parse::<usize>().expect("invalid managed ztest steps"))
+        .map(|s| s.parse::<usize>().expect("invalid managed atest steps"))
         .unwrap_or(512);
     assert!((1..=1_000_000).contains(&steps));
-    let seed = std::env::var("ARGOSFS_MANAGED_ZTEST_SEED")
+    let seed = std::env::var("ARGOSFS_MANAGED_ATEST_SEED")
         .ok()
-        .map(|s| s.parse::<u64>().expect("invalid managed ztest seed"))
+        .map(|s| s.parse::<u64>().expect("invalid managed atest seed"))
         .unwrap_or(0x83a91ef207d2c649u64);
     assert_ne!(seed, 0);
     let mut random = seed;

@@ -4,7 +4,7 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/src" "$tmp/ztest/src" "$tmp/restored" "$tmp/no-cargo"
+mkdir -p "$tmp/src" "$tmp/atest/src" "$tmp/restored" "$tmp/no-cargo"
 cd "$tmp"
 cat > Cargo.toml <<'TOML'
 [package]
@@ -12,28 +12,31 @@ name = "argosfs"
 version = "0.1.0"
 edition = "2021"
 [workspace]
-exclude = ["ztest"]
+exclude = ["atest"]
 TOML
 printf 'fn main() { println!("host fixture"); }\n' > src/main.rs
 printf '#[test] fn fixture() { assert_eq!(2 + 2, 4); }\n' > src/lib.rs
-cat > ztest/Cargo.toml <<'TOML'
+cat > atest/Cargo.toml <<'TOML'
 [package]
-name = "argosfs-ztest"
+name = "argosfs-atest"
 version = "0.1.0"
 edition = "2021"
+[[bin]]
+name = "atest"
+path = "src/main.rs"
 TOML
-printf 'fn main() { println!("ztest fixture"); }\n' > ztest/src/main.rs
+printf 'fn main() { println!("atest fixture"); }\n' > atest/src/main.rs
 cargo generate-lockfile --offline
-cargo generate-lockfile --offline --manifest-path ztest/Cargo.toml
-for profile in debug release ztest; do
+cargo generate-lockfile --offline --manifest-path atest/Cargo.toml
+for profile in debug release atest; do
     "$repo/scripts/ci/build-host-artifact.sh" "$profile" true "$tmp/$profile"
     tar -xzf "$tmp/$profile/host-build.tar.gz" -C "$tmp/restored"
-    if [[ "$profile" != ztest ]]; then
+    if [[ "$profile" != atest ]]; then
         tar -xzf "$tmp/$profile/lib-tests.tar.gz" -C "$tmp/restored"
         "$tmp/restored/target/$profile/argosfs" | grep -Fx "host fixture"
         "$tmp/restored/target/$profile/ci-lib-tests" fixture | grep -F "1 passed; 0 failed"
     else
-        "$tmp/restored/ztest/target/release/argosfs-ztest" | grep -Fx "ztest fixture"
+        "$tmp/restored/atest/target/release/atest" | grep -Fx "atest fixture"
     fi
 done
 # A consumer must not call Cargo or accept a missing artifact.

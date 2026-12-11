@@ -1,18 +1,18 @@
 use anyhow::{bail, Context, Result};
-use argosfs_ztest::certified::MetadataFormat;
-use argosfs_ztest::fault::FaultConfig;
-use argosfs_ztest::geometry::{Geometry, GeometryMode};
-use argosfs_ztest::supervisor::{run, RunConfig};
-use argosfs_ztest::workload::{run_worker, WorkerConfig};
+use argosfs_atest::certified::MetadataFormat;
+use argosfs_atest::fault::FaultConfig;
+use argosfs_atest::geometry::{Geometry, GeometryMode};
+use argosfs_atest::supervisor::{run, RunConfig};
+use argosfs_atest::workload::{run_worker, WorkerConfig};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
-    name = "argosfs-ztest",
+    name = "atest",
     version,
-    about = "ztest-style randomized crash, bit-rot, torn-write, and flush-loss stress for ArgosFS"
+    about = "Randomized crash, bit-rot, torn-write, and flush-loss stress for ArgosFS"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -57,7 +57,7 @@ struct RunArgs {
     duration_secs: Option<u64>,
     /// Use a feature profile's topology, compression and encryption.
     #[arg(long, value_enum, conflicts_with_all = ["devices", "k", "m", "chunk_size"])]
-    profile: Option<argosfs_ztest::combinations::Profile>,
+    profile: Option<argosfs_atest::combinations::Profile>,
     /// 64-bit seed. Zero chooses a random seed.
     #[arg(long, default_value_t = 0, value_parser = parse_seed)]
     seed: u64,
@@ -181,7 +181,7 @@ struct ModelArgs {
     topology_faults: bool,
     /// Combine feature checks with a varied pool configuration and repeated topology rounds.
     #[arg(long, value_enum, conflicts_with = "replay")]
-    profile: Option<argosfs_ztest::combinations::Profile>,
+    profile: Option<argosfs_atest::combinations::Profile>,
     /// Additional files in the quota subtree (0–4096), retained across maintenance.
     #[arg(
         long,
@@ -235,7 +235,7 @@ struct WorkerArgs {
 
 fn main() {
     if let Err(err) = dispatch() {
-        eprintln!("argosfs-ztest: {err:#}");
+        eprintln!("atest: {err:#}");
         std::process::exit(1);
     }
 }
@@ -247,7 +247,7 @@ fn dispatch() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
         }
-        Command::Mixed(args) => argosfs_ztest::mixed::run(
+        Command::Mixed(args) => argosfs_atest::mixed::run(
             &args.work_dir,
             args.seed,
             args.rounds,
@@ -255,7 +255,7 @@ fn dispatch() -> Result<()> {
             args.geometry,
         ),
         Command::Sweep(args) => {
-            use argosfs_ztest::atomic::Mutation;
+            use argosfs_atest::atomic::Mutation;
             let ops = if args.operations.is_empty() {
                 Mutation::ALL.to_vec()
             } else {
@@ -269,7 +269,7 @@ fn dispatch() -> Result<()> {
                     })
                     .collect::<Result<Vec<_>>>()?
             };
-            argosfs_ztest::atomic::sweep(
+            argosfs_atest::atomic::sweep(
                 &args.work_dir,
                 args.max_boundaries,
                 &ops,
@@ -280,7 +280,7 @@ fn dispatch() -> Result<()> {
             let trace = if let Some(path) = args.replay {
                 serde_json::from_slice(&std::fs::read(path)?)?
             } else {
-                let mut trace = argosfs_ztest::model::Trace::generate(
+                let mut trace = argosfs_atest::model::Trace::generate(
                     args.seed,
                     args.operations,
                     args.topology,
@@ -300,27 +300,27 @@ fn dispatch() -> Result<()> {
             };
             if trace
                 .profile
-                .is_some_and(argosfs_ztest::combinations::Profile::encrypted)
+                .is_some_and(argosfs_atest::combinations::Profile::encrypted)
             {
                 // Only this CLI process and its disposable test children use the fixture key.
                 std::env::remove_var("ARGOSFS_KEY_FILE");
-                std::env::set_var("ARGOSFS_KEY", argosfs_ztest::combinations::TEST_KEY);
+                std::env::set_var("ARGOSFS_KEY", argosfs_atest::combinations::TEST_KEY);
             }
-            argosfs_ztest::model::run(trace, &args.work_dir, args.minimize)
+            argosfs_atest::model::run(trace, &args.work_dir, args.minimize)
         }
         Command::MutationWorker(args) => {
             let bytes = std::fs::read(&args.config)?;
-            argosfs_ztest::atomic::worker(serde_json::from_slice(&bytes)?)
+            argosfs_atest::atomic::worker(serde_json::from_slice(&bytes)?)
         }
         Command::RecoveryWorker(args) => {
             let bytes = std::fs::read(&args.config)?;
-            argosfs_ztest::supervisor::run_recovery_worker(serde_json::from_slice(&bytes)?)
+            argosfs_atest::supervisor::run_recovery_worker(serde_json::from_slice(&bytes)?)
         }
         Command::Worker(args) => {
             // A panic in a chaos thread must terminate the whole child, not
             // leave a broken worker running until the supervisor's timeout.
             std::panic::set_hook(Box::new(|info| {
-                eprintln!("ztest worker panic: {info}");
+                eprintln!("atest worker panic: {info}");
                 std::process::abort();
             }));
             let bytes = std::fs::read(&args.config)

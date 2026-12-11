@@ -92,7 +92,7 @@ pub struct MutationConfig {
 
 pub fn worker(config: MutationConfig) -> Result<()> {
     if let Some(seconds) = config.clock_seconds {
-        argosfs::util::set_ztest_clock(seconds);
+        argosfs::util::set_atest_clock(seconds);
     }
     let stats = Arc::new(FaultStats::default());
     let fault_config = config
@@ -364,7 +364,7 @@ fn run_observed(
         "unexpected mutation exit {status}: {}",
         dir.join(format!("{prefix}.log")).display()
     );
-    eprintln!("ztest model: {prefix} {operation:?} cut={cut}, eio={eio}, injected={injected}, sync_ack={synced:?}");
+    eprintln!("atest model: {prefix} {operation:?} cut={cut}, eio={eio}, injected={injected}, sync_ack={synced:?}");
     Ok((injected, synced))
 }
 
@@ -727,7 +727,7 @@ pub fn sweep(
             l2_cache_bytes: 0,
             ..VolumeConfig::default()
         };
-        let fs = certified::create(&images, config, 128 * 1024 * 1024, "ztest-sweep", format)?;
+        let fs = certified::create(&images, config, 128 * 1024 * 1024, "atest-sweep", format)?;
         let prepared = prepare(fs, operation)?;
         fs::rename(&active, &template)?;
         let trial = |cut: u64, name: &str| -> Result<(bool, Option<u64>)> {
@@ -807,8 +807,8 @@ pub fn sweep(
             }
         }
         fs::remove_dir_all(&template)?;
-        eprintln!("ztest sweep: {operation:?}: {count} cut points passed");
+        eprintln!("atest sweep: {operation:?}: {count} cut points passed");
     }
-    println!("ztest sweep: {total} observed certified cuts");
+    println!("atest sweep: {total} observed certified cuts");
     Ok(())
 }

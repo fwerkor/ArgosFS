@@ -145,7 +145,7 @@ impl Runtime {
                 Ok(())
             })?;
         }
-        fs.set_ztest_deferred_metadata(self.deferred_metadata)?;
+        fs.set_atest_deferred_metadata(self.deferred_metadata)?;
         Ok(())
     }
 }

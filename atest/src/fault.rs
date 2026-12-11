@@ -1,4 +1,4 @@
-//! Randomised fault-injecting storage backend for the ArgosFS ztest harness.
+//! Randomised fault-injecting storage backend for the ArgosFS atest harness.
 //!
 //! The backend sits between ArgosFS and the real loop/raw backend and can:
 //!

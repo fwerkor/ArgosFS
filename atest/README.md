@@ -1,8 +1,8 @@
-# argosfs-ztest
+# atest
 
-`argosfs-ztest` is a ztest-style crash and fault-injection stress harness for
-ArgosFS. It runs a concurrent namespace/data workload, kills the workload
-process with `SIGKILL` at random points, recovers the pool, verifies every
+`atest` is the randomized crash and fault-injection stress harness for
+ArgosFS, originally inspired by OpenZFS's `ztest`. It runs a concurrent namespace/data workload,
+kills the workload process with `SIGKILL` at random points, recovers the pool, verifies every
 durably committed file against a host-side oracle, and repairs/verifies parity.
 
 It is intentionally a separate, workspace-excluded package. Nothing outside the
@@ -78,7 +78,7 @@ records I/O locations, not the lifetime of an extent or proof that a later
 write did not repair it, so attribution is heuristic.
 
 A pool with `m` parity shards cannot reconstruct `m + 1` damaged shards in one
-stripe. ztest matches scrub's unrecoverable `(inode, stripe)` results against
+stripe. atest matches scrub's unrecoverable `(inode, stripe)` results against
 the cycle fault log and counts distinct shards hit by destructive faults
 (`durable_bit_rot`, `write_bit_rot`, `torn_write`, `lost_write`). If more than
 `m` were hit, the path is retired from the pool and from the oracle and listed
@@ -95,7 +95,7 @@ the cleanup window can leave extra files but never a missing committed file.
 ## Run
 
 ```sh
-cd ztest
+cd atest
 cargo run --release -- run \
   --cycles 20 \
   --kill-after-ms-min 500 \

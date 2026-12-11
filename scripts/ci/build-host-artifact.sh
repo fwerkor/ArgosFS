@@ -9,9 +9,9 @@ mkdir -p "$output"
 case "$profile" in
     debug) flags=() ;;
     release) flags=(--release) ;;
-    ztest)
-        cargo build --manifest-path ztest/Cargo.toml --locked --release
-        tar -czf "$output/host-build.tar.gz" ztest/target/release/argosfs-ztest
+    atest)
+        cargo build --manifest-path atest/Cargo.toml --locked --release
+        tar -czf "$output/host-build.tar.gz" atest/target/release/atest
         exit 0
         ;;
     *) echo "unsupported Cargo profile: $profile" >&2; exit 2 ;;

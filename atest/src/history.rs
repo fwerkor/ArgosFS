@@ -12,9 +12,9 @@ const DIR: &str = "/history";
 const A: &str = "/history/a";
 const B: &str = "/history/b";
 const C: &str = "/history/c";
-const SNAP: &str = "ztest-history-parent";
-const CHILD: &str = "ztest-history-child";
-const CLONE: &str = "ztest-history-clone";
+const SNAP: &str = "atest-history-parent";
+const CHILD: &str = "atest-history-child";
+const CLONE: &str = "atest-history-clone";
 
 type Contents = BTreeMap<&'static str, Vec<u8>>;
 

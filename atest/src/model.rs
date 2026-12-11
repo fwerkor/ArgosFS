@@ -448,7 +448,7 @@ pub fn execute(trace: &Trace, dir: &Path) -> Result<()> {
         &images,
         config,
         &geometry.image_sizes,
-        "ztest-model",
+        "atest-model",
         trace.metadata_format,
     )?;
     if trace.profile.is_some_and(Profile::encrypted) {
@@ -678,7 +678,7 @@ pub fn run(trace: Trace, dir: &Path, minimize: bool) -> Result<()> {
         Ok(()) => {
             fs::remove_dir_all(initial)?;
             eprintln!(
-                "ztest model: {} trace operations verified (seed {})",
+                "atest model: {} trace operations verified (seed {})",
                 trace.ops.len(),
                 trace.seed
             );
