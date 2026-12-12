@@ -223,9 +223,9 @@ The default GitHub Actions workflow splits validation into parallel jobs:
 - CapOS target compile smoke jobs for `x86_64` and `armsr_armv8`.
 
 
-## Weekly High-Intensity Chaos CI
+## High-intensity chaos CI
 
-`Weekly high-intensity chaos CI` runs every Wednesday at 03:00 in the
+`High-intensity chaos CI` runs every Wednesday at 03:00 in the
 Asia/Shanghai time zone and can also be dispatched manually. One required gate
 combines four large parallel matrices:
 
