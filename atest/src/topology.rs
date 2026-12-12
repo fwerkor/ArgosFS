@@ -314,14 +314,15 @@ pub fn exercise(
     } else if fs.inspect(|p| Ok((p.layout.data_shards, p.layout.parity_shards)))? != target {
         certified::reshape(&fs, target.0, target.1)?;
     }
-    verify(&fs)?;
+    verify(&fs).context("verify after interrupted rebalance")?;
     expected = concurrent(&fs, seed ^ 0x43, &expected, || {
         certified::rebalance(&fs, None, 8)?;
         Ok(())
-    })?;
-    fs.sync()?;
-    certified::collect(&fs)?;
-    certified::verify_clean(&fs)?;
+    })
+    .context("concurrent rebalance after interrupted rebalance")?;
+    fs.sync().context("sync after interrupted rebalance")?;
+    certified::collect(&fs).context("collect after interrupted rebalance")?;
+    certified::verify_clean(&fs).context("verify clean after interrupted rebalance")?;
 
     // Choose an original member for replacement/return. The grown member
     // will later be evacuated, so each round restores the original width.
@@ -374,7 +375,7 @@ pub fn exercise(
             .cloned()
             .collect::<Vec<_>>();
         fs = reopen(&available, durable, "degraded reopen")?;
-        verify(&fs)?;
+        verify(&fs).context("verify after member departure")?;
         ensure!(
             fs.read_file(SENTINEL, true)? == expected,
             "degraded payload mismatch"
@@ -422,16 +423,17 @@ pub fn exercise(
                 device.capacity
             },
         )?;
-        fs = certified::replace_missing(fs, &device.device_id, replacement.clone())?;
+        fs = certified::replace_missing(fs, &device.device_id, replacement.clone())
+            .context("replace missing member")?;
         images
             .iter_mut()
             .filter(|p| **p == device.path)
             .for_each(|p| *p = replacement.clone());
-        check_members(&fs, images)?;
-        verify(&fs)?;
+        check_members(&fs, images).context("members after replacement")?;
+        verify(&fs).context("verify after replacement")?;
         verify_snapshot(&fs, inode, &snapshot, &original)?;
         // Reintroducing the stale physical UUID must not be accepted.
-        fs.sync()?;
+        fs.sync().context("sync after replacement")?;
         let durable = fs.txid();
         drop(fs);
         let mut with_stale = images.clone();

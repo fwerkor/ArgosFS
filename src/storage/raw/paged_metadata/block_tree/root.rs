@@ -290,6 +290,24 @@ impl RootMember {
         Ok(member)
     }
 
+    /// A present member whose root ring could not be read.
+    ///
+    /// The member is still configured in the authenticated epoch, so it must
+    /// stay in `BlockTree::members`: `confirm_all` can then rewrite the
+    /// current root/certificate on the next barrier (or report a
+    /// device-specific failure) instead of silently shrinking the writable
+    /// member set.
+    pub fn unreadable(arena: Arena) -> Result<Self> {
+        let member = Self {
+            arena,
+            roots: [None, None],
+            certs: [None, None],
+            headers_complete: false,
+        };
+        member.validate_arena()?;
+        Ok(member)
+    }
+
     pub fn open(
         backend: &dyn StorageBackend,
         arena: Arena,

@@ -203,6 +203,30 @@ fn managed_objects_snapshot_clone_relocation_and_reuse_real_data() {
 }
 
 #[test]
+fn an_unreadable_root_ring_is_repaired_instead_of_shrinking_the_member_set() {
+    let (_dir, backend, arenas, _regions) = fixture_managed(3, 4);
+    let faults = Arc::new(FaultBackend::new(backend));
+    drop(format_tree(faults.clone(), POOL, arenas.clone()).unwrap());
+
+    // A transient EIO while one configured member's root ring is read must
+    // not silently drop that member from the writable set. Keep it present so
+    // the all-member barrier can rewrite its root/certificate.
+    faults.set_errno_offline("disk-0002", true);
+    let mut tree = open_tree(faults.clone(), POOL, arenas.clone()).unwrap();
+    assert_eq!(tree.block_tree().present_members(), 3);
+    assert_eq!(tree.replica_health().certified, 2);
+
+    faults.set_errno_offline("disk-0002", false);
+    tree.confirm_all(3).unwrap();
+    assert_eq!(tree.replica_health().certified, 3);
+    drop(tree);
+
+    let reopened = open_tree(faults, POOL, arenas).unwrap();
+    assert_eq!(reopened.block_tree().present_members(), 3);
+    assert_eq!(reopened.replica_health().certified, 3);
+}
+
+#[test]
 fn managed_allocator_audit_distinguishes_io_failure_from_corruption() {
     let (_dir, backend, arenas, regions) = fixture_managed(3, 4);
     let faults = Arc::new(FaultBackend::new(backend.clone()));

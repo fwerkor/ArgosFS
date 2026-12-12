@@ -472,7 +472,17 @@ impl ManagedPool {
             epoch.number,
             layout,
         )?;
-        let mut fs = ManagedFilesystem::open_leased(tree, present.len() != epoch.members.len())?;
+        // A configured member can be present (its superblock/catalog was
+        // readable) while its BlockTree root ring is not. BlockTree::open
+        // keeps that member in `members` as an empty repair target, but a
+        // member that could not be opened at all must still put the volume in
+        // degraded mode. Otherwise every later write reaches the all-member
+        // barrier with `need N, have N-1` and the pool is open but unwritable.
+        let block_members = tree.block_tree().present_members();
+        let mut fs = ManagedFilesystem::open_leased(
+            tree,
+            present.len() != epoch.members.len() || block_members != epoch.members.len(),
+        )?;
         fs.set_available_members(present.iter().cloned().collect());
         if fs.data_regions() != epoch.regions {
             return Err(bad(
