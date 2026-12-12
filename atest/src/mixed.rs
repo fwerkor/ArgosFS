@@ -575,9 +575,16 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> R
     if heterogeneous {
         let usage = fs.inspect(|p| p.fs.capacity_usage())?;
         // A full-width mirror cannot allocate another MiB if its smaller
-        // member lacks space, even when its larger member has plenty left.
+        // member lacks allocatable space beyond its COW reclamation reserve,
+        // even when its larger member has plenty left.
+        let reserve = |cap: u64| {
+            let floor = (2 * 1024 * 1024).min(cap / 4);
+            (cap / 32).min(32 * 1024 * 1024).max(floor)
+        };
         ensure!(
-            usage.iter().any(|d| d.free < payload.len() as u64)
+            usage
+                .iter()
+                .any(|d| d.free.saturating_sub(reserve(d.capacity)) < payload.len() as u64)
                 && usage.iter().any(|d| d.free >= 16 * 1024 * 1024),
             "expected asymmetric data-space exhaustion: {usage:?}"
         );
