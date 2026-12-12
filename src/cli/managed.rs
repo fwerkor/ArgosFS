@@ -605,7 +605,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             inode,
         } => storage.open()?.fs.set_directory_quota(&view, inode, None)?,
         ManagedCommand::Collect { storage } => {
-            println!("{}", storage.open()?.fs.maintenance_step()?)
+            println!("{}", storage.open()?.fs.collect_all()?)
         }
         ManagedCommand::RepairMetadata { storage } => {
             let result = storage.open()?.fs.repair_metadata_members()?;

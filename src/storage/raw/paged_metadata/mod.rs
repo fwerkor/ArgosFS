@@ -62,7 +62,7 @@ pub type TreeChanges<K> = BTreeMap<K, Option<Vec<u8>>>;
 /// the durable lifecycle cursor. Such keys exist only in the pending overlay.
 // The generic physical tree never interprets the typed inode workset.
 type MappingKey = (String, objects::BlockKey);
-type MappingChanges = BTreeMap<MappingKey, Option<objects::Mapping>>;
+type MappingChanges = BTreeMap<MappingKey, Option<objects::DataBlock>>;
 type EntryKey = (String, u64, Vec<u8>);
 type EntryChanges = BTreeMap<EntryKey, Option<u64>>;
 type InodeChanges = BTreeMap<(String, u64), Option<objects::NamespaceInode>>;
@@ -270,7 +270,7 @@ pub struct MetadataTree<K: TreeKey> {
     pending_inodes: BTreeMap<(String, u64), objects::NamespaceInode>,
     pending_inode_bytes: usize,
     pending_entries: BTreeMap<EntryKey, u64>,
-    pending_mappings: BTreeMap<MappingKey, objects::Mapping>,
+    pending_mappings: BTreeMap<MappingKey, objects::DataBlock>,
     pending_entry_bytes: usize,
     materialize_inodes: Option<InodeMaterializer<K>>,
     pending_payloads: Vec<payload::PendingPayload>,
@@ -1076,7 +1076,7 @@ impl<K: TreeKey> MetadataTree<K> {
             mappings: edit
                 .mappings
                 .keys()
-                .map(|key| (key.clone(), self.pending_mappings.get(key).copied()))
+                .map(|key| (key.clone(), self.pending_mappings.get(key).cloned()))
                 .collect(),
             entry_bytes: self.pending_entry_bytes,
             materialize_inodes: self.materialize_inodes,
@@ -1244,10 +1244,16 @@ impl<K: TreeKey> MetadataTree<K> {
             }
         }
         for (key, value) in mappings {
+            if let Some(old) = self.pending_mappings.remove(&key) {
+                self.pending_entry_bytes = self
+                    .pending_entry_bytes
+                    .saturating_sub(old.workset_charge());
+            }
             if let Some(mapping) = value {
+                self.pending_entry_bytes = self
+                    .pending_entry_bytes
+                    .saturating_add(mapping.workset_charge());
                 self.pending_mappings.insert(key, mapping);
-            } else {
-                self.pending_mappings.remove(&key);
             }
         }
         self.admit_verified(verified);
@@ -2413,10 +2419,6 @@ impl<K: TreeKey> MetadataTree<K> {
     /// Seek only the next visible record, without traversing additional
     /// leaves to determine pagination. A closer dirty record bounds the
     /// durable lookup, and tombstones suppress the old value.
-    pub(super) fn seek_first(&self, window: &ScanWindow<K>) -> Result<Option<(K, Vec<u8>)>> {
-        self.seek_with_overlay(window, &BTreeMap::new())
-    }
-
     pub(super) fn seek_with_overlay(
         &self,
         window: &ScanWindow<K>,

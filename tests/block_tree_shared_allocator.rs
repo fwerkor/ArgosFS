@@ -827,3 +827,206 @@ fn block_tree_replace_missing_cancels_active_plain_scrub() {
     let reopened = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
     reopened.fs.audit().unwrap();
 }
+
+#[test]
+fn block_tree_bulk_delete_reclaims_all_space_in_few_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, "bulkdel", 4, 64);
+    let mut pool = ManagedPool::format_block_tree(
+        BackendKind::LoopBlock,
+        &paths,
+        2,
+        2,
+        "bulk-del-pool",
+        65536,
+    )
+    .unwrap();
+    let free_initial: u64 = pool
+        .fs
+        .capacity_usage()
+        .unwrap()
+        .iter()
+        .map(|u| u.free)
+        .sum();
+
+    // Write 16 MiB across 16 files (256 × 64 KiB data blocks -> multi-level
+    // NodeBody tree, ~32 MiB physical on 2+2).
+    let mut names = Vec::new();
+    for i in 0..16u64 {
+        let name = format!("seg-{i:03}.bin");
+        let ino = pool
+            .fs
+            .create("live", 1, name.as_bytes(), NamespaceKind::File, 0o644, 0, 0)
+            .unwrap();
+        // Incompressible-ish data so physical extents consume real space.
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut s = 0x9e37_79b9_7f4a_7c15u64.wrapping_add(i.wrapping_mul(1_000_003));
+        for chunk in buf.as_chunks_mut::<8>().0 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            chunk.copy_from_slice(&s.to_le_bytes());
+        }
+        pool.fs
+            .write_at("live", ino, 0, &buf, &pool.layout)
+            .unwrap();
+        names.push(name);
+    }
+    pool.fs.sync().unwrap();
+    let free_after_write: u64 = pool
+        .fs
+        .capacity_usage()
+        .unwrap()
+        .iter()
+        .map(|u| u.free)
+        .sum();
+    let consumed = free_initial - free_after_write;
+    assert!(
+        consumed >= 28 * 1024 * 1024,
+        "expected >=28 MiB physical usage for 16 MiB on 2+2, got {consumed}"
+    );
+
+    // Unlink all 16 files, then drain with `collect_all()` in a small number
+    // of commits (regression test for #470 where 32-node / 16-placement steps
+    // left GBs unreclaimed).
+    for name in &names {
+        pool.fs.unlink("live", 1, name.as_bytes()).unwrap();
+    }
+    pool.fs.sync().unwrap();
+    let tx_before_collect = pool.fs.txid();
+    let collected = pool.fs.collect_all().unwrap();
+    let tx_after_collect = pool.fs.txid();
+    assert!(collected > 0);
+    assert!(
+        tx_after_collect - tx_before_collect <= 12,
+        "bulk delete reclamation should converge in <= 12 commits, took {}",
+        tx_after_collect - tx_before_collect
+    );
+
+    let audit = pool.fs.audit().unwrap();
+    assert_eq!(audit.objects, 0);
+    assert_eq!(audit.retired_edges, 0);
+    assert_eq!(audit.retired_placements, 0);
+
+    let free_after_collect: u64 = pool
+        .fs
+        .capacity_usage()
+        .unwrap()
+        .iter()
+        .map(|u| u.free)
+        .sum();
+    assert!(
+        free_initial.saturating_sub(free_after_collect) <= 4 * 1024 * 1024,
+        "expected nearly all space returned after bulk delete: initial={free_initial} after={free_after_collect}"
+    );
+}
+
+#[test]
+fn block_tree_cli_managed_collect_drains_large_delete_and_auto_reclaims_on_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, "clicollect", 3, 64);
+    let mut pool = ManagedPool::format_block_tree(
+        BackendKind::LoopBlock,
+        &paths,
+        2,
+        1,
+        "cli-collect-pool",
+        65536,
+    )
+    .unwrap();
+    let free_initial: u64 = pool
+        .fs
+        .capacity_usage()
+        .unwrap()
+        .iter()
+        .map(|u| u.free)
+        .sum();
+
+    // Write 128 × 64 KiB = 8 MiB across 8 files.
+    let mut names = Vec::new();
+    for i in 0..8u64 {
+        let name = format!("f-{i:02}.dat");
+        let ino = pool
+            .fs
+            .create("live", 1, name.as_bytes(), NamespaceKind::File, 0o644, 0, 0)
+            .unwrap();
+        let mut buf = vec![0u8; 1024 * 1024];
+        for (j, b) in buf.iter_mut().enumerate() {
+            *b = ((j.wrapping_mul(131) ^ (i as usize * 37)) & 0xff) as u8;
+        }
+        pool.fs
+            .write_at("live", ino, 0, &buf, &pool.layout)
+            .unwrap();
+        names.push(name);
+    }
+    pool.fs.sync().unwrap();
+    for name in &names {
+        pool.fs.unlink("live", 1, name.as_bytes()).unwrap();
+    }
+    pool.fs.sync().unwrap();
+    drop(pool);
+
+    // One single `argosfs managed collect` invocation must drain the entire
+    // retired backlog and return space to `df`, not stop after 48 objects.
+    let bin = env!("CARGO_BIN_EXE_argosfs");
+    let images_arg = paths
+        .iter()
+        .map(|p| p.to_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = std::process::Command::new(bin)
+        .args(["managed", "collect", "--images", &images_arg])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "managed collect failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut reopened = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    let audit = reopened.fs.audit().unwrap();
+    assert_eq!(audit.objects, 0);
+    assert_eq!(audit.retired_edges, 0);
+    assert_eq!(audit.retired_placements, 0);
+    let free_after: u64 = reopened
+        .fs
+        .capacity_usage()
+        .unwrap()
+        .iter()
+        .map(|u| u.free)
+        .sum();
+    assert!(
+        free_initial.saturating_sub(free_after) <= 4 * 1024 * 1024,
+        "expected managed collect to reclaim deleted space: initial={free_initial} after={free_after}"
+    );
+
+    // Also verify automatic BlockTree::plan_commit reclamation of retired data
+    // extents during normal writes without calling `collect_placements`.
+    let ino = reopened
+        .fs
+        .create("live", 1, b"reuse", NamespaceKind::File, 0o644, 0, 0)
+        .unwrap();
+    let chunk = vec![0x5au8; 256 * 1024];
+    reopened
+        .fs
+        .write_at("live", ino, 0, &chunk, &reopened.layout)
+        .unwrap();
+    reopened.fs.unlink("live", 1, b"reuse").unwrap();
+    reopened.fs.rotate().unwrap();
+    reopened.fs.collect_nodes(128).unwrap();
+    assert_eq!(reopened.fs.audit().unwrap().retired_placements, 1);
+    reopened.fs.rotate().unwrap();
+    // Next normal write automatically reclaims the eligible RetiredExtents
+    // inside BlockTree::plan_commit!
+    let ino2 = reopened
+        .fs
+        .create("live", 1, b"fresh", NamespaceKind::File, 0o644, 0, 0)
+        .unwrap();
+    reopened
+        .fs
+        .write_at("live", ino2, 0, b"hello", &reopened.layout)
+        .unwrap();
+    reopened.fs.sync().unwrap();
+    assert_eq!(reopened.fs.audit().unwrap().retired_placements, 0);
+}

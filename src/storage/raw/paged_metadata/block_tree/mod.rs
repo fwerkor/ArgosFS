@@ -1082,6 +1082,45 @@ impl BlockTree {
         Ok(report)
     }
 
+    fn eligible_retired_data_extents(
+        &self,
+        oldest_retained: u64,
+        budget: usize,
+        incoming_changes: &TreeChanges<TypedKey>,
+    ) -> Result<
+        Vec<(
+            TypedKey,
+            crate::storage::raw::paged_metadata::objects::RetiredExtents,
+        )>,
+    > {
+        if budget == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = TypedKey::new(21, b"E")?;
+        let page = self.scan(&ScanWindow {
+            start: Bound::Included(prefix.clone()),
+            end: prefix
+                .prefix_end()
+                .map_or(Bound::Unbounded, Bound::Excluded),
+            max_records: budget,
+            max_bytes: 16 * 1024 * 1024,
+            order: ScanOrder::Ascending,
+        })?;
+        let mut out = Vec::new();
+        for (key, value) in page.records {
+            if incoming_changes.contains_key(&key) {
+                continue;
+            }
+            let record: crate::storage::raw::paged_metadata::objects::RetiredExtents =
+                decode_record(&value)?;
+            if record.retired_at >= self.current.txid || oldest_retained < record.retired_at {
+                break;
+            }
+            out.push((key, record));
+        }
+        Ok(out)
+    }
+
     fn eligible_retired_blocks(
         &self,
         oldest_retained: u64,
@@ -1135,9 +1174,22 @@ impl BlockTree {
         } else {
             Vec::new()
         };
+        let reclaim_data = if can_reclaim && reclaim_budget > 0 {
+            self.eligible_retired_data_extents(
+                oldest_retained,
+                reclaim_budget.min(256),
+                incoming_changes,
+            )?
+        } else {
+            Vec::new()
+        };
 
         // Fast path for no-op commits (e.g. `rotate()` or feature/epoch-only root bump).
-        if incoming_changes.is_empty() && reclaim_blocks.is_empty() && snapshot.is_none() {
+        if incoming_changes.is_empty()
+            && reclaim_blocks.is_empty()
+            && reclaim_data.is_empty()
+            && snapshot.is_none()
+        {
             let logical_hash = compute_logical_hash(new_features, self.current.tree.as_ref());
             let root = BlockRoot {
                 epoch: target_epoch,
@@ -1216,9 +1268,9 @@ impl BlockTree {
 
         let max_snap_txid = active_snaps.iter().map(|(t, _)| *t).max();
 
-        // Pre-coalesce reclaimed metadata extents per disk in memory so
-        // adjacent retired blocks from previous commits become a single
-        // contiguous `FREE` release instead of hundreds of individual seeks.
+        // Pre-coalesce reclaimed metadata AND eligible retired data extents per
+        // disk in memory so adjacent retired blocks from previous commits become
+        // a single contiguous `FREE` release instead of thousands of seeks.
         let mut coalesced_reclaims: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
         for (_, retired) in &reclaim_blocks {
             for shard in &retired.ptr.shards {
@@ -1226,6 +1278,14 @@ impl BlockTree {
                     .entry(shard.disk_id.clone())
                     .or_default()
                     .push((shard.offset, shard.length));
+            }
+        }
+        for (_, retired) in &reclaim_data {
+            for (disk, offset, length) in &retired.extents {
+                coalesced_reclaims
+                    .entry(disk.clone())
+                    .or_default()
+                    .push((*offset, *length));
             }
         }
         for spans in coalesced_reclaims.values_mut() {
@@ -1258,6 +1318,9 @@ impl BlockTree {
         for pass in 0..10usize {
             let mut pass_base = base_changes.clone();
             for (ret_key, _) in &reclaim_blocks {
+                pass_base.insert(ret_key.clone(), None);
+            }
+            for (ret_key, _) in &reclaim_data {
                 pass_base.insert(ret_key.clone(), None);
             }
             let mut space = SpaceOverlay::new(

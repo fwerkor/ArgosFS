@@ -19,7 +19,7 @@ pub(crate) use filesystem::{MemberObservation, OnlineDedup, OnlineTier};
 mod free;
 mod keys;
 pub use keys::ConversionReport;
-pub(super) use keys::{encoding_epoch, registry_key, KeyRegistry};
+pub(super) use keys::{registry_key, KeyRegistry};
 mod maintenance;
 mod replacement;
 mod shard_read;
@@ -204,8 +204,7 @@ impl DataRegion {
 }
 
 fn region_key(disk: &str) -> Result<TypedKey> {
-    let prefix = placement_prefix(disk)?;
-    TypedKey::new(REGION, &prefix.as_bytes()[2..])
+    TypedKey::new(REGION, &disk_key_suffix(disk)?)
 }
 
 /// A per-member authenticated capacity counter, updated in the same
@@ -217,9 +216,8 @@ pub struct DataUsage {
     pub free: u64,
 }
 fn usage_key(disk: &str) -> Result<TypedKey> {
-    let prefix = placement_prefix(disk)?;
     let mut bytes = vec![0xff];
-    bytes.extend_from_slice(&prefix.as_bytes()[2..]);
+    bytes.extend_from_slice(&disk_key_suffix(disk)?);
     TypedKey::new(REGION, &bytes)
 }
 fn change_free(
@@ -656,7 +654,7 @@ impl ManagedObjectGraph {
     fn visit_live_mappings(
         &self,
         inode: Option<u64>,
-        mut visit: impl FnMut(BlockKey, Mapping) -> Result<()>,
+        mut visit: impl FnMut(BlockKey, DataBlock) -> Result<()>,
     ) -> Result<()> {
         let view: View = required(&self.graph.tree, view_key("live")?)?;
         let mut pending = view.root.into_iter().collect::<Vec<_>>();
@@ -667,9 +665,9 @@ impl ManagedObjectGraph {
             match verified_node(&self.graph.tree, ptr)?.body {
                 NodeBody::Branch(children) => pending.extend(children.into_iter().rev()),
                 NodeBody::Leaf(items) => {
-                    for (key, mapping) in items {
+                    for (key, db) in items {
                         if inode.is_none_or(|id| key.inode == id) {
-                            visit(key, mapping)?;
+                            visit(key, db)?;
                         }
                     }
                 }
@@ -678,10 +676,17 @@ impl ManagedObjectGraph {
         Ok(())
     }
 
-    pub(super) fn inode_mappings(&self, inode: u64) -> Result<BTreeMap<u64, Vec<BlockKey>>> {
-        let mut objects = BTreeMap::<_, Vec<_>>::new();
-        self.visit_live_mappings(Some(inode), |key, mapping| {
-            objects.entry(mapping.object).or_default().push(key);
+    pub(super) fn inode_mappings(
+        &self,
+        inode: u64,
+    ) -> Result<BTreeMap<u64, (DataBlock, Vec<BlockKey>)>> {
+        let mut objects = BTreeMap::<u64, (DataBlock, Vec<BlockKey>)>::new();
+        self.visit_live_mappings(Some(inode), |key, db| {
+            objects
+                .entry(db.object)
+                .or_insert_with(|| (db, Vec::new()))
+                .1
+                .push(key);
             Ok(())
         })?;
         Ok(objects)
@@ -692,10 +697,10 @@ impl ManagedObjectGraph {
     pub(super) fn shared_live_objects(&self) -> Result<BTreeMap<u64, BTreeSet<u64>>> {
         let mut first = std::collections::HashMap::new();
         let mut shared = BTreeMap::<_, BTreeSet<_>>::new();
-        self.visit_live_mappings(None, |key, mapping| {
-            let original = *first.entry(mapping.object).or_insert(key.inode);
+        self.visit_live_mappings(None, |key, db| {
+            let original = *first.entry(db.object).or_insert(key.inode);
             if original != key.inode {
-                let owners = shared.entry(mapping.object).or_default();
+                let owners = shared.entry(db.object).or_default();
                 owners.insert(original);
                 owners.insert(key.inode);
             }
@@ -844,16 +849,12 @@ impl ManagedObjectGraph {
         Ok(encoding)
     }
 
-    fn persist_payloads(&mut self, encoding: &FileBlock, payloads: &[Vec<u8>]) -> Result<()> {
-        // This path publishes outside the deferred overlay, so it covers
-        // offline relocation, repair and re-encoding. Those operations are
-        // evidence for a degraded or repaired member and keep a complete
-        // readback regardless of the foreground sampling policy.
+    fn persist_payloads(&mut self, ptr: &BlockPtr, payloads: &[Vec<u8>]) -> Result<()> {
         let sampling = self.write_verification;
         self.write_verification = WriteVerification::Full;
         let result = self
             .persist_payload_batches(
-                std::iter::once((encoding, payloads.iter().map(Vec::as_slice))),
+                std::iter::once((ptr, payloads.iter().map(Vec::as_slice))),
                 false,
             )
             .map(|_| ());
@@ -871,16 +872,11 @@ impl ManagedObjectGraph {
         defer: bool,
     ) -> Result<Vec<super::super::payload::PendingPayload>>
     where
-        E: std::borrow::Borrow<FileBlock>,
+        E: std::borrow::Borrow<BlockPtr>,
         I: IntoIterator<Item = P>,
         I::IntoIter: ExactSizeIterator,
         P: AsRef<[u8]> + Into<Vec<u8>> + Sync,
     {
-        // These buffers target only fresh, privately allocated extents.
-        // No allocator/mapping changes have been accepted or certified.
-        // An explicitly unavailable member can reject this edit without
-        // fencing earlier accepted work. Unknown I/O failures and checksum
-        // mismatches still require reopening, as do publication failures.
         let unavailable = |err: &ArgosError| {
             matches!(
                 err,
@@ -894,20 +890,17 @@ impl ManagedObjectGraph {
         let mut written_bytes = 0usize;
         let result = (|| {
             let mut batches = BTreeMap::<String, Vec<(u64, u64, P)>>::new();
-            for (encoding, payloads) in objects {
-                let encoding = encoding.borrow();
+            for (ptr, payloads) in objects {
+                let ptr = ptr.borrow();
                 let payloads = payloads.into_iter();
-                if encoding.shards.len() != payloads.len() {
+                if ptr.shards.len() != payloads.len() {
                     return Err(corrupt("prepared shard count mismatch"));
                 }
-                for (shard, data) in encoding.shards.iter().zip(payloads) {
-                    let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
-                        return Err(corrupt("missing prepared data placement"));
-                    };
+                for (shard, data) in ptr.shards.iter().zip(payloads) {
                     written_bytes = written_bytes.saturating_add(data.as_ref().len());
-                    batches.entry(extent.disk_id.clone()).or_default().push((
-                        extent.offset,
-                        extent.length,
+                    batches.entry(shard.disk_id.clone()).or_default().push((
+                        shard.offset,
+                        shard.length,
                         data,
                     ));
                 }
@@ -1074,7 +1067,7 @@ impl ManagedObjectGraph {
 
     // Only foreground edits participate in deferred data durability. Offline
     // repairs, relocations and maintenance retain immediate verification.
-    fn commit_foreground_payloads<E: std::borrow::Borrow<FileBlock>>(
+    fn commit_foreground_payloads<E: std::borrow::Borrow<BlockPtr>>(
         &mut self,
         changes: super::super::ForegroundChanges<TypedKey>,
         objects: impl Iterator<Item = (E, Vec<Vec<u8>>)>,
@@ -1117,7 +1110,7 @@ impl ManagedObjectGraph {
         self.ensure_data_barrier()?;
         self.ensure_layout_available(&encoding)?;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
-        let object = Self::stage_object(
+        let db = Self::stage_object(
             &self.regions,
             &mut tx,
             view,
@@ -1126,10 +1119,10 @@ impl ManagedObjectGraph {
             payloads,
             decode,
         )?;
-        let id = object.id;
+        let id = db.object;
         namespace_edit(&mut tx)?;
         let changes = tx.finish()?;
-        self.persist_payloads(&object.placement.encoding, payloads)?;
+        self.persist_payloads(&db.ptr, payloads)?;
         self.graph.tree.commit(&changes)?;
         Ok(id)
     }
@@ -1143,7 +1136,7 @@ impl ManagedObjectGraph {
         encoding: FileBlock,
         payloads: &[Vec<u8>],
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
-    ) -> Result<Object> {
+    ) -> Result<DataBlock> {
         let id = tx.id()?;
         Self::stage_object_with_id(regions, tx, view, key, id, encoding, payloads, decode)
     }
@@ -1158,17 +1151,10 @@ impl ManagedObjectGraph {
         encoding: FileBlock,
         payloads: &[Vec<u8>],
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
-    ) -> Result<Object> {
-        let object = Self::stage_object_record(regions, tx, id, encoding, payloads, decode)?;
-        tx.replace_mapping(
-            view,
-            key,
-            Some(Mapping {
-                object: id,
-                length: object.length,
-            }),
-        )?;
-        Ok(object)
+    ) -> Result<DataBlock> {
+        let db = Self::stage_object_record(regions, tx, id, encoding, payloads, decode)?;
+        tx.replace_mapping(view, key, Some(db.clone()))?;
+        Ok(db)
     }
 
     fn stage_object_record(
@@ -1178,37 +1164,23 @@ impl ManagedObjectGraph {
         encoding: FileBlock,
         payloads: &[Vec<u8>],
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
-    ) -> Result<Object> {
+    ) -> Result<DataBlock> {
         let encoding = Self::prepare_encoding(regions, tx, encoding, payloads, None)?;
         verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
         Self::record_verified_placement(tx, id, encoding)
     }
 
     // Callers must validate encoded shard hashes and decoded source content
-    // before staging a placement. This helper does not perform data I/O.
+    // before staging a placement. Builds a compact inline `DataBlock`
+    // (`BlockPtr`) with zero `OBJECT`, `OBJECT_REF`, or `PLACEMENT` writes.
     fn record_verified_placement(
         tx: &mut edit::Edit<'_>,
         id: u64,
         encoding: FileBlock,
-    ) -> Result<Object> {
-        let object = Object {
-            id,
-            length: encoding.raw_size as u64,
-            digest: encoding.raw_sha256.clone(),
-            placement: Placement {
-                revision: 1,
-                written_txid: tx.tree.txid() + 1,
-                encoding,
-            },
-        };
-        tx.index_placement(id, &object.placement)?;
-        tx.put_verified(
-            id_key(OBJECT, id),
-            encode_binary_record(&object)?,
-            (object.id, object.length),
-        );
-        tx.put_cached(id_key(OBJECT_REF, id), 0u64)?;
-        Ok(object)
+    ) -> Result<DataBlock> {
+        let db = DataBlock::from_file_block(id, 1, tx.tree.txid() + 1, id, &encoding)?;
+        tx.register_new_data_block(db.ptr.block_id);
+        Ok(db)
     }
 
     pub fn relocate(
@@ -1235,119 +1207,96 @@ impl ManagedObjectGraph {
     ) -> Result<()> {
         self.ensure_data_barrier()?;
         self.ensure_layout_available(&encoding)?;
-        let mut tx = edit::Edit::new(&self.graph.tree)?;
-        let mut object: Object = tx.require(id_key(OBJECT, id))?;
-        if object.id != id
-            || object.placement.revision != expected_revision
-            || tx.object_ref_count(id)? == 0
-        {
+        let current = self
+            .graph
+            .find_data_block_by_object(id)?
+            .ok_or_else(|| ArgosError::Conflict("object placement revision changed".into()))?;
+        if current.object != id || current.revision != expected_revision {
             return Err(ArgosError::Conflict(
                 "object placement revision changed".into(),
             ));
         }
+        let mut tx = edit::Edit::new(&self.graph.tree)?;
         let encoding = Self::prepare_encoding(&self.regions, &mut tx, encoding, payloads, None)?;
         verify_encoding(&encoding, &decode(&encoding, payloads)?)?;
-        if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
+        if current.length() != encoding.raw_size as u64
+            || current.digest_string() != encoding.raw_sha256
+        {
             return Err(invalid("relocation changes object bytes"));
         }
         let revision = expected_revision
             .checked_add(1)
             .ok_or_else(|| corrupt("placement revision exhausted"))?;
-        let next = Placement {
+        let new_block_id = tx.id()?;
+        let next = DataBlock::from_file_block(
+            id,
             revision,
-            written_txid: self.graph.tree.txid() + 1,
-            encoding,
-        };
-        tx.index_placement(id, &next)?;
-        tx.retire_placement(id, object.placement)?;
-        object.placement = next;
-        tx.put(id_key(OBJECT, id), &object)?;
+            self.graph.tree.txid() + 1,
+            new_block_id,
+            &encoding,
+        )?;
+        tx.rewrite_data_blocks(&BTreeMap::from([(current.ptr.block_id, next.clone())]))?;
         let changes = tx.finish()?;
-        self.persist_payloads(&object.placement.encoding, payloads)?;
+        self.persist_payloads(&next.ptr, payloads)?;
         self.graph.tree.commit(&changes)?;
         Ok(())
     }
 
-    /// Relocate several objects in one certified metadata transaction.
-    ///
-    /// Evacuation used to call `reencode_object` once per object, so every
-    /// 64 KiB object paid a complete metadata body/root/certificate barrier.
-    /// Reading and encoding the batch before opening the edit keeps the
-    /// transaction bounded, while one payload barrier and one metadata commit
-    /// cover the whole batch.
-    fn reencode_objects(
-        &mut self,
-        requests: &[(u64, u64)],
-        layout: &ObjectLayout,
-    ) -> Result<usize> {
+    /// Relocate several data blocks in one certified metadata transaction.
+    /// Reads and encodes the batch before opening the edit, then writes all
+    /// shards in one payload barrier and COW-updates every affected view's
+    /// `NodeBody` leaves in one commit.
+    fn reencode_objects(&mut self, requests: &[(DataBlock, ObjectLayout)]) -> Result<usize> {
         self.ensure_data_barrier()?;
         let mut prepared = Vec::with_capacity(requests.len());
         let mut seen = BTreeSet::new();
-        for &(id, expected_revision) in requests {
-            if !seen.insert(id) {
+        for (current, layout) in requests {
+            if !seen.insert(current.ptr.block_id) {
                 continue;
             }
-            let object: Object = required(&self.graph.tree, id_key(OBJECT, id))?;
-            if object.id != id || object.placement.revision != expected_revision {
-                return Err(ArgosError::Conflict(
-                    "object placement revision changed".into(),
-                ));
-            }
-            let data = self.decode_object(
-                id,
-                &object.placement.encoding,
-                self.read_shards(&object.placement.encoding)?,
-            )?;
-            let mut object_layout = layout.clone();
-            object_layout.tier = object.placement.encoding.storage_class;
-            let (encoding, payloads) = self.encode_relocation(&object, &data, &object_layout)?;
-            prepared.push((id, expected_revision, encoding, payloads));
+            let data =
+                self.decode_data_block(current, self.read_shards_ptr(&current.ptr, None)?, false)?;
+            let (encoding, payloads) = self.encode_relocation_db(current, &data, layout)?;
+            prepared.push((current.clone(), encoding, payloads));
         }
         if prepared.is_empty() {
             return Ok(0);
         }
         let mut tx = edit::Edit::new(&self.graph.tree)?;
+        let mut replacements = BTreeMap::new();
         let mut staged = Vec::with_capacity(prepared.len());
-        for (id, expected_revision, encoding, payloads) in prepared {
-            let mut object: Object = tx.require(id_key(OBJECT, id))?;
-            if object.id != id
-                || object.placement.revision != expected_revision
-                || tx.object_ref_count(id)? == 0
-            {
-                return Err(ArgosError::Conflict(
-                    "object placement revision changed".into(),
-                ));
-            }
+        for (current, encoding, payloads) in prepared {
             let encoding =
                 Self::prepare_encoding(&self.regions, &mut tx, encoding, &payloads, None)?;
-            if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
+            if current.length() != encoding.raw_size as u64
+                || current.digest_string() != encoding.raw_sha256
+            {
                 return Err(invalid("relocation changes object bytes"));
             }
-            let revision = expected_revision
+            let revision = current
+                .revision
                 .checked_add(1)
                 .ok_or_else(|| corrupt("placement revision exhausted"))?;
-            let next = Placement {
+            let new_block_id = tx.id()?;
+            let next = DataBlock::from_file_block(
+                current.object,
                 revision,
-                written_txid: self.graph.tree.txid() + 1,
-                encoding,
-            };
-            tx.index_placement(id, &next)?;
-            tx.retire_placement(id, object.placement)?;
-            object.placement = next;
-            tx.put(id_key(OBJECT, id), &object)?;
-            staged.push((object, payloads));
+                self.graph.tree.txid() + 1,
+                new_block_id,
+                &encoding,
+            )?;
+            replacements.insert(current.ptr.block_id, next.clone());
+            staged.push((next, payloads));
         }
+        tx.rewrite_data_blocks(&replacements)?;
         let changes = tx.finish()?;
         let sampling = self.write_verification;
         self.write_verification = WriteVerification::Full;
         let result = self
             .persist_payload_batches(
-                staged.iter().map(|(object, payloads)| {
-                    (
-                        &object.placement.encoding,
-                        payloads.iter().map(Vec::as_slice),
-                    )
-                }),
+                staged
+                    .iter()
+                    .map(|(db, payloads)| (&db.ptr, payloads.iter().map(Vec::as_slice))),
                 false,
             )
             .map(|_| ());
@@ -1357,72 +1306,57 @@ impl ManagedObjectGraph {
         Ok(staged.len())
     }
 
-    fn read_shards(&self, encoding: &FileBlock) -> Result<Vec<Option<Vec<u8>>>> {
-        self.read_shards_mode(encoding, None)
-    }
-
-    // Foreground reads need only authenticated data shards when all are
-    // present. Scrub/repair and verification always use read_shards instead.
-    fn read_shards_mode(
+    fn read_shards_ptr(
         &self,
-        encoding: &FileBlock,
+        ptr: &BlockPtr,
         data_count: Option<usize>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        if encoding.shards.is_empty() || encoding.shards.len() > MAX_SHARDS {
+        if ptr.shards.is_empty() || ptr.shards.len() > MAX_SHARDS {
             return Err(corrupt("invalid managed shard count"));
         }
-        let mut jobs = Vec::with_capacity(encoding.shards.len());
+        let shard_size = ptr.shard_size as usize;
+        let mut jobs = Vec::with_capacity(ptr.shards.len());
         let mut total = 0usize;
-        for (index, shard) in encoding.shards.iter().enumerate() {
-            let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
-                return Err(corrupt("missing managed extent"));
-            };
-            if shard.disk_id != extent.disk_id {
-                return Err(corrupt("managed shard device identity mismatch"));
-            }
+        for (index, shard) in ptr.shards.iter().enumerate() {
             let region = self
                 .regions
-                .get(&extent.disk_id)
+                .get(&shard.disk_id)
                 .ok_or_else(|| corrupt("unknown managed data region"))?;
             free::validate_range(
                 region,
                 free::Range {
-                    offset: extent.offset,
-                    length: extent.length,
+                    offset: shard.offset,
+                    length: shard.length,
                 },
             )?;
             total = total
-                .checked_add(shard.size)
+                .checked_add(shard_size)
                 .filter(|n| *n <= MAX_PAYLOAD)
                 .ok_or_else(|| corrupt("managed read exceeds budget"))?;
-            if shard.size == 0 || shard.size as u64 > extent.length {
+            if shard_size == 0 || shard_size as u64 > shard.length {
                 return Err(corrupt("invalid managed shard size"));
             }
-            jobs.push((index, shard, extent));
+            jobs.push((index, shard, shard_size));
         }
-        let mut payloads = vec![None; encoding.shards.len()];
+        let mut payloads = vec![None; ptr.shards.len()];
         if data_count.is_none() {
-            // Verification/scrub must inspect every shard. Submit the whole
-            // stripe at once so data and parity reads overlap; splitting them
-            // into two waves doubled the stripe latency.
-            for (index, payload) in self.read_shard_jobs(&jobs) {
+            for (index, payload) in self.read_shard_ptr_jobs(&jobs, ptr.digest_alg) {
                 payloads[index] = payload;
             }
             return Ok(payloads);
         }
-        let data_end = data_count.unwrap_or(encoding.shards.len()).min(jobs.len());
+        let data_end = data_count.unwrap_or(ptr.shards.len()).min(jobs.len());
         let (data, parity) = jobs.split_at(data_end);
-        for (index, payload) in self.read_shard_jobs(data) {
+        for (index, payload) in self.read_shard_ptr_jobs(data, ptr.digest_alg) {
             payloads[index] = payload;
         }
-        // A foreground read needs one parity shard per missing data shard,
-        // not the whole parity set. Reading all of it turned a single
-        // degraded member into a 1.8x byte amplification for 5+5.
         let mut needed = payloads[..data_end].iter().filter(|p| p.is_none()).count();
         let mut next = 0;
         while needed > 0 && next < parity.len() {
             let take = needed.min(parity.len() - next);
-            for (index, payload) in self.read_shard_jobs(&parity[next..next + take]) {
+            for (index, payload) in
+                self.read_shard_ptr_jobs(&parity[next..next + take], ptr.digest_alg)
+            {
                 if payload.is_some() {
                     needed -= 1;
                 }
@@ -1433,31 +1367,31 @@ impl ManagedObjectGraph {
         Ok(payloads)
     }
 
-    /// Parallelize independent shard reads without creating a set of OS
-    /// threads for each object. The shared queue bounds cross-request work.
-    fn read_shard_jobs(
+    /// Parallelize independent shard reads directly from `BlockPtr` shards
+    /// using raw `[u8; 32]` digest verification.
+    fn read_shard_ptr_jobs(
         &self,
-        jobs: &[(usize, &crate::types::Shard, &PhysicalExtent)],
+        jobs: &[(usize, &ShardPtr, usize)],
+        alg: BlockDigestAlg,
     ) -> Vec<(usize, Option<Vec<u8>>)> {
-        let available = |extent: &PhysicalExtent| {
-            !self.degraded || self.available_members.contains(&extent.disk_id)
-        };
+        let available = |disk_id: &str| !self.degraded || self.available_members.contains(disk_id);
         let backend = &self.graph.tree.backend;
-        let total: usize = jobs.iter().map(|(_, shard, _)| shard.size).sum();
+        let total: usize = jobs.iter().map(|(_, _, size)| *size).sum();
         if jobs.len() <= 1 || total < 16 * 1024 {
             return jobs
                 .iter()
-                .map(|(index, shard, extent)| {
+                .map(|&(index, shard, size)| {
                     (
-                        *index,
-                        available(extent)
+                        index,
+                        available(&shard.disk_id)
                             .then(|| {
                                 shard_read::read_payload(
                                     &**backend,
-                                    &extent.disk_id,
-                                    extent.offset,
-                                    shard.size,
-                                    &shard.sha256,
+                                    &shard.disk_id,
+                                    shard.offset,
+                                    size,
+                                    alg,
+                                    shard.digest,
                                     self.read_retries,
                                 )
                             })
@@ -1470,25 +1404,24 @@ impl ManagedObjectGraph {
         let mut results = Vec::with_capacity(jobs.len());
         let (tx, rx) = std::sync::mpsc::channel();
         let pool = shard_read::pool();
-        for &(index, shard, extent) in jobs {
-            if !available(extent) {
+        for &(index, shard, size) in jobs {
+            if !available(&shard.disk_id) {
                 results.push((index, None));
                 continue;
             }
             pool.submit(shard_read::Job {
                 backend: backend.clone(),
-                disk: extent.disk_id.clone(),
-                offset: extent.offset,
-                size: shard.size,
-                digest: shard.sha256.clone(),
+                disk: shard.disk_id.clone(),
+                offset: shard.offset,
+                size,
+                alg,
+                digest: shard.digest,
                 retries: self.read_retries,
                 index,
                 reply: tx.clone(),
             });
         }
         drop(tx);
-        // Wait for every queued job; no worker retains a reference to a
-        // caller's buffers or performs I/O against an unleased backend.
         results.extend(rx);
         results
     }
@@ -1500,14 +1433,24 @@ impl ManagedObjectGraph {
         decode: impl FnOnce(&FileBlock, &[Vec<u8>]) -> Result<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>> {
         self.require_unencrypted_api()?;
-        self.graph.read_verified(view, key, |encoding| {
-            let payloads = self
-                .read_shards(encoding)?
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| ArgosError::Checksum("managed shard missing or damaged".into()))?;
-            decode(encoding, &payloads)
-        })
+        let Some(db) = self.graph.lookup(view, key)? else {
+            return Ok(None);
+        };
+        let payloads = self
+            .read_shards_ptr(&db.ptr, None)?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| ArgosError::Checksum("managed shard missing or damaged".into()))?;
+        let encoding = db.to_file_block();
+        let data = decode(&encoding, &payloads)?;
+        if data.len() as u64 != db.length()
+            || db.ptr.digest_alg.digest(&data) != db.ptr.logical_digest
+        {
+            return Err(ArgosError::Checksum(
+                "logical object content verification failed".into(),
+            ));
+        }
+        Ok(Some(data))
     }
 
     /// Reclaim at most a bounded number of retired placements. The previous
@@ -1548,40 +1491,30 @@ impl ManagedObjectGraph {
         oldest_retained: u64,
         budget: usize,
     ) -> Result<usize> {
-        if !(1..=32).contains(&budget) {
-            return Err(invalid("placement GC budget must be 1..32"));
+        if !(1..=256).contains(&budget) {
+            return Err(invalid("placement GC budget must be 1..256"));
         }
-        let (retired, _) = self.graph.retired_placements(None, budget)?;
+        let (retired, _) = self.graph.retired_extents(None, budget)?;
         let mut done = 0;
+        let mut spans = Vec::new();
         for (id, record) in retired {
             if record.retired_at >= self.graph.txid() || oldest_retained < record.retired_at {
                 break;
             }
-            if record.placement.encoding.shards.len() > MAX_SHARDS {
-                return Err(corrupt("invalid retired placement fanout"));
-            }
-            for shard in &record.placement.encoding.shards {
-                let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
-                    return Err(corrupt("missing retired extent"));
-                };
-                let index = placement_key(extent)?;
-                let owner: PlacementOwner = tx.require(index.clone())?;
-                if owner.object != record.object
-                    || owner.revision != record.placement.revision
-                    || owner.slot != shard.slot
-                    || owner.extent != *extent
-                {
-                    return Err(corrupt("retired physical owner mismatch"));
-                }
+            spans.extend(record.extents);
+            tx.remove(retirement_key(b'E', id));
+            done += 1;
+        }
+        if !spans.is_empty() {
+            // Coalesce adjacent freed runs across all reclaimed batches in RAM
+            // so `FREE` receives contiguous runs instead of tiny fragments.
+            for (disk_id, offset, length) in coalesce_extents(spans)? {
                 let region = self
                     .regions
-                    .get(&extent.disk_id)
+                    .get(&disk_id)
                     .ok_or_else(|| corrupt("missing retired data region"))?;
-                free::release(tx, region, extent)?;
-                tx.remove(index);
+                free::release_span(tx, region, offset, length)?;
             }
-            tx.remove(retirement_key(b'P', id));
-            done += 1;
         }
         Ok(done)
     }
@@ -1595,8 +1528,8 @@ impl ManagedObjectGraph {
         budget: usize,
         meta_horizon: u64,
     ) -> Result<usize> {
-        if !(1..=32).contains(&budget) {
-            return Err(invalid("placement GC budget must be 1..32"));
+        if !(1..=256).contains(&budget) {
+            return Err(invalid("placement GC budget must be 1..256"));
         }
         let oldest = self.oldest_retained_for_gc()?;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
@@ -1802,15 +1735,15 @@ impl ManagedObjectGraph {
         Ok(())
     }
 
-    /// Reclaim eligible namespace, block-tree and physical placement records
-    /// in one certified edit. The shared base is still pinned until publish.
+    /// Reclaim eligible namespace, block-tree, and coalesced retired-extent
+    /// records in one certified edit. The shared base is still pinned until publish.
     fn collect_retired_batch(&mut self) -> Result<usize> {
         let oldest = if self.can_collect_placements() {
             Some(self.oldest_retained_for_gc()?)
         } else {
             None
         };
-        let (mut nodes_budget, mut placements_budget) = (32, 16);
+        let (mut nodes_budget, mut placements_budget) = (128, 128);
         let mut done = loop {
             let mut tx = edit::Edit::new(&self.graph.tree)?;
             let nodes = ObjectGraph::stage_collect_nodes(&mut tx, nodes_budget)?;
@@ -1827,8 +1760,6 @@ impl ManagedObjectGraph {
                 Err(ArgosError::DiskFull { .. })
                     if !self.graph.tree.fenced && (nodes_budget > 1 || placements_budget > 1) =>
                 {
-                    // Prepare failed without publication. Retry a smaller edit
-                    // rather than giving up on reclamation at the space limit.
                     nodes_budget = (nodes_budget / 2).max(1);
                     placements_budget = (placements_budget / 2).max(1);
                 }
@@ -1836,7 +1767,7 @@ impl ManagedObjectGraph {
             }
         };
         if let Some(bt) = self.graph.tree.block_tree_mut() {
-            let meta = bt.collect_retired_metadata(16)?;
+            let meta = bt.collect_retired_metadata(512)?;
             self.graph.tree.sync_block_tree_state();
             done += meta;
         }

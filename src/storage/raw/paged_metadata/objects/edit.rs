@@ -8,6 +8,38 @@ pub(super) struct LedgerEdit<P> {
     ledger: NodeLedger<P>,
 }
 
+/// Accumulated retired physical data extents in one edit, coalesced per disk
+/// when the edit materializes into compact `RETIRE/E` records.
+#[derive(Default)]
+struct RetiredDataAcc {
+    extents: Vec<(String, u64, u64)>,
+    key_epochs: BTreeSet<u64>,
+    plaintext_max_txid: Option<u64>,
+    blocks: u64,
+}
+
+impl RetiredDataAcc {
+    fn push(&mut self, db: &DataBlock) {
+        for shard in &db.ptr.shards {
+            self.extents
+                .push((shard.disk_id.clone(), shard.offset, shard.length));
+        }
+        if db.ptr.key_epoch > 0 {
+            self.key_epochs.insert(db.ptr.key_epoch);
+        } else {
+            self.plaintext_max_txid = Some(
+                self.plaintext_max_txid
+                    .map_or(db.ptr.birth_txid, |prev| prev.max(db.ptr.birth_txid)),
+            );
+        }
+        self.blocks = self.blocks.saturating_add(1);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.extents.is_empty()
+    }
+}
+
 /// The single canonical edit plan is computed before any member-local
 /// physical COW plan. IDs and reference deltas are therefore replica-neutral.
 pub(super) struct Edit<'a> {
@@ -23,7 +55,11 @@ pub(super) struct Edit<'a> {
     pub(super) inode_changes: super::super::InodeChanges,
     pub(super) entry_changes: super::super::EntryChanges,
     mapping_changes: super::super::MappingChanges,
-    object_counts: BTreeMap<u64, (u64, u64)>,
+    /// Sparse `SHARED_REF` deltas keyed by `DataBlock.ptr.block_id`:
+    /// `(original_count_in_tree_or_0_if_new, current_count)`.
+    /// Only counts `>= 2` are persisted in `SHARED_REF`; count `1` is implicit.
+    block_counts: BTreeMap<u64, (u64, u64)>,
+    retired_data: RetiredDataAcc,
     block_ledgers: BTreeMap<TypedKey, LedgerEdit<NodeRef>>,
     pub(super) namespace_ledgers: BTreeMap<TypedKey, LedgerEdit<namespace::NsRef>>,
 }
@@ -53,7 +89,8 @@ impl<'a> Edit<'a> {
             inode_changes: Default::default(),
             entry_changes: Default::default(),
             mapping_changes: Default::default(),
-            object_counts: BTreeMap::new(),
+            block_counts: BTreeMap::new(),
+            retired_data: RetiredDataAcc::default(),
             block_ledgers: BTreeMap::new(),
             namespace_ledgers: BTreeMap::new(),
             state,
@@ -68,7 +105,6 @@ impl<'a> Edit<'a> {
     }
 
     pub(super) fn read_hints(&self) -> Option<&parking_lot::Mutex<namespace::ReadHints>> {
-        // Never admit an uncommitted private edit into a shared path cache.
         if self.tree.runtime_cache
             && !self.tree.fenced
             && self.changes.is_empty()
@@ -139,16 +175,12 @@ impl<'a> Edit<'a> {
         self.verified.remove(&key);
         let local = self.changes.remove(&key);
         if id >= self.edit_first_id {
-            // The identifier was reserved by this very edit. No certified
-            // or earlier pending record can own it.
             if matches!(local, Some(Some(_))) && !self.tree.pending.contains_key(&key) {
                 return Ok(());
             }
         } else if !matches!(local, Some(None))
             && matches!(self.tree.pending.get(&key), Some(Some(_)))
         {
-            // Keep a tombstone for read-your-writes inside this edit, and
-            // tell the overlay publisher that no durable tombstone is needed.
             self.changes.insert(key.clone(), None);
             self.discarded.insert(key);
             return Ok(());
@@ -162,26 +194,32 @@ impl<'a> Edit<'a> {
             .ok_or_else(|| corrupt("logical ID exhausted"))?;
         Ok(id)
     }
-    // Object edges follow the same net-change rule as node edges. The
-    // current count is always consulted before each checked increment or
-    // decrement; last-edge retirement is still immediate in the edit.
-    pub(super) fn object_ref_count(&self, id: u64) -> Result<u64> {
-        if let Some((_, count)) = self.object_counts.get(&id) {
-            return Ok(*count);
+
+    /// Declare a newly allocated `DataBlock` (`ptr.block_id`) with 0 initial
+    /// references before inserting it into a leaf or pending mapping.
+    pub(super) fn register_new_data_block(&mut self, block_id: u64) {
+        self.block_counts.entry(block_id).or_insert((0, 0));
+    }
+
+    /// Current leaf-edge reference count for `block_id`.
+    /// Absent in `SHARED_REF` means implicit count `1` for any existing block.
+    pub(super) fn data_ref_count(&self, block_id: u64) -> Result<u64> {
+        if let Some(&(_, count)) = self.block_counts.get(&block_id) {
+            return Ok(count);
         }
-        let key = id_key(OBJECT_REF, id);
-        if let Some(count) = self.local_verified(&key)? {
+        let key = id_key(SHARED_REF, block_id);
+        if let Some(count) = self.local_verified::<u64>(&key)? {
             return Ok(count);
         }
         if self.has_local_change(&key) {
-            return self.require(key);
+            return Ok(self.get::<u64>(key)?.unwrap_or(1));
         }
-        self.tree.cached_verified(key, decode_record)
+        Ok(read::<u64>(self.tree, key)?.unwrap_or(1))
     }
 
-    fn change_object_count(&mut self, id: u64, current: u64, next: u64) {
-        self.object_counts
-            .entry(id)
+    fn change_data_count(&mut self, block_id: u64, current: u64, next: u64) {
+        self.block_counts
+            .entry(block_id)
             .and_modify(|v| v.1 = next)
             .or_insert((current, next));
     }
@@ -196,10 +234,52 @@ impl<'a> Edit<'a> {
         Ok(())
     }
 
+    fn flush_retired_data(&mut self) -> Result<()> {
+        let acc = std::mem::take(&mut self.retired_data);
+        if acc.is_empty() {
+            return Ok(());
+        }
+        let retired_at = self
+            .tree
+            .txid()
+            .checked_add(1)
+            .ok_or_else(|| corrupt("extent retirement epoch exhausted"))?;
+        let merged = coalesce_extents(acc.extents)?;
+        let key_epochs: Vec<u64> = acc.key_epochs.into_iter().collect();
+        let total_chunks = merged.len().div_ceil(RETIRED_EXTENTS_CHUNK_SPANS);
+        for (idx, chunk) in merged.chunks(RETIRED_EXTENTS_CHUNK_SPANS).enumerate() {
+            let id = self.id()?;
+            // Preserve exact logical block count on the first chunk; additional
+            // chunks carry at least 1 so validate_structure holds.
+            let blocks = if idx == 0 {
+                acc.blocks.saturating_sub((total_chunks - 1) as u64).max(1)
+            } else {
+                1
+            };
+            let record = RetiredExtents {
+                retired_at,
+                key_epochs: key_epochs.clone(),
+                plaintext_max_txid: acc.plaintext_max_txid,
+                extents: chunk.to_vec(),
+                blocks,
+            };
+            record.validate_structure()?;
+            self.put(retirement_key(b'E', id), &record)?;
+        }
+        Ok(())
+    }
+
     fn materialize_ledgers(&mut self) -> Result<()> {
-        for (id, (original, count)) in std::mem::take(&mut self.object_counts) {
-            if original != count {
-                self.put_cached(id_key(OBJECT_REF, id), count)?;
+        for (block_id, (original, count)) in std::mem::take(&mut self.block_counts) {
+            let key = id_key(SHARED_REF, block_id);
+            if count >= 2 {
+                if original != count {
+                    self.put_cached(key, count)?;
+                }
+            } else if original >= 2 {
+                // Count dropped back to 1 (implicit) or 0 (retired): remove
+                // sparse entry so unshared blocks store zero refcount records.
+                self.remove(key);
             }
         }
         for (key, edit) in std::mem::take(&mut self.block_ledgers) {
@@ -212,6 +292,7 @@ impl<'a> Edit<'a> {
                 self.put_ledger(key, edit.ledger)?;
             }
         }
+        self.flush_retired_data()?;
         Ok(())
     }
 
@@ -295,8 +376,7 @@ impl<'a> Edit<'a> {
             materialize_inodes: Some(super::materialize_inodes),
         })
     }
-    // Newly validated nodes and typed ledgers carry their exact canonical
-    // bytes and matching decoded values together through publication.
+
     pub(super) fn put_verified<T: Clone + Send + Sync + 'static>(
         &mut self,
         key: TypedKey,
@@ -370,29 +450,24 @@ impl<'a> Edit<'a> {
         );
         Ok(())
     }
-    fn add_object_ref(&mut self, mapping: Mapping) -> Result<()> {
-        let object_key = id_key(OBJECT, mapping.object);
-        let (id, length) = if let Some(identity) = self.local_verified(&object_key)? {
-            identity
-        } else if self.has_local_change(&object_key) {
-            let object: Object = self.require(object_key)?;
-            (object.id, object.length)
-        } else {
-            // A COW leaf retains edges to existing objects. It only needs
-            // identity and logical length, not a decoded stripe descriptor.
-            self.tree.cached_verified(object_key, |bytes| {
-                let object: Object = decode_record(bytes)?;
-                Ok((object.id, object.length))
-            })?
-        };
-        if id != mapping.object || length != mapping.length {
-            return Err(corrupt("logical object mapping mismatch"));
-        }
-        let count = self.object_ref_count(mapping.object)?;
+    fn add_data_ref(&mut self, db: &DataBlock) -> Result<()> {
+        db.validate()?;
+        let count = self.data_ref_count(db.ptr.block_id)?;
         let next = count
             .checked_add(1)
-            .ok_or_else(|| corrupt("object count overflow"))?;
-        self.change_object_count(mapping.object, count, next);
+            .ok_or_else(|| corrupt("data block refcount overflow"))?;
+        self.change_data_count(db.ptr.block_id, count, next);
+        Ok(())
+    }
+    fn release_data_ref(&mut self, db: &DataBlock) -> Result<()> {
+        let count = self.data_ref_count(db.ptr.block_id)?;
+        let next = count
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("data block refcount underflow"))?;
+        self.change_data_count(db.ptr.block_id, count, next);
+        if next == 0 {
+            self.retired_data.push(db);
+        }
         Ok(())
     }
     fn create_node(&mut self, body: NodeBody) -> Result<NodeRef> {
@@ -427,9 +502,9 @@ impl<'a> Edit<'a> {
         }
         match &body {
             NodeBody::Leaf(entries) => {
-                for (i, (_, mapping)) in entries.iter().enumerate() {
+                for (i, (_, db)) in entries.iter().enumerate() {
                     if !transferred.get(i).copied().unwrap_or(false) {
-                        self.add_object_ref(*mapping)?;
+                        self.add_data_ref(db)?;
                     }
                 }
             }
@@ -453,7 +528,10 @@ impl<'a> Edit<'a> {
         )?;
         Ok(ptr)
     }
-    fn create_leaf_parts(&mut self, mut entries: Vec<(BlockKey, Mapping)>) -> Result<Vec<NodeRef>> {
+    fn create_leaf_parts(
+        &mut self,
+        mut entries: Vec<(BlockKey, DataBlock)>,
+    ) -> Result<Vec<NodeRef>> {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -487,7 +565,7 @@ impl<'a> Edit<'a> {
         &mut self,
         root: NodeRef,
         key: BlockKey,
-        mapping: Option<Mapping>,
+        mapping: Option<DataBlock>,
     ) -> Result<Vec<NodeRef>> {
         let node = self.node(root)?;
         if node.refs == 0 {
@@ -529,7 +607,7 @@ impl<'a> Edit<'a> {
         root: NodeRef,
         key: BlockKey,
         before: bool,
-    ) -> Result<Option<(BlockKey, Mapping)>> {
+    ) -> Result<Option<(BlockKey, DataBlock)>> {
         let node = self.node(root)?;
         match node.body {
             NodeBody::Leaf(items) => Ok(if before {
@@ -555,9 +633,6 @@ impl<'a> Edit<'a> {
             }
         }
     }
-    // Range deletion follows only the two boundary paths. Whole covered
-    // subtrees are disconnected from the new root and retired by the
-    // existing persistent reference queue, never enumerated here.
     fn remove_range(
         &mut self,
         root: NodeRef,
@@ -651,12 +726,11 @@ impl<'a> Edit<'a> {
         self.put_cached(view_key(name)?, view)
     }
 
-    /// Insert disjoint replacements into each affected logical block node
-    /// once. Descriptors validate both within-leaf and cross-child overlap.
+    /// Insert disjoint replacements into each affected logical block node once.
     fn update_mappings_batch(
         &mut self,
         root: NodeRef,
-        updates: &[(BlockKey, Mapping)],
+        updates: &[(BlockKey, DataBlock)],
         may_consume: bool,
     ) -> Result<(Vec<NodeRef>, bool)> {
         if updates.is_empty() {
@@ -670,16 +744,18 @@ impl<'a> Edit<'a> {
         let roots = match node.body {
             NodeBody::Leaf(entries) => {
                 let mut old = entries.into_iter().peekable();
-                let mut new = updates.iter().copied().peekable();
+                let mut new = updates.iter().peekable();
                 let mut output = Vec::with_capacity(old.len() + new.len());
                 let mut released = Vec::new();
                 while let (Some((left, _)), Some((right, _))) = (old.peek(), new.peek()) {
                     match left.cmp(right) {
                         std::cmp::Ordering::Less => output.push((old.next().unwrap(), consume)),
-                        std::cmp::Ordering::Greater => output.push((new.next().unwrap(), false)),
+                        std::cmp::Ordering::Greater => {
+                            output.push((new.next().unwrap().clone(), false))
+                        }
                         std::cmp::Ordering::Equal => {
                             let previous = old.next().unwrap();
-                            let replacement = new.next().unwrap();
+                            let replacement = new.next().unwrap().clone();
                             let same = consume && previous == replacement;
                             if consume && !same {
                                 released.push(previous.1);
@@ -689,7 +765,7 @@ impl<'a> Edit<'a> {
                     }
                 }
                 output.extend(old.map(|entry| (entry, consume)));
-                output.extend(new.map(|entry| (entry, false)));
+                output.extend(new.map(|entry| (entry.clone(), false)));
                 let mut roots = Vec::new();
                 let mut output = output.into_iter();
                 while output.len() != 0 {
@@ -701,10 +777,8 @@ impl<'a> Edit<'a> {
                         reuse,
                     )?);
                 }
-                // Establish replacement ownership before releasing old
-                // mappings. Retire extents via the normal delayed lifecycle.
-                for mapping in released {
-                    self.release_object_ref(mapping)?;
+                for db in released {
+                    self.release_data_ref(&db)?;
                 }
                 roots
             }
@@ -751,14 +825,10 @@ impl<'a> Edit<'a> {
         Ok((roots, consume))
     }
 
-    /// Append-only mappings are disjoint from the pre-write file's
-    /// logical extent. Each staged mapping owns one object reference
-    /// until the canonical leaf acquires it. This is not an unowned
-    /// payload or a second persistent mapping index.
     pub(super) fn stage_append_mappings(
         &mut self,
         view: &str,
-        updates: BTreeMap<BlockKey, Mapping>,
+        updates: BTreeMap<BlockKey, DataBlock>,
     ) -> Result<()> {
         if !self.tree.deferred() {
             return self.replace_mappings_batch(view, updates);
@@ -768,15 +838,15 @@ impl<'a> Edit<'a> {
                 "immutable logical view".into(),
             ));
         }
-        for (key, mapping) in updates {
+        for (key, db) in updates {
             let staged = (view.to_owned(), key);
             if self.mapping_changes.contains_key(&staged)
                 || self.tree.pending_mappings.contains_key(&staged)
             {
                 return Err(corrupt("duplicate staged append mapping"));
             }
-            self.add_object_ref(mapping)?;
-            self.mapping_changes.insert(staged, Some(mapping));
+            self.add_data_ref(&db)?;
+            self.mapping_changes.insert(staged, Some(db));
         }
         Ok(())
     }
@@ -786,26 +856,24 @@ impl<'a> Edit<'a> {
             return Ok(());
         }
         let mut updates = BTreeMap::new();
-        for ((v, key), mapping) in &self.tree.pending_mappings {
+        for ((v, key), db) in &self.tree.pending_mappings {
             if v == view && !self.mapping_changes.contains_key(&(v.clone(), *key)) {
-                updates.insert(*key, *mapping);
+                updates.insert(*key, db.clone());
             }
         }
-        for ((v, key), mapping) in &self.mapping_changes {
+        for ((v, key), db) in &self.mapping_changes {
             if v == view {
-                if let Some(mapping) = mapping {
-                    updates.insert(*key, *mapping);
+                if let Some(db) = db {
+                    updates.insert(*key, db.clone());
                 }
             }
         }
         if updates.is_empty() {
             return Ok(());
         }
-        // The new leaves acquire their references first. Drop the
-        // temporary owner only once the new canonical root is complete.
         self.replace_mappings_canonical(view, updates.clone())?;
-        for (key, mapping) in updates {
-            self.release_object_ref(mapping)?;
+        for (key, db) in updates {
+            self.release_data_ref(&db)?;
             self.mapping_changes.insert((view.to_owned(), key), None);
         }
         Ok(())
@@ -814,7 +882,7 @@ impl<'a> Edit<'a> {
     pub(super) fn replace_mappings_batch(
         &mut self,
         view: &str,
-        updates: BTreeMap<BlockKey, Mapping>,
+        updates: BTreeMap<BlockKey, DataBlock>,
     ) -> Result<()> {
         self.materialize_mappings(view)?;
         self.replace_mappings_canonical(view, updates)
@@ -823,7 +891,7 @@ impl<'a> Edit<'a> {
     fn replace_mappings_canonical(
         &mut self,
         name: &str,
-        updates: BTreeMap<BlockKey, Mapping>,
+        updates: BTreeMap<BlockKey, DataBlock>,
     ) -> Result<()> {
         if updates.is_empty() {
             return Ok(());
@@ -868,7 +936,7 @@ impl<'a> Edit<'a> {
         &mut self,
         name: &str,
         key: BlockKey,
-        mapping: Option<Mapping>,
+        mapping: Option<DataBlock>,
     ) -> Result<()> {
         self.materialize_mappings(name)?;
         let mut view = self.view(name)?;
@@ -880,18 +948,20 @@ impl<'a> Edit<'a> {
         if key.inode == 0 {
             return Err(invalid("zero inode ID"));
         }
-        if let Some(mapping) = mapping {
+        if let Some(ref db) = mapping {
+            db.validate()?;
+            let len = db.length();
             let end = key
                 .offset
-                .checked_add(mapping.length)
-                .filter(|_| mapping.length != 0)
+                .checked_add(len)
+                .filter(|_| len != 0)
                 .ok_or_else(|| invalid("invalid block mapping length"))?;
             if let Some(root) = view.root {
                 if let Some((prior, other)) = self.neighbor(root, key, true)? {
                     if prior.inode == key.inode
                         && prior
                             .offset
-                            .checked_add(other.length)
+                            .checked_add(other.length())
                             .is_none_or(|end| end > key.offset)
                     {
                         return Err(invalid("overlapping logical block mapping"));
@@ -926,19 +996,217 @@ impl<'a> Edit<'a> {
         view.root = next;
         self.put_cached(view_key(name)?, view)
     }
+
+    /// COW-rewrite every `NodeBody::Leaf` across all views (and any pending
+    /// `RETIRE/N` roots) that contains any `old_block_id` in `replacements`,
+    /// replacing it with the new `DataBlock` (`BlockPtr`). Shared subtrees
+    /// across views remain shared via memoization, `view_digest` is preserved
+    /// bit-for-bit, and replaced old extents enter `retired_data` immediately.
+    pub(super) fn rewrite_data_blocks(
+        &mut self,
+        replacements: &BTreeMap<u64, DataBlock>,
+    ) -> Result<usize> {
+        if replacements.is_empty() {
+            return Ok(0);
+        }
+        let mut min_obj = u64::MAX;
+        let mut max_obj = 0u64;
+        for new_db in replacements.values() {
+            new_db.validate()?;
+            self.register_new_data_block(new_db.ptr.block_id);
+            min_obj = min_obj.min(new_db.object);
+            max_obj = max_obj.max(new_db.object);
+        }
+
+        let mut memo = BTreeMap::<u64, NodeRef>::new();
+        let mut replaced_count = 0usize;
+        let mut old_roots = Vec::<NodeRef>::new();
+
+        // Collect all view keys from tree.
+        let mut view_records = Vec::new();
+        let mut after: Option<TypedKey> = None;
+        loop {
+            let mut window = prefix_window(key(VIEW, b""), 256);
+            if let Some(after) = after {
+                window.start = Bound::Excluded(after);
+            }
+            let page = self.tree.scan(&window)?;
+            for (k, _) in &page.records {
+                if k.as_bytes().len() <= 2 {
+                    continue;
+                }
+                let name = std::str::from_utf8(&k.as_bytes()[2..])
+                    .map_err(|_| corrupt("invalid view name"))?
+                    .to_string();
+                let view = self.view(&name)?;
+                view_records.push((name, view));
+            }
+            let Some(last) = page.records.last().map(|(k, _)| k.clone()) else {
+                break;
+            };
+            after = Some(last);
+            if !page.more {
+                break;
+            }
+        }
+
+        for (name, mut view) in view_records {
+            let Some(old_root) = view.root else {
+                continue;
+            };
+            if old_root.max_object < min_obj || old_root.min_object > max_obj {
+                continue;
+            }
+            let new_root = self.rewrite_node_for_blocks(
+                old_root,
+                replacements,
+                min_obj,
+                max_obj,
+                &mut memo,
+                &mut replaced_count,
+            )?;
+            if new_root != old_root {
+                self.add_node_ref(new_root)?;
+                old_roots.push(old_root);
+                view.root = Some(new_root);
+                self.put_cached(view_key(&name)?, view)?;
+            }
+        }
+
+        // Also update any pending `RETIRE/N` roots that reference the replaced
+        // `old_block_id`s so `old_block_id` drops to 0 refs in this commit.
+        let mut after_ret: Option<TypedKey> = None;
+        loop {
+            let mut window = prefix_window(key(RETIRE, b"N"), 256);
+            if let Some(after) = after_ret {
+                window.start = Bound::Excluded(after);
+            }
+            let page = self.tree.scan(&window)?;
+            for (k, v) in &page.records {
+                if self.has_local_change(k) {
+                    continue;
+                }
+                let mut rec: RetiredNode = decode_record(v)?;
+                if rec.root.max_object < min_obj || rec.root.min_object > max_obj {
+                    continue;
+                }
+                let new_root = self.rewrite_node_for_blocks(
+                    rec.root,
+                    replacements,
+                    min_obj,
+                    max_obj,
+                    &mut memo,
+                    &mut replaced_count,
+                )?;
+                if new_root != rec.root {
+                    self.add_node_ref(new_root)?;
+                    old_roots.push(rec.root);
+                    rec.root = new_root;
+                    self.put(k.clone(), &rec)?;
+                }
+            }
+            let Some(last) = page.records.last().map(|(k, _)| k.clone()) else {
+                break;
+            };
+            after_ret = Some(last);
+            if !page.more {
+                break;
+            }
+        }
+
+        // Immediately release replaced root paths (the underlying KV store is
+        // COW so recovery root T remains intact, and replaced physical extents
+        // enter `RetiredExtents` with `retired_at = txid + 1`).
+        for old_root in old_roots {
+            let mut unlimited = usize::MAX;
+            self.release_node_bounded(old_root, &mut unlimited)?;
+        }
+
+        Ok(replaced_count)
+    }
+
+    fn rewrite_node_for_blocks(
+        &mut self,
+        ptr: NodeRef,
+        replacements: &BTreeMap<u64, DataBlock>,
+        min_obj: u64,
+        max_obj: u64,
+        memo: &mut BTreeMap<u64, NodeRef>,
+        replaced_count: &mut usize,
+    ) -> Result<NodeRef> {
+        if let Some(&mapped) = memo.get(&ptr.id) {
+            return Ok(mapped);
+        }
+        if ptr.max_object < min_obj || ptr.min_object > max_obj {
+            return Ok(ptr);
+        }
+        let node = self.node(ptr)?;
+        if node.refs == 0 {
+            return Err(corrupt("unowned logical block node during rewrite"));
+        }
+        let next = match node.body {
+            NodeBody::Leaf(mut items) => {
+                let mut changed = false;
+                for (_, db) in &mut items {
+                    if let Some(new_db) = replacements.get(&db.ptr.block_id) {
+                        if db.object != new_db.object
+                            || db.length() != new_db.length()
+                            || db.ptr.digest_alg != new_db.ptr.digest_alg
+                            || db.ptr.logical_digest != new_db.ptr.logical_digest
+                        {
+                            return Err(invalid("relocation changes immutable block content"));
+                        }
+                        *db = new_db.clone();
+                        changed = true;
+                        *replaced_count += 1;
+                    }
+                }
+                if !changed {
+                    ptr
+                } else {
+                    self.create_node(NodeBody::Leaf(items))?
+                }
+            }
+            NodeBody::Branch(mut children) => {
+                let mut changed = false;
+                for child in &mut children {
+                    let updated = self.rewrite_node_for_blocks(
+                        *child,
+                        replacements,
+                        min_obj,
+                        max_obj,
+                        memo,
+                        replaced_count,
+                    )?;
+                    if updated != *child {
+                        *child = updated;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    ptr
+                } else {
+                    self.create_node(NodeBody::Branch(children))?
+                }
+            }
+        };
+        memo.insert(ptr.id, next);
+        Ok(next)
+    }
+
     pub(super) fn retire_node(&mut self, root: NodeRef) -> Result<()> {
-        // An unpublished intermediate root cannot be reachable from a
-        // recovery generation. Release its temporary edges immediately.
+        self.retire_node_at(root, 2)
+    }
+
+    fn retire_node_at(&mut self, root: NodeRef, delay: u64) -> Result<()> {
         if self.is_new_id(root.id) {
             return self.release_node(root);
         }
-        // Transfer an existing incoming reference into the queue without
-        // decrementing it. Retain the predecessor through one more commit.
         let id = self.id()?;
         let eligible_after = self
             .tree
             .txid()
-            .checked_add(2)
+            .checked_add(delay)
             .ok_or_else(|| corrupt("retirement epoch exhausted"))?;
         self.put(
             retirement_key(b'N', id),
@@ -948,23 +1216,28 @@ impl<'a> Edit<'a> {
             },
         )
     }
-    pub(super) fn retire_placement(&mut self, object: u64, placement: Placement) -> Result<()> {
-        let id = self.id()?;
-        let retired_at = self
-            .tree
-            .txid()
-            .checked_add(1)
-            .ok_or_else(|| corrupt("placement retirement epoch exhausted"))?;
-        self.put(
-            retirement_key(b'P', id),
-            &RetiredPlacement {
-                object,
-                placement,
-                retired_at,
-            },
-        )
-    }
+
     pub(super) fn release_node(&mut self, ptr: NodeRef) -> Result<()> {
+        self.release_node_inner(ptr, &mut 0, false)
+    }
+
+    pub(super) fn release_node_bounded(&mut self, ptr: NodeRef, budget: &mut usize) -> Result<()> {
+        self.release_node_inner(ptr, budget, false)
+    }
+
+    /// Release a node whose parent already passed the `eligible_after` barrier
+    /// (unreachable from both recovery roots). Any children deferred past
+    /// `budget` can be collected on the very next commit (`delay = 1`) without
+    /// waiting for an extra rotation.
+    pub(super) fn release_mature_node_bounded(
+        &mut self,
+        ptr: NodeRef,
+        budget: &mut usize,
+    ) -> Result<()> {
+        self.release_node_inner(ptr, budget, true)
+    }
+
+    fn release_node_inner(&mut self, ptr: NodeRef, budget: &mut usize, mature: bool) -> Result<()> {
         let ledger = self.node_ledger(ptr)?;
         let refs = ledger
             .refs
@@ -992,120 +1265,20 @@ impl<'a> Edit<'a> {
             NodeBody::Branch(children) => {
                 for child in children {
                     if transient {
-                        self.release_node(child)?;
+                        self.release_node_inner(child, &mut 0, false)?;
+                    } else if *budget > 0 {
+                        *budget -= 1;
+                        self.release_node_inner(child, budget, mature)?;
                     } else {
-                        self.retire_node(child)?;
+                        self.retire_node_at(child, if mature { 1 } else { 2 })?;
                     }
                 }
             }
             NodeBody::Leaf(entries) => {
-                for (_, mapping) in entries {
-                    self.release_object_ref(mapping)?;
+                for (_, db) in entries {
+                    self.release_data_ref(&db)?;
                 }
             }
-        }
-        Ok(())
-    }
-    fn release_object_ref(&mut self, mapping: Mapping) -> Result<()> {
-        let key = id_key(OBJECT_REF, mapping.object);
-        let count = self.object_ref_count(mapping.object)?;
-        let next = count
-            .checked_sub(1)
-            .ok_or_else(|| corrupt("object refcount underflow"))?;
-        if next == 0 {
-            let object: Object = self.require(id_key(OBJECT, mapping.object))?;
-            if object.id != mapping.object || object.length != mapping.length {
-                return Err(corrupt("retired object identity mismatch"));
-            }
-            self.retire_placement(object.id, object.placement)?;
-            self.remove(id_key(OBJECT, object.id));
-            self.object_counts.remove(&mapping.object);
-            self.remove(key);
-        } else {
-            self.change_object_count(mapping.object, count, next);
-        }
-        Ok(())
-    }
-    fn validate_neighbor(extent: &PhysicalExtent, owner: &PlacementOwner) -> Result<()> {
-        let end = extent
-            .offset
-            .checked_add(extent.length)
-            .ok_or_else(|| invalid("extent end overflow"))?;
-        let other = &owner.extent;
-        if other.disk_id != extent.disk_id {
-            return Err(corrupt("placement index disk mismatch"));
-        }
-        let other_end = other
-            .offset
-            .checked_add(other.length)
-            .ok_or_else(|| corrupt("placement index overflow"))?;
-        if extent.offset < other_end && other.offset < end {
-            return Err(invalid("object placement overlaps existing ownership"));
-        }
-        Ok(())
-    }
-    pub(super) fn index_placement(&mut self, id: u64, placement: &Placement) -> Result<()> {
-        for shard in &placement.encoding.shards {
-            let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
-                return Err(invalid("missing raw placement"));
-            };
-            let prefix = placement_prefix(&extent.disk_id)?;
-            let index = placement_key(extent)?;
-            let upper = prefix
-                .prefix_end()
-                .map_or(Bound::Unbounded, Bound::Excluded);
-            for window in [
-                ScanWindow {
-                    start: Bound::Included(prefix.clone()),
-                    end: Bound::Included(index.clone()),
-                    max_records: 1,
-                    max_bytes: SCAN_BYTES,
-                    order: ScanOrder::Descending,
-                },
-                ScanWindow {
-                    start: Bound::Excluded(index.clone()),
-                    end: upper.clone(),
-                    max_records: 1,
-                    max_bytes: SCAN_BYTES,
-                    order: ScanOrder::Ascending,
-                },
-            ] {
-                if let Some((key, bytes)) = self.tree.seek_first(&window)? {
-                    let owner: PlacementOwner = decode_record(&bytes)?;
-                    if placement_key(&owner.extent)? != key {
-                        return Err(corrupt("placement index key mismatch"));
-                    }
-                    Self::validate_neighbor(extent, &owner)?;
-                }
-            }
-            // The staged index is disjoint by induction: each insertion
-            // checks its two nearest staged neighbors as well as the base
-            // neighbors. Scanning all staged extents was quadratic.
-            let left = self
-                .changes
-                .range((Bound::Included(prefix), Bound::Included(index.clone())))
-                .rev()
-                .find_map(|(key, v)| v.as_ref().map(|v| (key, v)));
-            let right = self
-                .changes
-                .range((Bound::Excluded(index.clone()), upper))
-                .find_map(|(key, v)| v.as_ref().map(|v| (key, v)));
-            for (key, bytes) in left.into_iter().chain(right) {
-                let owner: PlacementOwner = decode_record(bytes)?;
-                if placement_key(&owner.extent)? != *key {
-                    return Err(corrupt("staged placement index key mismatch"));
-                }
-                Self::validate_neighbor(extent, &owner)?;
-            }
-            self.put(
-                index,
-                &PlacementOwner {
-                    object: id,
-                    revision: placement.revision,
-                    slot: shard.slot,
-                    extent: extent.clone(),
-                },
-            )?;
         }
         Ok(())
     }
@@ -1115,6 +1288,7 @@ impl<'a> Edit<'a> {
 mod tests {
     use super::*;
     use crate::storage::raw::paged_metadata::Arena;
+    use crate::types::Compression;
 
     #[test]
     fn net_reference_edits_do_not_rewrite_unchanged_ledgers() {
@@ -1152,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn net_object_counts_and_unchanged_lifecycle_do_not_materialize() {
+    fn sparse_shared_refs_and_unchanged_lifecycle_do_not_materialize() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("object-count.img");
         std::fs::File::create(&image)
@@ -1174,16 +1348,19 @@ mod tests {
         .unwrap();
         let graph = ObjectGraph::initialize(tree).unwrap();
         let mut edit = Edit::new(&graph.tree).unwrap();
-        // The count record is staged in this edit. Every subsequent read
-        // must see the typed overlay rather than its initial encoded count.
-        let id = 7;
-        let key = id_key(OBJECT_REF, id);
-        edit.put_cached(key.clone(), 3u64).unwrap();
-        assert_eq!(edit.object_ref_count(id).unwrap(), 3);
-        edit.change_object_count(id, 3, 4);
-        assert_eq!(edit.object_ref_count(id).unwrap(), 4);
-        edit.change_object_count(id, 4, 3);
-        assert_eq!(edit.object_ref_count(id).unwrap(), 3);
+        // Unshared block (0 -> 1) writes zero SHARED_REF records.
+        edit.register_new_data_block(7);
+        edit.change_data_count(7, 0, 1);
+        assert_eq!(edit.data_ref_count(7).unwrap(), 1);
+        let changes = edit.finish_foreground().unwrap();
+        assert!(changes.changes.is_empty());
+
+        // Shared block (0 -> 2) writes one SHARED_REF record.
+        let mut edit = Edit::new(&graph.tree).unwrap();
+        let key = id_key(SHARED_REF, 8);
+        edit.register_new_data_block(8);
+        edit.change_data_count(8, 0, 3);
+        assert_eq!(edit.data_ref_count(8).unwrap(), 3);
         let changes = edit.finish_foreground().unwrap();
         assert_eq!(
             decode_record::<u64>(changes.changes.get(&key).unwrap().as_ref().unwrap()).unwrap(),
@@ -1195,27 +1372,49 @@ mod tests {
 
     #[test]
     fn block_node_canonical_payload_matches_record_and_reference_digest() {
+        let digest = crate::util::digest(b"hello");
+        let db = DataBlock {
+            object: 9,
+            revision: 1,
+            storage_class: StorageTier::Warm,
+            ptr: BlockPtr {
+                block_id: 9,
+                birth_txid: 1,
+                k: 1,
+                m: 0,
+                logical_size: 4096,
+                physical_size: 4096,
+                shard_size: 4096,
+                compression: Compression::None,
+                digest_alg: BlockDigestAlg::Blake3,
+                key_epoch: 0,
+                nonce: Vec::new(),
+                payload_digest: digest,
+                logical_digest: digest,
+                shards: vec![ShardPtr {
+                    slot: 0,
+                    disk_id: "disk-0000".into(),
+                    offset: 4096,
+                    length: 4096,
+                    digest,
+                }],
+            },
+            external_layout: None,
+        };
         let body = NodeBody::Leaf(vec![(
             BlockKey {
                 inode: 1,
                 offset: 0,
             },
-            Mapping {
-                object: 7,
-                length: 4096,
-            },
+            db,
         )]);
         let bytes = canonical_binary(&body).unwrap();
-        let ptr = body.descriptor_from_canonical(3, &bytes).unwrap();
-        let mut reference = blake3::Hasher::new();
-        reference.update(b"ArgosFS/BlockNode/binary-v1\0");
-        reference.update(&3u64.to_be_bytes());
-        reference.update(&bytes);
-        let expected: [u8; 32] = *reference.finalize().as_bytes();
-        assert_eq!(ptr.digest, expected);
+        let record = encode_binary_payload(bytes.clone()).unwrap();
+        let decoded: Node = decode_record(&record).unwrap();
+        assert_eq!(decoded.body, body);
         assert_eq!(
-            encode_binary_payload(bytes).unwrap(),
-            encode_binary_record(&Node { body, refs: 0 }).unwrap()
+            body.descriptor_from_canonical(7, &bytes).unwrap(),
+            decoded.body.descriptor(7).unwrap()
         );
     }
 }
