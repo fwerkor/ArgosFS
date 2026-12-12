@@ -1547,9 +1547,34 @@ fn deferred_entry_workset_undo_restores_accepted_names() {
             offset: 0,
         },
     );
-    let mapping = objects::Mapping {
+    let digest = crate::util::digest(b"pending");
+    let mapping = objects::DataBlock {
         object: 42,
-        length: 512,
+        revision: 1,
+        storage_class: crate::types::StorageTier::Warm,
+        ptr: super::block_tree::ptr::BlockPtr {
+            block_id: 42,
+            birth_txid: 1,
+            k: 1,
+            m: 0,
+            logical_size: 512,
+            physical_size: 512,
+            shard_size: 512,
+            compression: crate::types::Compression::None,
+            digest_alg: super::block_tree::ptr::BlockDigestAlg::Blake3,
+            key_epoch: 0,
+            nonce: Vec::new(),
+            payload_digest: digest,
+            logical_digest: digest,
+            shards: vec![super::block_tree::ptr::ShardPtr {
+                slot: 0,
+                disk_id: "disk-0000".into(),
+                offset: 4096,
+                length: 4096,
+                digest,
+            }],
+        },
+        external_layout: None,
     };
     let initial = ForegroundChanges {
         reclaim: false,
@@ -1558,7 +1583,7 @@ fn deferred_entry_workset_undo_restores_accepted_names() {
         verified: DecodedCache::default(),
         inodes: BTreeMap::new(),
         entries: BTreeMap::from([(old.clone(), Some(2)), (other.clone(), Some(3))]),
-        mappings: BTreeMap::from([(mapping_key.clone(), Some(mapping))]),
+        mappings: BTreeMap::from([(mapping_key.clone(), Some(mapping.clone()))]),
         materialize_inodes: None,
     };
     tree.stage_foreground(initial, Vec::new()).unwrap();

@@ -57,6 +57,47 @@ impl ContentDigest {
         }
         Ok(Self::Blake3)
     }
+    pub(super) fn to_alg(self) -> super::super::block_tree::ptr::BlockDigestAlg {
+        match self {
+            Self::Blake3 => super::super::block_tree::ptr::BlockDigestAlg::Blake3,
+            #[cfg(feature = "sha256-checksums")]
+            Self::Sha256 => super::super::block_tree::ptr::BlockDigestAlg::Sha256,
+        }
+    }
+    pub(super) fn from_alg(alg: super::super::block_tree::ptr::BlockDigestAlg) -> Self {
+        match alg {
+            super::super::block_tree::ptr::BlockDigestAlg::Blake3 => Self::Blake3,
+            #[cfg(feature = "sha256-checksums")]
+            super::super::block_tree::ptr::BlockDigestAlg::Sha256 => Self::Sha256,
+        }
+    }
+    pub(super) fn parse_bytes(
+        encoded: &str,
+    ) -> Result<(super::super::block_tree::ptr::BlockDigestAlg, [u8; 32])> {
+        let alg = Self::parse(encoded)?;
+        #[cfg(feature = "sha256-checksums")]
+        let hex_str = encoded.strip_prefix("sha256:").unwrap_or(encoded);
+        #[cfg(not(feature = "sha256-checksums"))]
+        let hex_str = encoded;
+        let bytes =
+            hex::decode(hex_str).map_err(|_| corrupt("unsupported or malformed content digest"))?;
+        let digest: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| corrupt("invalid content digest length"))?;
+        Ok((alg.to_alg(), digest))
+    }
+    pub(super) fn format_bytes(
+        alg: super::super::block_tree::ptr::BlockDigestAlg,
+        digest: &[u8; 32],
+    ) -> String {
+        match alg {
+            super::super::block_tree::ptr::BlockDigestAlg::Blake3 => hex::encode(digest),
+            #[cfg(feature = "sha256-checksums")]
+            super::super::block_tree::ptr::BlockDigestAlg::Sha256 => {
+                format!("sha256:{}", hex::encode(digest))
+            }
+        }
+    }
     pub(super) fn validate_encoding(tree: &TypedMetadata, encoding: &FileBlock) -> Result<()> {
         let _ = tree;
         for digest in

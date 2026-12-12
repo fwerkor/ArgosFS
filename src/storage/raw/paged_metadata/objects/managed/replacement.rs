@@ -1,6 +1,8 @@
 //! Rebuild the exact encoded bytes of current physical placements onto a
-//! blank replacement. Object IDs, codec, encryption epoch, offsets and
-//! snapshot references remain unchanged. No plaintext key is required.
+//! blank replacement by traversing the unified `BlockPtr` block tree top-down
+//! (with optional `birth_txid` filtering for ZFS-style incremental resilver).
+//! Object IDs, codec, encryption epoch, offsets and snapshot references remain
+//! unchanged. No plaintext key is required.
 use super::*;
 use crate::backend::StorageBackend;
 use crate::data::erasure::RsCodec;
@@ -11,6 +13,7 @@ pub struct ReplacementReport {
     pub bytes: u64,
     pub retired_extents_skipped: u64,
 }
+
 impl ManagedObjectGraph {
     pub(super) fn rebuild_missing_member(
         &self,
@@ -23,7 +26,7 @@ impl ManagedObjectGraph {
         {
             return Err(invalid("replacement requires a missing configured member"));
         }
-        self.rebuild_member_shards(disk, destination, false)
+        self.rebuild_member_shards_since(disk, destination, false, None)
     }
 
     /// Copy a present member's current data shards into the same logical slot
@@ -40,112 +43,107 @@ impl ManagedObjectGraph {
         {
             return Err(invalid("slot copy requires a present configured member"));
         }
-        self.rebuild_member_shards(disk, destination, true)
+        self.rebuild_member_shards_since(disk, destination, true, None)
     }
 
-    fn rebuild_member_shards(
+    /// Top-down `BlockPtr` traversal across all live and snapshot views.
+    /// When `min_birth_txid` is `Some(tx)`, entire `NodeBody` subtrees whose
+    /// `max_birth_txid < tx` are pruned in O(1).
+    pub(super) fn rebuild_member_shards_since(
         &self,
         disk: &str,
         destination: &dyn StorageBackend,
         copy_source: bool,
+        min_birth_txid: Option<u64>,
     ) -> Result<ReplacementReport> {
         let target = disk.to_string();
         let source = &*self.graph.tree.backend;
         let mut report = ReplacementReport::default();
-        let mut after = None;
-        loop {
-            let (owners, more) = self.graph.member_placements(disk, after, 64)?;
-            let mut batch = Vec::new();
-            for owner in owners {
-                after = Some(owner.extent.offset);
-                let current: Option<Object> = read(&self.graph.tree, id_key(OBJECT, owner.object))?;
-                let Some(object) = current.filter(|o| o.placement.revision == owner.revision)
-                else {
-                    // Retirement records keep ownership until the new
-                    // recovery roots rotate; no named view reads these bytes.
-                    report.retired_extents_skipped += 1;
-                    continue;
-                };
-                let encoding = &object.placement.encoding;
-                let shard = encoding
-                    .shards
-                    .get(owner.slot)
-                    .ok_or_else(|| corrupt("replacement owner slot out of range"))?;
-                if shard.location != Some(ShardLocation::RawExtent(owner.extent.clone()))
-                    || shard.disk_id != disk
-                {
-                    return Err(corrupt(
-                        "replacement owner does not match current placement",
+        let mut batch: Vec<(u64, Vec<u8>)> = Vec::new();
+
+        let flush_batch = |batch: &mut Vec<(u64, Vec<u8>)>| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let writes = batch
+                .iter()
+                .map(|(offset, bytes)| (*offset, bytes.as_slice()))
+                .collect::<Vec<_>>();
+            destination.write_batch(&target, &writes)?;
+            destination.flush_device(&target)?;
+            for (offset, expected) in batch.iter() {
+                let _ = destination.drop_cache(&target, *offset, expected.len() as u64);
+                let mut actual = vec![0; expected.len()];
+                destination.read_at(&target, *offset, &mut actual)?;
+                if actual != *expected {
+                    return Err(ArgosError::Checksum(
+                        "replacement shard readback mismatch".into(),
                     ));
                 }
-                let copied = copy_source
-                    .then(|| {
-                        let mut bytes = vec![0; shard.size];
-                        source
-                            .read_at(&target, owner.extent.offset, &mut bytes)
-                            .ok()
-                            .filter(|()| ContentDigest::matches(&bytes, &shard.sha256))
-                            .map(|()| bytes)
-                    })
-                    .flatten();
-                let bytes = match copied {
-                    Some(bytes) => bytes,
-                    None => {
-                        let (k, m) = codec::geometry(encoding)?;
-                        let mut shards = self.read_shards(encoding)?;
-                        shards[owner.slot] = None;
-                        let mut restored = RsCodec::reconstruct_cached(k, m, shards)?;
-                        for (actual, expected) in restored.iter().zip(&encoding.shards) {
-                            if actual.len() != expected.size
-                                || !ContentDigest::matches(actual, &expected.sha256)
-                            {
-                                return Err(ArgosError::Checksum(format!(
-                                    "replacement reconstructed shard mismatch for object {}",
-                                    object.id
-                                )));
-                            }
+            }
+            batch.clear();
+            Ok(())
+        };
+
+        self.graph.visit_all_data_blocks(min_birth_txid, |db| {
+            let ptr = &db.ptr;
+            let Some(shard) = ptr.shard_for_disk(disk) else {
+                return Ok(());
+            };
+            let slot = usize::from(shard.slot);
+            let shard_size = ptr.shard_size as usize;
+            let copied = copy_source
+                .then(|| {
+                    let mut bytes = vec![0; shard_size];
+                    source
+                        .read_at(&target, shard.offset, &mut bytes)
+                        .ok()
+                        .filter(|()| ptr.digest_alg.digest(&bytes) == shard.digest)
+                        .map(|()| bytes)
+                })
+                .flatten();
+            let bytes = match copied {
+                Some(bytes) => bytes,
+                None => {
+                    let k = usize::from(ptr.k);
+                    let m = usize::from(ptr.m);
+                    let mut shards = self.read_shards_ptr(ptr, None)?;
+                    shards[slot] = None;
+                    let mut restored = RsCodec::reconstruct_cached(k, m, shards)?;
+                    for (actual, expected) in restored.iter().zip(&ptr.shards) {
+                        if actual.len() != shard_size
+                            || ptr.digest_alg.digest(actual) != expected.digest
+                        {
+                            return Err(ArgosError::Checksum(format!(
+                                "replacement reconstructed shard mismatch for object {}",
+                                db.object
+                            )));
                         }
-                        std::mem::take(&mut restored[owner.slot])
                     }
-                };
-                if bytes.len() != shard.size || !ContentDigest::matches(&bytes, &shard.sha256) {
-                    return Err(ArgosError::Checksum(format!(
-                        "replacement shard mismatch for object {}",
-                        object.id
-                    )));
+                    std::mem::take(&mut restored[slot])
                 }
-                report.objects = report
-                    .objects
-                    .checked_add(1)
-                    .ok_or_else(|| corrupt("replacement object count overflow"))?;
-                report.bytes = report
-                    .bytes
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| corrupt("replacement byte count overflow"))?;
-                batch.push((owner.extent.offset, bytes));
+            };
+            if bytes.len() != shard_size || ptr.digest_alg.digest(&bytes) != shard.digest {
+                return Err(ArgosError::Checksum(format!(
+                    "replacement shard mismatch for object {}",
+                    db.object
+                )));
             }
-            if !batch.is_empty() {
-                let writes = batch
-                    .iter()
-                    .map(|(offset, bytes)| (*offset, bytes.as_slice()))
-                    .collect::<Vec<_>>();
-                destination.write_batch(&target, &writes)?;
-                destination.flush_device(&target)?;
-                for (offset, expected) in &batch {
-                    let _ = destination.drop_cache(&target, *offset, expected.len() as u64);
-                    let mut actual = vec![0; expected.len()];
-                    destination.read_at(&target, *offset, &mut actual)?;
-                    if actual != *expected {
-                        return Err(ArgosError::Checksum(
-                            "replacement shard readback mismatch".into(),
-                        ));
-                    }
-                }
+            report.objects = report
+                .objects
+                .checked_add(1)
+                .ok_or_else(|| corrupt("replacement object count overflow"))?;
+            report.bytes = report
+                .bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| corrupt("replacement byte count overflow"))?;
+            batch.push((shard.offset, bytes));
+            if batch.len() >= 64 {
+                flush_batch(&mut batch)?;
             }
-            if !more {
-                break;
-            }
-        }
+            Ok(())
+        })?;
+        flush_batch(&mut batch)?;
         Ok(report)
     }
 }

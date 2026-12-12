@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const MAX_SHARDS: usize = 256;
-pub(crate) const MAX_BLOCK_PAYLOAD: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_BLOCK_PAYLOAD: usize = 64 * 1024 * 1024;
 pub(crate) const EXTENT_ALIGN: u64 = 4096;
 const PTR_VERSION: u8 = 1;
 

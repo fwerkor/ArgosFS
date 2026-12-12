@@ -1,6 +1,6 @@
 //! Bounded process-wide shard read workers. Jobs own the backend lease and
 //! request metadata, so worker lifetimes never depend on a graph borrow.
-use super::ContentDigest;
+use super::super::super::block_tree::ptr::BlockDigestAlg;
 use crate::backend::StorageBackend;
 use std::sync::{
     mpsc::{self, Receiver, Sender, SyncSender},
@@ -18,7 +18,8 @@ pub(super) fn read_payload(
     disk: &crate::backend::DeviceId,
     offset: u64,
     size: usize,
-    digest: &str,
+    alg: BlockDigestAlg,
+    digest: [u8; 32],
     retries: usize,
 ) -> Option<Vec<u8>> {
     let mut data = vec![0; size];
@@ -26,9 +27,7 @@ pub(super) fn read_payload(
     // read is cheaper than treating the shard as damaged and rewriting it.
     for _ in 0..=retries {
         data.fill(0);
-        if backend.read_shard_at(disk, offset, &mut data).is_ok()
-            && ContentDigest::matches(&data, digest)
-        {
+        if backend.read_shard_at(disk, offset, &mut data).is_ok() && alg.digest(&data) == digest {
             return Some(data);
         }
     }
@@ -40,7 +39,8 @@ pub(super) struct Job {
     pub disk: String,
     pub offset: u64,
     pub size: usize,
-    pub digest: String,
+    pub alg: BlockDigestAlg,
+    pub digest: [u8; 32],
     pub retries: usize,
     pub index: usize,
     pub reply: Sender<Completion>,
@@ -53,7 +53,8 @@ impl Job {
             &self.disk,
             self.offset,
             self.size,
-            &self.digest,
+            self.alg,
+            self.digest,
             self.retries,
         );
         // Release the worker's backend lease before notifying the caller.
@@ -183,7 +184,7 @@ mod tests {
             .unwrap();
         let inner = Arc::new(FileBlockBackend::open_loop(&[path], true).unwrap());
         let data = vec![0xabu8; 4096];
-        let digest = crate::util::digest_hex(&data);
+        let digest = crate::util::digest(&data);
         let disk = "disk-0000".to_string();
         for index in 0..11usize {
             inner.write_at(&disk, (index * 4096) as u64, &data).unwrap();
@@ -197,7 +198,8 @@ mod tests {
                 disk: disk.clone(),
                 offset: (index * 4096) as u64,
                 size: data.len(),
-                digest: digest.clone(),
+                alg: BlockDigestAlg::Blake3,
+                digest,
                 retries: 0,
                 index,
                 reply: tx.clone(),

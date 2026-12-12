@@ -1053,13 +1053,7 @@ impl ManagedFilesystem {
             .values()
             .filter(|old| !next_ids.contains(old.disk_id.as_str()))
         {
-            if !self
-                .inner
-                .graph
-                .member_placements(&old.disk_id, None, 1)?
-                .0
-                .is_empty()
-            {
+            if self.inner.graph.has_data_on_disk(&old.disk_id)? {
                 return Err(invalid("member still owns current or retired data"));
             }
         }
@@ -1181,13 +1175,7 @@ impl ManagedFilesystem {
             .values()
             .filter(|old| !next_ids.contains(old.disk_id.as_str()))
         {
-            if !self
-                .inner
-                .graph
-                .member_placements(&old.disk_id, None, 1)?
-                .0
-                .is_empty()
-            {
+            if self.inner.graph.has_data_on_disk(&old.disk_id)? {
                 return Err(invalid("member still owns current or retired data"));
             }
         }
@@ -1282,13 +1270,7 @@ impl ManagedFilesystem {
             .values()
             .filter(|old| !next_ids.contains(old.disk_id.as_str()))
         {
-            if !self
-                .inner
-                .graph
-                .member_placements(&old.disk_id, None, 1)?
-                .0
-                .is_empty()
-            {
+            if self.inner.graph.has_data_on_disk(&old.disk_id)? {
                 return Err(invalid("member still owns current or retired data"));
             }
         }
@@ -1500,19 +1482,43 @@ impl ManagedFilesystem {
     pub(crate) fn finish_committed(&mut self) -> Result<()> {
         self.inner.ensure_data_barrier()
     }
+    /// Fast O(log N) check whether any retired logical nodes or coalesced
+    /// data extents are waiting to be reclaimed.
+    pub fn has_retired_work(&self) -> Result<bool> {
+        self.inner.graph.has_retired()
+    }
+    /// Drain all eligible retired logical nodes, coalesced data extents, and
+    /// retired metadata blocks until no retired logical/data records remain.
+    pub fn collect_all(&mut self) -> Result<usize> {
+        self.flush_pending_metadata()?;
+        let mut total = 0usize;
+        let mut empty_rounds = 0usize;
+        for _ in 0..4096 {
+            if !self.inner.graph.has_retired()? {
+                break;
+            }
+            let step = self.maintenance_step()?;
+            total = total.saturating_add(step);
+            if step == 0 {
+                empty_rounds += 1;
+                if empty_rounds >= 2 {
+                    break;
+                }
+            } else {
+                empty_rounds = 0;
+            }
+        }
+        Ok(total)
+    }
     /// Bounded maintenance after foreground transactions. Rotate only
     /// when retirement records exist, so idle mounts do not write roots.
     pub fn maintenance_step(&mut self) -> Result<usize> {
         self.flush_pending_metadata()?;
-        let tree = &self.inner.graph.tree;
-        let pending = tree.scan(&prefix_window(key(RETIRE, b""), 1))?;
-        if pending.records.is_empty() {
+        if !self.inner.graph.has_retired()? {
             return Ok(0);
         }
         let collected = self.inner.collect_retired_batch()?;
         if collected != 0 {
-            // Ordinary foreground commits already advanced the recovery
-            // root. A further header-only rotation would be redundant.
             return Ok(collected);
         }
         self.rotate()?;
@@ -2524,7 +2530,7 @@ impl ManagedFilesystem {
                     .filter(|n| *n <= MAX_PAYLOAD)
                     .ok_or_else(|| invalid("encoded replacement budget exceeded"))?;
             }
-            staged.push((object.placement.encoding, payloads));
+            staged.push((object.ptr, payloads));
         }
         node.size = data.len() as u64;
         node.mtime_ns = ns::now_ns();
@@ -2630,22 +2636,20 @@ impl ManagedFilesystem {
                     offset: from + offset,
                 },
             )? {
-                Some(mapping) => {
+                Some(db) => {
                     // A short final source block must never expose bytes past
                     // the cloned range, including on a subsequent extension.
-                    if mapping.length > count - offset {
+                    if db.length() > count - offset {
                         return Ok(None);
                     }
-                    let object: Object =
-                        required(&self.inner.graph.tree, id_key(OBJECT, mapping.object))?;
-                    let encoding = &object.placement.encoding;
-                    let epoch = encoding_epoch(encoding)?;
-                    if encoding.storage_class != placement.tier
-                        || codec::geometry(encoding)?
+                    let epoch = db.key_epoch();
+                    if db.storage_class != placement.tier
+                        || (usize::from(db.ptr.k), usize::from(db.ptr.m))
                             != (placement.data_shards, placement.parity_shards)
                         || epoch != active_epoch
                         || epoch.is_some_and(|epoch| locked.contains(&epoch))
-                        || encoding
+                        || db
+                            .ptr
                             .shards
                             .iter()
                             .map(|shard| &shard.disk_id)
@@ -2654,7 +2658,7 @@ impl ManagedFilesystem {
                     {
                         return Ok(None);
                     }
-                    mappings.insert(key, mapping);
+                    mappings.insert(key, db);
                 }
                 None => {
                     if self.inner.graph.lookup(view, key)?.is_some() {
@@ -2676,7 +2680,7 @@ impl ManagedFilesystem {
         ns::set_inode(&mut tx, view, output)?;
         let changes = tx.finish_foreground()?;
         self.inner
-            .commit_foreground_payloads(changes, std::iter::empty::<(FileBlock, Vec<Vec<u8>>)>())?;
+            .commit_foreground_payloads(changes, std::iter::empty::<(BlockPtr, Vec<Vec<u8>>)>())?;
         Ok(Some(count as usize))
     }
 
@@ -2848,9 +2852,9 @@ impl ManagedFilesystem {
                 start = end;
             }
         }
-        // Pass 2: allocate extents and record ownership in planned order.
+        // Pass 2: allocate extents and build inline DataBlock (`BlockPtr`) mappings.
         for (index, (key, bytes, placement)) in plan.into_iter().enumerate() {
-            let (object, payloads) = match encoded[index].take() {
+            let (db, payloads) = match encoded[index].take() {
                 Some((encoding, payloads)) => self
                     .inner
                     .stage_preencoded_record(&mut tx, &bytes, encoding, payloads)?,
@@ -2858,20 +2862,14 @@ impl ManagedFilesystem {
                     .inner
                     .stage_native_record(&mut tx, &bytes, &placement)?,
             };
-            mappings.insert(
-                key,
-                Mapping {
-                    object: object.id,
-                    length: object.length,
-                },
-            );
             for payload in &payloads {
                 total_payload = total_payload
                     .checked_add(payload.len())
                     .filter(|n| *n <= MAX_PAYLOAD)
                     .ok_or_else(|| invalid("compound encoded payload budget exceeded"))?;
             }
-            staged.push((object.placement.encoding, payloads));
+            staged.push((db.ptr.clone(), payloads));
+            mappings.insert(key, db);
         }
         if append_only && tx.tree.deferred() {
             tx.stage_append_mappings(view, mappings)?;
@@ -2956,13 +2954,14 @@ impl ManagedFilesystem {
             if start == 0 && stop >= self.block_size {
                 continue;
             }
-            let Some(mapping) = self.inner.graph.lookup(view, key)? else {
+            let Some(db) = self.inner.graph.lookup(view, key)? else {
                 continue;
             };
-            if start >= mapping.length {
+            let len = db.length();
+            if start >= len {
                 continue;
             }
-            if start == 0 && stop >= mapping.length {
+            if start == 0 && stop >= len {
                 detach.push(block);
                 continue;
             }
@@ -2970,7 +2969,7 @@ impl ManagedFilesystem {
                 .inner
                 .read_plain(view, key)?
                 .ok_or_else(|| corrupt("missing punch boundary mapping"))?;
-            if stop >= mapping.length {
+            if stop >= len {
                 bytes.truncate(start as usize);
             } else {
                 bytes[start as usize..stop as usize].fill(0);
@@ -2998,10 +2997,10 @@ impl ManagedFilesystem {
         }
         let mut staged = Vec::new();
         for (key, bytes) in rewrite {
-            let (object, payloads) = self
+            let (db, payloads) = self
                 .inner
                 .stage_native(&mut tx, view, key, &bytes, &placement)?;
-            staged.push((object.placement.encoding, payloads));
+            staged.push((db.ptr, payloads));
         }
         node.mtime_ns = ns::now_ns();
         node.ctime_ns = node.mtime_ns;
@@ -3312,7 +3311,7 @@ impl ManagedFilesystem {
                     offset: next,
                 };
                 if let Some(mapping) = self.match_dedup_block(source, target, &mut verified)? {
-                    bytes = bytes.saturating_add(mapping.length);
+                    bytes = bytes.saturating_add(mapping.length());
                     updates.insert(target, mapping);
                 }
             }
@@ -3453,10 +3452,10 @@ impl ManagedFilesystem {
                 return Ok((false, moved));
             };
             offset = at.saturating_add(self.block_size);
-            let object = self
+            let db = self
                 .inner
                 .graph
-                .resolve(
+                .lookup(
                     "live",
                     BlockKey {
                         inode: node.id,
@@ -3464,23 +3463,21 @@ impl ManagedFilesystem {
                     },
                 )?
                 .ok_or_else(|| corrupt("missing tier candidate"))?;
-            let encoding = &object.placement.encoding;
-            let disks = encoding
+            let disks = db
+                .ptr
                 .shards
                 .iter()
                 .map(|s| &s.disk_id)
                 .collect::<BTreeSet<_>>();
             if disks == desired
-                && codec::geometry(encoding)? == (next.data_shards, next.parity_shards)
+                && (usize::from(db.ptr.k), usize::from(db.ptr.m))
+                    == (next.data_shards, next.parity_shards)
             {
-                // A label-only rewrite has no placement benefit.
-                if encoding.storage_class != to {
+                if db.storage_class != to {
                     skipped = true;
                 }
                 continue;
             }
-            // An actual increase in target-tier placement is required, not
-            // merely a different hash-selected set of disks or a new label.
             let member_tier = |id: &str| {
                 observations
                     .get(id)
@@ -3489,17 +3486,15 @@ impl ManagedFilesystem {
             };
             let old_preferred = disks.iter().filter(|id| member_tier(id) == to).count();
             let new_preferred = desired.iter().filter(|id| member_tier(id) == to).count();
-            let (_, old_parity) = codec::geometry(encoding)?;
+            let old_parity = usize::from(db.ptr.m);
             if new_preferred * disks.len() <= old_preferred * desired.len()
                 || next.parity_shards < old_parity
             {
                 skipped = true;
                 continue;
             }
-            // Do not fill a destination to perform optional maintenance.
-            // Use conservative per-shard allocation, including alignment.
-            let shard_bytes = object
-                .length
+            let shard_bytes = db
+                .length()
                 .saturating_add(16)
                 .div_ceil(next.data_shards as u64);
             if self.capacity_usage()?.iter().any(|usage| {
@@ -3513,12 +3508,12 @@ impl ManagedFilesystem {
                 skipped = true;
                 continue;
             }
-            if required::<u64>(&self.inner.graph.tree, id_key(OBJECT_REF, object.id))? > 1 {
+            if read::<u64>(&self.inner.graph.tree, id_key(SHARED_REF, db.ptr.block_id))?.is_some() {
                 skipped = true;
                 continue;
             }
-            self.inner.reencode_object(object.id, &next)?;
-            moved = object.length;
+            self.inner.reencode_object(db.object, &next)?;
+            moved = db.length();
             break;
         }
         sweep.current = Some((node.id, node.ctime_ns, offset, skipped, to));
@@ -3569,25 +3564,24 @@ impl ManagedFilesystem {
         Ok(shared)
     }
 
-    /// Only existing mapped objects are walked, including for large sparse
-    /// files. The logical digest is independent of physical placement.
+    /// Only existing mapped data blocks are walked, including for large sparse
+    /// files. Uses inline `BlockPtr` directly — zero `OBJECT` lookups.
     fn dedup_signature(&self, ino: u64, size: u64) -> Result<[u8; 32]> {
         let mut hash = blake3::Hasher::new();
-        self.inner.visit_live_mappings(Some(ino), |key, mapping| {
+        self.inner.visit_live_mappings(Some(ino), |key, db| {
             if key.offset >= size {
                 return Ok(());
             }
-            // Candidate discovery walks each mapping leaf once. The object
-            // record is already authenticated; final sharing checks equality.
-            let object: Object = required(&self.inner.graph.tree, id_key(OBJECT, mapping.object))?;
             hash.update(&key.offset.to_le_bytes());
-            hash.update(&mapping.length.to_le_bytes());
-            hash.update(object.digest.as_bytes());
-            let encoding = &object.placement.encoding;
-            hash.update(encoding.layout_id.as_bytes());
-            hash.update(&[encoding.storage_class as u8]);
-            hash.update(&encoding_epoch(encoding)?.unwrap_or(0).to_le_bytes());
-            let devices = encoding
+            hash.update(&db.length().to_le_bytes());
+            hash.update(&[db.ptr.digest_alg.to_wire()]);
+            hash.update(&db.ptr.logical_digest);
+            hash.update(&db.ptr.k.to_le_bytes());
+            hash.update(&db.ptr.m.to_le_bytes());
+            hash.update(&[db.storage_class as u8]);
+            hash.update(&db.ptr.key_epoch.to_le_bytes());
+            let devices = db
+                .ptr
                 .shards
                 .iter()
                 .map(|s| &s.disk_id)
@@ -3629,12 +3623,13 @@ impl ManagedFilesystem {
                 inode: dst,
                 offset: next,
             };
-            let Some(mapping) = self.match_dedup_block(source, target, verified)? else {
+            let Some(db) = self.match_dedup_block(source, target, verified)? else {
                 continue;
             };
-            updates.insert(target, mapping);
+            let len = db.length();
+            updates.insert(target, db);
             total += 1;
-            bytes = bytes.saturating_add(mapping.length);
+            bytes = bytes.saturating_add(len);
             if updates.len() == 256 {
                 self.publish_shared_mappings(std::mem::take(&mut updates))?;
             }
@@ -3650,42 +3645,34 @@ impl ManagedFilesystem {
         source: BlockKey,
         target: BlockKey,
         verified: &mut BTreeSet<u64>,
-    ) -> Result<Option<Mapping>> {
-        let source_mapping = self
+    ) -> Result<Option<DataBlock>> {
+        let a = self
             .inner
             .graph
             .lookup("live", source)?
             .ok_or_else(|| corrupt("missing dedup source"))?;
-        let Some(target_mapping) = self.inner.graph.lookup("live", target)? else {
+        let Some(b) = self.inner.graph.lookup("live", target)? else {
             return Ok(None);
         };
-        if source_mapping == target_mapping || source_mapping.length != target_mapping.length {
+        if a.ptr.block_id == b.ptr.block_id
+            || a.length() != b.length()
+            || a.ptr.digest_alg != b.ptr.digest_alg
+            || a.ptr.logical_digest != b.ptr.logical_digest
+        {
             return Ok(None);
         }
-        let a: Object = required(
-            &self.inner.graph.tree,
-            id_key(OBJECT, source_mapping.object),
-        )?;
-        let b: Object = required(
-            &self.inner.graph.tree,
-            id_key(OBJECT, target_mapping.object),
-        )?;
-        if a.length != b.length || a.digest != b.digest {
-            return Ok(None);
-        }
-        let ae = &a.placement.encoding;
-        let be = &b.placement.encoding;
         // Never change a file's existing redundancy, encryption epoch,
         // or tier placement as a side effect of deduplication.
-        if ae.storage_class != be.storage_class
-            || ae.layout_id != be.layout_id
-            || encoding_epoch(ae)? != encoding_epoch(be)?
-            || ae
+        if a.storage_class != b.storage_class
+            || a.ptr.k != b.ptr.k
+            || a.ptr.m != b.ptr.m
+            || a.ptr.key_epoch != b.ptr.key_epoch
+            || a.ptr
                 .shards
                 .iter()
                 .map(|s| &s.disk_id)
                 .collect::<BTreeSet<_>>()
-                != be
+                != b.ptr
                     .shards
                     .iter()
                     .map(|s| &s.disk_id)
@@ -3693,30 +3680,24 @@ impl ManagedFilesystem {
         {
             return Ok(None);
         }
-        // Only matching candidates require I/O. Verify the retained
-        // object before discarding an independently stored copy.
-        if verified.insert(a.id) {
+        if verified.insert(a.object) {
             self.inner
                 .read_plain("live", source)?
                 .ok_or_else(|| corrupt("missing retained dedup payload"))?;
         }
-        Ok(Some(Mapping {
-            object: a.id,
-            length: a.length,
-        }))
+        Ok(Some(a))
     }
 
-    fn publish_shared_mappings(&mut self, updates: BTreeMap<BlockKey, Mapping>) -> Result<()> {
+    fn publish_shared_mappings(&mut self, updates: BTreeMap<BlockKey, DataBlock>) -> Result<()> {
         let mut tx = self.edit()?;
         tx.replace_mappings_batch("live", updates)?;
-        // No inode metadata, quota, or payload change.
         let changes = tx.finish()?;
         self.inner.graph.tree.commit(&changes)?;
         Ok(())
     }
 
     /// A tier change with conflicting live owners must copy the affected
-    /// object, not relocate the original out from under another inode.
+    /// block, not relocate the original out from under another inode.
     fn split_object_placement(&mut self, keys: &[BlockKey], layout: &ObjectLayout) -> Result<()> {
         let data = self
             .inner
@@ -3724,23 +3705,20 @@ impl ManagedFilesystem {
             .ok_or_else(|| corrupt("missing shared object during migration"))?;
         self.inner.ensure_data_barrier()?;
         let mut tx = self.edit()?;
-        let (object, payloads) = self.inner.stage_native_record(&mut tx, &data, layout)?;
-        let mapping = Mapping {
-            object: object.id,
-            length: object.length,
-        };
+        let (db, payloads) = self.inner.stage_native_record(&mut tx, &data, layout)?;
         tx.replace_mappings_batch(
             "live",
-            keys.iter().take(256).map(|key| (*key, mapping)).collect(),
+            keys.iter()
+                .take(256)
+                .map(|key| (*key, db.clone()))
+                .collect(),
         )?;
         let changes = tx.finish_foreground()?;
-        self.inner.commit_foreground_payloads(
-            changes,
-            std::iter::once((object.placement.encoding, payloads)),
-        )?;
+        self.inner
+            .commit_foreground_payloads(changes, std::iter::once((db.ptr.clone(), payloads)))?;
         self.flush_pending_metadata()?;
         for page in keys[256.min(keys.len())..].chunks(256) {
-            self.publish_shared_mappings(page.iter().map(|key| (*key, mapping)).collect())?;
+            self.publish_shared_mappings(page.iter().map(|key| (*key, db.clone())).collect())?;
         }
         Ok(())
     }
@@ -3813,12 +3791,11 @@ impl ManagedFilesystem {
             let objects = self.inner.inode_mappings(id)?;
             let mut failed = false;
             let mut changed = from != to;
-            for (object, keys) in objects {
-                let current: Object = required(&self.inner.graph.tree, id_key(OBJECT, object))?;
-                let encoding = &current.placement.encoding;
+            for (object, (current, keys)) in objects {
                 let expected = (next.data_shards, next.parity_shards);
-                let actual = codec::geometry(encoding)?;
-                let disks = encoding
+                let actual = (usize::from(current.ptr.k), usize::from(current.ptr.m));
+                let disks = current
+                    .ptr
                     .shards
                     .iter()
                     .map(|s| s.disk_id.as_str())
@@ -3828,14 +3805,14 @@ impl ManagedFilesystem {
                     .iter()
                     .map(String::as_str)
                     .collect::<BTreeSet<_>>();
-                if actual == expected && disks == desired && encoding.storage_class == to {
+                if actual == expected && disks == desired && current.storage_class == to {
                     continue;
                 }
-                // The common unshared path does not scan other inodes.
-                // Build the live owner map once, only if a referenced object
-                // actually needs relocation.
-                let split = if required::<u64>(&self.inner.graph.tree, id_key(OBJECT_REF, object))?
-                    > 1
+                let split = if read::<u64>(
+                    &self.inner.graph.tree,
+                    id_key(SHARED_REF, current.ptr.block_id),
+                )?
+                .is_some()
                 {
                     if shared.is_none() {
                         shared = Some(self.inner.shared_live_objects()?);

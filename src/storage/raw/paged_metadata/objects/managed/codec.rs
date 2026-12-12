@@ -207,6 +207,52 @@ fn decode_with(
     decode_data(encoding, recovered.into_iter().take(k).collect(), cipher)
 }
 
+fn decode_ptr_data(
+    ptr: &BlockPtr,
+    mut shards: Vec<Vec<u8>>,
+    cipher: Option<&ObjectCipher<'_>>,
+) -> Result<Vec<u8>> {
+    let mut compressed = if shards.len() == 1 {
+        shards.pop().unwrap()
+    } else {
+        shards.into_iter().flatten().collect::<Vec<_>>()
+    };
+    let raw_size = ptr.logical_size as usize;
+    compressed.truncate(ptr.physical_size as usize);
+    if ptr.key_epoch > 0 {
+        let cipher = cipher
+            .filter(|c| c.epoch == ptr.key_epoch)
+            .ok_or_else(|| ArgosError::PermissionDenied("object key epoch is locked".into()))?;
+        let digest = ContentDigest::format_bytes(ptr.digest_alg, &ptr.logical_digest);
+        compressed = crypto::decrypt_with_key(
+            cipher.key,
+            &ptr.nonce,
+            &compressed,
+            &cipher.aad(raw_size, ptr.compression, &digest),
+        )?;
+    }
+    let data = match ptr.compression {
+        Compression::None => compressed,
+        Compression::Lz4 => {
+            if compressed.len() < 4
+                || u32::from_le_bytes(compressed[..4].try_into().unwrap()) as usize != raw_size
+            {
+                return Err(corrupt("managed LZ4 size mismatch"));
+            }
+            lz4_flex::block::decompress(&compressed[4..], raw_size)
+                .map_err(|_| corrupt("managed LZ4 decode failed"))?
+        }
+        Compression::Zstd => zstd::bulk::decompress(&compressed, raw_size)
+            .map_err(|_| corrupt("managed Zstd decode failed"))?,
+    };
+    if data.len() != raw_size || ptr.digest_alg.digest(&data) != ptr.logical_digest {
+        return Err(ArgosError::Checksum(
+            "managed RS object content mismatch".into(),
+        ));
+    }
+    Ok(data)
+}
+
 fn decode_data(
     encoding: &FileBlock,
     mut shards: Vec<Vec<u8>>,
@@ -427,24 +473,24 @@ impl ManagedObjectGraph {
         )
     }
 
-    /// Encode and verify a relocation using the object's existing digest
+    /// Encode and verify a relocation using the block's existing digest
     /// algorithm. The returned payloads are ready for allocation and batch
     /// persistence; this does not touch the metadata tree.
-    pub(super) fn encode_relocation(
+    pub(super) fn encode_relocation_db(
         &self,
-        object: &Object,
+        db: &DataBlock,
         data: &[u8],
         layout: &ObjectLayout,
     ) -> Result<(FileBlock, Vec<Vec<u8>>)> {
-        let cipher = self.write_cipher(object.id)?;
+        let cipher = self.write_cipher(db.object)?;
         let (encoding, shards) = encode_with(
             data,
             layout,
             cipher.as_ref(),
-            ContentDigest::parse(&object.digest)?,
+            ContentDigest::from_alg(db.ptr.digest_alg),
         )?;
         let decoded = self.decode_object(
-            object.id,
+            db.object,
             &encoding,
             shards.iter().cloned().map(Some).collect(),
         )?;
@@ -453,6 +499,70 @@ impl ManagedObjectGraph {
         }
         Ok((encoding, shards))
     }
+
+    pub(super) fn decode_data_block(
+        &self,
+        db: &DataBlock,
+        shards: Vec<Option<Vec<u8>>>,
+        converting: bool,
+    ) -> Result<Vec<u8>> {
+        let ptr = &db.ptr;
+        let epoch = db.key_epoch();
+        if epoch.is_none() && !converting && self.active_key_epoch()?.is_some() {
+            return Err(corrupt("plaintext object in encrypted graph"));
+        }
+        let cipher = epoch.map(|e| self.cipher(db.object, e)).transpose()?;
+        let k = usize::from(ptr.k);
+        let m = usize::from(ptr.m);
+        if shards.len() != k + m {
+            return Err(corrupt("managed RS shard count mismatch"));
+        }
+        let recovered = RsCodec::reconstruct_cached(k, m, shards)?;
+        for (i, bytes) in recovered.iter().enumerate() {
+            if bytes.len() != ptr.shard_size as usize
+                || ptr.digest_alg.digest(bytes) != ptr.shards[i].digest
+            {
+                return Err(ArgosError::Checksum(
+                    "managed RS reconstructed shard mismatch".into(),
+                ));
+            }
+        }
+        decode_ptr_data(
+            ptr,
+            recovered.into_iter().take(k).collect(),
+            cipher.as_ref(),
+        )
+    }
+
+    pub(super) fn decode_data_block_data(
+        &self,
+        db: &DataBlock,
+        shards: Vec<Option<Vec<u8>>>,
+    ) -> Result<Vec<u8>> {
+        let ptr = &db.ptr;
+        let epoch = db.key_epoch();
+        if epoch.is_none() && self.active_key_epoch()?.is_some() {
+            return Err(corrupt("plaintext object in encrypted graph"));
+        }
+        let cipher = epoch.map(|e| self.cipher(db.object, e)).transpose()?;
+        let k = usize::from(ptr.k);
+        let m = usize::from(ptr.m);
+        let recovered = RsCodec::reconstruct_data_cached(k, m, shards)?;
+        if recovered.len() != k {
+            return Err(corrupt("managed data shard count mismatch"));
+        }
+        for (index, bytes) in recovered.iter().enumerate() {
+            if bytes.len() != ptr.shard_size as usize
+                || ptr.digest_alg.digest(bytes) != ptr.shards[index].digest
+            {
+                return Err(ArgosError::Checksum(
+                    "managed RS reconstructed data shard mismatch".into(),
+                ));
+            }
+        }
+        decode_ptr_data(ptr, recovered, cipher.as_ref())
+    }
+
     pub(super) fn decode_object(
         &self,
         id: u64,
@@ -460,36 +570,6 @@ impl ManagedObjectGraph {
         shards: Vec<Option<Vec<u8>>>,
     ) -> Result<Vec<u8>> {
         self.decode_object_mode(id, encoding, shards, false)
-    }
-    /// Reconstruct and verify only the data shards of a degraded foreground
-    /// read. The caller may leave unneeded parity shards unread; repair and
-    /// scrub keep using `decode_object`, which authenticates every shard.
-    pub(super) fn decode_object_data(
-        &self,
-        id: u64,
-        encoding: &FileBlock,
-        shards: Vec<Option<Vec<u8>>>,
-    ) -> Result<Vec<u8>> {
-        let epoch = encoding_epoch(encoding)?;
-        if epoch.is_none() && self.active_key_epoch()?.is_some() {
-            return Err(corrupt("plaintext object in encrypted graph"));
-        }
-        let cipher = epoch.map(|epoch| self.cipher(id, epoch)).transpose()?;
-        let (k, m) = geometry(encoding)?;
-        let recovered = RsCodec::reconstruct_data_cached(k, m, shards)?;
-        if recovered.len() != k {
-            return Err(corrupt("managed data shard count mismatch"));
-        }
-        for (index, bytes) in recovered.iter().enumerate() {
-            if bytes.len() != encoding.shard_size
-                || !ContentDigest::matches(bytes, &encoding.shards[index].sha256)
-            {
-                return Err(ArgosError::Checksum(
-                    "managed RS reconstructed data shard mismatch".into(),
-                ));
-            }
-        }
-        decode_data(encoding, recovered, cipher.as_ref())
     }
     /// `converting` accepts a plaintext object even though the graph already
     /// has an active epoch. Only the conversion sweep may do that: it is
@@ -516,17 +596,10 @@ impl ManagedObjectGraph {
         key: BlockKey,
         data: &[u8],
         layout: &ObjectLayout,
-    ) -> Result<(Object, Vec<Vec<u8>>)> {
-        let (object, payloads) = self.stage_native_record(tx, data, layout)?;
-        tx.replace_mapping(
-            view,
-            key,
-            Some(Mapping {
-                object: object.id,
-                length: object.length,
-            }),
-        )?;
-        Ok((object, payloads))
+    ) -> Result<(DataBlock, Vec<Vec<u8>>)> {
+        let (db, payloads) = self.stage_native_record(tx, data, layout)?;
+        tx.replace_mapping(view, key, Some(db.clone()))?;
+        Ok((db, payloads))
     }
     /// Encode one block without touching the transaction. Pure with respect
     /// to `&self` apart from the key registry, so independent blocks can be
@@ -594,23 +667,21 @@ impl ManagedObjectGraph {
     }
 
     /// Stage a block that was already encoded by `preencode_batch`. Assigns
-    /// the real object ID, allocates the extent and records ownership.
+    /// the real object ID, allocates extents, and returns the inline `DataBlock`.
     pub(super) fn stage_preencoded_record(
         &self,
         tx: &mut edit::Edit<'_>,
         data: &[u8],
         mut encoding: FileBlock,
         payloads: Vec<Vec<u8>>,
-    ) -> Result<(Object, Vec<Vec<u8>>)> {
+    ) -> Result<(DataBlock, Vec<Vec<u8>>)> {
         let id = tx.id()?;
-        // The placeholder ID only fed the cipher nonce/AAD; rewrite it so the
-        // published record matches the assigned object.
         encoding = self.rebind_id(encoding, id)?;
         self.ensure_layout_available(&encoding)?;
         let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads, Some(data))?;
         self.verify_native_source(id, &encoding, &payloads, data)?;
-        let object = Self::record_verified_placement(tx, id, encoding)?;
-        Ok((object, payloads))
+        let db = Self::record_verified_placement(tx, id, encoding)?;
+        Ok((db, payloads))
     }
 
     pub(super) fn stage_native_record(
@@ -618,17 +689,14 @@ impl ManagedObjectGraph {
         tx: &mut edit::Edit<'_>,
         data: &[u8],
         layout: &ObjectLayout,
-    ) -> Result<(Object, Vec<Vec<u8>>)> {
+    ) -> Result<(DataBlock, Vec<Vec<u8>>)> {
         let id = tx.id()?;
         let (encoding, payloads) = self.encode_object(id, data, layout)?;
         self.ensure_layout_available(&encoding)?;
-        // prepare_encoding verifies every exact payload buffer and
-        // allocates its extent. The native encoder already has all shards;
-        // invoking the recovery decoder would rehash them and copy them all.
         let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads, Some(data))?;
         self.verify_native_source(id, &encoding, &payloads, data)?;
-        let object = Self::record_verified_placement(tx, id, encoding)?;
-        Ok((object, payloads))
+        let db = Self::record_verified_placement(tx, id, encoding)?;
+        Ok((db, payloads))
     }
     /// Verify the native encoding against the exact caller bytes after
     /// prepare_encoding has verified every shard. This is strictly a
@@ -687,14 +755,11 @@ impl ManagedObjectGraph {
     ) -> Result<u64> {
         self.ensure_data_barrier()?;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
-        let (object, payloads) = self.stage_native(&mut tx, view, key, data, layout)?;
+        let (db, payloads) = self.stage_native(&mut tx, view, key, data, layout)?;
         namespace_edit(&mut tx)?;
         let changes = tx.finish_foreground()?;
-        self.commit_foreground_payloads(
-            changes,
-            std::iter::once((&object.placement.encoding, payloads)),
-        )?;
-        Ok(object.id)
+        self.commit_foreground_payloads(changes, std::iter::once((&db.ptr, payloads)))?;
+        Ok(db.object)
     }
     pub fn write_plain(
         &mut self,
@@ -706,51 +771,44 @@ impl ManagedObjectGraph {
         self.write_native_with_edit(view, key, data, layout, |_| Ok(()))
     }
     pub fn read_plain(&self, view: &str, key: BlockKey) -> Result<Option<Vec<u8>>> {
-        let Some(object) = self.resolve(view, key)? else {
+        let Some(db) = self.graph.lookup(view, key)? else {
             return Ok(None);
         };
-        let encoding = &object.placement.encoding;
-        let (k, _) = geometry(encoding)?;
-        if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
-            return Err(corrupt("object identity mismatch"));
+        if db.external_layout.is_some() {
+            return Err(ArgosError::IncompatibleFormat(
+                "unknown managed object encoding".into(),
+            ));
         }
-        let epoch = encoding_epoch(encoding)?;
+        let ptr = &db.ptr;
+        let k = usize::from(ptr.k);
+        let epoch = db.key_epoch();
         if epoch.is_none() && self.active_key_epoch()?.is_some() {
             return Err(corrupt("plaintext object in encrypted graph"));
         }
-        // Key by immutable object identity *and* its authenticated digest. A
-        // rewritten block gets a new object id, and even a reused id can never
-        // return bytes that do not match the mapping's current digest.
-        let cache_key = self
-            .block_cache
-            .as_ref()
-            .map(|_| format!("object:{}:{}", object.id, object.digest));
+        let digest_str = self.block_cache.as_ref().map(|_| db.digest_string());
+        let cache_key = digest_str
+            .as_deref()
+            .map(|d| format!("object:{}:{}", db.object, d));
         if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
             if epoch.is_some() {
-                // Encrypted reads bypass both tiers and purge any plaintext
-                // admitted before an encryption transition.
                 cache.remove(key);
-            } else if let Some(data) = cache.get(key, Some(&object.digest)) {
-                if usize::try_from(object.length).ok() == Some(data.len()) {
+            } else if let Some(data) = cache.get(key, digest_str.as_deref()) {
+                if ptr.logical_size as usize == data.len() {
                     return Ok(Some(data));
                 }
                 cache.remove(key);
             }
         }
-        let mut shards = self.read_shards_mode(encoding, Some(k))?;
+        let mut shards = self.read_shards_ptr(ptr, Some(k))?;
         let data = if shards[..k].iter().all(Option::is_some) {
-            // read_shards_mode has already authenticated the data shard hashes.
-            // Still verify the complete decoded object's digest and AEAD tag.
-            let cipher = epoch
-                .map(|epoch| self.cipher(object.id, epoch))
-                .transpose()?;
-            if k == 1 && encoding.codec == Compression::None && epoch.is_none() {
+            let cipher = epoch.map(|e| self.cipher(db.object, e)).transpose()?;
+            if k == 1 && ptr.compression == Compression::None && epoch.is_none() {
                 let data = shards
                     .swap_remove(0)
                     .ok_or_else(|| corrupt("missing verified data shard"))?;
-                if encoding.shards[0].sha256 != encoding.raw_sha256
-                    || data.len() != encoding.raw_size
-                    || data.len() != encoding.compressed_size
+                if ptr.shards[0].digest != ptr.logical_digest
+                    || data.len() != ptr.logical_size as usize
+                    || data.len() != ptr.physical_size as usize
                 {
                     return Err(ArgosError::Checksum(
                         "identity payload digest or size mismatch".into(),
@@ -759,60 +817,53 @@ impl ManagedObjectGraph {
                 data
             } else {
                 shards.truncate(k);
-                decode_data(
-                    encoding,
+                decode_ptr_data(
+                    ptr,
                     shards.into_iter().map(Option::unwrap).collect(),
                     cipher.as_ref(),
                 )?
             }
         } else {
-            self.decode_object_data(object.id, encoding, shards)?
+            self.decode_data_block_data(&db, shards)?
         };
         if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
-            // `data` has passed the full-object digest/AEAD checks above.
             if epoch.is_none() {
                 let _ = cache.put(key, &data);
             }
         }
         Ok(Some(data))
     }
-    pub(super) fn reencode_data(
+    pub(super) fn reencode_data_db(
         &mut self,
-        object: &Object,
+        db: &DataBlock,
         data: &[u8],
         layout: &ObjectLayout,
     ) -> Result<()> {
-        let cipher = self.write_cipher(object.id)?;
+        let cipher = self.write_cipher(db.object)?;
         let (encoding, shards) = encode_with(
             data,
             layout,
             cipher.as_ref(),
-            ContentDigest::parse(&object.digest)?,
+            ContentDigest::from_alg(db.ptr.digest_alg),
         )?;
-        // The native codec authenticates the staged data before handing
-        // it to the private placement publisher. Allocation modifies only
-        // physical addresses, which are intentionally outside object AAD.
         let verified = self.decode_object(
-            object.id,
+            db.object,
             &encoding,
             shards.iter().cloned().map(Some).collect(),
         )?;
-        self.relocate_inner(
-            object.id,
-            object.placement.revision,
-            encoding,
-            &shards,
-            |_, _| Ok(verified),
-        )
+        self.relocate_inner(db.object, db.revision, encoding, &shards, |_, _| {
+            Ok(verified)
+        })
     }
     pub fn reencode(&mut self, view: &str, key: BlockKey, layout: &ObjectLayout) -> Result<()> {
-        let object = self
-            .resolve(view, key)?
+        let db = self
+            .graph
+            .lookup(view, key)?
             .ok_or_else(|| ArgosError::NotFound("object mapping".into()))?;
         let data = self
             .read_plain(view, key)?
             .ok_or_else(|| corrupt("object mapping disappeared"))?;
-        self.reencode_data(&object, &data, layout)
+        self.reencode_data_db(&db, &data, layout)
     }
 }
 

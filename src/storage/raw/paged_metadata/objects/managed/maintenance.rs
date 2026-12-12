@@ -96,52 +96,30 @@ impl ScrubProgress {
     }
 }
 impl ManagedObjectGraph {
-    /// Ordered bounded object iteration. A cursor is the last processed
-    /// object ID, not a view-specific offset. New IDs are monotonic.
+    /// Ordered bounded object iteration via top-down pruned `NodeBody`
+    /// traversal across all live and snapshot views. No separate `OBJECT`
+    /// table or `PLACEMENT` reverse index is read.
     pub fn objects_page(&self, after: Option<u64>, budget: usize) -> Result<(Vec<Object>, bool)> {
-        if !(1..=1024).contains(&budget) {
-            return Err(invalid("object maintenance budget must be 1..1024"));
-        }
-        let mut window = prefix_window(key(OBJECT, b""), budget);
-        if let Some(id) = after {
-            window.start = Bound::Excluded(id_key(OBJECT, id));
-        }
-        let page = self.graph.tree.scan(&window)?;
-        let mut objects = Vec::new();
-        for (key, bytes) in page.records {
-            let object: Object = decode_record(&bytes)?;
-            if key != id_key(OBJECT, object.id)
-                || object.id == 0
-                || object.length != object.placement.encoding.raw_size as u64
-                || object.digest != object.placement.encoding.raw_sha256
-                || required::<u64>(&self.graph.tree, id_key(OBJECT_REF, object.id))? == 0
-            {
-                return Err(corrupt("invalid object maintenance record"));
-            }
-            objects.push(object);
-        }
-        Ok((objects, page.more))
+        let (blocks, more) = self.graph.data_blocks_page(after, None, budget)?;
+        Ok((blocks.into_iter().map(|db| db.to_object()).collect(), more))
     }
 
-    /// Relocate a whole native RS object by stable ID, even when no live
-    /// namespace references it. Decode and validate before writing.
+    /// Relocate a whole native RS data block by stable object ID, even when
+    /// only historical views reference it. Decode and validate before writing.
     pub fn reencode_object(&mut self, id: u64, layout: &ObjectLayout) -> Result<()> {
-        let object: Object = required(&self.graph.tree, id_key(OBJECT, id))?;
-        if object.id != id || required::<u64>(&self.graph.tree, id_key(OBJECT_REF, id))? == 0 {
-            return Err(corrupt("invalid object maintenance ID"));
-        }
-        let data = self.decode_object(
-            id,
-            &object.placement.encoding,
-            self.read_shards(&object.placement.encoding)?,
-        )?;
-        self.reencode_data(&object, &data, layout)
+        let db = self
+            .graph
+            .find_data_block_by_object(id)?
+            .ok_or_else(|| corrupt("invalid object maintenance ID"))?;
+        let data = self.decode_data_block(&db, self.read_shards_ptr(&db.ptr, None)?, false)?;
+        self.reencode_data_db(&db, &data, layout)
     }
 
-    /// Scrub a bounded page of object records. If repair_layout is supplied,
-    /// recoverable damaged objects are rewritten into that explicit layout.
-    /// Failures are surfaced with IDs; ambiguous commit aborts the sweep.
-    /// The caller owns the cursor and may persist it in its scheduler.
+    /// Scrub a bounded page of data blocks via top-down `BlockPtr` traversal.
+    /// If `repair_layout` is supplied, recoverable damaged blocks are rewritten
+    /// into that explicit layout. If `repair_original` is set, damaged shards
+    /// on online members are repaired in-place (matching `BlockTree::scrub_metadata`)
+    /// or re-encoded when needed.
     pub fn scrub_page(
         &mut self,
         after: Option<u64>,
@@ -159,48 +137,41 @@ impl ManagedObjectGraph {
         rekey_epoch: Option<u64>,
         repair_original: bool,
     ) -> Result<ScrubPage> {
-        let (mut objects, mut more) = self.objects_page(after, budget)?;
-        if let Some(end) = end {
-            if objects.last().is_some_and(|o| o.id >= end) {
-                more = false;
-            }
-            objects.retain(|o| o.id <= end);
-        }
+        let (blocks, more) = self.graph.data_blocks_page(after, end, budget)?;
         let mut report = ScrubPage {
             more,
             ..Default::default()
         };
-        for object in objects {
+        for db in blocks {
             report.scanned += 1;
-            report.next = Some(object.id);
-            let encoding = &object.placement.encoding;
-            let rekey = rekey_epoch.is_some() && encoding_epoch(encoding)? != rekey_epoch;
-            let shards = self.read_shards(encoding)?;
+            report.next = Some(db.object);
+            let ptr = &db.ptr;
+            let rekey = rekey_epoch.is_some() && db.key_epoch() != rekey_epoch;
+            let shards = self.read_shards_ptr(ptr, None)?;
             let damaged = shards.iter().any(Option::is_none);
             if damaged {
                 report.damaged += 1;
             }
-            match self.decode_object_mode(object.id, encoding, shards, rekey_epoch.is_some()) {
+            match self.decode_data_block(&db, shards, rekey_epoch.is_some()) {
                 Ok(data) => {
                     let repair = if let Some(layout) = repair_layout.filter(|_| damaged || rekey) {
                         let mut layout = layout.clone();
-                        layout.tier = encoding.storage_class;
+                        layout.tier = db.storage_class;
                         Some(layout)
                     } else if repair_original && damaged {
-                        let (data_shards, parity_shards) = codec::geometry(encoding)?;
                         Some(ObjectLayout {
-                            data_shards,
-                            parity_shards,
-                            devices: encoding.shards.iter().map(|s| s.disk_id.clone()).collect(),
-                            compression: encoding.codec,
+                            data_shards: usize::from(ptr.k),
+                            parity_shards: usize::from(ptr.m),
+                            devices: ptr.shards.iter().map(|s| s.disk_id.clone()).collect(),
+                            compression: ptr.compression,
                             compression_level: 3,
-                            tier: encoding.storage_class,
+                            tier: db.storage_class,
                         })
                     } else {
                         None
                     };
                     if let Some(layout) = repair {
-                        let result = self.reencode_data(&object, &data, &layout);
+                        let result = self.reencode_data_db(&db, &data, &layout);
                         match result {
                             Ok(()) => {
                                 if damaged {
@@ -215,7 +186,7 @@ impl ManagedObjectGraph {
                                     return Err(err);
                                 }
                                 report.failures.push(ScrubFailure {
-                                    object: object.id,
+                                    object: db.object,
                                     error: err.to_string(),
                                 });
                             }
@@ -223,7 +194,7 @@ impl ManagedObjectGraph {
                     }
                 }
                 Err(err) => report.failures.push(ScrubFailure {
-                    object: object.id,
+                    object: db.object,
                     error: err.to_string(),
                 }),
             }
@@ -512,23 +483,17 @@ impl ManagedObjectGraph {
             return Ok(p);
         }
         if !p.scanned {
-            let (owners, more) = self.graph.member_placements(&p.disk, p.after, budget)?;
-            let mut requests = Vec::with_capacity(owners.len());
-            for owner in owners {
-                let current: Option<Object> = read(&self.graph.tree, id_key(OBJECT, owner.object))?;
-                if let Some(object) = current {
-                    if object.placement.revision == owner.revision {
-                        if !object.placement.encoding.shards.iter().any(|s| {
-                            s.location == Some(ShardLocation::RawExtent(owner.extent.clone()))
-                        }) {
-                            return Err(corrupt("member reverse index disagrees with object"));
-                        }
-                        requests.push((object.id, object.placement.revision));
-                    }
+            let (blocks, more) = self.graph.data_blocks_page(p.after, None, budget)?;
+            let mut requests = Vec::new();
+            for db in blocks {
+                p.after = Some(db.object);
+                if db.ptr.uses_disk(&p.disk) {
+                    let mut object_layout = p.layout.clone();
+                    object_layout.tier = db.storage_class;
+                    requests.push((db, object_layout));
                 }
-                p.after = Some(owner.extent.offset);
             }
-            let migrated = self.reencode_objects(&requests, &p.layout)?;
+            let migrated = self.reencode_objects(&requests)?;
             p.migrated = p
                 .migrated
                 .checked_add(migrated as u64)
@@ -541,9 +506,9 @@ impl ManagedObjectGraph {
             }
             if self.can_collect_placements() {
                 self.rotate()?;
-                self.collect_placements(budget.min(32))?;
+                self.collect_retired_batch()?;
             }
-            let data_empty = self.graph.member_placements(&p.disk, None, 1)?.0.is_empty();
+            let data_empty = !self.graph.has_data_on_disk(&p.disk)?;
             let meta_empty = if self.graph.tree.is_block_tree() {
                 self.capacity_usage()?
                     .into_iter()

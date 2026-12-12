@@ -1,16 +1,23 @@
-//! Canonical logical block DAG and pool-wide object ownership.
+//! Canonical logical block DAG and unified `BlockPtr` data ownership.
 //!
-//! The certified namespace, stable object records, and physical placement
-//! ledger are shared by all production storage backends.
+//! Data blocks are represented directly by `BlockTree`'s compact, self-describing
+//! `BlockPtr` inside `NodeBody::Leaf`, retiring the legacy `OBJECT` (domain 18)
+//! table and per-shard `PLACEMENT` (domain 12) reverse index. `SHARED_REF`
+//! (domain 19) is written sparsely only for deduplicated or snapshot-split blocks
+//! with leaf-edge count >= 2. Scrub, missing-member rebuild, and member
+//! evacuation traverse the block tree top-down using the same `BlockPtr` model
+//! as metadata blocks.
+use super::block_tree::ptr::{BlockDigestAlg, BlockPtr, ShardPtr};
 use super::typed::{
     canonical_binary, decode_record, encode_binary_payload, encode_binary_record, encode_record,
 };
 use super::{ScanOrder, ScanWindow, TypedChanges, TypedKey, TypedMetadata};
 use crate::error::{ArgosError, Result};
-use crate::types::{FileBlock, PhysicalExtent, ShardLocation};
+use crate::types::{FileBlock, Shard, ShardLocation, StorageTier};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     ops::Bound,
 };
 
@@ -18,7 +25,6 @@ mod audit;
 mod digest;
 mod edit;
 use digest::ContentDigest;
-mod file_block_wire;
 mod namespace;
 pub use namespace::{DirectoryPage, NamespaceInode, NamespaceKind};
 mod managed;
@@ -31,15 +37,22 @@ pub use managed::{
 pub(crate) use managed::{MemberObservation, OnlineDedup, OnlineTier};
 
 const VIEW: u16 = 17;
-const OBJECT: u16 = 18;
-const OBJECT_REF: u16 = 19;
+/// Sparse shared-block leaf-edge refcount table: only populated when a
+/// `DataBlock` (`ptr.block_id`) is referenced by >= 2 distinct `NodeBody::Leaf`
+/// or pending mapping entries. Ordinary unshared blocks store 0 records here.
+const SHARED_REF: u16 = 19;
 const NODE: u16 = 20;
 const RETIRE: u16 = 21;
 const NODE_REF: u16 = 22;
 const LIFECYCLE: u16 = 23;
-const PLACEMENT: u16 = 12;
 const FANOUT: usize = 32;
 const GC_NAMESPACE_DESCENDANTS_PER_EDGE: usize = 32;
+/// Recursive unshared block-node teardown budget per commit so deleting large
+/// files/trees drains in bulk (~4 GiB/commit at 64 KiB blocks) without
+/// child-requeue amplification.
+const GC_BLOCK_MAX_DESCENDANTS_PER_COMMIT: usize = 2048;
+/// Max coalesced `(disk_id, offset, length)` spans per `RetiredExtents` record.
+const RETIRED_EXTENTS_CHUNK_SPANS: usize = 4096;
 const MAX_LEVEL: u8 = 16;
 const SCAN_BYTES: usize = super::wire::MAX_VALUE + 4096;
 
@@ -58,14 +71,7 @@ fn id_key(domain: u16, id: u64) -> TypedKey {
 fn encode_edit_record(key: &TypedKey, value: &impl Serialize) -> Result<Vec<u8>> {
     if matches!(
         key.domain(),
-        VIEW | OBJECT
-            | NODE
-            | NODE_REF
-            | OBJECT_REF
-            | PLACEMENT
-            | RETIRE
-            | managed::REGION
-            | managed::FREE
+        VIEW | NODE | NODE_REF | SHARED_REF | RETIRE | managed::REGION | managed::FREE
     ) || *key == lifecycle_key()
     {
         encode_binary_record(value)
@@ -87,24 +93,19 @@ fn view_key(name: &str) -> Result<TypedKey> {
     }
     Ok(key(VIEW, name.as_bytes()))
 }
-fn retirement_key(tag: u8, id: u64) -> TypedKey {
+pub(super) fn retirement_key(tag: u8, id: u64) -> TypedKey {
     let mut suffix = [0; 9];
     suffix[0] = tag;
     suffix[1..].copy_from_slice(&id.to_be_bytes());
     key(RETIRE, &suffix)
 }
-fn placement_prefix(disk: &str) -> Result<TypedKey> {
+pub(super) fn disk_key_suffix(disk: &str) -> Result<Vec<u8>> {
     if disk.is_empty() || disk.len() > 512 {
-        return Err(invalid("invalid object placement disk ID"));
+        return Err(invalid("invalid member disk ID"));
     }
     let mut suffix = (disk.len() as u16).to_be_bytes().to_vec();
     suffix.extend_from_slice(disk.as_bytes());
-    Ok(key(PLACEMENT, &suffix))
-}
-fn placement_key(extent: &PhysicalExtent) -> Result<TypedKey> {
-    let mut bytes = placement_prefix(&extent.disk_id)?.as_bytes().to_vec();
-    bytes.extend_from_slice(&extent.offset.to_be_bytes());
-    TypedKey::from_bytes(bytes)
+    Ok(suffix)
 }
 fn prefix_window(prefix: TypedKey, limit: usize) -> ScanWindow<TypedKey> {
     ScanWindow {
@@ -130,26 +131,249 @@ pub struct BlockKey {
     pub offset: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Mapping {
+/// Unified inline data-block descriptor stored directly in `NodeBody::Leaf`.
+///
+/// Wraps `BlockTree`'s compact `BlockPtr` (carrying `block_id`, `birth_txid`,
+/// `(k, m, shards)`, sizes, compression, checksum alg, encryption key epoch +
+/// nonce, and content digest) together with stable logical object identity and
+/// storage tier.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DataBlock {
     pub object: u64,
-    pub length: u64,
+    pub revision: u64,
+    pub storage_class: StorageTier,
+    pub ptr: BlockPtr,
+    /// Only present for non-native external test encodings; `None` (1 byte
+    /// discriminant) for all native managed Reed-Solomon blocks.
+    pub external_layout: Option<(String, String)>,
 }
 
+impl DataBlock {
+    pub fn length(&self) -> u64 {
+        u64::from(self.ptr.logical_size)
+    }
+
+    pub fn block_id(&self) -> u64 {
+        self.ptr.block_id
+    }
+
+    pub fn birth_txid(&self) -> u64 {
+        self.ptr.birth_txid
+    }
+
+    pub fn key_epoch(&self) -> Option<u64> {
+        (self.ptr.key_epoch != 0).then_some(self.ptr.key_epoch)
+    }
+
+    pub fn digest_string(&self) -> String {
+        ContentDigest::format_bytes(self.ptr.digest_alg, &self.ptr.logical_digest)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.object == 0 || self.revision == 0 {
+            return Err(corrupt("invalid data block identity"));
+        }
+        self.ptr.validate()?;
+        if self.ptr.payload_digest != self.ptr.logical_digest {
+            return Err(corrupt("data block digest mismatch"));
+        }
+        if let Some((ref layout_id, ref stripe_id)) = self.external_layout {
+            if layout_id.is_empty()
+                || stripe_id.is_empty()
+                || layout_id.starts_with("managed-rs-v1:")
+            {
+                return Err(corrupt("invalid external data block layout"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn from_file_block(
+        object: u64,
+        revision: u64,
+        birth_txid: u64,
+        block_id: u64,
+        encoding: &FileBlock,
+    ) -> Result<Self> {
+        verify_placement(encoding)?;
+        let (raw_alg, raw_digest) = ContentDigest::parse_bytes(&encoding.raw_sha256)?;
+        let (k, m, key_epoch, nonce, external_layout) =
+            if let Some(tail) = encoding.layout_id.strip_prefix("managed-rs-v1:") {
+                let (k_str, m_str) = tail
+                    .split_once(':')
+                    .ok_or_else(|| invalid("invalid managed RS layout"))?;
+                let k: u16 = k_str
+                    .parse()
+                    .map_err(|_| invalid("invalid managed RS data shards"))?;
+                let m: u16 = m_str
+                    .parse()
+                    .map_err(|_| invalid("invalid managed RS parity shards"))?;
+                let (epoch, nonce) = if encoding.encrypted {
+                    let ep = encoding
+                        .stripe_id
+                        .strip_prefix("managed-rs-enc-v1:")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| invalid("invalid encrypted object epoch"))?;
+                    let nonce = hex::decode(&encoding.nonce_hex)
+                        .map_err(|_| invalid("invalid encrypted object nonce"))?;
+                    (ep, nonce)
+                } else {
+                    (0, Vec::new())
+                };
+                (k, m, epoch, nonce, None)
+            } else {
+                if encoding.encrypted {
+                    return Err(invalid("external encrypted encoding unsupported"));
+                }
+                let k = u16::try_from(encoding.shards.len())
+                    .map_err(|_| invalid("too many external shards"))?;
+                (
+                    k,
+                    0u16,
+                    0u64,
+                    Vec::new(),
+                    Some((encoding.layout_id.clone(), encoding.stripe_id.clone())),
+                )
+            };
+        let mut shards = Vec::with_capacity(encoding.shards.len());
+        for shard in &encoding.shards {
+            let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                return Err(invalid("data block requires raw extent"));
+            };
+            let (s_alg, s_digest) = ContentDigest::parse_bytes(&shard.sha256)?;
+            if s_alg != raw_alg {
+                return Err(invalid("mixed digest algorithms within data block"));
+            }
+            shards.push(ShardPtr {
+                slot: u16::try_from(shard.slot).map_err(|_| invalid("shard slot overflow"))?,
+                disk_id: shard.disk_id.clone(),
+                offset: extent.offset,
+                length: extent.length,
+                digest: s_digest,
+            });
+        }
+        shards.sort_by_key(|s| s.slot);
+        let logical_size = u32::try_from(encoding.raw_size)
+            .map_err(|_| invalid("data block raw size overflow"))?;
+        let physical_size = u32::try_from(encoding.compressed_size)
+            .map_err(|_| invalid("data block compressed size overflow"))?;
+        let shard_size = u32::try_from(encoding.shard_size)
+            .map_err(|_| invalid("data block shard size overflow"))?;
+        let ptr = BlockPtr {
+            block_id,
+            birth_txid,
+            k,
+            m,
+            logical_size,
+            physical_size,
+            shard_size,
+            compression: encoding.codec,
+            digest_alg: raw_alg,
+            key_epoch,
+            nonce,
+            payload_digest: raw_digest,
+            logical_digest: raw_digest,
+            shards,
+        };
+        let db = Self {
+            object,
+            revision,
+            storage_class: encoding.storage_class,
+            ptr,
+            external_layout,
+        };
+        db.validate()?;
+        Ok(db)
+    }
+
+    pub fn to_file_block(&self) -> FileBlock {
+        let (layout_id, stripe_id) = match &self.external_layout {
+            Some((l, s)) => (l.clone(), s.clone()),
+            None => (
+                format!("managed-rs-v1:{}:{}", self.ptr.k, self.ptr.m),
+                if self.ptr.key_epoch > 0 {
+                    format!("managed-rs-enc-v1:{}", self.ptr.key_epoch)
+                } else {
+                    "managed-rs-v1".into()
+                },
+            ),
+        };
+        let encrypted = self.ptr.key_epoch > 0;
+        let nonce_hex = if encrypted {
+            hex::encode(&self.ptr.nonce)
+        } else {
+            String::new()
+        };
+        let raw_sha256 = self.digest_string();
+        let shards = self
+            .ptr
+            .shards
+            .iter()
+            .map(|s| Shard {
+                slot: usize::from(s.slot),
+                disk_id: s.disk_id.clone(),
+                location: Some(ShardLocation::RawExtent(s.as_extent(self.ptr.block_id))),
+                relpath: Default::default(),
+                sha256: ContentDigest::format_bytes(self.ptr.digest_alg, &s.digest),
+                checksum_block_size: 0,
+                subblock_sha256: Vec::new(),
+                size: self.ptr.shard_size as usize,
+            })
+            .collect();
+        FileBlock {
+            layout_id,
+            stripe_id,
+            raw_offset: 0,
+            raw_size: self.ptr.logical_size as usize,
+            raw_sha256,
+            codec: self.ptr.compression,
+            encrypted,
+            nonce_hex,
+            compressed_size: self.ptr.physical_size as usize,
+            shard_size: self.ptr.shard_size as usize,
+            shards,
+            storage_class: self.storage_class,
+        }
+    }
+
+    pub fn to_object(&self) -> Object {
+        Object {
+            id: self.object,
+            length: self.length(),
+            digest: self.digest_string(),
+            placement: Placement {
+                revision: self.revision,
+                written_txid: self.ptr.birth_txid,
+                encoding: self.to_file_block(),
+            },
+        }
+    }
+
+    /// Approximate in-memory size charge for deferred workset accounting.
+    pub(super) fn workset_charge(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.ptr.nonce.capacity()
+            + self
+                .ptr
+                .shards
+                .iter()
+                .map(|s| std::mem::size_of::<ShardPtr>() + s.disk_id.capacity())
+                .sum::<usize>()
+            + 64
+    }
+}
+
+/// Public in-memory placement view materialized on demand from `DataBlock`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Placement {
     pub revision: u64,
-    /// Transaction that published this encoding. Records exactly when the
-    /// bytes became durable, which is what an audit needs to tell a
-    /// pre-encryption placement from an illegal new plaintext one.
     #[serde(default)]
     pub written_txid: u64,
-    /// Existing stripe encoding, normalized to raw_offset=0. Placement is
-    /// independent of a view/mapping; encryption identity is not rewritten.
-    #[serde(with = "file_block_wire")]
     pub encoding: FileBlock,
 }
 
+/// Public in-memory object view materialized on demand from `DataBlock`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Object {
     pub id: u64,
@@ -158,21 +382,82 @@ pub struct Object {
     pub placement: Placement,
 }
 
+/// Coalesced physical data extents retired at `retired_at`.
+///
+/// Adjacent extents on the same member are merged at retirement time so
+/// unlinking a large file or repository writes a handful of tiny records
+/// instead of one record per 64 KiB block, and reclamation returns contiguous
+/// runs directly to `FREE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RetiredExtents {
+    pub retired_at: u64,
+    /// Distinct nonzero encryption key epochs represented in this batch.
+    pub key_epochs: Vec<u64>,
+    /// Highest `birth_txid` of any plaintext block retired in this batch.
+    pub plaintext_max_txid: Option<u64>,
+    /// Sorted, disjoint, coalesced `(disk_id, offset, length)` physical spans.
+    pub extents: Vec<(String, u64, u64)>,
+    /// Number of logical data block placements retired into this record.
+    pub blocks: u64,
+}
+
+impl RetiredExtents {
+    pub(super) fn validate_structure(&self) -> Result<()> {
+        if self.retired_at == 0 || self.extents.is_empty() || self.blocks == 0 {
+            return Err(corrupt("invalid retired extents record"));
+        }
+        if self.key_epochs.contains(&0) || self.key_epochs.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(corrupt("invalid retired extents key epochs"));
+        }
+        let mut prev: Option<(&str, u64)> = None;
+        for (disk, offset, length) in &self.extents {
+            if disk.is_empty() || *length == 0 {
+                return Err(corrupt("invalid retired extent span"));
+            }
+            let end = offset
+                .checked_add(*length)
+                .ok_or_else(|| corrupt("retired extent end overflow"))?;
+            if let Some((prev_disk, prev_end)) = prev {
+                match prev_disk.cmp(disk.as_str()) {
+                    std::cmp::Ordering::Greater => {
+                        return Err(corrupt("unsorted retired extent disks"));
+                    }
+                    std::cmp::Ordering::Equal if *offset < prev_end => {
+                        return Err(corrupt("overlapping retired extent spans"));
+                    }
+                    _ => {}
+                }
+            }
+            prev = Some((disk.as_str(), end));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct NodeRef {
     id: u64,
+    /// Placement-independent Merkle digest covering logical mappings only
+    /// (`BlockKey`, `object`, `logical_size`, `digest_alg`, `logical_digest`).
+    /// Relocating/rekeying/evacuating a `BlockPtr` preserves `digest`.
     digest: [u8; 32],
+    /// Canonical digest covering the full serialized `NodeBody` including
+    /// physical `BlockPtr`s.
+    body_digest: [u8; 32],
     min: BlockKey,
     max: BlockKey,
     last_end: u64,
     mapped_bytes: u128,
     mapped_sectors: u128,
+    min_object: u64,
+    max_object: u64,
+    max_birth_txid: u64,
     level: u8,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum NodeBody {
-    Leaf(Vec<(BlockKey, Mapping)>),
+    Leaf(Vec<(BlockKey, DataBlock)>),
     Branch(Vec<NodeRef>),
 }
 
@@ -182,30 +467,41 @@ impl NodeBody {
     }
 
     fn descriptor_from_canonical(&self, id: u64, bytes: &[u8]) -> Result<NodeRef> {
-        let (min, max, last_end, level) = match self {
+        let (min, max, last_end, level, min_object, max_object, max_birth_txid) = match self {
             Self::Leaf(items) => {
-                if items.is_empty()
-                    || items.len() > FANOUT
-                    || items.iter().any(|(key, m)| {
-                        key.inode == 0
-                            || m.object == 0
-                            || m.length == 0
-                            || key.offset.checked_add(m.length).is_none()
-                    })
-                    || items.windows(2).any(|pair| {
-                        pair[0].0 >= pair[1].0
-                            || (pair[0].0.inode == pair[1].0.inode
-                                && pair[0].0.offset.saturating_add(pair[0].1.length)
-                                    > pair[1].0.offset)
-                    })
-                {
+                if items.is_empty() || items.len() > FANOUT {
                     return Err(corrupt("invalid logical block leaf"));
                 }
+                let mut min_obj = u64::MAX;
+                let mut max_obj = 0u64;
+                let mut max_birth = 0u64;
+                for (k, db) in items {
+                    db.validate()?;
+                    let len = db.length();
+                    if k.inode == 0 || len == 0 || k.offset.checked_add(len).is_none() {
+                        return Err(corrupt("invalid logical block leaf entry"));
+                    }
+                    min_obj = min_obj.min(db.object);
+                    max_obj = max_obj.max(db.object);
+                    max_birth = max_birth.max(db.ptr.birth_txid);
+                }
+                if items.windows(2).any(|pair| {
+                    pair[0].0 >= pair[1].0
+                        || (pair[0].0.inode == pair[1].0.inode
+                            && pair[0].0.offset.saturating_add(pair[0].1.length())
+                                > pair[1].0.offset)
+                }) {
+                    return Err(corrupt("overlapping or unsorted logical block leaf"));
+                }
+                let last = items.last().unwrap();
                 (
                     items[0].0,
-                    items.last().unwrap().0,
-                    items.last().unwrap().0.offset + items.last().unwrap().1.length,
+                    last.0,
+                    last.0.offset + last.1.length(),
                     0,
+                    min_obj,
+                    max_obj,
+                    max_birth,
                 )
             }
             Self::Branch(children) => {
@@ -216,6 +512,8 @@ impl NodeBody {
                             || c.min > c.max
                             || c.last_end <= c.max.offset
                             || c.level != children[0].level
+                            || c.min_object == 0
+                            || c.min_object > c.max_object
                     })
                     || children.windows(2).any(|pair| {
                         pair[0].max >= pair[1].min
@@ -225,6 +523,9 @@ impl NodeBody {
                 {
                     return Err(corrupt("invalid logical block branch"));
                 }
+                let min_obj = children.iter().map(|c| c.min_object).min().unwrap();
+                let max_obj = children.iter().map(|c| c.max_object).max().unwrap();
+                let max_birth = children.iter().map(|c| c.max_birth_txid).max().unwrap();
                 (
                     children[0].min,
                     children.last().unwrap().max,
@@ -234,6 +535,9 @@ impl NodeBody {
                         .checked_add(1)
                         .filter(|l| *l <= MAX_LEVEL)
                         .ok_or_else(|| corrupt("logical block height exceeds limit"))?,
+                    min_obj,
+                    max_obj,
+                    max_birth,
                 )
             }
         };
@@ -241,13 +545,14 @@ impl NodeBody {
             Self::Leaf(items) => {
                 items
                     .iter()
-                    .try_fold((0u128, 0u128), |(bytes, sectors), (_, m)| -> Result<_> {
+                    .try_fold((0u128, 0u128), |(bytes, sectors), (_, db)| -> Result<_> {
+                        let len = db.length();
                         Ok((
                             bytes
-                                .checked_add(m.length as u128)
+                                .checked_add(len as u128)
                                 .ok_or_else(|| corrupt("mapped byte count overflow"))?,
                             sectors
-                                .checked_add(m.length.div_ceil(512) as u128)
+                                .checked_add(len.div_ceil(512) as u128)
                                 .ok_or_else(|| corrupt("mapped sector count overflow"))?,
                         ))
                     })?
@@ -266,19 +571,50 @@ impl NodeBody {
                 },
             )?,
         };
-        let digest = crate::util::digest_parts(&[
-            b"ArgosFS/BlockNode/binary-v1\0",
+        // Logical Merkle digest covers ONLY logical keys, object IDs, sizes,
+        // and content digests — deliberately excluding node IDs and physical
+        // shard placements so view_digest is invariant under relocation/rekey.
+        let mut logical_hasher = blake3::Hasher::new();
+        match self {
+            Self::Leaf(items) => {
+                logical_hasher.update(b"ArgosFS/BlockLeafLogical/v2\0");
+                logical_hasher.update(&(items.len() as u32).to_le_bytes());
+                for (k, db) in items {
+                    logical_hasher.update(&k.inode.to_le_bytes());
+                    logical_hasher.update(&k.offset.to_le_bytes());
+                    logical_hasher.update(&db.object.to_le_bytes());
+                    logical_hasher.update(&db.ptr.logical_size.to_le_bytes());
+                    logical_hasher.update(&[db.ptr.digest_alg.to_wire()]);
+                    logical_hasher.update(&db.ptr.logical_digest);
+                }
+            }
+            Self::Branch(children) => {
+                logical_hasher.update(b"ArgosFS/BlockBranchLogical/v2\0");
+                logical_hasher.update(&[level]);
+                logical_hasher.update(&(children.len() as u32).to_le_bytes());
+                for child in children {
+                    logical_hasher.update(&child.digest);
+                }
+            }
+        }
+        let digest = *logical_hasher.finalize().as_bytes();
+        let body_digest = crate::util::digest_parts(&[
+            b"ArgosFS/BlockNode/binary-v2\0",
             &id.to_be_bytes(),
             bytes,
         ]);
         Ok(NodeRef {
             id,
             digest,
+            body_digest,
             min,
             max,
             last_end,
             mapped_bytes,
             mapped_sectors,
+            min_object,
+            max_object,
+            max_birth_txid,
             level,
         })
     }
@@ -343,21 +679,6 @@ struct RetiredNode {
     eligible_after: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RetiredPlacement {
-    pub object: u64,
-    pub placement: Placement,
-    pub retired_at: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PlacementOwner {
-    pub object: u64,
-    pub revision: u64,
-    pub slot: usize,
-    pub extent: PhysicalExtent,
-}
-
 fn verify_encoding(encoding: &FileBlock, plaintext: &[u8]) -> Result<()> {
     if encoding.raw_size != plaintext.len()
         || !ContentDigest::matches(plaintext, &encoding.raw_sha256)
@@ -388,6 +709,40 @@ fn verify_placement(encoding: &FileBlock) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Coalesce a list of `(disk_id, offset, length)` physical extents into sorted,
+/// disjoint, adjacent-merged spans.
+pub(super) fn coalesce_extents(
+    mut spans: Vec<(String, u64, u64)>,
+) -> Result<Vec<(String, u64, u64)>> {
+    spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut merged: Vec<(String, u64, u64)> = Vec::with_capacity(spans.len());
+    for (disk, offset, length) in spans {
+        if length == 0 {
+            continue;
+        }
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| corrupt("coalesced extent end overflow"))?;
+        if let Some(last) = merged.last_mut() {
+            if last.0 == disk {
+                let last_end = last
+                    .1
+                    .checked_add(last.2)
+                    .ok_or_else(|| corrupt("coalesced extent end overflow"))?;
+                if offset < last_end {
+                    return Err(corrupt("overlapping retired data extents"));
+                }
+                if offset == last_end {
+                    last.2 = end - last.1;
+                    continue;
+                }
+            }
+        }
+        merged.push((disk, offset, length));
+    }
+    Ok(merged)
 }
 
 pub struct ObjectGraph {
@@ -504,9 +859,12 @@ impl ObjectGraph {
     pub fn root_hash(&self) -> [u8; 32] {
         self.tree.root_hash()
     }
-    pub fn lookup(&self, view: &str, key: BlockKey) -> Result<Option<Mapping>> {
-        if let Some(mapping) = self.tree.pending_mappings.get(&(view.to_owned(), key)) {
-            return Ok(Some(*mapping));
+
+    /// Look up the inline `DataBlock` (carrying `BlockPtr`) for `(view, key)`.
+    /// Single tree lookup — no secondary `OBJECT` or `OBJECT_REF` fetch.
+    pub fn lookup(&self, view: &str, key: BlockKey) -> Result<Option<DataBlock>> {
+        if let Some(block) = self.tree.pending_mappings.get(&(view.to_owned(), key)) {
+            return Ok(Some(block.clone()));
         }
         let view: View = self
             .tree
@@ -538,7 +896,7 @@ impl ObjectGraph {
                     return Ok(items
                         .binary_search_by_key(&key, |(k, _)| *k)
                         .ok()
-                        .map(|index| items[index].1));
+                        .map(|index| items[index].1.clone()));
                 }
                 NodeBody::Branch(children) => {
                     let index = children.partition_point(|child| child.max < key);
@@ -551,6 +909,7 @@ impl ObjectGraph {
         }
         Ok(None)
     }
+
     fn verified_block_node(&self, ptr: NodeRef) -> Result<NodeBody> {
         let node = verified_node(&self.tree, ptr)?;
         Ok(node.body)
@@ -562,12 +921,309 @@ impl ObjectGraph {
             .ok_or_else(|| ArgosError::NotFound("logical view".into()))?;
         Ok(record.root)
     }
+
+    fn all_views(&self) -> Result<Vec<(String, View)>> {
+        let mut views = Vec::new();
+        let mut after: Option<TypedKey> = None;
+        loop {
+            let mut window = prefix_window(key(VIEW, b""), 256);
+            if let Some(after) = after {
+                window.start = Bound::Excluded(after);
+            }
+            let page = self.tree.scan(&window)?;
+            for (record, value) in &page.records {
+                if record.as_bytes().len() <= 2 {
+                    continue;
+                }
+                let name = std::str::from_utf8(&record.as_bytes()[2..])
+                    .map_err(|_| corrupt("invalid view name"))?
+                    .to_string();
+                views.push((name, decode_record(value)?));
+            }
+            let Some(last) = page.records.last().map(|(k, _)| k.clone()) else {
+                break;
+            };
+            after = Some(last);
+            if !page.more {
+                break;
+            }
+        }
+        Ok(views)
+    }
+
+    /// Find any live/snapshot `DataBlock` matching `object_id`, pruning entire
+    /// subtrees outside `[min_object, max_object]`.
+    pub(super) fn find_data_block_by_object(&self, object_id: u64) -> Result<Option<DataBlock>> {
+        if object_id == 0 {
+            return Ok(None);
+        }
+        for db in self.tree.pending_mappings.values() {
+            if db.object == object_id {
+                return Ok(Some(db.clone()));
+            }
+        }
+        let views = self.all_views()?;
+        let mut stack: Vec<NodeRef> = views.into_iter().filter_map(|(_, v)| v.root).collect();
+        let mut seen = BTreeSet::new();
+        while let Some(ptr) = stack.pop() {
+            if object_id < ptr.min_object || object_id > ptr.max_object || !seen.insert(ptr.id) {
+                continue;
+            }
+            match self.verified_block_node(ptr)? {
+                NodeBody::Branch(children) => {
+                    for child in children {
+                        if object_id >= child.min_object && object_id <= child.max_object {
+                            stack.push(child);
+                        }
+                    }
+                }
+                NodeBody::Leaf(items) => {
+                    for (_, db) in items {
+                        if db.object == object_id {
+                            return Ok(Some(db));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Top-down pruned page of distinct `DataBlock`s ordered by `object` ID
+    /// in `(after, end]`, deduplicating shared subtrees across all views.
+    pub(super) fn data_blocks_page(
+        &self,
+        after: Option<u64>,
+        end: Option<u64>,
+        budget: usize,
+    ) -> Result<(Vec<DataBlock>, bool)> {
+        if !(1..=1024).contains(&budget) {
+            return Err(invalid("object maintenance budget must be 1..1024"));
+        }
+        let lower = after.unwrap_or(0);
+        let upper = end.unwrap_or(u64::MAX);
+        if lower >= upper {
+            return Ok((Vec::new(), false));
+        }
+
+        #[derive(Eq, PartialEq)]
+        struct QueueNode {
+            min_object: u64,
+            id: u64,
+            ptr: NodeRef,
+        }
+        impl Ord for QueueNode {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.min_object
+                    .cmp(&other.min_object)
+                    .then_with(|| self.id.cmp(&other.id))
+            }
+        }
+        impl PartialOrd for QueueNode {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut candidates = BTreeMap::<u64, DataBlock>::new();
+        for db in self.tree.pending_mappings.values() {
+            if db.object > lower && db.object <= upper {
+                candidates.entry(db.object).or_insert_with(|| db.clone());
+                while candidates.len() > budget + 1 {
+                    candidates.pop_last();
+                }
+            }
+        }
+
+        let views = self.all_views()?;
+        let mut heap = BinaryHeap::<Reverse<QueueNode>>::new();
+        let mut seen = BTreeSet::new();
+        for (_, view) in views {
+            if let Some(root) = view.root {
+                if root.max_object > lower && root.min_object <= upper && seen.insert(root.id) {
+                    heap.push(Reverse(QueueNode {
+                        min_object: root.min_object,
+                        id: root.id,
+                        ptr: root,
+                    }));
+                }
+            }
+        }
+
+        while let Some(Reverse(q)) = heap.pop() {
+            // Once we already have `budget + 1` distinct objects strictly
+            // smaller than `q.min_object`, no remaining subtree can displace
+            // our top `budget` results or change `more`.
+            if candidates.len() > budget {
+                let cutoff = *candidates.keys().next_back().unwrap();
+                if q.min_object >= cutoff {
+                    break;
+                }
+            }
+            match self.verified_block_node(q.ptr)? {
+                NodeBody::Branch(children) => {
+                    for child in children {
+                        if child.max_object > lower
+                            && child.min_object <= upper
+                            && seen.insert(child.id)
+                        {
+                            heap.push(Reverse(QueueNode {
+                                min_object: child.min_object,
+                                id: child.id,
+                                ptr: child,
+                            }));
+                        }
+                    }
+                }
+                NodeBody::Leaf(items) => {
+                    for (_, db) in items {
+                        if db.object > lower && db.object <= upper {
+                            candidates.entry(db.object).or_insert(db);
+                            while candidates.len() > budget + 1 {
+                                candidates.pop_last();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let more = candidates.len() > budget;
+        if more {
+            candidates.pop_last();
+        }
+        Ok((candidates.into_values().collect(), more))
+    }
+
+    /// Top-down block-tree traversal visiting every distinct live/snapshot
+    /// `DataBlock` once, optionally filtering to blocks with
+    /// `birth_txid >= min_birth_txid` (ZFS-style birth-txid-bounded resilver).
+    pub(super) fn visit_all_data_blocks(
+        &self,
+        min_birth_txid: Option<u64>,
+        mut visit: impl FnMut(&DataBlock) -> Result<()>,
+    ) -> Result<()> {
+        let mut seen_blocks = BTreeSet::new();
+        for db in self.tree.pending_mappings.values() {
+            if min_birth_txid.is_none_or(|min| db.ptr.birth_txid >= min)
+                && seen_blocks.insert(db.ptr.block_id)
+            {
+                visit(db)?;
+            }
+        }
+        let views = self.all_views()?;
+        let mut stack: Vec<NodeRef> = views.into_iter().filter_map(|(_, v)| v.root).collect();
+        let mut seen_nodes = BTreeSet::new();
+        while let Some(ptr) = stack.pop() {
+            if min_birth_txid.is_some_and(|min| ptr.max_birth_txid < min)
+                || !seen_nodes.insert(ptr.id)
+            {
+                continue;
+            }
+            match self.verified_block_node(ptr)? {
+                NodeBody::Branch(children) => {
+                    for child in children.into_iter().rev() {
+                        if min_birth_txid.is_none_or(|min| child.max_birth_txid >= min) {
+                            stack.push(child);
+                        }
+                    }
+                }
+                NodeBody::Leaf(items) => {
+                    for (_, db) in items {
+                        if min_birth_txid.is_none_or(|min| db.ptr.birth_txid >= min)
+                            && seen_blocks.insert(db.ptr.block_id)
+                        {
+                            visit(&db)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// True if any named view or pending mapping holds at least one data block.
+    pub(super) fn has_any_data_blocks(&self) -> Result<bool> {
+        if !self.tree.pending_mappings.is_empty() {
+            return Ok(true);
+        }
+        Ok(self.all_views()?.into_iter().any(|(_, v)| v.root.is_some()))
+    }
+
+    /// True if any live, snapshot, retired-node, or retired-extent record
+    /// references `disk`.
+    pub(super) fn has_data_on_disk(&self, disk: &str) -> Result<bool> {
+        let mut found = false;
+        self.visit_all_data_blocks(None, |db| {
+            if db.ptr.uses_disk(disk) {
+                found = true;
+            }
+            Ok(())
+        })?;
+        if found {
+            return Ok(true);
+        }
+        // Also check pending retired nodes and retired extents.
+        let mut after_node: Option<TypedKey> = None;
+        let mut seen_nodes = BTreeSet::new();
+        loop {
+            let mut window = prefix_window(key(RETIRE, b"N"), 256);
+            if let Some(after) = after_node {
+                window.start = Bound::Excluded(after);
+            }
+            let page = self.tree.scan(&window)?;
+            let mut stack = Vec::new();
+            for (_, v) in &page.records {
+                let rec: RetiredNode = decode_record(v)?;
+                stack.push(rec.root);
+            }
+            while let Some(ptr) = stack.pop() {
+                if !seen_nodes.insert(ptr.id) {
+                    continue;
+                }
+                match self.verified_block_node(ptr)? {
+                    NodeBody::Branch(children) => stack.extend(children),
+                    NodeBody::Leaf(items) => {
+                        if items.iter().any(|(_, db)| db.ptr.uses_disk(disk)) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            let Some(last) = page.records.last().map(|(k, _)| k.clone()) else {
+                break;
+            };
+            after_node = Some(last);
+            if !page.more {
+                break;
+            }
+        }
+        let mut after_ext = None;
+        loop {
+            let (batch, more) = self.retired_extents(after_ext, 128)?;
+            for (id, rec) in batch {
+                if rec.extents.iter().any(|(d, _, _)| d == disk) {
+                    return Ok(true);
+                }
+                after_ext = Some(id);
+            }
+            if !more {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Fast O(log N) check whether any retirement record exists in `RETIRE`.
+    pub(super) fn has_retired(&self) -> Result<bool> {
+        let page = self.tree.scan(&prefix_window(key(RETIRE, b""), 1))?;
+        Ok(!page.records.is_empty())
+    }
+
     fn inode_sectors(&self, ptr: NodeRef, inode: u64, hint: &mut Option<NodeRef>) -> Result<u128> {
         if inode < ptr.min.inode || inode > ptr.max.inode {
             return Ok(0);
         }
-        // Validate the root descriptor before using its aggregates. Child
-        // descriptors are authenticated by the parent's content hash.
         let body = self.verified_block_node(ptr)?;
         if ptr.min.inode == inode && ptr.max.inode == inode {
             return Ok(ptr.mapped_sectors);
@@ -581,7 +1237,7 @@ impl ObjectGraph {
                 let end = start + items[start..].partition_point(|(key, _)| key.inode == inode);
                 Ok(items[start..end]
                     .iter()
-                    .map(|(_, m)| m.length.div_ceil(512) as u128)
+                    .map(|(_, db)| db.length().div_ceil(512) as u128)
                     .sum())
             }
             NodeBody::Branch(children) => {
@@ -600,11 +1256,11 @@ impl ObjectGraph {
             }
         }
     }
-    fn pending_inode_mappings(
-        &self,
+    fn pending_inode_mappings<'a>(
+        &'a self,
         view: &str,
         inode: u64,
-    ) -> impl Iterator<Item = (BlockKey, Mapping)> + '_ {
+    ) -> impl Iterator<Item = (BlockKey, &'a DataBlock)> + 'a {
         let lower = (view.to_owned(), BlockKey { inode, offset: 0 });
         let upper = (
             view.to_owned(),
@@ -616,13 +1272,13 @@ impl ObjectGraph {
         self.tree
             .pending_mappings
             .range(lower..=upper)
-            .map(|((_, key), mapping)| (*key, *mapping))
+            .map(|((_, key), db)| (*key, db))
     }
 
     pub fn allocated_sectors(&self, view: &str, inode: u64) -> Result<u64> {
         let staged: u128 = self
             .pending_inode_mappings(view, inode)
-            .map(|(_, m)| m.length.div_ceil(512) as u128)
+            .map(|(_, db)| db.length().div_ceil(512) as u128)
             .sum();
         let Some(root) = self.view_block_root(view)? else {
             return u64::try_from(staged)
@@ -632,8 +1288,6 @@ impl ObjectGraph {
         let mut start = root;
         if cache {
             if let Some((revision, cached_root, leaf)) = *self.block_hint.lock() {
-                // Strict interior: ordered, non-overlapping key ranges
-                // prove no adjacent leaf can contain this inode's blocks.
                 if revision == self.tree.visible_revision()
                     && cached_root == root
                     && leaf.min.inode < inode
@@ -665,8 +1319,8 @@ impl ObjectGraph {
             return Ok(None);
         }
         match self.verified_block_node(ptr)? {
-            NodeBody::Leaf(items) => Ok(items.into_iter().find_map(|(key, m)| {
-                (key.inode == inode && key.offset + m.length > offset)
+            NodeBody::Leaf(items) => Ok(items.into_iter().find_map(|(key, db)| {
+                (key.inode == inode && key.offset + db.length() > offset)
                     .then_some(key.offset.max(offset))
             })),
             NodeBody::Branch(children) => {
@@ -679,9 +1333,6 @@ impl ObjectGraph {
             }
         }
     }
-    // Return the end of the contiguous mapped prefix from offset.
-    // Fully dense same-inode subtrees can be skipped by authenticated
-    // byte count and boundary descriptors, regardless of file size.
     fn contiguous_end(&self, ptr: NodeRef, inode: u64, offset: u64) -> Result<u64> {
         if inode < ptr.min.inode
             || inode > ptr.max.inode
@@ -700,14 +1351,14 @@ impl ObjectGraph {
         let mut end = offset;
         match body {
             NodeBody::Leaf(items) => {
-                for (key, m) in items {
-                    if key.inode != inode || key.offset + m.length <= end {
+                for (key, db) in items {
+                    if key.inode != inode || key.offset + db.length() <= end {
                         continue;
                     }
                     if key.offset > end {
                         break;
                     }
-                    end = key.offset + m.length;
+                    end = key.offset + db.length();
                 }
             }
             NodeBody::Branch(children) => {
@@ -725,7 +1376,6 @@ impl ObjectGraph {
                         break;
                     }
                     end = next;
-                    // A hole within this child must not be crossed.
                     if child.max.inode == inode && end < child.last_end {
                         break;
                     }
@@ -748,15 +1398,13 @@ impl ObjectGraph {
             } else {
                 offset
             };
-            // Appended ranges start beyond all canonical data for this
-            // inode. A gap terminates the contiguous prefix immediately.
-            for (key, mapping) in self.pending_inode_mappings(view, inode) {
+            for (key, db) in self.pending_inode_mappings(view, inode) {
                 if key.offset > end {
                     break;
                 }
                 end = end.max(
                     key.offset
-                        .checked_add(mapping.length)
+                        .checked_add(db.length())
                         .ok_or_else(|| corrupt("staged mapping overflow"))?,
                 );
             }
@@ -769,36 +1417,26 @@ impl ObjectGraph {
             };
             let staged = self
                 .pending_inode_mappings(view, inode)
-                .find_map(|(key, mapping)| {
-                    (key.offset.saturating_add(mapping.length) > offset)
+                .find_map(|(key, db)| {
+                    (key.offset.saturating_add(db.length()) > offset)
                         .then_some(key.offset.max(offset))
                 });
             Ok(canonical.into_iter().chain(staged).min())
         }
     }
-    /// Resolve through the current global object table, never historical
-    /// placement. The caller must eventually hold an I/O placement lease;
-    /// this isolated engine has no raw allocator or concurrent data readers.
+
+    /// Resolve the inline `DataBlock` as an `Object` descriptor. No secondary
+    /// `OBJECT` or `OBJECT_REF` lookup is performed.
     pub fn resolve(&self, view: &str, key: BlockKey) -> Result<Option<Object>> {
-        let Some(mapping) = self.lookup(view, key)? else {
-            return Ok(None);
-        };
-        let object: Object = required(&self.tree, id_key(OBJECT, mapping.object))?;
-        let refs: u64 = required(&self.tree, id_key(OBJECT_REF, mapping.object))?;
-        if object.id != mapping.object || object.length != mapping.length || refs == 0 {
-            return Err(corrupt("object mapping identity mismatch"));
-        }
-        Ok(Some(object))
+        Ok(self.lookup(view, key)?.map(|db| db.to_object()))
     }
-    /// Immutable view identity is independent of current object placement.
+
+    /// Immutable view identity is independent of current physical placement.
     pub fn view_digest(&self, name: &str) -> Result<Option<[u8; 32]>> {
         let view: View = required(&self.tree, view_key(name)?)?;
         Ok(view.root.map(|root| root.digest))
     }
 
-    /// Decode and check an object under the graph's read borrow, so a local
-    /// writer cannot retire its placement during this operation. A future
-    /// volume integration must also hold a cross-session/backend I/O lease.
     pub fn read_verified(
         &self,
         view: &str,
@@ -817,42 +1455,16 @@ impl ObjectGraph {
         Ok(Some(data))
     }
 
-    /// The device reverse index includes both current and retired placements.
-    /// Ordered by physical offset, and independent of the number of views.
-    pub fn member_placements(
-        &self,
-        disk: &str,
-        after: Option<u64>,
-        limit: usize,
-    ) -> Result<(Vec<PlacementOwner>, bool)> {
-        if !(1..=1024).contains(&limit) {
-            return Err(invalid("placement page budget must be 1..1024"));
-        }
-        let prefix = placement_prefix(disk)?;
-        let mut window = prefix_window(prefix.clone(), limit);
-        if let Some(offset) = after {
-            let mut bytes = prefix.as_bytes().to_vec();
-            bytes.extend_from_slice(&offset.to_be_bytes());
-            window.start = Bound::Excluded(TypedKey::from_bytes(bytes)?);
-        }
-        let page = self.tree.scan(&window)?;
-        let owners = page
-            .records
-            .into_iter()
-            .map(|(key, value)| {
-                let owner: PlacementOwner = decode_record(&value)?;
-                if owner.extent.disk_id != disk || placement_key(&owner.extent)? != key {
-                    return Err(corrupt("invalid member placement identity"));
-                }
-                Ok(owner)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok((owners, page.more))
+    /// Leaf-edge reference count for `object_id` across all views (`None` if
+    /// no live or snapshot view references `object_id`).
+    pub fn object_references(&self, id: u64) -> Result<Option<u64>> {
+        let Some(db) = self.find_data_block_by_object(id)? else {
+            return Ok(None);
+        };
+        let sparse: Option<u64> = read(&self.tree, id_key(SHARED_REF, db.ptr.block_id))?;
+        Ok(Some(sparse.unwrap_or(1)))
     }
 
-    pub fn object_references(&self, id: u64) -> Result<Option<u64>> {
-        read(&self.tree, id_key(OBJECT_REF, id))
-    }
     pub fn fork_view(&mut self, source: &str, name: &str, writable: bool) -> Result<u64> {
         let mut tx = edit::Edit::new(&self.tree)?;
         let source = tx.view(source)?;
@@ -879,6 +1491,7 @@ impl ObjectGraph {
         self.tree.commit(&changes)?;
         Ok(id)
     }
+
     pub fn delete_view(&mut self, name: &str) -> Result<()> {
         if name == "live" {
             return Err(invalid("cannot delete active live view"));
@@ -897,6 +1510,7 @@ impl ObjectGraph {
             self.tree.commit(&changes).map(|_| ())
         }
     }
+
     /// Replace only a writable Block root with a retained view root.
     /// This is a logical block operation, not a complete filesystem rollback.
     pub fn rollback_blocks(&mut self, destination: &str, source: &str) -> Result<()> {
@@ -927,9 +1541,8 @@ impl ObjectGraph {
         Ok(())
     }
 
-    /// Create an immutable content object and publish a whole-block mapping.
-    /// The supplied verifier must read and decode the staged encoding. Actual
-    /// data flush/verification and allocator reservation are external gates.
+    /// Create an immutable content block and publish its inline `BlockPtr`
+    /// mapping directly in `NodeBody::Leaf`.
     pub fn write_new(
         &mut self,
         view: &str,
@@ -942,60 +1555,33 @@ impl ObjectGraph {
         encoding.raw_offset = 0;
         let mut tx = edit::Edit::new(&self.tree)?;
         let id = tx.id()?;
-        let object = Object {
-            id,
-            length: encoding.raw_size as u64,
-            digest: encoding.raw_sha256.clone(),
-            placement: Placement {
-                revision: 1,
-                written_txid: self.tree.txid() + 1,
-                encoding,
-            },
-        };
-        tx.index_placement(id, &object.placement)?;
-        tx.put(id_key(OBJECT, id), &object)?;
-        tx.put(id_key(OBJECT_REF, id), &0u64)?;
-        tx.replace_mapping(
-            view,
-            key,
-            Some(Mapping {
-                object: id,
-                length: object.length,
-            }),
-        )?;
+        let db = DataBlock::from_file_block(id, 1, self.tree.txid() + 1, id, &encoding)?;
+        tx.register_new_data_block(db.ptr.block_id);
+        tx.replace_mapping(view, key, Some(db))?;
         let changes = tx.finish()?;
         self.tree.commit(&changes)?;
         Ok(id)
     }
+
     pub fn share_object(&mut self, view: &str, key: BlockKey, id: u64) -> Result<()> {
+        let db = self
+            .find_data_block_by_object(id)?
+            .ok_or_else(|| corrupt("cannot share unowned object"))?;
         let mut tx = edit::Edit::new(&self.tree)?;
-        let object: Object = tx.require(id_key(OBJECT, id))?;
-        if object.id != id || tx.require::<u64>(id_key(OBJECT_REF, id))? == 0 {
-            return Err(corrupt("cannot share unowned object"));
-        }
-        tx.replace_mapping(
-            view,
-            key,
-            Some(Mapping {
-                object: id,
-                length: object.length,
-            }),
-        )?;
-        {
-            let changes = tx.finish()?;
-            self.tree.commit(&changes).map(|_| ())
-        }
+        tx.replace_mapping(view, key, Some(db))?;
+        let changes = tx.finish()?;
+        self.tree.commit(&changes).map(|_| ())
     }
+
     pub fn unmap(&mut self, view: &str, key: BlockKey) -> Result<()> {
         let mut tx = edit::Edit::new(&self.tree)?;
         tx.replace_mapping(view, key, None)?;
-        {
-            let changes = tx.finish()?;
-            self.tree.commit(&changes).map(|_| ())
-        }
+        let changes = tx.finish()?;
+        self.tree.commit(&changes).map(|_| ())
     }
-    /// Relocate or re-encode a verified object. Retain the previous
-    /// placement and its reverse ownership records; no physical free here.
+
+    /// Relocate or re-encode a verified object across all views by updating
+    /// its inline `BlockPtr` in place (COW) while preserving `view_digest`.
     pub fn relocate(
         &mut self,
         id: u64,
@@ -1006,42 +1592,41 @@ impl ObjectGraph {
         ContentDigest::validate_encoding(&self.tree, &encoding)?;
         verify_encoding(&encoding, &verify(&encoding)?)?;
         encoding.raw_offset = 0;
-        let mut tx = edit::Edit::new(&self.tree)?;
-        let mut object: Object = tx.require(id_key(OBJECT, id))?;
-        if object.id != id
-            || object.placement.revision != expected_revision
-            || tx.require::<u64>(id_key(OBJECT_REF, id))? == 0
-        {
+        let current = self
+            .find_data_block_by_object(id)?
+            .ok_or_else(|| ArgosError::Conflict("object placement revision changed".into()))?;
+        if current.object != id || current.revision != expected_revision {
             return Err(ArgosError::Conflict(
                 "object placement revision changed".into(),
             ));
         }
-        if object.length != encoding.raw_size as u64 || object.digest != encoding.raw_sha256 {
+        if current.length() != encoding.raw_size as u64
+            || current.digest_string() != encoding.raw_sha256
+        {
             return Err(invalid("relocation changes immutable content"));
         }
         let revision = expected_revision
             .checked_add(1)
             .ok_or_else(|| corrupt("object placement revision exhausted"))?;
-        let next = Placement {
+        let mut tx = edit::Edit::new(&self.tree)?;
+        let new_block_id = tx.id()?;
+        let next = DataBlock::from_file_block(
+            id,
             revision,
-            written_txid: self.tree.txid() + 1,
-            encoding,
-        };
-        tx.index_placement(id, &next)?;
-        tx.retire_placement(id, object.placement)?;
-        object.placement = next;
-        tx.put(id_key(OBJECT, id), &object)?;
-        {
-            let changes = tx.finish()?;
-            self.tree.commit(&changes).map(|_| ())
-        }
+            self.tree.txid() + 1,
+            new_block_id,
+            &encoding,
+        )?;
+        tx.rewrite_data_blocks(&BTreeMap::from([(current.ptr.block_id, next)]))?;
+        let changes = tx.finish()?;
+        self.tree.commit(&changes).map(|_| ())
     }
+
     /// Rotate the previous recovery root before processing retired edges.
-    /// This is an engine-local barrier, not a substitute for a future
-    /// volume-wide reader/writer/placement lease protocol.
     pub fn rotate(&mut self) -> Result<()> {
         self.tree.commit(&TypedChanges::new()).map(|_| ())
     }
+
     pub fn collect_nodes(&mut self, max_edges: usize) -> Result<usize> {
         let mut tx = edit::Edit::new(&self.tree)?;
         let done = Self::stage_collect_nodes(&mut tx, max_edges)?;
@@ -1050,11 +1635,13 @@ impl ObjectGraph {
         }
         Ok(done)
     }
+
     fn stage_collect_nodes(tx: &mut edit::Edit<'_>, max_edges: usize) -> Result<usize> {
         if !(1..=128).contains(&max_edges) {
             return Err(invalid("logical GC budget must be 1..128"));
         }
         let mut done = 0;
+        let mut total_block_descendants = GC_BLOCK_MAX_DESCENDANTS_PER_COMMIT;
         let tags: [u8; 2] = if tx.tree.txid().is_multiple_of(2) {
             *b"NS"
         } else {
@@ -1073,7 +1660,7 @@ impl ObjectGraph {
                     if record.eligible_after > tx.tree.txid() {
                         break;
                     }
-                    tx.release_node(record.root)?;
+                    tx.release_mature_node_bounded(record.root, &mut total_block_descendants)?;
                 } else {
                     let record: namespace::NsRetired = decode_record(&value)?;
                     if record.eligible_after > tx.tree.txid() {
@@ -1084,18 +1671,22 @@ impl ObjectGraph {
                 }
                 tx.remove(key);
                 done += 1;
+                if tag == b'N' && total_block_descendants == 0 {
+                    break;
+                }
             }
         }
         Ok(done)
     }
-    pub fn retired_placements(
+
+    pub fn retired_extents(
         &self,
         after: Option<u64>,
         limit: usize,
-    ) -> Result<(Vec<(u64, RetiredPlacement)>, bool)> {
-        let mut window = prefix_window(key(RETIRE, b"P"), limit);
+    ) -> Result<(Vec<(u64, RetiredExtents)>, bool)> {
+        let mut window = prefix_window(key(RETIRE, b"E"), limit);
         if let Some(id) = after {
-            window.start = Bound::Excluded(retirement_key(b'P', id));
+            window.start = Bound::Excluded(retirement_key(b'E', id));
         }
         let page = self.tree.scan(&window)?;
         let entries = page
@@ -1109,7 +1700,9 @@ impl ObjectGraph {
                         .try_into()
                         .map_err(|_| corrupt("invalid retirement ID"))?,
                 );
-                Ok((id, decode_record(&v)?))
+                let rec: RetiredExtents = decode_record(&v)?;
+                rec.validate_structure()?;
+                Ok((id, rec))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok((entries, page.more))

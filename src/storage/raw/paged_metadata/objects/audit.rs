@@ -38,51 +38,6 @@ fn inc(counts: &mut BTreeMap<u64, u64>, id: u64) -> Result<()> {
     Ok(())
 }
 
-fn expected_placement(
-    index: &mut BTreeMap<TypedKey, PlacementOwner>,
-    id: u64,
-    placement: &Placement,
-) -> Result<()> {
-    if placement.revision == 0
-        || placement.encoding.raw_offset != 0
-        || placement.encoding.raw_size == 0
-        || ContentDigest::parse(&placement.encoding.raw_sha256).is_err()
-        || placement.encoding.shards.is_empty()
-    {
-        return Err(corrupt("invalid object placement descriptor"));
-    }
-    let mut slots = BTreeSet::new();
-    for shard in &placement.encoding.shards {
-        let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
-            return Err(corrupt("missing raw placement"));
-        };
-        if !slots.insert(shard.slot)
-            || ContentDigest::parse(&shard.sha256).is_err()
-            || extent.disk_id != shard.disk_id
-            || extent.length == 0
-            || extent.length < shard.size as u64
-            || extent.offset.checked_add(extent.length).is_none()
-        {
-            return Err(corrupt("invalid owned extent"));
-        }
-        if index
-            .insert(
-                placement_key(extent)?,
-                PlacementOwner {
-                    object: id,
-                    revision: placement.revision,
-                    slot: shard.slot,
-                    extent: extent.clone(),
-                },
-            )
-            .is_some()
-        {
-            return Err(corrupt("duplicate owned physical address"));
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     let records = tree.records()?;
     let state: Lifecycle = decode_record(
@@ -97,17 +52,12 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     if let Some(registry) = &registry {
         registry.validate()?;
     }
-    // The first epoch's registration transaction is the boundary: a placement
-    // written before it can still be plaintext, because the conversion sweep
-    // (or a retained recovery root) may not have rewritten it yet. A plaintext
-    // placement written at or after it is illegal - every write path encrypts
-    // once an epoch is active.
     let plaintext_before = registry.as_ref().and_then(|r| r.registered_txid);
-    let verify_epoch = |encoding: &FileBlock, written: u64| -> Result<()> {
+    let verify_epoch = |key_epoch: Option<u64>, written: u64| -> Result<()> {
         if !state.managed {
             return Ok(());
         }
-        match (managed::encoding_epoch(encoding)?, &registry) {
+        match (key_epoch, &registry) {
             (None, None) => Ok(()),
             (None, Some(_)) if plaintext_before.is_some_and(|txid| written < txid) => Ok(()),
             (Some(epoch), Some(registry)) if registry.slots.contains_key(&epoch) => Ok(()),
@@ -119,16 +69,14 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     let valid_id = |id: u64| id != 0 && id < state.next_id;
     let mut ids = BTreeSet::new();
     let mut nodes = BTreeMap::<u64, Node>::new();
-    let mut objects = BTreeMap::<u64, Object>::new();
-    let mut refs = BTreeMap::<u64, u64>::new();
+    let mut shared_refs = BTreeMap::<u64, u64>::new();
     let mut views = BTreeMap::<String, View>::new();
     let mut queue = Vec::<RetiredNode>::new();
     let mut ns_nodes = BTreeMap::<u64, namespace::NsNode>::new();
     let mut ns_queue = Vec::<namespace::NsRetired>::new();
     let mut node_ledgers = BTreeMap::<u64, NodeLedger<NodeRef>>::new();
     let mut ns_ledgers = BTreeMap::<u64, NodeLedger<namespace::NsRef>>::new();
-    let mut retired = Vec::<RetiredPlacement>::new();
-    let mut placement = BTreeMap::<TypedKey, PlacementOwner>::new();
+    let mut retired = Vec::<RetiredExtents>::new();
     let mut allocator_records = BTreeMap::new();
     for (key, value) in records {
         let suffix = &key.as_bytes()[2..];
@@ -167,29 +115,13 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 node_ledgers.insert(id, decode_record(&value)?);
                 None
             }
-            OBJECT => {
+            SHARED_REF => {
                 let id = number(suffix)?;
-                let object: Object = decode_record(&value)?;
-                if object.id != id
-                    || object.length != object.placement.encoding.raw_size as u64
-                    || object.digest != object.placement.encoding.raw_sha256
-                {
-                    return Err(corrupt("object immutable identity mismatch"));
+                let count: u64 = decode_record(&value)?;
+                if count < 2 {
+                    return Err(corrupt("sparse shared refcount below 2"));
                 }
-                objects.insert(id, object);
-                Some(id)
-            }
-            OBJECT_REF => {
-                let id = number(suffix)?;
-                refs.insert(id, decode_record(&value)?);
-                None
-            }
-            PLACEMENT => {
-                let owner: PlacementOwner = decode_record(&value)?;
-                if placement_key(&owner.extent)? != key {
-                    return Err(corrupt("placement index mismatch"));
-                }
-                placement.insert(key, owner);
+                shared_refs.insert(id, count);
                 None
             }
             RETIRE => {
@@ -216,13 +148,11 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                         }
                         ns_queue.push(record);
                     }
-                    b'P' => {
-                        let record: RetiredPlacement = decode_record(&value)?;
-                        if !valid_id(record.object)
-                            || record.retired_at == 0
-                            || record.retired_at > tree.txid()
-                        {
-                            return Err(corrupt("invalid placement retirement"));
+                    b'E' => {
+                        let record: RetiredExtents = decode_record(&value)?;
+                        record.validate_structure()?;
+                        if record.retired_at > tree.txid() {
+                            return Err(corrupt("invalid retired extents barrier"));
                         }
                         retired.push(record);
                     }
@@ -317,8 +247,9 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
             .filter_map(|view| view.namespace.clone())
             .chain(ns_queue.iter().map(|r| r.root.clone())),
     )?;
-    // Count incoming edges even if their target has already been expanded.
-    // Outgoing ownership is contributed once per distinct immutable node.
+
+    // Walk all reachable block nodes (views + retired roots), verify exact
+    // node refcounts, sparse SHARED_REF counts, and collect unique DataBlocks.
     let mut pending = views
         .values()
         .filter_map(|v| v.root)
@@ -326,7 +257,8 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
         .collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
     let mut node_counts = BTreeMap::new();
-    let mut object_counts = BTreeMap::new();
+    let mut block_counts = BTreeMap::<u64, u64>::new();
+    let mut data_blocks = BTreeMap::<u64, DataBlock>::new();
     while let Some(ptr) = pending.pop() {
         inc(&mut node_counts, ptr.id)?;
         let node = nodes
@@ -341,14 +273,20 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
         match &node.body {
             NodeBody::Branch(children) => pending.extend(children),
             NodeBody::Leaf(items) => {
-                for (_, mapping) in items {
-                    let object = objects
-                        .get(&mapping.object)
-                        .ok_or_else(|| corrupt("dangling object mapping"))?;
-                    if object.length != mapping.length {
-                        return Err(corrupt("mapping length disagrees with object"));
+                for (_, db) in items {
+                    db.validate()?;
+                    if !valid_id(db.object) || !valid_id(db.ptr.block_id) {
+                        return Err(corrupt("data block ID out of lifecycle bounds"));
                     }
-                    inc(&mut object_counts, mapping.object)?;
+                    if let Some(existing) = data_blocks.get(&db.ptr.block_id) {
+                        if existing != db {
+                            return Err(corrupt("conflicting inline data block descriptors"));
+                        }
+                    } else {
+                        verify_epoch(db.key_epoch(), db.ptr.birth_txid)?;
+                        data_blocks.insert(db.ptr.block_id, db.clone());
+                    }
+                    inc(&mut block_counts, db.ptr.block_id)?;
                 }
             }
         }
@@ -360,14 +298,16 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     {
         return Err(corrupt("logical node ownership ledger mismatch"));
     }
-    if refs != object_counts
-        || objects.len() != refs.len()
-        || refs.values().any(|&count| count == 0)
-    {
-        return Err(corrupt("logical object ownership ledger mismatch"));
+    // Verify sparse SHARED_REF table matches every block_id with leaf-edge count >= 2.
+    let expected_shared: BTreeMap<u64, u64> = block_counts
+        .into_iter()
+        .filter(|&(_, count)| count >= 2)
+        .collect();
+    if shared_refs != expected_shared {
+        return Err(corrupt("sparse shared block ownership ledger mismatch"));
     }
-    // Cross-check each published namespace against its own Block root,
-    // rather than current placement or another view's inode records.
+
+    // Cross-check each published namespace against its own Block root.
     let namespace_mode = views["live"].namespace.is_some();
     if namespace_mode != state.namespace_block_size.is_some()
         || state
@@ -385,8 +325,6 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
         }
         if let Some(root) = &view.namespace {
             let inodes = namespace::audit_view(&ns_nodes, root)?;
-            // Tier accounting describes the writable live namespace, not
-            // historical snapshots that share the same inode records.
             if live_tiers {
                 live_tiers = false;
                 for inode in inodes.values() {
@@ -408,16 +346,17 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 {
                     NodeBody::Branch(children) => pending.extend(children),
                     NodeBody::Leaf(entries) => {
-                        for (key, mapping) in entries {
+                        for (key, db) in entries {
                             let inode = inodes
                                 .get(&key.inode)
                                 .ok_or_else(|| corrupt("Block mapping has no namespace inode"))?;
+                            let len = db.length();
                             if inode.kind != NamespaceKind::File
                                 || key.offset % namespace_block_size != 0
-                                || mapping.length > namespace_block_size
+                                || len > namespace_block_size
                                 || key
                                     .offset
-                                    .checked_add(mapping.length)
+                                    .checked_add(len)
                                     .is_none_or(|end| end > inode.size)
                             {
                                 return Err(corrupt("Block mapping outside namespace file"));
@@ -428,40 +367,33 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
             }
         }
     }
-    let mut expected = BTreeMap::new();
-    let mut versions = BTreeSet::new();
-    for object in objects.values() {
-        verify_epoch(&object.placement.encoding, object.placement.written_txid)?;
-        versions.insert((object.id, object.placement.revision));
-        expected_placement(&mut expected, object.id, &object.placement)?;
+
+    // Collect every physical data extent owned by live/snapshot DataBlocks and
+    // pending RetiredExtents, verifying zero overlap and valid encryption epochs.
+    let mut owned_extents: Vec<(String, u64, u64)> = Vec::new();
+    for db in data_blocks.values() {
+        for shard in &db.ptr.shards {
+            owned_extents.push((shard.disk_id.clone(), shard.offset, shard.length));
+        }
     }
     for record in &retired {
-        verify_epoch(&record.placement.encoding, record.placement.written_txid)?;
-        if !versions.insert((record.object, record.placement.revision)) {
-            return Err(corrupt("duplicate placement revision"));
+        for &epoch in &record.key_epochs {
+            verify_epoch(Some(epoch), record.retired_at)?;
         }
-        if objects.get(&record.object).is_some_and(|object| {
-            object.placement.revision <= record.placement.revision
-                || object.length != record.placement.encoding.raw_size as u64
-                || object.digest != record.placement.encoding.raw_sha256
-        }) {
-            return Err(corrupt("retired placement disagrees with object identity"));
+        if let Some(max_pt) = record.plaintext_max_txid {
+            verify_epoch(None, max_pt)?;
         }
-        expected_placement(&mut expected, record.object, &record.placement)?;
+        for (disk, offset, length) in &record.extents {
+            owned_extents.push((disk.clone(), *offset, *length));
+        }
     }
-    if expected != placement {
-        return Err(corrupt("placement ownership index mismatch"));
-    }
-    let mut previous: Option<&PhysicalExtent> = None;
-    for owner in placement.values() {
-        let extent = &owner.extent;
-        if previous.is_some_and(|old| {
-            old.disk_id == extent.disk_id && old.offset.saturating_add(old.length) > extent.offset
-        }) {
+    owned_extents.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for pair in owned_extents.windows(2) {
+        if pair[0].0 == pair[1].0 && pair[0].1.saturating_add(pair[0].2) > pair[1].1 {
             return Err(corrupt("overlapping owned physical extents"));
         }
-        previous = Some(extent);
     }
+
     let mut unavailable = None;
     for (disk, result) in tree.audit_allocators() {
         match result {
@@ -471,9 +403,6 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                     "member-local physical allocator audit failed on {disk}: {err}"
                 )));
             }
-            // An unreadable member is not evidence of corruption. Preserve
-            // the original error (including errno) for the caller, but do
-            // not let it mask a verified corruption on another member.
             Err(err) => {
                 unavailable.get_or_insert(err);
             }
@@ -483,7 +412,7 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
         return Err(err);
     }
     let (free_extents, free_bytes) = if state.managed {
-        super::managed::audit_free(tree, &allocator_records, &placement)?
+        super::managed::audit_free(tree, &allocator_records, &owned_extents)?
     } else {
         (0, 0)
     };
@@ -491,10 +420,10 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
         views: views.len(),
         logical_nodes: nodes.len(),
         namespace_nodes: ns_nodes.len(),
-        objects: objects.len(),
+        objects: data_blocks.len(),
         retired_edges: queue.len() + ns_queue.len(),
         retired_placements: retired.len(),
-        owned_extents: placement.len(),
+        owned_extents: owned_extents.len(),
         free_extents,
         free_bytes,
         tiers,

@@ -346,14 +346,36 @@ impl DeferredWorker {
                         }
                     }
                     maintenance_tick = maintenance_tick.wrapping_add(1);
-                    if quiet_ticks >= MAINTENANCE_QUIET_TICKS && maintenance_tick.is_multiple_of(4)
-                    {
-                        if let Err(e) = s.metadata_headroom().and_then(|_| s.fs.maintenance_step())
+                    let has_retired = s.fs.has_retired_work().unwrap_or(false);
+                    let mut drained = false;
+                    if has_retired {
+                        // Drain retired nodes and coalesced data extents promptly
+                        // after deletes finish (1s quiet) so `df` returns freed
+                        // space in seconds, and also chip away periodically under
+                        // sustained load so retired work never builds a huge backlog.
+                        let steps = if quiet_ticks >= 2 {
+                            8
+                        } else if quiet_ticks >= MAINTENANCE_QUIET_TICKS
+                            && maintenance_tick.is_multiple_of(4)
                         {
-                            eprintln!("background metadata maintenance: {e}");
+                            4
+                        } else if maintenance_tick.is_multiple_of(8) {
+                            1
+                        } else {
+                            0
+                        };
+                        for _ in 0..steps {
+                            match s.metadata_headroom().and_then(|_| s.fs.maintenance_step()) {
+                                Ok(0) => break,
+                                Ok(_) => drained = true,
+                                Err(e) => {
+                                    eprintln!("background metadata maintenance: {e}");
+                                    break;
+                                }
+                            }
                         }
                     }
-                    if dirty || maintenance_tick.is_multiple_of(4) {
+                    if dirty || drained || maintenance_tick.is_multiple_of(4) {
                         if let Err(e) = s.refresh_statfs() {
                             eprintln!("refresh committed capacity: {e}");
                         }

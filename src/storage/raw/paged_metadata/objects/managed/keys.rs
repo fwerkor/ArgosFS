@@ -269,8 +269,8 @@ impl ManagedObjectGraph {
             }
             None => {
                 if !converting
-                    && (!self.objects_page(None, 1)?.0.is_empty()
-                        || !self.graph.retired_placements(None, 1)?.0.is_empty())
+                    && (self.graph.has_any_data_blocks()?
+                        || !self.graph.retired_extents(None, 1)?.0.is_empty())
                 {
                     return Err(invalid("enable encryption only on an empty managed graph"));
                 }
@@ -345,26 +345,19 @@ impl ManagedObjectGraph {
             .tree
             .confirm_all(self.graph.tree.configured_members)?;
         let checked = self.txid();
+        self.graph.visit_all_data_blocks(None, |db| {
+            if db.key_epoch() == Some(epoch) {
+                return Err(ArgosError::Conflict(
+                    "key epoch still has live or historical object references".into(),
+                ));
+            }
+            Ok(())
+        })?;
         let mut after = None;
         loop {
-            let (objects, more) = self.objects_page(after, 64)?;
-            for object in objects {
-                if encoding_epoch(&object.placement.encoding)? == Some(epoch) {
-                    return Err(ArgosError::Conflict(
-                        "key epoch still has live or historical object references".into(),
-                    ));
-                }
-                after = Some(object.id);
-            }
-            if !more {
-                break;
-            }
-        }
-        let mut after = None;
-        loop {
-            let (placements, more) = self.graph.retired_placements(after, 64)?;
+            let (placements, more) = self.graph.retired_extents(after, 128)?;
             for (id, record) in placements {
-                if encoding_epoch(&record.placement.encoding)? == Some(epoch) {
+                if record.key_epochs.contains(&epoch) {
                     return Err(ArgosError::Conflict(
                         "key epoch still has retired placement references".into(),
                     ));

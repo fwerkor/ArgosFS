@@ -1,6 +1,7 @@
 //! Ordered, authenticated offset and best-fit indexes. Both entries for
 //! each free range are changed in the same canonical transaction.
 use super::*;
+use crate::types::PhysicalExtent;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Range {
@@ -9,9 +10,8 @@ pub(super) struct Range {
 }
 
 fn prefix(disk: &str, tag: u8) -> Result<TypedKey> {
-    let disk = placement_prefix(disk)?;
     let mut bytes = vec![tag];
-    bytes.extend_from_slice(&disk.as_bytes()[2..]);
+    bytes.extend_from_slice(&disk_key_suffix(disk)?);
     TypedKey::new(FREE, &bytes)
 }
 
@@ -169,18 +169,13 @@ pub(super) fn allocate(
     })
 }
 
-pub(super) fn release(
+pub(super) fn release_span(
     tx: &mut edit::Edit<'_>,
     region: &DataRegion,
-    extent: &PhysicalExtent,
+    offset: u64,
+    length: u64,
 ) -> Result<()> {
-    if extent.disk_id != region.disk_id {
-        return Err(corrupt("free extent disk mismatch"));
-    }
-    let mut range = Range {
-        offset: extent.offset,
-        length: extent.length,
-    };
+    let mut range = Range { offset, length };
     validate_range(region, range)?;
     let prefix = prefix(&region.disk_id, b'O')?;
     let target = offset_key(&region.disk_id, range.offset)?;
@@ -225,7 +220,7 @@ pub(super) fn release(
         }
     }
     insert(tx, region, range)?;
-    change_free(tx, region, extent.length, true)
+    change_free(tx, region, length, true)
 }
 
 /// Independent exhaustive partition audit. Check every byte of each region
@@ -233,7 +228,7 @@ pub(super) fn release(
 pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
     tree: &TypedMetadata,
     records: &BTreeMap<TypedKey, Vec<u8>>,
-    owners: &BTreeMap<TypedKey, PlacementOwner>,
+    owned_extents: &[(String, u64, u64)],
 ) -> Result<(usize, u128)> {
     let mut regions = BTreeMap::<String, DataRegion>::new();
     let mut free = BTreeMap::<String, Vec<Range>>::new();
@@ -318,13 +313,13 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free(
             partition.entry(id.clone()).or_default().push((range, true));
         }
     }
-    for owner in owners.values() {
+    for (disk_id, offset, length) in owned_extents {
         let region = regions
-            .get(&owner.extent.disk_id)
+            .get(disk_id)
             .ok_or_else(|| corrupt("owned extent has no region"))?;
         let range = Range {
-            offset: owner.extent.offset,
-            length: owner.extent.length,
+            offset: *offset,
+            length: *length,
         };
         validate_range(region, range)?;
         partition
@@ -702,33 +697,13 @@ pub(super) fn grow_region(
         let mut cursor = start;
         for (a, b) in old.spans().filter(|(a, b)| *a < end && start < *b) {
             if cursor < a {
-                release(
-                    tx,
-                    new,
-                    &PhysicalExtent {
-                        disk_id: new.disk_id.clone(),
-                        offset: cursor,
-                        length: a - cursor,
-                        generation: 0,
-                        flags: 0,
-                    },
-                )?;
+                release_span(tx, new, cursor, a - cursor)?;
                 added += a - cursor;
             }
             cursor = b;
         }
         if cursor < end {
-            release(
-                tx,
-                new,
-                &PhysicalExtent {
-                    disk_id: new.disk_id.clone(),
-                    offset: cursor,
-                    length: end - cursor,
-                    generation: 0,
-                    flags: 0,
-                },
-            )?;
+            release_span(tx, new, cursor, end - cursor)?;
             added += end - cursor;
         }
     }

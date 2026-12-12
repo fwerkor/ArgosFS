@@ -956,12 +956,12 @@ impl ManagedPool {
             if self.available.len() != self.epoch.members.len() {
                 return Err(bad("reclaim requires a complete pool"));
             }
+            let mut total = self.fs.collect_all()? as u64;
             let horizon = self.fs.txid();
             self.fs.rotate()?;
             self.fs.sync()?;
-            let mut total = 0u64;
             loop {
-                let done = self.fs.collect_placements_with_meta_horizon(32, horizon)?;
+                let done = self.fs.collect_placements_with_meta_horizon(128, horizon)?;
                 if done == 0 {
                     break;
                 }
