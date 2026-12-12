@@ -91,7 +91,7 @@ fn managed_cli_creates_and_reopens_pool_and_snapshot() {
         "--parity-shards",
         "0",
     ]);
-    assert!(output.contains(r#""format":"segmented""#));
+    assert!(output.contains(r#""format":"block-tree""#));
     run(&["managed", "snapshot", "--images", path, "saved"]);
     run(&["managed", "clone", "--images", path, "saved", "clone"]);
     run(&["managed", "rollback", "--images", path, "clone"]);
@@ -100,7 +100,7 @@ fn managed_cli_creates_and_reopens_pool_and_snapshot() {
 }
 
 #[test]
-fn managed_cli_formats_ec_metadata_pool() {
+fn managed_cli_rejects_legacy_flags_and_formats_block_tree() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, 3);
     let image_arg = paths
@@ -108,6 +108,23 @@ fn managed_cli_formats_ec_metadata_pool() {
         .map(|path| path.to_str().unwrap())
         .collect::<Vec<_>>()
         .join(",");
+    for flag in ["--ec-metadata", "--arena-size=64MiB"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+            .args([
+                "managed",
+                "mkfs",
+                "--images",
+                &image_arg,
+                "--data-shards",
+                "2",
+                "--parity-shards",
+                "1",
+                flag,
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{flag} should be rejected");
+    }
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
         .args([
             "managed",
@@ -118,7 +135,6 @@ fn managed_cli_formats_ec_metadata_pool() {
             "2",
             "--parity-shards",
             "1",
-            "--ec-metadata",
         ])
         .output()
         .unwrap();
@@ -127,8 +143,10 @@ fn managed_cli_formats_ec_metadata_pool() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"format\":\"block-tree\""), "{stdout}");
     let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
-    assert!(pool.uses_ec_metadata());
+    pool.fs.audit().unwrap();
 }
 
 #[test]
@@ -191,7 +209,7 @@ fn exercise_managed_topology(capacity: u64) {
         .write_at("live", file, 0, b"current!", &pool.layout)
         .unwrap();
     let uuid = pool.pool_uuid;
-    let pool = pool.reconfigure(&paths[3..], &[], 2, 2, None).unwrap();
+    let pool = pool.reconfigure(&paths[3..], &[], 2, 2).unwrap();
     assert_eq!(pool.metadata_epoch(), 1);
     assert_eq!(pool.available.len(), 4);
     assert_eq!(pool.pool_uuid, uuid);
@@ -211,9 +229,7 @@ fn exercise_managed_topology(capacity: u64) {
         }
     }
     assert!(pool.fs.evacuation_progress().unwrap().unwrap().complete);
-    let pool = pool
-        .reconfigure(&[], &["disk-0000".into()], 2, 1, None)
-        .unwrap();
+    let pool = pool.reconfigure(&[], &["disk-0000".into()], 2, 1).unwrap();
     assert_eq!(pool.metadata_epoch(), 2);
     assert_eq!(pool.available, vec!["disk-0001", "disk-0002", "disk-0003"]);
     assert!(pool.fs.evacuation_progress().unwrap().is_none());
@@ -228,7 +244,7 @@ fn exercise_managed_topology(capacity: u64) {
     drop(pool);
     let pool = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], false)
         .unwrap()
-        .extend_metadata(8 * 1024 * 1024)
+        .reconfigure(&[], &[], 1, 2)
         .unwrap();
     assert_eq!(pool.metadata_epoch(), 3);
     assert_eq!(pool.fs.read_at("saved", file, 0, 100).unwrap(), b"historic");
@@ -252,9 +268,7 @@ fn managed_topology_refuses_member_with_owned_data() {
         .write_at("live", file, 0, b"still owned", &pool.layout)
         .unwrap();
     let txid = pool.fs.txid();
-    assert!(pool
-        .reconfigure(&[], &["disk-0000".into()], 1, 1, None)
-        .is_err());
+    assert!(pool.reconfigure(&[], &["disk-0000".into()], 1, 1).is_err());
     let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
     assert_eq!(pool.metadata_epoch(), 0);
     assert_eq!(pool.fs.txid(), txid);
@@ -325,7 +339,7 @@ fn managed_missing_member_replacement_preserves_encrypted_history_and_fences_ret
     drop(pool);
     let mut pool = ManagedPool::open(BackendKind::LoopBlock, &active, false)
         .unwrap()
-        .extend_metadata(8 * 1024 * 1024)
+        .reconfigure(&[], &[], 1, 2)
         .unwrap();
     assert_eq!(pool.metadata_epoch(), 2);
     pool.fs.unlock_epoch(1, "replacement test key").unwrap();
@@ -341,13 +355,16 @@ fn managed_missing_member_replacement_refuses_unrecoverable_object() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, 4);
     let mut pool =
-        ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 3, 0, "no-parity").unwrap();
+        ManagedPool::format(BackendKind::LoopBlock, &paths[..3], 2, 1, "no-parity").unwrap();
     let file = pool
         .fs
         .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
         .unwrap();
+    let mut no_parity = pool.layout.clone();
+    no_parity.data_shards = 3;
+    no_parity.parity_shards = 0;
     pool.fs
-        .write_at("live", file, 0, b"unrecoverable", &pool.layout)
+        .write_at("live", file, 0, b"unrecoverable", &no_parity)
         .unwrap();
     let txid = pool.fs.txid();
     drop(pool);
@@ -448,7 +465,6 @@ fn managed_large_actual_namespace_cold_open_and_snapshot() {
         let names = (first..(first + 128).min(count))
             .map(|i| format!("file-{i:08}").into_bytes())
             .collect::<Vec<_>>();
-        pool.ensure_metadata_headroom(1024).unwrap();
         pool.fs
             .create_empty_files("live", dir, &names, 0o600, 0, 0)
             .unwrap();
@@ -1087,7 +1103,7 @@ fn host_volume_formats_and_round_trips_through_the_certified_engine() {
     let formatted = run(&["mkfs", root_arg, "--disks", "2", "--k", "2", "--m", "0"]);
     let parsed: serde_json::Value = serde_json::from_slice(&formatted).unwrap();
     assert_eq!(parsed["backend"], "host");
-    assert_eq!(parsed["format"], "segmented");
+    assert_eq!(parsed["format"], "block-tree");
     // Members live inside the volume so the whole tree stays movable.
     for index in 0..2 {
         assert!(root
@@ -1736,7 +1752,7 @@ fn persistent_block_geometry_supports_range_operations_topology_and_snapshots() 
             expected
         );
         pool.fs.audit().unwrap();
-        let pool = pool.reconfigure(&paths[3..], &[], 2, 2, None).unwrap();
+        let pool = pool.reconfigure(&paths[3..], &[], 2, 2).unwrap();
         assert_eq!(pool.fs.block_size(), block_size);
         pool.fs.audit().unwrap();
         drop(pool);
@@ -1789,7 +1805,6 @@ fn online_member_growth_expands_data_and_metadata_address_space_and_reopens() {
     pool.fs
         .write_at("live", id, 0, b"modified", &pool.layout)
         .unwrap();
-    let old_address = pool.metadata_address_bytes();
     let old_usage = pool.fs.capacity_usage().unwrap();
     let old_epoch = pool.metadata_epoch();
     assert_eq!(pool.grow_members_mounted().unwrap(), 0);
@@ -1803,23 +1818,34 @@ fn online_member_growth_expands_data_and_metadata_address_space_and_reopens() {
         .unwrap();
     assert_eq!(pool.grow_members_mounted().unwrap(), 64 * 1024 * 1024);
     assert_eq!(pool.pool_uuid, uuid);
-    let after = pool.metadata_address_bytes();
-    assert!(after[0] > old_address[0]);
-    assert_eq!(&after[1..], &old_address[1..]);
-    assert!(pool.fs.capacity_usage().unwrap()[0].capacity > old_usage[0].capacity);
+    let after: Vec<u64> = pool
+        .fs
+        .capacity_usage()
+        .unwrap()
+        .into_iter()
+        .map(|u| u.capacity)
+        .collect();
+    assert!(after[0] > old_usage[0].capacity);
+    assert_eq!(after[1], old_usage[1].capacity);
+    assert_eq!(after[2], old_usage[2].capacity);
     assert_eq!(pool.fs.read_at("live", id, 0, 32).unwrap(), b"modified");
     assert_eq!(pool.fs.read_at("saved", id, 0, 32).unwrap(), b"original");
     pool.fs.audit().unwrap();
     pool.reclaim_metadata_mounted().unwrap();
-    pool.compact_metadata_mounted().unwrap();
-    assert_eq!(pool.metadata_address_bytes(), after);
     pool.fs.audit().unwrap();
     drop(pool);
     let mut pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
     assert_eq!(pool.pool_uuid, uuid);
-    assert_eq!(pool.metadata_address_bytes(), after);
+    let reopened_caps: Vec<u64> = pool
+        .fs
+        .capacity_usage()
+        .unwrap()
+        .into_iter()
+        .map(|u| u.capacity)
+        .collect();
+    assert_eq!(reopened_caps, after);
     // A second resize grows all three members, including an already
-    // enlarged member. Both the staged and predecessor banks stay valid.
+    // enlarged member.
     for path in &paths {
         std::fs::OpenOptions::new()
             .write(true)
@@ -1829,7 +1855,13 @@ fn online_member_growth_expands_data_and_metadata_address_space_and_reopens() {
             .unwrap();
     }
     assert_eq!(pool.grow_members_mounted().unwrap(), 224 * 1024 * 1024);
-    let bigger = pool.metadata_address_bytes();
+    let bigger: Vec<u64> = pool
+        .fs
+        .capacity_usage()
+        .unwrap()
+        .into_iter()
+        .map(|u| u.capacity)
+        .collect();
     assert!(bigger.iter().zip(after).all(|(a, b)| *a > b));
     pool.fs.audit().unwrap();
     pool.fs
@@ -1850,7 +1882,14 @@ fn online_member_growth_expands_data_and_metadata_address_space_and_reopens() {
         )
         .unwrap();
     let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
-    assert_eq!(pool.metadata_address_bytes(), bigger);
+    let final_caps: Vec<u64> = pool
+        .fs
+        .capacity_usage()
+        .unwrap()
+        .into_iter()
+        .map(|u| u.capacity)
+        .collect();
+    assert_eq!(final_caps, bigger);
     assert_eq!(
         pool.fs.read_at("live", id, 1024 * 1024, 16).unwrap(),
         b"sparse"

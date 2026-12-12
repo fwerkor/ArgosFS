@@ -752,10 +752,49 @@ pub struct ObjectGraph {
 }
 
 impl ObjectGraph {
-    /// Initialize a fresh, exclusively owned graph. Do not mix with a
-    /// materialized image: that adapter cannot represent final object domains.
+    /// Initialize a fresh, exclusively owned graph.
     pub fn initialize(tree: TypedMetadata) -> Result<Self> {
-        Self::initialize_with(tree, false, TypedChanges::new(), None)
+        let mut seed = TypedChanges::new();
+        for arena in tree.block_tree().arenas() {
+            let cap = tree.backend.capacity(&arena.disk_id)?;
+            let start = arena.offset + arena.length;
+            let capacity = cap
+                .checked_sub(start)
+                .ok_or_else(|| invalid("member too small for block-tree region"))?;
+            let region = DataRegion {
+                disk_id: arena.disk_id.clone(),
+                start,
+                end: cap,
+                block_size: 4096,
+                additional: Vec::new(),
+            };
+            seed.insert(
+                super::block_tree::alloc::region_key(&arena.disk_id)?,
+                Some(encode_binary_record(&region)?),
+            );
+            seed.insert(
+                super::block_tree::alloc::usage_key(&arena.disk_id)?,
+                Some(encode_binary_record(&DataUsage {
+                    disk_id: arena.disk_id.clone(),
+                    capacity,
+                    free: capacity,
+                })?),
+            );
+            let range = super::block_tree::alloc::FreeRange {
+                offset: start,
+                length: capacity,
+            };
+            let encoded = encode_binary_record(&range)?;
+            seed.insert(
+                super::block_tree::alloc::free_offset_key(&arena.disk_id, start)?,
+                Some(encoded.clone()),
+            );
+            seed.insert(
+                super::block_tree::alloc::free_size_key(&arena.disk_id, capacity, start)?,
+                Some(encoded),
+            );
+        }
+        Self::initialize_with(tree, false, seed, None)
     }
 
     fn initialize_with(
@@ -768,6 +807,7 @@ impl ObjectGraph {
         if namespace_block_size.is_some_and(|size| !managed::valid_namespace_block_size(size)) {
             return Err(invalid("unsupported namespace block size"));
         }
+        tree.block_tree_mut().set_reclaim_data_extents(managed);
         if tree.txid() != 0
             || !tree
                 .scan(&ScanWindow {
@@ -828,7 +868,8 @@ impl ObjectGraph {
         Self::open_with(tree, false)
     }
 
-    fn open_with(tree: TypedMetadata, managed: bool) -> Result<Self> {
+    fn open_with(mut tree: TypedMetadata, managed: bool) -> Result<Self> {
+        tree.block_tree_mut().set_reclaim_data_extents(managed);
         let state: Lifecycle = required(&tree, lifecycle_key())?;
         let live: View = required(&tree, view_key("live")?)?;
         if state.next_id < 2

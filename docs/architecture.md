@@ -39,22 +39,11 @@ a live object cannot rewrite the identity of a historical snapshot.
 ## Format capacity and logical blocks
 
 The bootstrap catalog supports up to 256 members, matching the current
-full-width GF(256) erasure-code limit. Small topology descriptors fit in
-the bootstrap slot. Larger descriptors are stored in physically reserved
-payload extents; a fixed-location, identity-bound anchor authenticates
-the complete external vote. The two epoch parities have independent
-reservations, and the certificate binds the canonical payload rather
-than its physical location. Staging accounts for the new reservation
-before publication, retaining the preceding parity. The allocator can
-automatically enlarge the descriptor reservation, or administrators can
-pre-reserve both parities using `managed reserve-configuration --bytes`
-or its mounted control-socket equivalent. This removes the fixed 1 MiB
-payload ceiling, but still requires sufficient contiguous free storage
-and memory to decode the configuration. Large removals may need
-pre-reservation on the retiring voters before changing membership.
-Disk numbering uses the full unsigned 32-bit member index range with a
-64-bit next-index sentinel, rather than the previous 10,000-index ceiling.
-The mandatory bootstrap feature flags distinguish the revised wire layout.
+full-width GF(256) erasure-code limit. Topology descriptors are stored in
+the fixed 1 MiB per-parity epoch slots in the allocator region, with
+independent quorum certificates for each parity. Disk numbering uses the
+full unsigned 32-bit member index range with a 64-bit next-index sentinel.
+The mandatory bootstrap feature flags identify the unified BlockTree layout.
 
 The namespace block size is selected at format time (default 64 KiB,
 powers of two from 4 KiB to 1 MiB). The authenticated lifecycle record and
@@ -65,37 +54,29 @@ change block size by mounting with a different argument.
 Physical members can grow while leased via `managed grow-members` or
 the mounted control socket's `grow-members`. The immutable genesis
 headers and a fixed-location mirror are independent of the new device end.
-A joint-quorum configuration transfers the graph to a disjoint, larger
-virtual metadata bank, admitting only the newly available physical
-suffix; the prior bank and the original tail header remain reserved.
-Shrinking a certified member is rejected. Growth needs complete membership
-and sufficient free staging capacity.
+A joint-quorum configuration admits the newly available physical suffix
+directly into each member's shared `DataRegion` without copying existing
+metadata or data blocks. Shrinking a certified member is rejected.
 
 ## Payload and topology
 
-File blocks map to checksummed objects. The recorded layout identifies the
-data and parity geometry for each object. Compression and optional
-authenticated encryption precede Reed–Solomon encoding. Reads verify and
-reconstruct the object using the layout recorded with its current placement.
-Reencoding, repair, key rotation and evacuation operate on object IDs rather
-than walking every pathname that references an object.
+File blocks and metadata blocks share the same per-member physical
+`DataRegion`, checksums, compression, encryption, scrub, rebuild, snapshot,
+and deferred-reclamation paths. Each block is addressed by a self-describing
+`BlockPtr` that records its data/parity geometry, shard locations, codec,
+key epoch, and digest. Reads verify and reconstruct blocks using the layout
+recorded in their `BlockPtr`. Only a fixed 256 KiB replicated root ring
+(two 64 KiB root slots and two 4 KiB certificate slots) is reserved per
+member for quorum voting and crash recovery.
 
 Host volumes use member images under `ROOT/.argosfs/host/`; loop and raw
 pools address the same member envelope on images or block devices. All three
-use the same certified tree, object encoding and topology protocol. Adding a
-member, removing one after evacuation, and changing `k`/`m` are certified
-configuration operations. Replacing one card with a same-geometry blank
-device is a slot-preserving operation: `k`, `m`, the logical disk ID, the
-metadata arenas and the object graph stay unchanged, and only the replacement
-member's own data and metadata replica are rebuilt.
-
-Pools formatted with `--ec-metadata` make bulk metadata one logical tree
-stored as erasure-coded blocks across the same `k+m` members as data. The
-4 KiB logical pages and authenticated root remain unchanged; physical blocks
-use the data block size, the same Reed-Solomon codec, and alternating shard
-banks for crash safety. The root/epoch vote and certificate records remain
-replicated on every member, so configuration quorum and recovery do not depend
-on reconstructing the bulk metadata tree.
+use the same unified BlockTree engine, object encoding and topology protocol.
+Adding a member, removing one after evacuation, and changing `k`/`m` are
+zero-rewrite certified configuration operations. Replacing one card with a
+same-geometry blank device is a slot-preserving operation: `k`, `m`, the
+logical disk ID, and the object graph stay unchanged, and only the
+replacement member's own metadata and data shards are rebuilt.
 
 Per-member tier and weight preferences are authenticated observations.
 With explicit tiers, ordinary writes and tier migration may select narrower

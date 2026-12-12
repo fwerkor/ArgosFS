@@ -200,14 +200,6 @@ impl State {
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))
     }
     fn metadata_headroom(&mut self) -> Result<()> {
-        // The next dirty group was admitted against the reserve at its start.
-        // Never resize the physical allocator underneath an unpublished edit.
-        if self.fs.has_pending_metadata() {
-            return Ok(());
-        }
-        if let MountedFilesystem::Pool(pool) = &mut self.fs {
-            pool.ensure_metadata_headroom(512)?;
-        }
         Ok(())
     }
     fn refresh_statfs(&self) -> Result<()> {

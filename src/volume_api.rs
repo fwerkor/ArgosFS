@@ -122,7 +122,6 @@ impl Volume {
 
     pub fn set_compression(&self, compression: Compression, level: i32) -> Result<()> {
         self.transact(|pool| {
-            pool.ensure_metadata_headroom(512)?;
             pool.fs.set_compression_policy(compression, level)?;
             pool.layout.compression = compression;
             pool.layout.compression_level = level;
@@ -192,7 +191,6 @@ impl Volume {
     /// Bounded whole-file atomic write. For large files use write_inode_range.
     pub fn write_file(&self, path: impl AsRef<OsStr>, data: &[u8], mode: u32) -> Result<()> {
         self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
             let (parent, name) = p.fs.resolve_parent(LIVE, path.as_ref().as_bytes())?;
             p.fs.replace_file(LIVE, parent, name, mode, owner(), data, &p.layout)?;
             Ok(())
@@ -200,30 +198,22 @@ impl Volume {
     }
 
     pub fn write_inode_range(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
-        self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
-            p.fs.write_at(LIVE, ino, offset, data, &p.layout)
-        })
+        self.transact(|p| p.fs.write_at(LIVE, ino, offset, data, &p.layout))
     }
 
     pub fn truncate_inode(&self, ino: u64, size: u64) -> Result<()> {
-        self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
-            p.fs.truncate(LIVE, ino, size, &p.layout)
-        })
+        self.transact(|p| p.fs.truncate(LIVE, ino, size, &p.layout))
     }
 
     pub fn truncate_path(&self, path: impl AsRef<OsStr>, size: u64) -> Result<()> {
         self.transact(|p| {
             let ino = p.fs.resolve_path(LIVE, path.as_ref().as_bytes(), true)?;
-            p.ensure_metadata_headroom(512)?;
             p.fs.truncate(LIVE, ino, size, &p.layout)
         })
     }
 
     pub fn mkdir(&self, path: impl AsRef<OsStr>, mode: u32) -> Result<()> {
         self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
             let (parent, name) = p.fs.resolve_parent(LIVE, path.as_ref().as_bytes())?;
             let (uid, gid) = owner();
             p.fs.create(LIVE, parent, name, NamespaceKind::Directory, mode, uid, gid)?;
@@ -233,7 +223,6 @@ impl Volume {
 
     pub fn symlink_path(&self, target: impl AsRef<OsStr>, path: impl AsRef<OsStr>) -> Result<()> {
         self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
             let (parent, name) = p.fs.resolve_parent(LIVE, path.as_ref().as_bytes())?;
             let (uid, gid) = owner();
             p.fs.symlink(LIVE, parent, name, target.as_ref().as_bytes(), uid, gid)?;
@@ -242,15 +231,11 @@ impl Volume {
     }
 
     pub fn link_at(&self, ino: u64, parent: u64, name: &OsStr) -> Result<()> {
-        self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
-            p.fs.link(LIVE, ino, parent, name.as_bytes())
-        })
+        self.transact(|p| p.fs.link(LIVE, ino, parent, name.as_bytes()))
     }
 
     pub fn rename_path(&self, from: impl AsRef<OsStr>, to: impl AsRef<OsStr>) -> Result<()> {
         self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
             let (a, old) = p.fs.resolve_parent(LIVE, from.as_ref().as_bytes())?;
             let (b, new) = p.fs.resolve_parent(LIVE, to.as_ref().as_bytes())?;
             p.fs.rename(LIVE, a, old, b, new)
@@ -259,7 +244,6 @@ impl Volume {
 
     pub fn exchange_paths(&self, from: impl AsRef<OsStr>, to: impl AsRef<OsStr>) -> Result<()> {
         self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
             let (a, old) = p.fs.resolve_parent(LIVE, from.as_ref().as_bytes())?;
             let (b, new) = p.fs.resolve_parent(LIVE, to.as_ref().as_bytes())?;
             p.fs.exchange(LIVE, a, old, b, new)
@@ -268,7 +252,6 @@ impl Volume {
 
     fn remove(&self, path: &OsStr, directory: bool) -> Result<()> {
         self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
             let (parent, name) = p.fs.resolve_parent(LIVE, path.as_bytes())?;
             let id =
                 p.fs.lookup(LIVE, parent, name)?
@@ -301,7 +284,6 @@ impl Volume {
     fn quota(&self, path: &OsStr, limit: Option<u64>) -> Result<()> {
         self.transact(|p| {
             let ino = p.fs.resolve_path(LIVE, path.as_bytes(), true)?;
-            p.ensure_metadata_headroom(512)?;
             p.fs.set_directory_quota(LIVE, ino, limit)
         })
     }
@@ -313,10 +295,7 @@ impl Volume {
     }
 
     pub fn setxattr_inode(&self, ino: u64, name: &str, value: &[u8]) -> Result<()> {
-        self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
-            p.fs.setxattr(LIVE, ino, name, value)
-        })
+        self.transact(|p| p.fs.setxattr(LIVE, ino, name, value))
     }
     pub fn getxattr_inode(&self, ino: u64, name: &str) -> Result<Vec<u8>> {
         self.inspect(|p| p.fs.getxattr(LIVE, ino, name))
@@ -329,7 +308,6 @@ impl Volume {
     ) -> Result<()> {
         self.transact(|p| {
             let id = p.fs.resolve_path(LIVE, path.as_ref().as_bytes(), true)?;
-            p.ensure_metadata_headroom(512)?;
             let name = if default_acl {
                 "system.posix_acl_default"
             } else {
@@ -378,14 +356,12 @@ impl Volume {
                 groups: Some(vec![gid]),
             }
             .check(&inode, crate::acl::nfs4::WRITE_DATA)?;
-            p.ensure_metadata_headroom(512)?;
             p.fs.write_at(LIVE, ino, offset, data, &p.layout)
         })
     }
 
     pub fn enable_encryption(&self, passphrase: &str) -> Result<()> {
         self.transact(|p| {
-            p.ensure_metadata_headroom(512)?;
             p.fs.enable_encryption(passphrase)?;
             Ok(())
         })

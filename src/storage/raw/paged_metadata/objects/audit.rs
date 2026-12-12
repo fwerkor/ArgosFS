@@ -160,8 +160,10 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 }
                 Some(id)
             }
-            8 | 9 if state.managed => {
-                allocator_records.insert(key, value);
+            8 | 9 => {
+                if state.managed {
+                    allocator_records.insert(key, value);
+                }
                 None
             }
             LIFECYCLE if key == lifecycle_key() => None,
@@ -185,28 +187,6 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
             LIFECYCLE if state.managed && key == managed::registry_key() => None,
             LIFECYCLE if state.managed && key == managed::evacuation_key() => {
                 decode_record::<managed::EvacuationProgress>(&value)?.validate()?;
-                None
-            }
-            LIFECYCLE
-                if state.managed && key == super::key(LIFECYCLE, b"segment-reservation/v1") =>
-            {
-                let (old, new): (Vec<managed::DataRegion>, Vec<managed::DataRegion>) =
-                    decode_record(&value)?;
-                if old.is_empty()
-                    || old.len() != new.len()
-                    || old.iter().zip(&new).any(|(a, b)| {
-                        a.validate_geometry().is_err()
-                            || b.validate_geometry().is_err()
-                            || !a.contains_region(b)
-                            || a.capacity().ok() <= b.capacity().ok()
-                    })
-                {
-                    return Err(corrupt("invalid segment reservation record"));
-                }
-                None
-            }
-            LIFECYCLE if state.managed && key == super::key(LIFECYCLE, b"segment-reclaim/v1") => {
-                decode_record::<managed::MetadataReclaim>(&value)?.validate()?;
                 None
             }
             LIFECYCLE if state.managed && key == managed::scrub_key() => {

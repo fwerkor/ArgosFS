@@ -120,7 +120,6 @@ fn shrink(fs: &Volume, disk: &str) -> Result<()> {
         }
         p.fs.start_evacuation(disk, target.clone())?;
         loop {
-            p.ensure_metadata_headroom(512)?;
             if p.fs.evacuation_step(16)?.complete {
                 break;
             }
@@ -130,7 +129,6 @@ fn shrink(fs: &Volume, disk: &str) -> Result<()> {
             &[disk.to_owned()],
             target.data_shards as u32,
             target.parity_shards as u32,
-            None,
         )?;
         Ok(())
     })?;
@@ -194,13 +192,7 @@ pub fn exercise(
         },
     )?;
     fs.transact(|p| {
-        p.reconfigure_mounted(
-            std::slice::from_ref(&added),
-            &[],
-            (k + 1) as u32,
-            m as u32,
-            None,
-        )
+        p.reconfigure_mounted(std::slice::from_ref(&added), &[], (k + 1) as u32, m as u32)
     })?;
     images.push(added.clone());
     check_members(&fs, images)?;
@@ -482,7 +474,6 @@ pub fn exercise(
         verify_snapshot(&fs, inode, &snapshot, &original)?;
     }
     fs.transact(|p| {
-        p.compact_metadata_mounted()?;
         p.reclaim_metadata_mounted()?;
         p.fs.sync()
     })?;

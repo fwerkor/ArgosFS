@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn metadata_format_survives_trace_replay() {
-        let mut trace = Trace::generate(356, 16, false);
+        let trace = Trace::generate(356, 16, false);
         let old = serde_json::to_value(&trace).unwrap();
         assert!(old.get("metadata_format").is_none());
         assert!(old.get("geometry").is_none());
@@ -801,11 +801,10 @@ mod tests {
             serde_json::from_value::<Trace>(old)
                 .unwrap()
                 .metadata_format,
-            MetadataFormat::Replicated
+            MetadataFormat::BlockTree
         );
-        trace.metadata_format = MetadataFormat::Ec;
         let decoded: Trace = serde_json::from_slice(&serde_json::to_vec(&trace).unwrap()).unwrap();
-        assert_eq!(decoded.metadata_format, MetadataFormat::Ec);
+        assert_eq!(decoded.metadata_format, MetadataFormat::BlockTree);
     }
 
     #[test]

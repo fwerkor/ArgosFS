@@ -581,29 +581,15 @@ fn mkfs_has_only_one_metadata_format() {
             .command,
         Command::Mkfs { .. }
     ));
-    for flag in ["--paged-metadata", "--legacy-metadata"] {
+    for flag in [
+        "--paged-metadata",
+        "--legacy-metadata",
+        "--ec-metadata",
+        "--arena-size",
+    ] {
         assert!(
             matches!(Cli::try_parse_from(["argosfs", "mkfs", "--images", "disk.img", flag]), Err(e) if e.kind() == ErrorKind::UnknownArgument)
         );
-    }
-    let parsed = Cli::try_parse_from([
-        "argosfs",
-        "mkfs",
-        "--images",
-        "disk.img",
-        "--k",
-        "1",
-        "--m",
-        "0",
-        "--arena-size",
-        "64MiB",
-    ])
-    .unwrap();
-    match parsed.command {
-        Command::Mkfs { arena_size, .. } => {
-            assert_eq!(arena_size, Some(64 * 1024 * 1024));
-        }
-        _ => panic!("mkfs with --arena-size parsed as the wrong command"),
     }
     for name in ["upgrade-paged-metadata", "upgrade-integrity"] {
         assert!(

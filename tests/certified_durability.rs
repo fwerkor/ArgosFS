@@ -63,11 +63,8 @@ fn reencoding_preserves_data_and_published_placement_after_reopen() {
     let ino = fs.resolve_path("/seed", true).unwrap();
     let old = fs.file_object(ino, 0).unwrap().unwrap();
     fs.set_compression(Compression::Zstd, 3).unwrap();
-    fs.transact(|p| {
-        p.ensure_metadata_headroom(512)?;
-        p.fs.reencode_object(old.id, &p.layout)
-    })
-    .unwrap();
+    fs.transact(|p| p.fs.reencode_object(old.id, &p.layout))
+        .unwrap();
     let new = fs.file_object(ino, 0).unwrap().unwrap();
     assert_eq!(old.id, new.id);
     assert_ne!(old.placement, new.placement);

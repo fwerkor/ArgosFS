@@ -282,7 +282,7 @@ fn validate_backend_selector(
 
 #[derive(Subcommand)]
 pub(super) enum Command {
-    /// Segmented metadata pool administration.
+    /// Managed metadata pool administration.
     Managed {
         #[command(subcommand)]
         command: super::managed::ManagedCommand,
@@ -311,15 +311,6 @@ pub(super) enum Command {
         /// Logical data block size (power of two, 4 KiB through 1 MiB).
         #[arg(long, default_value = "64KiB", value_name = "SIZE", value_parser = parse_byte_size_usize)]
         chunk_size: usize,
-        /// Store bulk metadata as pool-wide erasure-coded blocks instead of a
-        /// full replica on every member. Experimental opt-in format.
-        #[arg(long)]
-        ec_metadata: bool,
-        /// Per-member metadata region size (for example 256MiB). The region
-        /// includes the self-contained allocator map, so large members need a
-        /// larger value than the useful backed metadata.
-        #[arg(long, value_name = "SIZE", value_parser = parse_byte_size_u64)]
-        arena_size: Option<u64>,
         /// Per-stripe compression codec: none, lz4, or zstd.
         #[arg(long, default_value = "zstd")]
         compression: Compression,

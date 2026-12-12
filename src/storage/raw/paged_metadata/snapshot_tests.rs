@@ -18,7 +18,7 @@ fn point(i: u64) -> ScanWindow<TypedKey> {
 fn snapshot_cow_shared_graph_survives_reopen_and_reclamation() {
     let (_dir, backend, arenas) = fixture(3, 1024);
     let faults = Arc::new(FaultBackend::new(backend));
-    let mut tree = TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap();
+    let mut tree = format_standalone(faults.clone(), POOL, arenas.clone()).unwrap();
     tree.commit(
         &(0..4096)
             .map(|i| (key(i), Some(vec![i as u8; 128])))
@@ -60,7 +60,7 @@ fn snapshot_cow_shared_graph_survives_reopen_and_reclamation() {
         (vec![("second".into(), b)], false)
     );
     drop(tree);
-    let mut tree = TypedMetadata::open(faults, POOL, arenas).unwrap();
+    let mut tree = open_tree(faults, POOL, arenas).unwrap();
     assert_eq!(
         tree.scan_snapshot("first", &point(100)).unwrap().records[0].1,
         vec![100; 128]
@@ -98,7 +98,7 @@ fn snapshot_cow_shared_graph_survives_reopen_and_reclamation() {
 fn snapshot_creation_certificate_loss_and_stale_member_repair() {
     let (_dir, backend, arenas) = fixture(3, 256);
     let faults = Arc::new(FaultBackend::new(backend));
-    let mut tree = TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap();
+    let mut tree = format_standalone(faults.clone(), POOL, arenas.clone()).unwrap();
     tree.commit(&TypedChanges::from([(key(1), Some(vec![1; 8192]))]))
         .unwrap();
     tree.create_snapshot("old").unwrap();
@@ -114,17 +114,20 @@ fn snapshot_creation_certificate_loss_and_stale_member_repair() {
     ));
     drop(tree);
     faults.failures.lock().clear();
-    let mut tree = TypedMetadata::open(faults.clone(), POOL, arenas.clone()).unwrap();
+    let mut tree = open_tree(faults.clone(), POOL, arenas.clone()).unwrap();
     assert_eq!(
         tree.scan_snapshot("new", &point(1)).unwrap().records[0].1,
         vec![2; 8192]
     );
     faults.offline.lock().insert("disk-0002".into());
+    tree.block_tree_mut()
+        .set_write_layout(default_write_layout(&arenas[..2]))
+        .unwrap();
     tree.commit(&TypedChanges::from([(key(1), Some(vec![3; 8192]))]))
         .unwrap();
     drop(tree);
     faults.offline.lock().clear();
-    let mut tree = TypedMetadata::open(faults, POOL, arenas).unwrap();
+    let mut tree = open_tree(faults, POOL, arenas).unwrap();
     assert!(tree
         .repair_stale()
         .unwrap()

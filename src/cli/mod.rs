@@ -83,8 +83,6 @@ pub fn run() -> Result<()> {
             k,
             m,
             chunk_size,
-            ec_metadata,
-            arena_size,
             compression,
             compression_level,
             strict_durability,
@@ -121,8 +119,6 @@ pub fn run() -> Result<()> {
                     compression,
                     compression_level,
                     chunk_size as u64,
-                    ec_metadata,
-                    arena_size,
                     strict_durability,
                 )?;
                 return Ok(());
@@ -144,7 +140,7 @@ pub fn run() -> Result<()> {
             if deferred_commit_interval_ms != DEFAULT_DEFERRED_COMMIT_INTERVAL_MS
                 || deferred_commit_max_transactions != DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS
             {
-                bail!("the segmented engine commits certified transactions synchronously");
+                bail!("the certified engine commits transactions synchronously");
             }
             let root = root.context("host mkfs requires ROOT")?;
             let requested = disks.unwrap_or(6);
@@ -165,8 +161,6 @@ pub fn run() -> Result<()> {
                 compression_level,
                 force,
                 chunk_size as u64,
-                ec_metadata,
-                arena_size,
                 strict_durability,
             )?;
         }
@@ -246,8 +240,7 @@ pub fn run() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "pool_uuid":pool.pool_uuid,"pool_name":pool.label(),"layout":pool.layout,
-                    "available":pool.available,"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?,
-                    "metadata_backed_bytes":pool.metadata_backed_bytes()
+                    "available":pool.available,"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?
                 }))?
             );
         }
@@ -276,7 +269,7 @@ pub fn run() -> Result<()> {
             let before = pool.available.clone();
             let k = u32::try_from(pool.layout.data_shards + 1)?;
             let m = u32::try_from(pool.layout.parity_shards)?;
-            let pool = pool.reconfigure(&[device], &[], k, m, None)?;
+            let pool = pool.reconfigure(&[device], &[], k, m)?;
             let id = pool
                 .available
                 .iter()
@@ -326,7 +319,6 @@ pub fn run() -> Result<()> {
                 std::slice::from_ref(&device),
                 u32::try_from(target.data_shards)?,
                 u32::try_from(target.parity_shards)?,
-                None,
             )?;
             println!(
                 "{}",
@@ -497,7 +489,6 @@ pub fn run() -> Result<()> {
         Command::Rm { root, path } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.unlink("live", parent, name)?;
                 pool.fs.maintenance_step()?;
                 return Ok(());
@@ -507,7 +498,6 @@ pub fn run() -> Result<()> {
         Command::Mkdir { root, path, mode } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.create(
                     "live",
                     parent,
@@ -529,7 +519,6 @@ pub fn run() -> Result<()> {
         } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.mknod(
                     "live",
                     parent,
@@ -547,7 +536,6 @@ pub fn run() -> Result<()> {
         Command::Symlink { root, target, link } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let (parent, name) = pool.fs.resolve_parent("live", link.as_bytes())?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.symlink(
                     "live",
                     parent,
@@ -564,7 +552,6 @@ pub fn run() -> Result<()> {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let (a, old) = pool.fs.resolve_parent("live", old.as_bytes())?;
                 let (b, new) = pool.fs.resolve_parent("live", new.as_bytes())?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.rename("live", a, old, b, new)?;
                 return Ok(());
             }
@@ -573,7 +560,6 @@ pub fn run() -> Result<()> {
         Command::Chmod { root, path, mode } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.set_attributes("live", id, Some(mode), None, None)?;
                 return Ok(());
             }
@@ -582,7 +568,6 @@ pub fn run() -> Result<()> {
         Command::Truncate { root, path, size } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.truncate("live", id, size, &pool.layout)?;
                 return Ok(());
             }
@@ -603,7 +588,6 @@ pub fn run() -> Result<()> {
         Command::SetQuota { root, path, size } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.set_directory_quota("live", id, Some(size))?;
                 let (limit_bytes, used_bytes) = pool.fs.directory_quota("live", id)?;
                 println!(
@@ -617,7 +601,6 @@ pub fn run() -> Result<()> {
         Command::ClearQuota { root, path } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.set_directory_quota("live", id, None)?;
                 return Ok(());
             }
@@ -804,7 +787,7 @@ pub fn run() -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({"pool_uuid":pool.pool_uuid,"epoch":pool.metadata_epoch(),"members":pool.layout.devices,"available":pool.available,"degraded":pool.available.len()!=pool.layout.devices.len(),"capacity":pool.fs.capacity_usage()?,"metadata_address_bytes":pool.metadata_address_bytes(),"metadata_backed_bytes":pool.metadata_backed_bytes(),"disk_health":pool.member_health()?})
+                        &json!({"pool_uuid":pool.pool_uuid,"epoch":pool.metadata_epoch(),"members":pool.layout.devices,"available":pool.available,"degraded":pool.available.len()!=pool.layout.devices.len(),"capacity":pool.fs.capacity_usage()?,"disk_health":pool.member_health()?})
                     )?
                 );
                 return Ok(());
@@ -836,7 +819,6 @@ pub fn run() -> Result<()> {
                     bail!("orphan removal requires all configured members");
                 }
                 loop {
-                    pool.ensure_metadata_headroom(512)?;
                     if pool.fs.recover_orphans("live", 128)? == 0 {
                         break;
                     }
@@ -939,7 +921,7 @@ pub fn run() -> Result<()> {
                 bail!("reshape must use every current member");
             }
             if pool.layout.data_shards != k || pool.layout.parity_shards != m {
-                pool = pool.reconfigure(&[], &[], u32::try_from(k)?, u32::try_from(m)?, None)?;
+                pool = pool.reconfigure(&[], &[], u32::try_from(k)?, u32::try_from(m)?)?;
             }
             let migrated = production::reencode(&mut pool, None)?;
             println!(
@@ -971,7 +953,6 @@ pub fn run() -> Result<()> {
         },
         Command::Snapshot { root, name } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.fork_view("live", &name, false)?;
                 println!("{name}");
                 return Ok(());
@@ -991,7 +972,6 @@ pub fn run() -> Result<()> {
                 if pool.fs.active_key_epoch()?.is_some() {
                     bail!("encryption is already enabled; use managed add-key-epoch for explicit rotation");
                 }
-                pool.ensure_metadata_headroom(512)?;
                 // A populated plaintext pool is converted in place by the
                 // ordinary resumable rekey sweep; an empty one simply gains
                 // its first epoch.
@@ -1085,7 +1065,6 @@ pub fn run() -> Result<()> {
                 } else {
                     acl::POSIX_ACL_ACCESS_XATTR
                 };
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.setxattr(
                     "live",
                     id,
@@ -1125,7 +1104,6 @@ pub fn run() -> Result<()> {
         } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 let id = pool.fs.resolve_path("live", path.as_bytes(), true)?;
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.setxattr(
                     "live",
                     id,
@@ -1168,10 +1146,10 @@ pub fn run() -> Result<()> {
         }
         Command::CompactJournal { root } => {
             if let Some(pool) = production::open_location(&root, false)? {
-                let pool = pool.compact_metadata()?;
+                let pool = pool.reclaim_metadata()?;
                 println!(
                     "{}",
-                    json!({"epoch":pool.metadata_epoch(),"txid":pool.fs.txid(),"metadata_backed_bytes":pool.metadata_backed_bytes()})
+                    json!({"epoch":pool.metadata_epoch(),"txid":pool.fs.txid()})
                 );
                 return Ok(());
             }

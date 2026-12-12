@@ -439,7 +439,6 @@ impl Scheduler {
             return Ok(());
         };
         let previous = verify.cursor;
-        pool.ensure_metadata_headroom(512)?;
         self.io.charge(budget, cost, false);
         let page = pool.fs.verify_recent_page(previous, target, budget)?;
         let metrics = pool.fs.performance_metrics();
@@ -546,7 +545,6 @@ impl Scheduler {
                             || disk.risk_score >= self.policy.failure_handling.risk_threshold)
                 }) {
                     let layout = pool.evacuation_layout(&disk.id)?;
-                    pool.ensure_metadata_headroom(512)?;
                     pool.fs.start_evacuation(&disk.id, layout.clone())?;
                     state.layout = layout;
                     self.evacuation_active = true;
@@ -567,7 +565,6 @@ impl Scheduler {
                 })
                 && self.policy.background_io.max_read_mib_s != Some(0.0)
             {
-                pool.ensure_metadata_headroom(512)?;
                 // Healthy payloads are never rewritten. Repair recoverable
                 // damage only, preserving the object's original placement.
                 if self.policy.background_io.max_write_mib_s != Some(0.0) {
@@ -638,7 +635,6 @@ impl Scheduler {
             && ((self.dedup.is_some() && read_budget != 0) || (self.tier.is_some() && tier_ready));
         if self.evacuation_active {
             if write_budget != 0 {
-                pool.ensure_metadata_headroom(512)?;
                 self.io.charge(1, cost, true);
                 self.evacuation_active = !pool.fs.evacuation_step(1)?.complete;
             }
@@ -665,7 +661,6 @@ impl Scheduler {
             let repairs = progress.repair_layout.is_some() || progress.repair_original;
             let budget = if repairs { write_budget } else { read_budget };
             if budget != 0 {
-                pool.ensure_metadata_headroom(512)?;
                 self.io.charge(budget, cost, repairs);
                 let (progress, page) = pool
                     .fs
@@ -695,7 +690,6 @@ impl Scheduler {
                 && self.dedup.is_some()
                 && (self.alternate || self.tier.is_none() || !tier_ready)
             {
-                pool.ensure_metadata_headroom(512)?;
                 self.io.charge(read_budget, cost, false);
                 let (done, _) = pool
                     .fs
@@ -710,7 +704,6 @@ impl Scheduler {
                         policies: self.policy.placement.clone(),
                         paths: self.policy.paths.clone(),
                     };
-                    pool.ensure_metadata_headroom(512)?;
                     self.io.charge(1, cost, true);
                     let (done, bytes) =
                         pool.fs
@@ -859,7 +852,7 @@ mod tests {
                 path
             })
             .collect();
-        let mut pool = ManagedPool::format_block_tree(
+        let mut pool = ManagedPool::format_with_block_size(
             BackendKind::LoopBlock,
             &paths,
             2,

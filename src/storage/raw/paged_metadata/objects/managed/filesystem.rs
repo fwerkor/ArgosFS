@@ -56,30 +56,6 @@ impl InodeUpdate {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(in crate::storage::raw::paged_metadata::objects) struct MetadataReclaim {
-    pub epoch: u64,
-    pub old: Vec<DataRegion>,
-    pub new: Vec<DataRegion>,
-}
-impl MetadataReclaim {
-    pub fn validate(&self) -> Result<()> {
-        if self.epoch == 0
-            || self.old.is_empty()
-            || self.old.len() != self.new.len()
-            || self.old.iter().zip(&self.new).any(|(a, b)| {
-                a.validate_geometry().is_err()
-                    || b.validate_geometry().is_err()
-                    || !b.contains_region(a)
-            })
-            || self.old == self.new
-        {
-            return Err(corrupt("invalid metadata reclaim intent"));
-        }
-        Ok(())
-    }
-}
-
 /// Persisted device observations belong to a physical member incarnation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct MemberObservation {
@@ -323,8 +299,24 @@ impl ManagedFilesystem {
         arenas: Vec<super::super::super::Arena>,
         regions: Vec<DataRegion>,
     ) -> Result<Self> {
+        let ids: Vec<String> = devices.iter().map(|(id, _)| id.clone()).collect();
         let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
-        let mut fs = Self::initialize(TypedMetadata::format(backend, pool, arenas)?, regions)?;
+        let n = ids.len().max(1);
+        let m = n / 2;
+        let layout = super::super::super::block_tree::ptr::BlockWriteLayout {
+            k: n - m,
+            m,
+            devices: ids,
+            compression: crate::types::Compression::Lz4,
+            compression_level: 0,
+            digest_alg: super::super::super::block_tree::ptr::BlockDigestAlg::Blake3,
+            key_epoch: 0,
+            key: None,
+        };
+        let mut fs = Self::initialize(
+            TypedMetadata::format(backend, pool, arenas, layout)?,
+            regions,
+        )?;
         fs.leased = true;
         fs.inner
             .graph
@@ -337,8 +329,21 @@ impl ManagedFilesystem {
         pool: [u8; 16],
         arenas: Vec<super::super::super::Arena>,
     ) -> Result<Self> {
+        let ids: Vec<String> = devices.iter().map(|(id, _)| id.clone()).collect();
         let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
-        let mut fs = Self::open(TypedMetadata::open(backend, pool, arenas)?)?;
+        let n = ids.len().max(1);
+        let m = n / 2;
+        let layout = super::super::super::block_tree::ptr::BlockWriteLayout {
+            k: n - m,
+            m,
+            devices: ids,
+            compression: crate::types::Compression::Lz4,
+            compression_level: 0,
+            digest_alg: super::super::super::block_tree::ptr::BlockDigestAlg::Blake3,
+            key_epoch: 0,
+            key: None,
+        };
+        let mut fs = Self::open(TypedMetadata::open(backend, pool, arenas, 0, layout)?)?;
         fs.leased = true;
         fs.inner
             .graph
@@ -354,8 +359,21 @@ impl ManagedFilesystem {
         pool: [u8; 16],
         arenas: Vec<super::super::super::Arena>,
     ) -> Result<Self> {
+        let ids: Vec<String> = devices.iter().map(|(id, _)| id.clone()).collect();
         let backend = Arc::new(FileBlockBackend::open_loop_exclusive(devices)?);
-        let mut fs = Self::open_degraded(TypedMetadata::open(backend, pool, arenas)?)?;
+        let n = ids.len().max(1);
+        let m = n / 2;
+        let layout = super::super::super::block_tree::ptr::BlockWriteLayout {
+            k: n - m,
+            m,
+            devices: ids,
+            compression: crate::types::Compression::Lz4,
+            compression_level: 0,
+            digest_alg: super::super::super::block_tree::ptr::BlockDigestAlg::Blake3,
+            key_epoch: 0,
+            key: None,
+        };
+        let mut fs = Self::open_degraded(TypedMetadata::open(backend, pool, arenas, 0, layout)?)?;
         fs.leased = true;
         fs.inner
             .graph
@@ -576,303 +594,12 @@ impl ManagedFilesystem {
     pub(in crate::storage::raw) fn data_regions(&self) -> Vec<DataRegion> {
         self.inner.regions.values().cloned().collect()
     }
-    fn segment_reservation_key() -> TypedKey {
-        key(LIFECYCLE, b"segment-reservation/v1")
-    }
-    pub(in crate::storage::raw) fn valid_pending_segment_reservation(
-        &self,
-        previous: &[DataRegion],
-    ) -> Result<bool> {
-        let pending: Option<(Vec<DataRegion>, Vec<DataRegion>)> =
-            read(&self.inner.graph.tree, Self::segment_reservation_key())?;
-        Ok(pending.is_some_and(|(old, new)| old == previous && new == self.data_regions()))
-    }
-    /// Exact physical intervals of a durable, not yet published extension.
-    /// Recovery republishes these instead of re-deriving them from the tail.
-    pub(in crate::storage::raw) fn pending_segment_intervals(
-        &self,
-        previous: &[DataRegion],
-    ) -> Result<Option<Vec<(String, u64, u64)>>> {
-        let pending: Option<(Vec<DataRegion>, Vec<DataRegion>)> =
-            read(&self.inner.graph.tree, Self::segment_reservation_key())?;
-        let Some((old, new)) =
-            pending.filter(|(old, new)| old == previous && new == &self.data_regions())
-        else {
-            return Ok(None);
-        };
-        let mut intervals = Vec::with_capacity(new.len());
-        for (short, full) in old.iter().zip(&new) {
-            if short.disk_id != full.disk_id || !short.contains_region(full) {
-                return Err(corrupt("invalid pending metadata extension"));
-            }
-            // The reserved range is the set difference `old \ new`. Exactly
-            // one contiguous interval may be pending per member.
-            let mut removed = Vec::new();
-            for (start, end) in short.spans() {
-                let mut cursor = start;
-                for (a, b) in full.spans().filter(|(a, b)| *a < end && start < *b) {
-                    if cursor < a {
-                        removed.push((cursor, a));
-                    }
-                    cursor = cursor.max(b);
-                }
-                if cursor < end {
-                    removed.push((cursor, end));
-                }
-            }
-            let [(start, end)] = removed.as_slice() else {
-                return Err(corrupt("pending extension is not one interval"));
-            };
-            if end <= start {
-                return Err(corrupt("empty pending extension interval"));
-            }
-            intervals.push((full.disk_id.clone(), *start, end - start));
-        }
-        Ok(Some(intervals))
-    }
-    fn segment_reclaim_key() -> TypedKey {
-        key(LIFECYCLE, b"segment-reclaim/v1")
-    }
-    pub(in crate::storage::raw) fn highest_referenced_pages(
-        &self,
-    ) -> Result<BTreeMap<String, u64>> {
-        self.inner.graph.tree.highest_referenced_pages()
-    }
-    pub(in crate::storage::raw) fn prepare_segment_reclaim(
-        &mut self,
-        epoch: u64,
-        new: &[DataRegion],
-    ) -> Result<()> {
-        if !self.leased || self.inner.degraded {
-            return Err(invalid("reclaim requires a complete exclusive pool"));
-        }
-        let intent = MetadataReclaim {
-            epoch,
-            old: self.data_regions(),
-            new: new.to_vec(),
-        };
-        intent.validate()?;
-        let mut tx = self.edit()?;
-        tx.put(Self::segment_reclaim_key(), &intent)?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
-        self.sync()
-    }
-    pub(in crate::storage::raw) fn valid_pending_segment_reclaim(
-        &self,
-        epoch: u64,
-        regions: &[DataRegion],
-    ) -> Result<bool> {
-        let pending: Option<MetadataReclaim> =
-            read(&self.inner.graph.tree, Self::segment_reclaim_key())?;
-        if let Some(p) = pending {
-            p.validate()?;
-            Ok(p.epoch == epoch && p.old == self.data_regions() && p.new == regions)
-        } else {
-            Ok(false)
-        }
-    }
-    /// Call only after the shorter mapping is durably certified. Until
-    /// this commit the released range is not visible to data allocation.
-    pub(in crate::storage::raw) fn complete_segment_reclaim(
-        &mut self,
-        epoch: u64,
-        regions: &[DataRegion],
-    ) -> Result<()> {
-        if !self.valid_pending_segment_reclaim(epoch, regions)? || self.inner.degraded {
-            return Err(invalid("no certified complete reclaim intent"));
-        }
-        let old = self.data_regions();
-        let mut tx = self.edit()?;
-        for (a, b) in old.iter().zip(regions) {
-            free::grow_region(&mut tx, a, b)?;
-        }
-        tx.remove(Self::segment_reclaim_key());
-        tx.remove(Self::segment_reservation_key());
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
-        self.inner.regions = regions
-            .iter()
-            .map(|r| (r.disk_id.clone(), r.clone()))
-            .collect();
-        self.sync()
-    }
-    #[cfg(test)]
-    pub(in crate::storage::raw) fn reserve_segment_tail(
-        &mut self,
-        regions: &[DataRegion],
-    ) -> Result<()> {
-        if !self.leased || self.inner.degraded {
-            return Err(invalid("segment reservation requires complete pool"));
-        }
-        let old = self.data_regions();
-        if old == regions {
-            return Ok(());
-        }
-        if old.len() != regions.len() {
-            return Err(invalid("segment region count mismatch"));
-        }
-        let mut tx = self.edit()?;
-        for (a, b) in old.iter().zip(regions) {
-            if a.disk_id != b.disk_id
-                || a.start != b.start
-                || a.block_size != b.block_size
-                || a.additional != b.additional
-            {
-                return Err(invalid("invalid segment region"));
-            }
-            free::shrink_tail(&mut tx, a, b.end)?;
-        }
-        tx.remove(Self::segment_reclaim_key());
-        tx.put(Self::segment_reservation_key(), &(old, regions))?;
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
-        self.inner.regions = regions
-            .iter()
-            .map(|r| (r.disk_id.clone(), r.clone()))
-            .collect();
-        Ok(())
-    }
-    /// Pick one aligned free interval per member for a metadata extension of
-    /// `bytes`. Prefer the tail adjacent to the current data end so the usual
-    /// case stays a simple downward truncation; otherwise take the largest
-    /// free run fully below the data end and clip it to `bytes`. Returns
-    /// `(start, length)` per member, all of exactly `bytes` unless a member
-    /// cannot provide it.
-    pub(in crate::storage::raw) fn plan_metadata_intervals(
-        &self,
-        bytes: u64,
-    ) -> Result<BTreeMap<String, (u64, u64)>> {
-        let mut planned = BTreeMap::new();
-        let tails = self.minimum_free_data_tail()?;
-        let runs = if tails < bytes {
-            Some(self.largest_free_run_below(u64::MAX)?)
-        } else {
-            None
-        };
-        for region in self.inner.regions.values() {
-            let top = region.data_end();
-            let choice = match (&runs, tails >= bytes) {
-                (_, true) => (top - bytes, bytes),
-                (Some(runs), false) => {
-                    let (offset, length) = runs[&region.disk_id];
-                    (offset + length - bytes.min(length), bytes.min(length))
-                }
-                (None, false) => (0, 0),
-            };
-            planned.insert(region.disk_id.clone(), choice);
-        }
-        Ok(planned)
-    }
-
-    /// Reserve one aligned free interval per member and return the new
-    /// geometry. Each member may reserve a different physical range, so this
-    /// is what makes non-contiguous metadata growth possible.
-    pub(in crate::storage::raw) fn reserve_metadata_intervals(
-        &mut self,
-        planned: &BTreeMap<String, (u64, u64)>,
-    ) -> Result<Vec<DataRegion>> {
-        if !self.leased || self.inner.degraded {
-            return Err(invalid("metadata reserve requires complete pool"));
-        }
-        let mut tx = self.edit()?;
-        let mut next = Vec::with_capacity(self.inner.regions.len());
-        for region in self.inner.regions.values() {
-            let (start, length) = planned
-                .get(&region.disk_id)
-                .copied()
-                .ok_or_else(|| invalid("missing planned metadata interval"))?;
-            if length == 0 {
-                return Err(invalid("empty planned metadata interval"));
-            }
-            next.push(free::reserve_tail_interval(&mut tx, region, start, length)?);
-        }
-        next.sort_by(|a, b| a.disk_id.cmp(&b.disk_id));
-        tx.put(
-            Self::segment_reservation_key(),
-            &(self.data_regions(), next.clone()),
-        )?;
-        tx.remove(Self::segment_reclaim_key());
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
-        self.inner.regions = next
-            .iter()
-            .map(|r| (r.disk_id.clone(), r.clone()))
-            .collect();
-        Ok(next)
-    }
-
-    /// Apply a pure capacity reduction to the live data geometry. Slot
-    /// replacement can need one more vote reservation on the next epoch's
-    /// parity slot; that only removes free data ranges, so it does not need
-    /// the disjoint metadata-bank staging used for add/remove reshape.
-    pub(in crate::storage::raw) fn shorten_data_regions(
-        &mut self,
-        regions: &[DataRegion],
-    ) -> Result<()> {
-        if !self.leased || self.inner.degraded {
-            return Err(invalid(
-                "data geometry change requires a complete exclusive pool",
-            ));
-        }
-        let old = self.data_regions();
-        if old == regions {
-            return Ok(());
-        }
-        if old.len() != regions.len() {
-            return Err(invalid("data geometry member count mismatch"));
-        }
-        let mut tx = self.edit()?;
-        for (before, after) in old.iter().zip(regions) {
-            if before == after {
-                continue;
-            }
-            if !after.contains_region(before) {
-                return Err(invalid(
-                    "slot replacement may only reserve free data capacity",
-                ));
-            }
-            free::transition_region(&mut tx, before, after)?;
-        }
-        let changes = tx.finish()?;
-        self.inner.graph.tree.commit(&changes)?;
-        self.inner.regions = regions
-            .iter()
-            .map(|region| (region.disk_id.clone(), region.clone()))
-            .collect();
-        self.sync()
-    }
-
-    pub(in crate::storage::raw) fn stage_configuration(
-        &mut self,
-        arenas: Vec<super::super::super::Arena>,
-        regions: &[DataRegion],
-        union: Option<Arc<dyn StorageBackend>>,
-    ) -> Result<Self> {
-        self.stage_configuration_inner(arenas, regions, union, false)
-    }
     pub(in crate::storage::raw) fn rebuild_missing_member(
         &self,
         disk: &str,
         destination: &dyn StorageBackend,
     ) -> Result<ReplacementReport> {
         self.inner.rebuild_missing_member(disk, destination)
-    }
-    pub(in crate::storage::raw) fn rebuild_replica_metadata(
-        &self,
-        target_disk: &str,
-        target_arena: super::super::super::Arena,
-        source_disk: Option<&str>,
-        source_backend: &dyn StorageBackend,
-        target_backend: &dyn StorageBackend,
-    ) -> Result<super::super::super::CommitIo> {
-        self.inner.graph.tree.rebuild_replica(
-            target_disk,
-            target_arena,
-            source_disk,
-            source_backend,
-            target_backend,
-        )
     }
     pub(in crate::storage::raw) fn copy_member_shards(
         &self,
@@ -959,14 +686,6 @@ impl ManagedFilesystem {
     ) -> Result<Option<super::super::super::SnapshotInfo>> {
         self.inner.graph.tree.snapshot_info(name)
     }
-    pub(in crate::storage::raw) fn stage_replacement(
-        &mut self,
-        arenas: Vec<super::super::super::Arena>,
-        regions: &[DataRegion],
-        union: Arc<dyn StorageBackend>,
-    ) -> Result<Self> {
-        self.stage_configuration_inner(arenas, regions, Some(union), true)
-    }
     pub(in crate::storage::raw) fn metadata_identity(&self) -> (u64, [u8; 32]) {
         (
             self.inner.graph.tree.txid(),
@@ -974,8 +693,7 @@ impl ManagedFilesystem {
         )
     }
     /// Membership and erasure-layout changes can invalidate a maintenance
-    /// cursor's selected devices. Metadata-bank relocation alone cannot:
-    /// it preserves object IDs, physical payload extents and cursor records.
+    /// cursor's selected devices.
     pub(in crate::storage::raw) fn check_layout_transition(&self) -> Result<()> {
         if self.scrub_progress()?.is_some_and(|p| !p.complete) {
             return Err(ArgosError::Conflict(
@@ -989,367 +707,12 @@ impl ManagedFilesystem {
         }
         Ok(())
     }
-
-    fn stage_configuration_inner(
-        &mut self,
-        arenas: Vec<super::super::super::Arena>,
-        regions: &[DataRegion],
-        union: Option<Arc<dyn StorageBackend>>,
-        replacing: bool,
-    ) -> Result<Self> {
-        if !self.leased || self.inner.degraded != replacing {
-            return Err(invalid("arena switch requires a complete exclusive pool"));
-        }
-        self.sync()?;
-        self.audit()?;
-        let topology = union.is_some();
-        let next_ids = regions
-            .iter()
-            .map(|r| r.disk_id.as_str())
-            .collect::<BTreeSet<_>>();
-        if replacing || next_ids != self.inner.regions.keys().map(String::as_str).collect() {
-            self.check_layout_transition()?;
-        }
-        let old_regions = self.inner.regions.clone();
-        let adjust = |tx: &mut edit::Edit<'_>| -> Result<()> {
-            for old in old_regions
-                .values()
-                .filter(|old| !next_ids.contains(old.disk_id.as_str()))
-            {
-                free::remove_region(tx, old)?;
-            }
-            for region in regions {
-                if let Some(old) = old_regions.get(&region.disk_id) {
-                    if old.start != region.start || old.block_size != region.block_size {
-                        return Err(invalid("invalid reserve geometry"));
-                    }
-                    free::transition_region(tx, old, region)?;
-                } else {
-                    free::add_region(tx, region)?;
-                }
-            }
-            if topology {
-                if let Some(mut records) =
-                    tx.get::<BTreeMap<String, MemberObservation>>(observations_key())?
-                {
-                    records.retain(|id, _| next_ids.contains(id.as_str()));
-                    tx.put(observations_key(), &records)?;
-                }
-                tx.remove(Self::segment_reservation_key());
-                tx.remove(Self::segment_reclaim_key());
-            }
-            if topology
-                && tx
-                    .get::<EvacuationProgress>(evacuation_key())?
-                    .is_some_and(|p| !next_ids.contains(p.disk.as_str()))
-            {
-                tx.remove(evacuation_key());
-            }
-            Ok(())
-        };
-        // Prove all target data geometry and removed-member ownership before
-        // any staging writes. All old roots and free indexes remain intact.
-        for old in old_regions
-            .values()
-            .filter(|old| !next_ids.contains(old.disk_id.as_str()))
-        {
-            if self.inner.graph.has_data_on_disk(&old.disk_id)? {
-                return Err(invalid("member still owns current or retired data"));
-            }
-        }
-        let mut check = self.edit()?;
-        adjust(&mut check)?;
-        drop(check);
-        let source = &mut self.inner.graph.tree;
-        if let Some(union) = union {
-            source.backend = union;
-        }
-        let backend = source.backend.clone();
-        for arena in &arenas {
-            let region = regions
-                .iter()
-                .find(|r| r.disk_id == arena.disk_id)
-                .ok_or_else(|| invalid("missing staged data region"))?;
-            if region.spans().any(|(start, end)| {
-                start < arena.offset.saturating_add(arena.length) && arena.offset < end
-            }) {
-                return Err(invalid("staged metadata overlaps new data geometry"));
-            }
-            if source.members.iter().any(|m| {
-                m.arena.disk_id == arena.disk_id
-                    && arena.offset < m.arena.offset.saturating_add(m.arena.length)
-                    && m.arena.offset < arena.offset.saturating_add(arena.length)
-            }) {
-                return Err(invalid("staging metadata overlaps active metadata"));
-            }
-        }
-        for arena in &arenas {
-            backend.write_at(&arena.disk_id, arena.offset, &[0; 4096 * 4])?;
-            backend.flush_device(&arena.disk_id)?;
-        }
-        let mut target = TypedMetadata::format(backend, source.pool, arenas)?;
-        target.transfer_from(source)?;
-        target.confirm_all(target.configured_members)?;
-        let mut tx = edit::Edit::new(&target)?;
-        adjust(&mut tx)?;
-        let changes = tx.finish()?;
-        target.commit(&changes)?;
-        target.confirm_all(target.configured_members)?;
-        let mut next = Self::open_leased(target, false)?;
-        next.inner.keys = std::mem::take(&mut self.inner.keys);
-        next.audit()?;
-        // Staging uses synchronous, uncached verification. Once certified,
-        // carry the source handle's runtime policy into the new engine.
-        // A mounted topology change must not silently turn every subsequent
-        // small-file operation into a synchronous replicated commit. Never
-        // copy cached records or pending edits across physical generations.
-        next.set_metadata_cache_budget(self.inner.graph.tree.point_budget);
-        next.set_write_verification(self.write_verification());
-        next.set_deferred_metadata(self.deferred_metadata())?;
-        next.set_runtime_metadata_cache(self.inner.graph.tree.runtime_cache);
-        // Keep the mounted counters continuous across a staged topology
-        // change. The new handle otherwise starts a fresh, empty metric set.
-        next.inner.metrics = self.inner.metrics.clone();
-        next.inner
-            .graph
-            .tree
-            .set_metrics(next.inner.metrics.clone());
-        Ok(next)
-    }
-    /// Stage the certified logical graph into a fresh EC arena whose physical
-    /// shard banks are disjoint from the live one but whose logical arena
-    /// identity overlaps it. Used by EC topology changes and arena growth.
-    pub(in crate::storage::raw) fn stage_configuration_disjoint(
-        &mut self,
-        arenas: Vec<super::super::super::Arena>,
-        regions: &[DataRegion],
-        target_backend: Arc<dyn StorageBackend>,
-    ) -> Result<Self> {
-        if !self.leased || self.inner.degraded {
-            return Err(invalid("arena switch requires a complete exclusive pool"));
-        }
-        self.sync()?;
-        self.audit()?;
-        let next_ids = regions
-            .iter()
-            .map(|r| r.disk_id.as_str())
-            .collect::<BTreeSet<_>>();
-        if next_ids != self.inner.regions.keys().map(String::as_str).collect() {
-            self.check_layout_transition()?;
-        }
-        let old_regions = self.inner.regions.clone();
-        let adjust = |tx: &mut edit::Edit<'_>| -> Result<()> {
-            for old in old_regions
-                .values()
-                .filter(|old| !next_ids.contains(old.disk_id.as_str()))
-            {
-                free::remove_region(tx, old)?;
-            }
-            for region in regions {
-                if let Some(old) = old_regions.get(&region.disk_id) {
-                    if old.start != region.start || old.block_size != region.block_size {
-                        return Err(invalid("invalid reserve geometry"));
-                    }
-                    free::transition_region(tx, old, region)?;
-                } else {
-                    free::add_region(tx, region)?;
-                }
-            }
-            if let Some(mut records) =
-                tx.get::<BTreeMap<String, MemberObservation>>(observations_key())?
-            {
-                records.retain(|id, _| next_ids.contains(id.as_str()));
-                tx.put(observations_key(), &records)?;
-            }
-            tx.remove(Self::segment_reservation_key());
-            tx.remove(Self::segment_reclaim_key());
-            if tx
-                .get::<EvacuationProgress>(evacuation_key())?
-                .is_some_and(|p| !next_ids.contains(p.disk.as_str()))
-            {
-                tx.remove(evacuation_key());
-            }
-            Ok(())
-        };
-        for old in old_regions
-            .values()
-            .filter(|old| !next_ids.contains(old.disk_id.as_str()))
-        {
-            if self.inner.graph.has_data_on_disk(&old.disk_id)? {
-                return Err(invalid("member still owns current or retired data"));
-            }
-        }
-        let mut check = self.edit()?;
-        adjust(&mut check)?;
-        drop(check);
-        let source = &mut self.inner.graph.tree;
-        let pool = source.pool;
-        for arena in &arenas {
-            target_backend.write_at(&arena.disk_id, arena.offset, &[0; 4096 * 4])?;
-            target_backend.flush_device(&arena.disk_id)?;
-        }
-        let mut target = TypedMetadata::format(target_backend, pool, arenas)?;
-        target.transfer_from_disjoint(source)?;
-        target.confirm_all(target.configured_members)?;
-        let mut tx = edit::Edit::new(&target)?;
-        adjust(&mut tx)?;
-        let changes = tx.finish()?;
-        target.commit(&changes)?;
-        target.confirm_all(target.configured_members)?;
-        let mut next = Self::open_leased(target, false)?;
-        next.inner.keys = std::mem::take(&mut self.inner.keys);
-        next.audit()?;
-        next.set_metadata_cache_budget(self.inner.graph.tree.point_budget);
-        next.set_write_verification(self.write_verification());
-        next.set_deferred_metadata(self.deferred_metadata())?;
-        next.set_runtime_metadata_cache(self.inner.graph.tree.runtime_cache);
-        next.inner.metrics = self.inner.metrics.clone();
-        next.inner
-            .graph
-            .tree
-            .set_metrics(next.inner.metrics.clone());
-        Ok(next)
-    }
-    /// Stage a configuration change over an already copied EC arena. The
-    /// caller has copied the source logical blocks into a fresh target bank
-    /// and verified that the logical arena length is unchanged, so only the
-    /// data-region/vote geometry needs a new root.
-    pub(in crate::storage::raw) fn stage_configuration_copied(
-        &mut self,
-        arenas: Vec<super::super::super::Arena>,
-        regions: &[DataRegion],
-        target_backend: Arc<dyn StorageBackend>,
-    ) -> Result<Self> {
-        if !self.leased || self.inner.degraded {
-            return Err(invalid("arena switch requires a complete exclusive pool"));
-        }
-        self.sync()?;
-        self.audit()?;
-        let next_ids = regions
-            .iter()
-            .map(|r| r.disk_id.as_str())
-            .collect::<BTreeSet<_>>();
-        if next_ids != self.inner.regions.keys().map(String::as_str).collect() {
-            self.check_layout_transition()?;
-        }
-        let old_regions = self.inner.regions.clone();
-        let adjust = |tx: &mut edit::Edit<'_>| -> Result<()> {
-            for old in old_regions
-                .values()
-                .filter(|old| !next_ids.contains(old.disk_id.as_str()))
-            {
-                free::remove_region(tx, old)?;
-            }
-            for region in regions {
-                if let Some(old) = old_regions.get(&region.disk_id) {
-                    if old.start != region.start || old.block_size != region.block_size {
-                        return Err(invalid("invalid reserve geometry"));
-                    }
-                    free::transition_region(tx, old, region)?;
-                } else {
-                    free::add_region(tx, region)?;
-                }
-            }
-            if let Some(mut records) =
-                tx.get::<BTreeMap<String, MemberObservation>>(observations_key())?
-            {
-                records.retain(|id, _| next_ids.contains(id.as_str()));
-                tx.put(observations_key(), &records)?;
-            }
-            tx.remove(Self::segment_reservation_key());
-            tx.remove(Self::segment_reclaim_key());
-            if tx
-                .get::<EvacuationProgress>(evacuation_key())?
-                .is_some_and(|p| !next_ids.contains(p.disk.as_str()))
-            {
-                tx.remove(evacuation_key());
-            }
-            Ok(())
-        };
-        for old in old_regions
-            .values()
-            .filter(|old| !next_ids.contains(old.disk_id.as_str()))
-        {
-            if self.inner.graph.has_data_on_disk(&old.disk_id)? {
-                return Err(invalid("member still owns current or retired data"));
-            }
-        }
-        let mut check = self.edit()?;
-        adjust(&mut check)?;
-        drop(check);
-        let source = &mut self.inner.graph.tree;
-        let pool = source.pool;
-        let mut target = TypedMetadata::open(target_backend, pool, arenas)?;
-        target.confirm_all(target.configured_members)?;
-        let mut tx = edit::Edit::new(&target)?;
-        adjust(&mut tx)?;
-        let changes = tx.finish()?;
-        target.commit(&changes)?;
-        target.confirm_all(target.configured_members)?;
-        let mut next = Self::open_leased(target, false)?;
-        next.inner.keys = std::mem::take(&mut self.inner.keys);
-        next.audit()?;
-        next.set_metadata_cache_budget(self.inner.graph.tree.point_budget);
-        next.set_write_verification(self.write_verification());
-        next.set_deferred_metadata(self.deferred_metadata())?;
-        next.set_runtime_metadata_cache(self.inner.graph.tree.runtime_cache);
-        next.inner.metrics = self.inner.metrics.clone();
-        next.inner
-            .graph
-            .tree
-            .set_metrics(next.inner.metrics.clone());
-        Ok(next)
-    }
-    pub(in crate::storage::raw) fn replace_claimed_backend(
-        &mut self,
-        backend: Arc<dyn StorageBackend>,
-    ) {
-        self.inner.graph.tree.backend = backend;
-    }
+    #[cfg(test)]
     pub(in crate::storage::raw) fn metadata_backend(&self) -> Arc<dyn StorageBackend> {
         self.inner.graph.tree.backend.clone()
     }
     pub(in crate::storage::raw) fn set_available_members(&mut self, members: BTreeSet<String>) {
         self.inner.available_members = members;
-    }
-
-    pub fn minimum_backed_free_pages(&self) -> Result<Option<u64>> {
-        self.inner.graph.tree.minimum_backed_free_pages()
-    }
-    pub(in crate::storage::raw) fn minimum_growth_free_pages(&self) -> Result<Option<u64>> {
-        self.inner.graph.tree.minimum_growth_free_pages()
-    }
-    pub(in crate::storage::raw) fn minimum_free_data_tail(&self) -> Result<u64> {
-        let tx = self.edit()?;
-        let mut min = u64::MAX;
-        for region in self.inner.regions.values() {
-            let tail = free::free_tail(&tx, region)?;
-            // Keep at least one data page in each member.
-            min = min
-                .min(tail)
-                .min(region.end - region.start - region.block_size);
-        }
-        Ok(min)
-    }
-
-    /// Largest free data interval on each member that ends at or below
-    /// `limit`, with its exact start. Non-contiguous metadata growth uses
-    /// this instead of only accepting the tail adjacent to the data end.
-    pub(in crate::storage::raw) fn largest_free_run_below(
-        &self,
-        limit: u64,
-    ) -> Result<BTreeMap<String, (u64, u64)>> {
-        let tx = self.edit()?;
-        self.inner
-            .regions
-            .values()
-            .map(|region| {
-                Ok((
-                    region.disk_id.clone(),
-                    free::largest_run_below(&tx, region, limit)?,
-                ))
-            })
-            .collect()
     }
     pub(crate) fn member_observations(&self) -> Result<BTreeMap<String, MemberObservation>> {
         let records: BTreeMap<String, MemberObservation> =
@@ -2709,7 +2072,7 @@ impl ManagedFilesystem {
         if writes.is_empty() {
             return Ok(());
         }
-        if self.inner.degraded && self.inner.graph.tree.is_block_tree() {
+        if self.inner.degraded {
             self.inner.set_metadata_write_layout(layout)?;
         }
         if writes.len() > Self::MAX_COMPOUND_WRITES

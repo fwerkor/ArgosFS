@@ -127,6 +127,7 @@ pub struct BlockTree {
     write_layout: BlockWriteLayout,
     keys: BTreeMap<u64, [u8; 32]>,
     cache: Mutex<NodeCache>,
+    reclaim_data_extents: bool,
     fenced: bool,
     readonly: Option<String>,
 }
@@ -167,6 +168,7 @@ impl BlockTree {
             write_layout,
             keys: BTreeMap::new(),
             cache: Mutex::new(NodeCache::default()),
+            reclaim_data_extents: true,
             fenced: false,
             readonly: None,
         })
@@ -226,6 +228,7 @@ impl BlockTree {
             write_layout,
             keys: BTreeMap::new(),
             cache: Mutex::new(NodeCache::default()),
+            reclaim_data_extents: true,
             fenced: false,
             readonly,
         };
@@ -261,6 +264,10 @@ impl BlockTree {
 
     pub fn present_members(&self) -> usize {
         self.members.len()
+    }
+
+    pub(crate) fn arenas(&self) -> Vec<Arena> {
+        self.members.iter().map(|m| m.arena.clone()).collect()
     }
 
     pub fn epoch(&self) -> u64 {
@@ -299,6 +306,10 @@ impl BlockTree {
 
     pub fn set_metadata_key(&mut self, epoch: u64, key: [u8; 32]) {
         self.keys.insert(epoch, key);
+    }
+
+    pub(crate) fn set_reclaim_data_extents(&mut self, enabled: bool) {
+        self.reclaim_data_extents = enabled;
     }
 
     pub fn clear_cache(&self) {
@@ -1174,7 +1185,7 @@ impl BlockTree {
         } else {
             Vec::new()
         };
-        let reclaim_data = if can_reclaim && reclaim_budget > 0 {
+        let reclaim_data = if can_reclaim && reclaim_budget > 0 && self.reclaim_data_extents {
             self.eligible_retired_data_extents(
                 oldest_retained,
                 reclaim_budget.min(256),

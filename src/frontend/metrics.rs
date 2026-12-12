@@ -302,14 +302,6 @@ pub(crate) fn render_managed(fs: &ManagedFilesystem, include_tiers: bool) -> Res
         u8::from(fs.active_key_epoch()?.is_some()) as f64,
         &[],
     );
-    if let Some(pages) = fs.minimum_backed_free_pages()? {
-        emitter.metric(
-            "argosfs_metadata_free_pages",
-            "Minimum backed free metadata pages across members",
-            pages as f64,
-            &[],
-        );
-    }
     let replicas = fs.metadata_replica_health();
     for (name, count) in [
         ("configured", replicas.configured),

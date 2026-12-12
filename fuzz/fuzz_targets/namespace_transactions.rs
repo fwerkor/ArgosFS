@@ -1,7 +1,7 @@
 #![no_main]
 mod tree_fixture;
 use argosfs::storage::raw::paged_metadata::{
-    objects::{DataRegion, ManagedFilesystem, NamespaceKind},
+    objects::{ManagedFilesystem, NamespaceKind},
     TypedMetadata,
 };
 use libfuzzer_sys::fuzz_target;
@@ -10,22 +10,10 @@ use tree_fixture::Memory;
 
 fuzz_target!(|data: &[u8]| {
     let io = Memory::new();
-    // Reserve a metadata prefix and a separate data region in each member.
-    let mut arenas = Memory::arenas();
-    for a in &mut arenas {
-        a.length /= 2;
-    }
-    let regions = arenas
-        .iter()
-        .map(|a| DataRegion {
-            disk_id: a.disk_id.clone(),
-            start: a.length,
-            end: a.length * 2,
-            block_size: 4096,
-            additional: Vec::new(),
-        })
-        .collect();
-    let tree = TypedMetadata::format(io.clone(), [19; 16], arenas.clone()).unwrap();
+    let arenas = Memory::arenas();
+    let regions = Memory::regions();
+    let tree = TypedMetadata::format(io.clone(), [19; 16], arenas.clone(), Memory::write_layout())
+        .unwrap();
     let mut fs = ManagedFilesystem::initialize(tree, regions).unwrap();
     let mut oracle = BTreeSet::new();
     for &op in data.iter().take(24) {
@@ -48,7 +36,10 @@ fuzz_target!(|data: &[u8]| {
     let txid = fs.txid();
     fs.audit().unwrap();
     drop(fs);
-    let fs = ManagedFilesystem::open(TypedMetadata::open(io, [19; 16], arenas).unwrap()).unwrap();
+    let fs = ManagedFilesystem::open(
+        TypedMetadata::open(io, [19; 16], arenas, 0, Memory::write_layout()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(fs.txid(), txid);
     let (entries, more) = fs.readdir("live", 1, None, 32).unwrap();
     assert!(!more);

@@ -223,8 +223,6 @@ pub(super) fn mkfs(
     compression: Compression,
     compression_level: i32,
     block_size: u64,
-    ec_metadata: bool,
-    arena_size: Option<u64>,
     strict_durability: bool,
 ) -> Result<()> {
     let kind = storage.backend;
@@ -256,15 +254,13 @@ pub(super) fn mkfs(
     } else if image_size.is_some() {
         bail!("--image-size is only valid for loop images");
     }
-    let mut pool = ManagedPool::format_with_block_size_and_arena(
+    let mut pool = ManagedPool::format_with_block_size(
         kind,
         &paths,
         u32::try_from(k)?,
         u32::try_from(m)?,
         label,
         block_size,
-        ec_metadata,
-        arena_size,
     )?;
     pool.fs
         .set_compression_policy(compression, compression_level)?;
@@ -272,14 +268,14 @@ pub(super) fn mkfs(
     pool.fs.sync()?;
     println!(
         "{}",
-        json!({"pool_uuid":pool.pool_uuid,"pool_name":pool.label(),"format":"segmented","capacity":pool.fs.capacity_usage()?})
+        json!({"pool_uuid":pool.pool_uuid,"pool_name":pool.label(),"format":"block-tree","capacity":pool.fs.capacity_usage()?})
     );
     Ok(())
 }
 
 /// Format a host-directory volume. The volume stays a single movable tree:
 /// all member images live under `<root>/.argosfs/host/` and the metadata is
-/// the same segmented format a loop or raw pool uses.
+/// the same block-tree format a loop or raw pool uses.
 #[allow(clippy::too_many_arguments)] // format policy mirrors `managed mkfs`
 pub(super) fn mkfs_host(
     root: &Path,
@@ -291,8 +287,6 @@ pub(super) fn mkfs_host(
     compression_level: i32,
     force: bool,
     block_size: u64,
-    ec_metadata: bool,
-    arena_size: Option<u64>,
     strict_durability: bool,
 ) -> Result<()> {
     if !(-7..=22).contains(&compression_level) {
@@ -314,16 +308,8 @@ pub(super) fn mkfs_host(
     }
     let bytes = member_bytes.unwrap_or(8 * 1024 * 1024 * 1024);
     let paths = crate::storage::raw::managed_pool::host_member_paths(root, count, bytes)?;
-    let mut pool = ManagedPool::format_with_block_size_and_arena(
-        BackendKind::Host,
-        &paths,
-        k,
-        m,
-        "host",
-        block_size,
-        ec_metadata,
-        arena_size,
-    )?;
+    let mut pool =
+        ManagedPool::format_with_block_size(BackendKind::Host, &paths, k, m, "host", block_size)?;
     pool.fs
         .set_compression_policy(compression, compression_level)?;
     pool.fs.set_strict_durability(strict_durability)?;
@@ -333,7 +319,7 @@ pub(super) fn mkfs_host(
         json!({
             "pool_uuid": pool.pool_uuid,
             "pool_name": pool.label(),
-            "format": "segmented",
+            "format": "block-tree",
             "backend": "host",
             "members": paths,
             "capacity": pool.fs.capacity_usage()?
@@ -403,7 +389,6 @@ fn import_tree_entries(pool: &mut ManagedPool, source: &Path, parts: &[&str]) ->
         if index != 0 && index % MAINTENANCE_INTERVAL == 0 {
             pool.fs.maintenance_step()?;
         }
-        pool.ensure_metadata_headroom(512)?;
         let path = entry.path();
         if path == source {
             continue;
@@ -481,7 +466,6 @@ fn import_tree_entries(pool: &mut ManagedPool, source: &Path, parts: &[&str]) ->
                 if filled == 0 {
                     break;
                 }
-                pool.ensure_metadata_headroom(512)?;
                 if buf[..filled].iter().any(|&b| b != 0) {
                     pool.fs
                         .write_at("live", id, offset, &buf[..filled], &pool.layout)?;
@@ -535,7 +519,6 @@ fn import_tree_entries(pool: &mut ManagedPool, source: &Path, parts: &[&str]) ->
         if index != 0 && index % MAINTENANCE_INTERVAL == 0 {
             pool.fs.maintenance_step()?;
         }
-        pool.ensure_metadata_headroom(512)?;
         import_attributes(pool, &path, id)?;
     }
     Ok(())
@@ -847,7 +830,7 @@ pub(super) fn add_host_member(
     let m = u32::try_from(pool.layout.parity_shards)?;
     // Never delete a candidate after an ambiguous publication. Recovery
     // decides whether it belongs to the certified epoch.
-    pool = pool.reconfigure(std::slice::from_ref(&pending), &[], k, m, None)?;
+    pool = pool.reconfigure(std::slice::from_ref(&pending), &[], k, m)?;
     let new = pool
         .available
         .iter()
@@ -893,7 +876,6 @@ pub(super) fn remove_host_member(root: &Path, disk: &str) -> Result<u64> {
         &[disk.to_owned()],
         u32::try_from(layout.data_shards)?,
         u32::try_from(layout.parity_shards)?,
-        None,
     )?;
     // Retain the detached physical image. Do not destroy user data, even if
     // the administrator supplied an external directory. The epoch no longer
@@ -916,7 +898,6 @@ pub(super) fn put(pool: &mut ManagedPool, local: &Path, path: &str) -> Result<()
         bail!("put requires a regular local file");
     }
     let (parent, name) = pool.fs.resolve_parent("live", path.as_bytes())?;
-    pool.ensure_metadata_headroom(512)?;
     let id = match pool.fs.lookup("live", parent, name)? {
         Some(_) => pool.fs.resolve_path("live", path.as_bytes(), true)?,
         None => pool.fs.create(
@@ -942,7 +923,6 @@ pub(super) fn put(pool: &mut ManagedPool, local: &Path, path: &str) -> Result<()
         if n == 0 {
             break;
         }
-        pool.ensure_metadata_headroom(512)?;
         pool.fs
             .write_at("live", id, offset, &buffer[..n], &pool.layout)?;
         offset = offset
@@ -1070,12 +1050,10 @@ pub(super) fn scrub(
     if !pool.fs.locked_key_epochs()?.is_empty() {
         bail!("scrub requires all registered payload keys");
     }
-    pool.ensure_metadata_headroom(512)?;
     if pool.fs.scrub_progress()?.is_none_or(|p| p.complete) {
         pool.fs.start_scrub(Some(pool.layout.clone()))?;
     }
     loop {
-        pool.ensure_metadata_headroom(512)?;
         let (progress, _) = pool.fs.scrub_step(SCRUB_OBJECTS_PER_STEP)?;
         if progress.complete {
             pool.fs.sync()?;
@@ -1110,7 +1088,6 @@ pub(super) fn reencode(pool: &mut ManagedPool, member: Option<&str>) -> Result<u
             }) {
                 continue;
             }
-            pool.ensure_metadata_headroom(512)?;
             let mut layout = pool.layout.clone();
             layout.tier = object.placement.encoding.storage_class;
             pool.fs.reencode_object(object.id, &layout)?;

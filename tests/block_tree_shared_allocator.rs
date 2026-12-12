@@ -52,10 +52,8 @@ fn block_tree_shared_allocation_basic_and_degraded_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, "bt", 5, 64);
     let mut pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 3, 2, "bt-pool", 65536)
+        ManagedPool::format_with_block_size(BackendKind::LoopBlock, &paths, 3, 2, "bt-pool", 65536)
             .unwrap();
-    assert!(pool.uses_block_tree());
-    assert!(!pool.uses_ec_metadata());
 
     // Almost 100% of every 64 MiB disk is unified DataRegion (no fixed
     // capacity/12 metadata arena or AllocationMap reserve).
@@ -100,7 +98,6 @@ fn block_tree_shared_allocation_basic_and_degraded_reopen() {
     let reversed: Vec<PathBuf> = paths.iter().rev().cloned().collect();
     let pool = ManagedPool::open(BackendKind::LoopBlock, &reversed, false).unwrap();
     assert_eq!(pool.pool_uuid, uuid);
-    assert!(pool.uses_block_tree());
     for (ino, data) in &expected {
         assert_eq!(pool.fs.read_at("live", *ino, 0, data.len()).unwrap(), *data);
     }
@@ -120,9 +117,15 @@ fn block_tree_shared_allocation_basic_and_degraded_reopen() {
 fn block_tree_snapshots_and_shared_reclamation() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, "snap", 3, 64);
-    let mut pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 2, 1, "snap-pool", 65536)
-            .unwrap();
+    let mut pool = ManagedPool::format_with_block_size(
+        BackendKind::LoopBlock,
+        &paths,
+        2,
+        1,
+        "snap-pool",
+        65536,
+    )
+    .unwrap();
 
     let ino = pool
         .fs
@@ -210,9 +213,15 @@ fn block_tree_snapshots_and_shared_reclamation() {
 fn block_tree_scrub_repairs_corrupt_metadata_and_data_shards() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, "scrub", 5, 64);
-    let mut pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 3, 2, "scrub-pool", 65536)
-            .unwrap();
+    let mut pool = ManagedPool::format_with_block_size(
+        BackendKind::LoopBlock,
+        &paths,
+        3,
+        2,
+        "scrub-pool",
+        65536,
+    )
+    .unwrap();
 
     let mut files = Vec::new();
     for i in 0..12u64 {
@@ -307,9 +316,15 @@ fn block_tree_scrub_repairs_corrupt_metadata_and_data_shards() {
 fn block_tree_slot_preserving_present_and_missing_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let mut paths = images(&dir, "rep", 5, 64);
-    let mut pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 3, 2, "rep-pool", 65536)
-            .unwrap();
+    let mut pool = ManagedPool::format_with_block_size(
+        BackendKind::LoopBlock,
+        &paths,
+        3,
+        2,
+        "rep-pool",
+        65536,
+    )
+    .unwrap();
 
     let mut files = Vec::new();
     for i in 0..10u64 {
@@ -378,9 +393,15 @@ fn block_tree_slot_preserving_present_and_missing_replacement() {
 fn block_tree_coexisting_layouts_add_reshape_evacuate_remove() {
     let dir = tempfile::tempdir().unwrap();
     let mut paths = images(&dir, "topo", 3, 64);
-    let mut pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 2, 1, "topo-pool", 65536)
-            .unwrap();
+    let mut pool = ManagedPool::format_with_block_size(
+        BackendKind::LoopBlock,
+        &paths,
+        2,
+        1,
+        "topo-pool",
+        65536,
+    )
+    .unwrap();
 
     // Write enough files across multiple directories to create multiple metadata
     // leaf blocks under initial layout 2+1.
@@ -403,7 +424,7 @@ fn block_tree_coexisting_layouts_add_reshape_evacuate_remove() {
     // 1. Add a 4th member (2+1 -> 2+2) WITHOUT rewriting existing metadata!
     let extra = blank_image(&dir, "topo-extra.img", 64);
     let mut pool = pool
-        .reconfigure(std::slice::from_ref(&extra), &[], 2, 2, None)
+        .reconfigure(std::slice::from_ref(&extra), &[], 2, 2)
         .unwrap();
     paths.push(extra);
     assert_eq!(pool.layout.data_shards, 2);
@@ -443,7 +464,7 @@ fn block_tree_coexisting_layouts_add_reshape_evacuate_remove() {
     pool.fs.metadata_delete_snapshot("pre-2plus2").unwrap();
 
     // 2. Reshape k/m (2+2 -> 3+1) without rewriting metadata!
-    let mut pool = pool.reconfigure(&[], &[], 3, 1, None).unwrap();
+    let mut pool = pool.reconfigure(&[], &[], 3, 1).unwrap();
     assert_eq!(pool.layout.data_shards, 3);
     assert_eq!(pool.layout.parity_shards, 1);
     pool.fs.audit().unwrap();
@@ -482,7 +503,7 @@ fn block_tree_coexisting_layouts_add_reshape_evacuate_remove() {
     );
 
     let pool = pool
-        .reconfigure(&[], &["disk-0000".to_string()], 2, 1, None)
+        .reconfigure(&[], &["disk-0000".to_string()], 2, 1)
         .unwrap();
     pool.fs.audit().unwrap();
     drop(pool);
@@ -504,9 +525,15 @@ fn block_tree_coexisting_layouts_add_reshape_evacuate_remove() {
 fn block_tree_degraded_writes_and_member_return() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, "deg", 5, 64);
-    let mut pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 3, 2, "deg-pool", 65536)
-            .unwrap();
+    let mut pool = ManagedPool::format_with_block_size(
+        BackendKind::LoopBlock,
+        &paths,
+        3,
+        2,
+        "deg-pool",
+        65536,
+    )
+    .unwrap();
     let ino1 = pool
         .fs
         .create("live", 1, b"before", NamespaceKind::File, 0o644, 0, 0)
@@ -597,9 +624,15 @@ fn block_tree_cli_mkfs_snapshot_scrub_audit() {
 fn block_tree_encrypted_pool_reopen_scrub_and_replace() {
     let dir = tempfile::tempdir().unwrap();
     let mut paths = images(&dir, "enc", 3, 64);
-    let mut pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 2, 1, "enc-pool", 65536)
-            .unwrap();
+    let mut pool = ManagedPool::format_with_block_size(
+        BackendKind::LoopBlock,
+        &paths,
+        2,
+        1,
+        "enc-pool",
+        65536,
+    )
+    .unwrap();
     let epoch = pool
         .fs
         .add_key_epoch("correct horse battery staple")
@@ -647,9 +680,15 @@ fn block_tree_encrypted_pool_reopen_scrub_and_replace() {
 fn block_tree_multi_level_btree_and_delete() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, "def", 3, 64);
-    let mut pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 2, 1, "def-pool", 65536)
-            .unwrap();
+    let mut pool = ManagedPool::format_with_block_size(
+        BackendKind::LoopBlock,
+        &paths,
+        2,
+        1,
+        "def-pool",
+        65536,
+    )
+    .unwrap();
 
     // Create 120 files to force multi-level B-tree branch splits across both
     // namespace and object domains.
@@ -687,9 +726,15 @@ fn block_tree_multi_level_btree_and_delete() {
 fn block_tree_grow_members_expands_shared_space() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, "grow", 3, 64);
-    let pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 2, 1, "grow-pool", 65536)
-            .unwrap();
+    let pool = ManagedPool::format_with_block_size(
+        BackendKind::LoopBlock,
+        &paths,
+        2,
+        1,
+        "grow-pool",
+        65536,
+    )
+    .unwrap();
     let cap_before = pool.fs.capacity_usage().unwrap()[0].capacity;
     drop(pool);
 
@@ -718,9 +763,15 @@ fn block_tree_grow_members_expands_shared_space() {
 fn block_tree_evacuation_preserves_view_snapshots() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, "evacsnap", 4, 64);
-    let mut pool =
-        ManagedPool::format_block_tree(BackendKind::LoopBlock, &paths, 2, 2, "evac-snap", 65536)
-            .unwrap();
+    let mut pool = ManagedPool::format_with_block_size(
+        BackendKind::LoopBlock,
+        &paths,
+        2,
+        2,
+        "evac-snap",
+        65536,
+    )
+    .unwrap();
     let ino = pool
         .fs
         .create("live", 1, b"doc", NamespaceKind::File, 0o644, 0, 0)
@@ -755,7 +806,7 @@ fn block_tree_evacuation_preserves_view_snapshots() {
     }
     assert!(pool.fs.evacuation_progress().unwrap().unwrap().complete);
     let pool = pool
-        .reconfigure(&[], &["disk-0003".to_string()], 2, 1, None)
+        .reconfigure(&[], &["disk-0003".to_string()], 2, 1)
         .unwrap();
     pool.fs.audit().unwrap();
     drop(pool);
@@ -776,7 +827,7 @@ fn block_tree_evacuation_preserves_view_snapshots() {
 fn block_tree_replace_missing_cancels_active_plain_scrub() {
     let dir = tempfile::tempdir().unwrap();
     let mut paths = images(&dir, "scrubrep", 3, 64);
-    let mut pool = ManagedPool::format_block_tree(
+    let mut pool = ManagedPool::format_with_block_size(
         BackendKind::LoopBlock,
         &paths,
         2,
@@ -832,7 +883,7 @@ fn block_tree_replace_missing_cancels_active_plain_scrub() {
 fn block_tree_bulk_delete_reclaims_all_space_in_few_commits() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, "bulkdel", 4, 64);
-    let mut pool = ManagedPool::format_block_tree(
+    let mut pool = ManagedPool::format_with_block_size(
         BackendKind::LoopBlock,
         &paths,
         2,
@@ -925,7 +976,7 @@ fn block_tree_bulk_delete_reclaims_all_space_in_few_commits() {
 fn block_tree_cli_managed_collect_drains_large_delete_and_auto_reclaims_on_write() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, "clicollect", 3, 64);
-    let mut pool = ManagedPool::format_block_tree(
+    let mut pool = ManagedPool::format_with_block_size(
         BackendKind::LoopBlock,
         &paths,
         2,

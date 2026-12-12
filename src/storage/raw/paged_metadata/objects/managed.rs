@@ -12,8 +12,8 @@ use std::time::Instant;
 
 mod codec;
 mod filesystem;
+pub(super) use filesystem::observations_key;
 pub(super) use filesystem::valid_namespace_block_size;
-pub(super) use filesystem::{observations_key, MetadataReclaim};
 pub use filesystem::{FileCreate, InodeUpdate, ManagedFilesystem};
 pub(crate) use filesystem::{MemberObservation, OnlineDedup, OnlineTier};
 mod free;
@@ -48,11 +48,6 @@ pub struct DataRegion {
 impl DataRegion {
     pub(crate) fn spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         std::iter::once((self.start, self.end)).chain(self.additional.iter().copied())
-    }
-    /// Exclusive end of the highest data span. This is the physical data end
-    /// even after a metadata interval is carved out of the middle.
-    pub(crate) fn data_end(&self) -> u64 {
-        self.additional.last().map_or(self.end, |(_, end)| *end)
     }
     pub(crate) fn validate_geometry(&self) -> Result<()> {
         if !(4096..=65536).contains(&self.block_size) || !self.block_size.is_power_of_two() {
@@ -90,55 +85,7 @@ impl DataRegion {
         i.checked_sub(1)
             .is_some_and(|i| end <= self.additional[i].1)
     }
-    /// Remove an interval from the region's own spans, splitting whichever
-    /// span contains it. Unlike `reclaim_extent` this hollows the region out;
-    /// the interval becomes reserved metadata, not data space.
-    pub(crate) fn carve_extent(&mut self, offset: u64, length: u64) -> Result<()> {
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| invalid("carved interval overflow"))?;
-        self.validate_geometry()?;
-        if offset >= end
-            || !offset.is_multiple_of(self.block_size)
-            || !end.is_multiple_of(self.block_size)
-        {
-            return Err(invalid("invalid carved interval"));
-        }
-        let mut result = Vec::with_capacity(self.additional.len() + 2);
-        let mut carved = false;
-        for (start, span_end) in self.spans() {
-            if end <= start || offset >= span_end {
-                result.push((start, span_end));
-                continue;
-            }
-            if offset < start || end > span_end {
-                return Err(invalid("carved interval crosses a data span"));
-            }
-            carved = true;
-            if start < offset {
-                result.push((start, offset));
-            }
-            if end < span_end {
-                result.push((end, span_end));
-            }
-        }
-        if !carved || result.is_empty() {
-            return Err(invalid("carved interval is not within the data region"));
-        }
-        self.start = result[0].0;
-        self.end = result[0].1;
-        self.additional = result.split_off(1);
-        self.validate_geometry()
-    }
-    pub(crate) fn contains_region(&self, other: &Self) -> bool {
-        self.disk_id == other.disk_id
-            && self.start <= other.start
-            && self.block_size == other.block_size
-            && other.spans().all(|(a, b)| self.contains(a, b))
-    }
-    /// Extend this data region over already-freed physical extents, including
-    /// extents below the current start. Used to return a reclaimed EC genesis
-    /// metadata bank to data space.
+    /// Extend this data region over newly admitted physical extents.
     pub(crate) fn grow_extents(&self, extents: &[(u64, u64)]) -> Result<Self> {
         let mut spans = self
             .spans()
@@ -167,39 +114,6 @@ impl DataRegion {
         next.additional = merged.split_off(1);
         next.validate_geometry()?;
         Ok(next)
-    }
-    pub(crate) fn reclaim_extent(&mut self, offset: u64, length: u64) -> Result<()> {
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| invalid("reclaimed interval overflow"))?;
-        self.validate_geometry()?;
-        if offset < self.start
-            || offset >= end
-            || !offset.is_multiple_of(self.block_size)
-            || !end.is_multiple_of(self.block_size)
-            || self.spans().any(|(a, b)| offset < b && a < end)
-        {
-            return Err(invalid("invalid or overlapping reclaimed interval"));
-        }
-        let mut spans = self
-            .spans()
-            .chain(std::iter::once((offset, end)))
-            .collect::<Vec<_>>();
-        spans.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (a, b) in spans {
-            if let Some(last) = merged.last_mut() {
-                if last.1 == a {
-                    last.1 = b;
-                    continue;
-                }
-            }
-            merged.push((a, b));
-        }
-        self.start = merged[0].0;
-        self.end = merged[0].1;
-        self.additional = merged.split_off(1);
-        self.validate_geometry()
     }
 }
 
@@ -244,25 +158,10 @@ fn change_free(
     tx.put(key, &usage)
 }
 
-fn is_ec_metadata_tree(tree: &TypedMetadata) -> bool {
-    tree.members.len() == 1
-        && tree.configured_members == 1
-        && tree.members[0].arena.disk_id
-            == crate::storage::raw::paged_metadata::EC_METADATA_ARENA_ID
-}
-
 fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool) -> Result<()> {
-    let ec = is_ec_metadata_tree(tree);
-    let block_tree = tree.is_block_tree();
-    let present_members = if let Some(bt) = tree.block_tree() {
-        bt.present_members()
-    } else {
-        tree.members.len()
-    };
+    let present_members = tree.block_tree().present_members();
     if (!degraded && present_members != tree.configured_members)
-        || (!ec && !block_tree && regions.len() != tree.configured_members)
-        || (block_tree && regions.len() != tree.configured_members)
-        || (ec && regions.is_empty())
+        || regions.len() != tree.configured_members
     {
         return Err(invalid(
             "managed object graph requires all configured metadata members",
@@ -280,49 +179,27 @@ fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool
         if !seen.insert(&region.disk_id) {
             return Err(invalid("invalid managed data region geometry"));
         }
-        if ec || block_tree {
-            if let Some(device) = devices.get(&region.disk_id) {
-                if device.status != DiskStatus::Online
-                    || region.spans().any(|(_, end)| end > device.capacity)
-                {
-                    return Err(invalid("invalid managed data region"));
-                }
-            } else if !degraded {
-                return Err(invalid("unavailable managed member"));
+        if let Some(device) = devices.get(&region.disk_id) {
+            let arena_overlap = tree.block_tree().arenas().into_iter().any(|arena| {
+                arena.disk_id == region.disk_id
+                    && arena
+                        .offset
+                        .checked_add(arena.length)
+                        .is_none_or(|arena_end| {
+                            region
+                                .spans()
+                                .any(|(start, end)| start < arena_end && arena.offset < end)
+                        })
+            });
+            if device.status != DiskStatus::Online
+                || arena_overlap
+                || region.spans().any(|(_, end)| end > device.capacity)
+            {
+                return Err(invalid("invalid or overlapping managed data region"));
             }
-            continue;
+        } else if !degraded {
+            return Err(invalid("unavailable managed member"));
         }
-        let arena = tree
-            .members
-            .iter()
-            .find(|m| m.arena.disk_id == region.disk_id);
-        match (arena, devices.get(&region.disk_id)) {
-            (Some(arena), Some(device)) => {
-                let arena_end = arena
-                    .arena
-                    .offset
-                    .checked_add(arena.arena.length)
-                    .ok_or_else(|| invalid("metadata arena overflow"))?;
-                if device.status != DiskStatus::Online
-                    || region.spans().any(|(start, end)| {
-                        end > device.capacity || (start < arena_end && arena.arena.offset < end)
-                    })
-                {
-                    return Err(invalid("invalid or overlapping managed data region"));
-                }
-            }
-            (None, _) if degraded => {}
-            _ => return Err(invalid("unavailable managed member")),
-        }
-    }
-    if !ec
-        && !block_tree
-        && tree
-            .members
-            .iter()
-            .any(|m| !seen.contains(&m.arena.disk_id))
-    {
-        return Err(corrupt("configured member has no data region"));
     }
     Ok(())
 }
@@ -353,11 +230,8 @@ pub struct ManagedObjectGraph {
     graph: ObjectGraph,
     regions: BTreeMap<String, DataRegion>,
     degraded: bool,
-    /// Physical members that can serve payload reads. With EC metadata the
-    /// metadata tree has one synthetic member, so data-plane availability is
-    /// tracked separately from the metadata replica set.
+    /// Physical members that can serve payload reads.
     available_members: BTreeSet<String>,
-    ec_metadata: bool,
     keys: BTreeMap<u64, zeroize::Zeroizing<[u8; 32]>>,
     write_verification: WriteVerification,
     read_retries: usize,
@@ -405,14 +279,12 @@ impl ManagedObjectGraph {
                 }
             }
         }
-        let ec_metadata = is_ec_metadata_tree(&tree);
         let available_members = regions.iter().map(|r| r.disk_id.clone()).collect();
         let graph = ObjectGraph::initialize_with(tree, true, records, namespace_block_size)?;
         Ok(Self {
             graph,
             degraded: false,
             available_members,
-            ec_metadata,
             keys: BTreeMap::new(),
             write_verification: WriteVerification::default(),
             read_retries: crate::util::configured_read_retries(),
@@ -453,26 +325,15 @@ impl ManagedObjectGraph {
             registry.validate()?;
         }
         // Geometry is replicated, including absent members. Bound startup
-        // by the configured member count; no data extent or inode scan. A
-        // pool-wide EC metadata arena has one logical metadata member but
-        // many physical data regions, so its region catalog may exceed that
-        // logical count.
-        let ec_metadata = is_ec_metadata_tree(&graph.tree);
-        let limit = if ec_metadata {
-            512
-        } else {
-            graph
-                .tree
-                .configured_members
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(1))
-                .ok_or_else(|| corrupt("member count overflow"))?
-        };
+        // by the configured member count; no data extent or inode scan.
+        let limit = graph
+            .tree
+            .configured_members
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| corrupt("member count overflow"))?;
         let page = graph.tree.scan(&prefix_window(key(REGION, b""), limit))?;
-        if page.more
-            || (!ec_metadata && page.records.len() != graph.tree.configured_members * 2)
-            || (ec_metadata && (page.records.is_empty() || !page.records.len().is_multiple_of(2)))
-        {
+        if page.more || page.records.len() != graph.tree.configured_members * 2 {
             return Err(corrupt("managed member catalog count mismatch"));
         }
         let mut regions = Vec::new();
@@ -501,7 +362,6 @@ impl ManagedObjectGraph {
             graph,
             degraded,
             available_members,
-            ec_metadata,
             keys: BTreeMap::new(),
             write_verification: WriteVerification::default(),
             read_retries: crate::util::configured_read_retries(),
@@ -743,29 +603,8 @@ impl ManagedObjectGraph {
         // Deliberately conservative: every configured member must certify
         // the current generation before allocating or reusing data space.
         if self.degraded {
-            tree.ensure_certified_base(None)
+            tree.block_tree_mut().ensure_certified_base()
         } else {
-            // Metadata-only mutations may commit with a quorum while a
-            // configured member is temporarily unavailable. Before allocating
-            // payload space, bring that replica (including its allocator pair)
-            // back to the certified base. Never reuse extents until it agrees.
-            if !self.ec_metadata
-                && !tree.is_block_tree()
-                && tree.members.len() == tree.configured_members
-                && tree.members.iter().any(|member| {
-                    member
-                        .root_slot(tree.current)
-                        .is_none_or(|slot| !member.paired(slot))
-                        || !member.allocator_healthy()
-                })
-            {
-                for (disk, result) in tree.repair_stale()? {
-                    result.map_err(|reason| ArgosError::DeviceFailed {
-                        disk_id: disk,
-                        reason,
-                    })?;
-                }
-            }
             tree.confirm_all(tree.configured_members)
         }
     }
@@ -1459,15 +1298,7 @@ impl ManagedObjectGraph {
     /// intervals change in the SAME certified transaction.
     pub fn can_collect_placements(&self) -> bool {
         let tree = &self.graph.tree;
-        if let Some(bt) = tree.block_tree() {
-            return !tree.fenced && bt.can_collect();
-        }
-        !tree.fenced
-            && tree.members.len() == tree.configured_members
-            && tree
-                .members
-                .iter()
-                .all(|m| m.root_slot(tree.current).is_some())
+        !tree.fenced && tree.block_tree().can_collect()
     }
 
     fn oldest_retained_for_gc(&mut self) -> Result<u64> {
@@ -1537,19 +1368,20 @@ impl ManagedObjectGraph {
         if done != 0 {
             self.graph.tree.commit(&tx.finish()?)?;
         }
-        let meta_done = if let Some(bt) = self.graph.tree.block_tree_mut() {
-            let reclaimed = bt.collect_retired_metadata_up_to(budget, meta_horizon)?;
+        let meta_done = {
+            let reclaimed = self
+                .graph
+                .tree
+                .block_tree_mut()
+                .collect_retired_metadata_up_to(budget, meta_horizon)?;
             self.graph.tree.sync_block_tree_state();
             reclaimed
-        } else {
-            0
         };
         Ok(done + meta_done)
     }
 
-    /// Update the active write layout used for new COW metadata blocks in a
-    /// `BlockTree` pool (for example when writing with an explicit degraded or
-    /// evacuation layout).
+    /// Update the active write layout used for new COW metadata blocks
+    /// (for example when writing with an explicit degraded or evacuation layout).
     pub(super) fn set_metadata_write_layout(&mut self, layout: &ObjectLayout) -> Result<()> {
         let prefer_sha256 = {
             #[cfg(feature = "sha256-checksums")]
@@ -1577,14 +1409,15 @@ impl ManagedObjectGraph {
         };
         let bt_layout =
             super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(layout, alg);
-        if let Some(bt) = self.graph.tree.block_tree_mut() {
-            bt.set_write_layout(bt_layout)?;
-        }
+        self.graph
+            .tree
+            .block_tree_mut()
+            .set_write_layout(bt_layout)?;
         Ok(())
     }
 
-    /// Scrub every live metadata block in a `BlockTree` pool, verifying shard
-    /// and Merkle digests and repairing damaged shards from parity.
+    /// Scrub every live metadata block, verifying shard and Merkle digests and
+    /// repairing damaged shards from parity.
     pub fn scrub_metadata(
         &mut self,
         repair_layout: Option<&ObjectLayout>,
@@ -1606,10 +1439,11 @@ impl ManagedObjectGraph {
         };
         let bt_layout = repair_layout
             .map(|l| super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(l, alg));
-        let Some(bt) = self.graph.tree.block_tree_mut() else {
-            return Ok(Default::default());
-        };
-        let report = bt.scrub_metadata(bt_layout.as_ref(), repair_original)?;
+        let report = self
+            .graph
+            .tree
+            .block_tree_mut()
+            .scrub_metadata(bt_layout.as_ref(), repair_original)?;
         self.graph.tree.sync_block_tree_state();
         Ok(report)
     }
@@ -1621,10 +1455,12 @@ impl ManagedObjectGraph {
         destination: &dyn crate::backend::StorageBackend,
         copy_source: bool,
     ) -> Result<ReplacementReport> {
-        let Some(bt) = self.graph.tree.block_tree() else {
-            return Err(invalid("metadata shard rebuild requires a block-tree pool"));
-        };
-        bt.rebuild_member_metadata_shards(disk, target_arena, destination, copy_source)
+        self.graph.tree.block_tree().rebuild_member_metadata_shards(
+            disk,
+            target_arena,
+            destination,
+            copy_source,
+        )
     }
 
     pub(super) fn evacuate_metadata_from_member(
@@ -1648,19 +1484,17 @@ impl ManagedObjectGraph {
         };
         let bt_layout =
             super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(layout, alg);
-        let Some(bt) = self.graph.tree.block_tree_mut() else {
-            return Ok(0);
-        };
-        let moved = bt.evacuate_metadata_from_member(disk, &bt_layout)?;
+        let moved = self
+            .graph
+            .tree
+            .block_tree_mut()
+            .evacuate_metadata_from_member(disk, &bt_layout)?;
         self.graph.tree.sync_block_tree_state();
         Ok(moved)
     }
 
     pub(super) fn live_metadata_block_layouts(&self) -> Result<BTreeSet<(u16, u16, Vec<String>)>> {
-        match self.graph.tree.block_tree() {
-            Some(bt) => bt.live_block_layouts(),
-            None => Ok(BTreeSet::new()),
-        }
+        self.graph.tree.block_tree().live_block_layouts()
     }
 
     pub(super) fn stage_block_tree_topology(
@@ -1680,12 +1514,7 @@ impl ManagedObjectGraph {
         {
             extra.insert(evacuation_key(), None);
         }
-        let bt = self
-            .graph
-            .tree
-            .block_tree()
-            .ok_or_else(|| invalid("not a block-tree pool"))?;
-        bt.stage_topology_transition(
+        self.graph.tree.block_tree().stage_topology_transition(
             union_backend,
             next_epoch,
             next_arenas,
@@ -1719,12 +1548,13 @@ impl ManagedObjectGraph {
         };
         let bt_layout =
             super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(next_layout, alg);
-        let bt = self
-            .graph
-            .tree
-            .block_tree_mut()
-            .ok_or_else(|| invalid("not a block-tree pool"))?;
-        bt.activate_topology(new_backend, next_epoch, next_arenas, next_root, bt_layout)?;
+        self.graph.tree.block_tree_mut().activate_topology(
+            new_backend,
+            next_epoch,
+            next_arenas,
+            next_root,
+            bt_layout,
+        )?;
         self.graph.tree.sync_block_tree_state();
         self.regions = next_regions
             .into_iter()
@@ -1766,11 +1596,13 @@ impl ManagedObjectGraph {
                 Err(error) => return Err(error),
             }
         };
-        if let Some(bt) = self.graph.tree.block_tree_mut() {
-            let meta = bt.collect_retired_metadata(512)?;
-            self.graph.tree.sync_block_tree_state();
-            done += meta;
-        }
+        let meta = self
+            .graph
+            .tree
+            .block_tree_mut()
+            .collect_retired_metadata(512)?;
+        self.graph.tree.sync_block_tree_state();
+        done += meta;
         Ok(done)
     }
 }

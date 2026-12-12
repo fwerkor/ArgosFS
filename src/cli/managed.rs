@@ -95,18 +95,9 @@ pub(super) enum ManagedCommand {
         label: String,
         #[arg(long, default_value = "64KiB", value_parser = parse_byte_size_u64)]
         chunk_size: u64,
-        /// Store bulk metadata as pool-wide erasure-coded blocks.
-        #[arg(long, conflicts_with = "block_tree")]
-        ec_metadata: bool,
-        /// ZFS-style shared block allocation and erasure-coded BlockPtr metadata
-        /// tree. Data and metadata share the same per-member physical space.
-        #[arg(long, conflicts_with_all = ["ec_metadata", "arena_size"])]
+        /// Compatibility no-op: block-tree is now the sole unified storage engine.
+        #[arg(long, hide = true)]
         block_tree: bool,
-        /// Per-member metadata region size (for example 256MiB). The region
-        /// includes the self-contained allocator map, so large members need a
-        /// larger value than the useful backed metadata.
-        #[arg(long, value_name = "SIZE", value_parser = parse_byte_size_u64)]
-        arena_size: Option<u64>,
         #[arg(long)]
         encrypt_key_file: Option<PathBuf>,
     },
@@ -138,38 +129,19 @@ pub(super) enum ManagedCommand {
         #[command(subcommand)]
         command: crate::frontend::managed_writable::ControlRequest,
     },
-    /// Append physical metadata capacity without relocating existing pages.
-    ExtendMetadata {
-        #[command(flatten)]
-        storage: Selector,
-        #[arg(long)]
-        bytes: u64,
-    },
-    /// Pre-reserve both configuration descriptor payloads.
-    ReserveConfiguration {
-        #[command(flatten)]
-        storage: Selector,
-        #[arg(long)]
-        bytes: u64,
-    },
     /// Admit larger physical devices without changing member identities.
     GrowMembers {
         #[command(flatten)]
         storage: Selector,
     },
-    /// Select the digest for new metadata pages and objects without rewriting old objects.
+    /// Select the digest for new metadata blocks and objects without rewriting old objects.
     SetDigestAlgorithm {
         #[command(flatten)]
         storage: Selector,
         #[arg(long, value_parser = ["blake3", "sha256"])]
         algorithm: String,
     },
-    /// Pack live metadata into a disjoint bank and reclaim eligible reserves.
-    CompactMetadata {
-        #[command(flatten)]
-        storage: Selector,
-    },
-    /// Return unused appended metadata segments to the data allocator.
+    /// Reclaim retired data and metadata blocks back to the shared allocator.
     ReclaimMetadata {
         #[command(flatten)]
         storage: Selector,
@@ -186,8 +158,6 @@ pub(super) enum ManagedCommand {
         data_shards: u32,
         #[arg(long)]
         parity_shards: u32,
-        #[arg(long)]
-        metadata_bytes: Option<u64>,
         #[arg(long)]
         offline_confirmed: bool,
     },
@@ -361,9 +331,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             parity_shards,
             label,
             chunk_size,
-            ec_metadata,
-            block_tree,
-            arena_size,
+            block_tree: _,
             encrypt_key_file,
         } => {
             if storage.degraded || !storage.key_files.is_empty() {
@@ -380,27 +348,14 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 bail!("empty encryption passphrase");
             }
             let (kind, paths) = storage.paths();
-            let mut pool = if block_tree {
-                ManagedPool::format_block_tree(
-                    kind,
-                    paths,
-                    data_shards,
-                    parity_shards,
-                    &label,
-                    chunk_size,
-                )?
-            } else {
-                ManagedPool::format_with_block_size_and_arena(
-                    kind,
-                    paths,
-                    data_shards,
-                    parity_shards,
-                    &label,
-                    chunk_size,
-                    ec_metadata,
-                    arena_size,
-                )?
-            };
+            let mut pool = ManagedPool::format_with_block_size(
+                kind,
+                paths,
+                data_shards,
+                parity_shards,
+                &label,
+                chunk_size,
+            )?;
             if let Some(pass) = passphrase {
                 pool.fs.add_key_epoch(pass.trim_end_matches(['\r', '\n']))?;
             }
@@ -409,7 +364,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 "{}",
                 json!({
                     "pool_uuid": pool.pool_uuid,
-                    "format": if block_tree { "block-tree" } else { "segmented" }
+                    "format": "block-tree"
                 })
             );
         }
@@ -426,9 +381,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             let mut pool = storage.open()?;
             if write {
                 let layout = layout.resolve(&pool)?;
-                if pool.uses_block_tree() {
-                    pool.fs.set_metadata_write_layout(&layout)?;
-                }
+                pool.fs.set_metadata_write_layout(&layout)?;
                 crate::frontend::managed_writable::mount_pool(
                     pool,
                     view,
@@ -452,25 +405,11 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             let result = crate::frontend::managed_writable::control_request(&socket, &command)?;
             println!("{}", result);
         }
-        ManagedCommand::ExtendMetadata { storage, bytes } => {
-            let pool = storage.open()?.extend_metadata(bytes)?;
-            println!(
-                "{}",
-                json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
-            );
-        }
-        ManagedCommand::ReserveConfiguration { storage, bytes } => {
-            let pool = storage.open()?.reserve_configuration(bytes)?;
-            println!(
-                "{}",
-                json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
-            );
-        }
         ManagedCommand::GrowMembers { storage } => {
             let pool = storage.open()?.grow_members()?;
             println!(
                 "{}",
-                json!({"epoch":pool.metadata_epoch(),"address_metadata_bytes":pool.metadata_address_bytes(),"capacity":pool.fs.capacity_usage()?})
+                json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
             );
         }
         ManagedCommand::SetDigestAlgorithm { storage, algorithm } => {
@@ -478,18 +417,11 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             pool.fs.set_digest_algorithm(&algorithm)?;
             println!("{}", json!({"digest_algorithm":algorithm}));
         }
-        ManagedCommand::CompactMetadata { storage } => {
-            let pool = storage.open()?.compact_metadata()?;
-            println!(
-                "{}",
-                json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"address_metadata_bytes":pool.metadata_address_bytes(),"capacity":pool.fs.capacity_usage()?})
-            );
-        }
         ManagedCommand::ReclaimMetadata { storage } => {
             let pool = storage.open()?.reclaim_metadata()?;
             println!(
                 "{}",
-                json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"capacity":pool.fs.capacity_usage()?})
+                json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
             );
         }
         ManagedCommand::Reconfigure {
@@ -498,19 +430,14 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             remove,
             data_shards,
             parity_shards,
-            metadata_bytes,
             offline_confirmed,
         } => {
             if !offline_confirmed {
                 bail!("reconfiguration requires --offline-confirmed and exclusive access to the complete old/new member set");
             }
-            let pool = storage.open()?.reconfigure(
-                &add,
-                &remove,
-                data_shards,
-                parity_shards,
-                metadata_bytes,
-            )?;
+            let pool = storage
+                .open()?
+                .reconfigure(&add, &remove, data_shards, parity_shards)?;
             println!(
                 "{}",
                 json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"arenas":pool.metadata_arenas()})

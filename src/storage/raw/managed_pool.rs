@@ -20,13 +20,11 @@ use std::{
 };
 use uuid::Uuid;
 
-mod ec_metadata;
-mod ec_worker;
 mod epochs;
+mod geometry;
 mod io;
 use io::PoolIo;
 mod replacement;
-mod segmented;
 mod topology;
 
 const MAGIC: &[u8; 8] = b"ARGMGT01";
@@ -34,25 +32,14 @@ const MAGIC: &[u8; 8] = b"ARGMGT01";
 const LIMIT: usize = 256;
 const CATALOG_BYTES: usize = 4096 * (LIMIT + 1);
 
-// These are the immutable bootstrap geometry requirements of the sole
-// production format, not the evolving pool feature set. Optional features
-// belong to the certified root (MetadataFeatures), which can be changed
-// transactionally without rewriting genesis headers or membership catalogs.
+// Immutable bootstrap geometry requirements of the unified BlockTree format.
+// Optional features belong to the certified root (MetadataFeatures), which can
+// be changed transactionally without rewriting genesis headers or catalogs.
+pub(super) const BLOCK_TREE_FLAGS: u64 =
+    epochs::FLAGS | REQUIRED_FEATURE_MANAGED_SEGMENTS | REQUIRED_FEATURE_MANAGED_BLOCK_TREE;
+
 fn valid_flags(flags: u64) -> bool {
-    let base = epochs::FLAGS | segmented::FLAG;
-    flags == base
-        || flags == base | REQUIRED_FEATURE_MANAGED_EC_METADATA
-        || flags == base | REQUIRED_FEATURE_MANAGED_BLOCK_TREE
-}
-pub(super) fn ec_metadata_enabled(headers: &[RawSuperblock]) -> bool {
-    headers
-        .first()
-        .is_some_and(|sb| sb.required_feature_flags & REQUIRED_FEATURE_MANAGED_EC_METADATA != 0)
-}
-pub(super) fn block_tree_enabled(headers: &[RawSuperblock]) -> bool {
-    headers
-        .first()
-        .is_some_and(|sb| sb.required_feature_flags & REQUIRED_FEATURE_MANAGED_BLOCK_TREE != 0)
+    flags == BLOCK_TREE_FLAGS
 }
 fn bad(message: &str) -> ArgosError {
     ArgosError::IncompatibleFormat(message.into())
@@ -251,75 +238,6 @@ impl ManagedPool {
         label: &str,
         block_size: u64,
     ) -> Result<Self> {
-        Self::format_with_mode(kind, paths, k, m, label, block_size, false, false, None)
-    }
-
-    /// Format a pool whose bulk metadata is erasure-coded instead of fully
-    /// replicated on every member.
-    pub fn format_ec_with_block_size(
-        kind: BackendKind,
-        paths: &[PathBuf],
-        k: u32,
-        m: u32,
-        label: &str,
-        block_size: u64,
-    ) -> Result<Self> {
-        Self::format_with_mode(kind, paths, k, m, label, block_size, true, false, None)
-    }
-
-    /// Format a ZFS-style pool with shared per-member block allocation and
-    /// self-describing erasure-coded `BlockPtr` metadata blocks.
-    pub fn format_block_tree(
-        kind: BackendKind,
-        paths: &[PathBuf],
-        k: u32,
-        m: u32,
-        label: &str,
-        block_size: u64,
-    ) -> Result<Self> {
-        Self::format_with_mode(kind, paths, k, m, label, block_size, false, true, None)
-    }
-
-    /// Format either metadata layout with an explicit per-member metadata
-    /// region size. `arena_size` is the requested metadata bytes per member;
-    /// the resulting region is at least that large after the allocator map is
-    /// provisioned.
-    #[allow(clippy::too_many_arguments)] // format policy
-    pub fn format_with_block_size_and_arena(
-        kind: BackendKind,
-        paths: &[PathBuf],
-        k: u32,
-        m: u32,
-        label: &str,
-        block_size: u64,
-        ec_metadata: bool,
-        arena_size: Option<u64>,
-    ) -> Result<Self> {
-        Self::format_with_mode(
-            kind,
-            paths,
-            k,
-            m,
-            label,
-            block_size,
-            ec_metadata,
-            false,
-            arena_size,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)] // format policy
-    fn format_with_mode(
-        kind: BackendKind,
-        paths: &[PathBuf],
-        k: u32,
-        m: u32,
-        label: &str,
-        block_size: u64,
-        ec_metadata: bool,
-        block_tree: bool,
-        arena_size: Option<u64>,
-    ) -> Result<Self> {
         if !ManagedFilesystem::supports_block_size(block_size) {
             return Err(bad(
                 "block size must be a power of two between 4 KiB and 1 MiB",
@@ -346,62 +264,13 @@ impl ManagedPool {
                 d.capacity,
                 label.into(),
             )?;
-            sb.required_feature_flags = epochs::FLAGS | segmented::FLAG;
-            if block_tree {
-                sb.required_feature_flags |= REQUIRED_FEATURE_MANAGED_BLOCK_TREE;
-                // Only a tiny fixed 256 KiB replicated Root Ring is reserved;
-                // all bulk metadata shares the unified DataRegion with data.
-                set_metadata_length(
-                    &mut sb,
-                    crate::storage::raw::paged_metadata::block_tree::ROOT_RING_SIZE,
-                )?;
-            } else {
-                if ec_metadata {
-                    sb.required_feature_flags |= REQUIRED_FEATURE_MANAGED_EC_METADATA;
-                }
-                let target = match arena_size {
-                    Some(bytes) => {
-                        if !bytes.is_multiple_of(4096) {
-                            return Err(bad("--arena-size must be 4 KiB aligned"));
-                        }
-                        if bytes > d.capacity / 2 {
-                            return Err(bad(
-                                "--arena-size must leave at least half the member for data",
-                            ));
-                        }
-                        if bytes < 8 * 4096 {
-                            return Err(bad("--arena-size is too small"));
-                        }
-                        Some(bytes)
-                    }
-                    // The EC fixed-arena default is capacity/12, bounded to
-                    // 64 MiB..4 GiB. On the 31 GB pool cards this is about
-                    // 2.6 GiB per member; the legacy capacity/64 region filled
-                    // during a full Borg repository write.
-                    None if ec_metadata => Some(
-                        (d.capacity / 12)
-                            .clamp(64 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
-                            .min(d.capacity / 2)
-                            / 4096
-                            * 4096,
-                    ),
-                    None => None,
-                };
-                if let Some(target) = target {
-                    set_metadata_length(&mut sb, target)?;
-                }
-                segmented::provision_header(&mut sb)?;
-                if let Some(requested) = arena_size {
-                    let map = segmented::SegmentLayout::initial(&sb)?.map.length;
-                    let backed = sb.metadata.length.saturating_sub(map);
-                    if backed < 16 * 1024 * 1024 {
-                        eprintln!(
-                            "argosfs: --arena-size {requested} leaves only {backed} bytes of backed metadata on {} (allocator map {map} bytes); use a larger value",
-                            sb.disk_id
-                        );
-                    }
-                }
-            }
+            sb.required_feature_flags = BLOCK_TREE_FLAGS;
+            // Only a tiny fixed 256 KiB replicated Root Ring is reserved;
+            // all bulk metadata shares the unified DataRegion with data.
+            set_metadata_length(
+                &mut sb,
+                crate::storage::raw::paged_metadata::block_tree::ROOT_RING_SIZE,
+            )?;
             headers.push(sb);
         }
         let epoch = epochs::Epoch::initial(&headers)?;
@@ -415,40 +284,23 @@ impl ManagedPool {
             backend.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
             backend.flush_device(&sb.disk_id)?;
         }
-        let tree = if block_tree {
-            let write_layout =
-                crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
-                    k: k as usize,
-                    m: m as usize,
-                    devices: headers.iter().map(|sb| sb.disk_id.clone()).collect(),
-                    compression: crate::types::Compression::Lz4,
-                    compression_level: 0,
-                    digest_alg:
-                        crate::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
-                    key_epoch: 0,
-                    key: None,
-                };
-            TypedMetadata::format_block_tree(
-                Arc::new(backend.clone()),
-                *pool.as_bytes(),
-                epoch.active.clone(),
-                write_layout,
-            )?
-        } else if ec_metadata {
-            let all = headers
-                .iter()
-                .map(|sb| sb.disk_id.clone())
-                .collect::<BTreeSet<_>>();
-            let ec = ec_metadata::EcMetadataBackend::open(Arc::new(backend.clone()), &epoch, &all)?;
-            let arena = ec.arena();
-            TypedMetadata::format(Arc::new(ec), *pool.as_bytes(), vec![arena])?
-        } else {
-            TypedMetadata::format(
-                segmented::wrap(Arc::new(backend.clone()), &epoch.segments),
-                *pool.as_bytes(),
-                epoch.active.clone(),
-            )?
+        let write_layout = crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
+            k: k as usize,
+            m: m as usize,
+            devices: headers.iter().map(|sb| sb.disk_id.clone()).collect(),
+            compression: crate::types::Compression::Lz4,
+            compression_level: 0,
+            digest_alg:
+                crate::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
+            key_epoch: 0,
+            key: None,
         };
+        let tree = TypedMetadata::format(
+            Arc::new(backend.clone()),
+            *pool.as_bytes(),
+            epoch.active.clone(),
+            write_layout,
+        )?;
         let mut fs = ManagedFilesystem::initialize_leased(tree, epoch.regions.clone(), block_size)?;
         fs.set_available_members(headers.iter().map(|s| s.disk_id.clone()).collect());
         Self::finish(
@@ -556,41 +408,27 @@ impl ManagedPool {
                 .map(|s| s.disk_id.clone())
                 .collect::<BTreeSet<_>>();
             let prior_backend = union.subset_claimed(&ids)?;
-            let old = if block_tree_enabled(&headers) {
-                let devices: Vec<String> = ids.iter().cloned().collect();
-                let k = (prior.k as usize).min(devices.len()).max(1);
-                let m = devices.len().saturating_sub(k);
-                let layout =
-                    crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
-                        k,
-                        m,
-                        devices,
-                        compression: crate::types::Compression::Lz4,
-                        compression_level: 0,
-                        digest_alg:
-                            crate::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
-                        key_epoch: 0,
-                        key: None,
-                    };
-                TypedMetadata::open_block_tree(
-                    io.select(&prior_backend),
-                    *pool.as_bytes(),
-                    prior.active,
-                    prior.number,
-                    layout,
-                )?
-            } else if ec_metadata_enabled(&headers) {
-                let ec =
-                    ec_metadata::EcMetadataBackend::open(io.select(&prior_backend), &prior, &ids)?;
-                let arena = ec.arena();
-                TypedMetadata::open(Arc::new(ec), *pool.as_bytes(), vec![arena])?
-            } else {
-                TypedMetadata::open(
-                    segmented::wrap(io.select(&prior_backend), &prior.segments),
-                    *pool.as_bytes(),
-                    prior.active,
-                )?
+            let devices: Vec<String> = ids.iter().cloned().collect();
+            let k = (prior.k as usize).min(devices.len()).max(1);
+            let m = devices.len().saturating_sub(k);
+            let layout = crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
+                k,
+                m,
+                devices,
+                compression: crate::types::Compression::Lz4,
+                compression_level: 0,
+                digest_alg:
+                    crate::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
+                key_epoch: 0,
+                key: None,
             };
+            let old = TypedMetadata::open(
+                io.select(&prior_backend),
+                *pool.as_bytes(),
+                prior.active,
+                prior.number,
+                layout,
+            )?;
             if Some((old.txid(), old.root_hash())) != epoch.source {
                 return Err(bad(
                     "staged topology predecessor advanced; refusing publication",
@@ -612,61 +450,40 @@ impl ManagedPool {
             return Err(bad("insufficient current managed members"));
         }
         let backend = union.subset_claimed(&present)?;
-        segmented::validate_physical_capacity(&epoch, &backend)?;
-        let ec = ec_metadata_enabled(&headers);
-        let bt = block_tree_enabled(&headers);
-        let tree = if bt {
-            let devices: Vec<String> = present.iter().cloned().collect();
-            let k = (epoch.k as usize).min(devices.len()).max(1);
-            let m = devices.len().saturating_sub(k);
-            let layout = crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
-                k,
-                m,
-                devices,
-                compression: crate::types::Compression::Lz4,
-                compression_level: 0,
-                digest_alg:
-                    crate::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
-                key_epoch: 0,
-                key: None,
-            };
-            TypedMetadata::open_block_tree(
-                io.select(&backend),
-                *pool.as_bytes(),
-                epoch.active.clone(),
-                epoch.number,
-                layout,
-            )?
-        } else if ec {
-            let ec_backend =
-                ec_metadata::EcMetadataBackend::open(io.select(&backend), &epoch, &present)?;
-            let arena = ec_backend.arena();
-            TypedMetadata::open(Arc::new(ec_backend), *pool.as_bytes(), vec![arena])?
-        } else {
-            TypedMetadata::open(
-                segmented::wrap(io.select(&backend), &epoch.segments),
-                *pool.as_bytes(),
-                epoch.active.clone(),
-            )?
+        geometry::validate_physical_capacity(&epoch, &backend)?;
+        let devices: Vec<String> = present.iter().cloned().collect();
+        let k = (epoch.k as usize).min(devices.len()).max(1);
+        let m = devices.len().saturating_sub(k);
+        let layout = crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
+            k,
+            m,
+            devices,
+            compression: crate::types::Compression::Lz4,
+            compression_level: 0,
+            digest_alg:
+                crate::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
+            key_epoch: 0,
+            key: None,
         };
+        let tree = TypedMetadata::open(
+            io.select(&backend),
+            *pool.as_bytes(),
+            epoch.active.clone(),
+            epoch.number,
+            layout,
+        )?;
         let mut fs = ManagedFilesystem::open_leased(tree, present.len() != epoch.members.len())?;
         fs.set_available_members(present.iter().cloned().collect());
-        let pending_reclaim = fs.valid_pending_segment_reclaim(epoch.number, &epoch.regions)?;
-        if fs.data_regions() != epoch.regions
-            && !pending_reclaim
-            && !fs.valid_pending_segment_reservation(&epoch.regions)?
-        {
+        if fs.data_regions() != epoch.regions {
             return Err(bad(
                 "managed data geometry differs from authenticated epoch",
             ));
         }
         if needs_audit {
-            if !ec {
-                for (disk, result) in fs.repair_metadata_members()? {
-                    result.map_err(|err| {
-                        ArgosError::CorruptedMetadata(format!("metadata recovery on {disk}: {err}"))
-                    })?;
-                }
+            for (disk, result) in fs.repair_metadata_members()? {
+                result.map_err(|err| {
+                    ArgosError::CorruptedMetadata(format!("metadata recovery on {disk}: {err}"))
+                })?;
             }
             fs.audit()?;
         }
@@ -677,9 +494,6 @@ impl ManagedPool {
         }
         epochs::certify(&*union_io, &headers, &epoch, &current)?;
         io.select(&backend);
-        if pending_reclaim && present.len() == epoch.members.len() {
-            fs.complete_segment_reclaim(epoch.number, &epoch.regions)?;
-        }
         Self::finish(
             fs,
             &headers,
@@ -891,7 +705,6 @@ impl ManagedPool {
             }
         }
         if !updates.is_empty() {
-            self.ensure_metadata_headroom(512)?;
             self.fs.set_member_observations(updates)?;
         }
         Ok(())
@@ -905,7 +718,6 @@ impl ManagedPool {
             .ok_or_else(|| bad("member is not present"))?;
         let mut observation = self.observation(disk)?;
         observation.probe = crate::health::probe_disk_path(&device.path, 0);
-        self.ensure_metadata_headroom(512)?;
         let probe = observation.probe.clone();
         self.fs.set_member_observation(disk, observation)?;
         Ok(probe)
@@ -921,7 +733,6 @@ impl ManagedPool {
         observation.probe = crate::health::probe_disk_path(&device.path, 0);
         let observed = self.observed_disk(disk, &observation)?;
         observation.health = crate::health::refresh_smart(&observed)?;
-        self.ensure_metadata_headroom(512)?;
         let health = observation.health.clone();
         self.fs.set_member_observation(disk, observation)?;
         Ok(health)
@@ -962,7 +773,6 @@ impl ManagedPool {
                 *at = if *delta > 0 { now } else { 0.0 };
             }
         }
-        self.ensure_metadata_headroom(512)?;
         self.fs.set_member_observation(disk, observation)
     }
 
@@ -984,7 +794,6 @@ impl ManagedPool {
         if let Some(weight) = weight {
             record.weight = Some(weight);
         }
-        self.ensure_metadata_headroom(512)?;
         self.fs.set_member_observation(disk, record)
     }
 
@@ -1002,7 +811,6 @@ impl ManagedPool {
         }
         let mut observation = self.observation(disk)?;
         observation.status = status;
-        self.ensure_metadata_headroom(512)?;
         self.fs.set_member_observation(disk, observation)
     }
 
@@ -1037,12 +845,6 @@ impl ManagedPool {
     }
     pub fn label(&self) -> &str {
         &self.headers[0].label
-    }
-    pub fn uses_ec_metadata(&self) -> bool {
-        ec_metadata_enabled(&self.headers)
-    }
-    pub fn uses_block_tree(&self) -> bool {
-        block_tree_enabled(&self.headers)
     }
 
     fn finish(

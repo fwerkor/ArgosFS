@@ -24,18 +24,9 @@ pub enum ControlRequest {
     Health,
     /// Audit the complete mounted metadata graph (can pause foreground writes).
     Audit,
-    ExtendMetadata {
-        #[arg(long)]
-        bytes: u64,
-    },
     ReclaimMetadata,
-    CompactMetadata,
     /// Admit newly available physical capacity on already claimed members.
     GrowMembers,
-    ReserveConfiguration {
-        #[arg(long)]
-        bytes: u64,
-    },
     Reconfigure {
         #[arg(long, value_delimiter = ',')]
         add: Vec<PathBuf>,
@@ -45,19 +36,6 @@ pub enum ControlRequest {
         k: u32,
         #[arg(long)]
         m: u32,
-        #[arg(long)]
-        metadata_bytes: Option<u64>,
-    },
-    ReplaceMissing {
-        #[arg(long)]
-        disk: String,
-        #[arg(long)]
-        replacement: PathBuf,
-    },
-    ReplaceMembers {
-        /// Repeat ID=PATH for each missing member.
-        #[arg(long = "member", required = true)]
-        members: Vec<String>,
     },
     StartEvacuation {
         #[arg(long)]
@@ -149,16 +127,13 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
         // diagnostics and explicitly unavailable logical fields instead of
         // hiding the fence itself behind a failed metadata read.
         let fenced = pool.fs.configuration_fenced();
-        let (free, health) = if fenced {
-            (None, None)
+        let health = if fenced {
+            None
         } else {
-            (
-                pool.fs.minimum_backed_free_pages()?,
-                Some(pool.member_health()?),
-            )
+            Some(pool.member_health()?)
         };
         return Ok(
-            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"backed_metadata_bytes":pool.metadata_backed_bytes(),"metadata_segment_counts":pool.metadata_segment_counts(),"minimum_backed_free_pages":free,"fenced":fenced,"deferred_metadata":pool.fs.deferred_metadata(),"metadata_txid":pool.fs.txid(),"metadata_replicas":pool.fs.metadata_replica_health(),"disk_health":health,"write_transactions":counters.write_transactions,"grouped_writes":counters.grouped_writes,"create_transactions":counters.create_transactions,"grouped_creates":counters.grouped_creates,"write_transaction_errors":counters.write_errors,"create_transaction_errors":counters.create_errors,"sync_errors":counters.sync_errors,"sync_requests":counters.sync_requests}),
+            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"mounted_layout":state.layout,"arenas":pool.metadata_arenas(),"fenced":fenced,"deferred_metadata":pool.fs.deferred_metadata(),"metadata_txid":pool.fs.txid(),"metadata_replicas":pool.fs.metadata_replica_health(),"disk_health":health,"write_transactions":counters.write_transactions,"grouped_writes":counters.grouped_writes,"create_transactions":counters.create_transactions,"grouped_creates":counters.grouped_creates,"write_transaction_errors":counters.write_errors,"create_transaction_errors":counters.create_errors,"sync_errors":counters.sync_errors,"sync_requests":counters.sync_requests}),
         );
     }
     if pool.fs.configuration_fenced() {
@@ -168,50 +143,18 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
     }
     let value = match request {
         ControlRequest::Info | ControlRequest::Health | ControlRequest::Audit => unreachable!(),
-        ControlRequest::ReserveConfiguration { bytes } => {
-            pool.reserve_configuration_mounted(bytes)?;
-            json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
-        }
         ControlRequest::GrowMembers => {
             let added = pool.grow_members_mounted()?;
-            json!({"epoch":pool.metadata_epoch(),"added_bytes":added,"address_metadata_bytes":pool.metadata_address_bytes(),"capacity":pool.fs.capacity_usage()?})
-        }
-        ControlRequest::ExtendMetadata { bytes } => {
-            pool.extend_metadata_mounted(bytes)?;
-            json!({"epoch":pool.metadata_epoch(),"backed_metadata_bytes":pool.metadata_backed_bytes()})
-        }
-        ControlRequest::CompactMetadata => {
-            let bytes = pool.compact_metadata_mounted()?;
-            json!({"epoch":pool.metadata_epoch(),"released_bytes":bytes,"backed_metadata_bytes":pool.metadata_backed_bytes()})
+            json!({"epoch":pool.metadata_epoch(),"added_bytes":added,"capacity":pool.fs.capacity_usage()?})
         }
         ControlRequest::ReclaimMetadata => {
             let bytes = pool.reclaim_metadata_mounted()?;
-            json!({"epoch":pool.metadata_epoch(),"released_bytes":bytes,"backed_metadata_bytes":pool.metadata_backed_bytes()})
+            json!({"epoch":pool.metadata_epoch(),"released_bytes":bytes})
         }
-        ControlRequest::Reconfigure {
-            add,
-            remove,
-            k,
-            m,
-            metadata_bytes,
-        } => {
-            pool.reconfigure_mounted(&add, &remove, k, m, metadata_bytes)?;
+        ControlRequest::Reconfigure { add, remove, k, m } => {
+            pool.reconfigure_mounted(&add, &remove, k, m)?;
             state.layout = pool.layout.clone();
             json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout})
-        }
-        ControlRequest::ReplaceMissing { disk, replacement } => {
-            let report = pool.replace_missing_mounted(&disk, replacement)?;
-            state.layout = pool.layout.clone();
-            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"rebuild":report})
-        }
-        ControlRequest::ReplaceMembers { members } => {
-            let replacements = members
-                .iter()
-                .map(|entry| parse_member(entry))
-                .collect::<Result<Vec<_>>>()?;
-            let report = pool.replace_missing_members_mounted(replacements)?;
-            state.layout = pool.layout.clone();
-            json!({"epoch":pool.metadata_epoch(),"available":pool.available,"rebuild":report})
         }
         ControlRequest::StartEvacuation {
             disk,
@@ -301,35 +244,9 @@ fn same_uid(stream: &UnixStream) -> bool {
 fn same_uid(_stream: &UnixStream) -> bool {
     true
 } // private directory + socket permissions
-fn parse_member(entry: &str) -> Result<(String, PathBuf)> {
-    let (id, path) = entry
-        .split_once('=')
-        .ok_or_else(|| ArgosError::Invalid("member must be ID=PATH".into()))?;
-    if id.is_empty() || path.is_empty() {
-        return Err(ArgosError::Invalid("member must be ID=PATH".into()));
-    }
-    Ok((id.to_owned(), PathBuf::from(path)))
-}
 fn validate_device_paths(request: &mut ControlRequest, mountpoint: Option<&Path>) -> Result<()> {
-    if let ControlRequest::ReplaceMembers { members } = request {
-        for entry in members {
-            let (disk, replacement) = parse_member(entry)?;
-            let mut single = ControlRequest::ReplaceMissing { disk, replacement };
-            validate_device_paths(&mut single, mountpoint)?;
-            if let ControlRequest::ReplaceMissing { disk, replacement } = single {
-                *entry = format!(
-                    "{disk}={}",
-                    replacement.to_str().ok_or_else(|| ArgosError::Invalid(
-                        "replacement path must be UTF-8".into()
-                    ))?
-                );
-            }
-        }
-        return Ok(());
-    }
     let paths: &mut [PathBuf] = match request {
         ControlRequest::Reconfigure { add, .. } => add,
-        ControlRequest::ReplaceMissing { replacement, .. } => std::slice::from_mut(replacement),
         _ => return Ok(()),
     };
     for path in paths {
@@ -470,23 +387,6 @@ pub fn control_request(path: &Path, request: &ControlRequest) -> Result<Value> {
             .ok_or_else(|| ArgosError::Invalid("invalid replacement path".into()))?;
         *path = json!(std::fs::canonicalize(input)?);
     }
-    let replacing = request.get("command").and_then(Value::as_str) == Some("replace-members");
-    if let Some(members) = replacing
-        .then_some(())
-        .and_then(|_| request.get_mut("members"))
-        .and_then(Value::as_array_mut)
-    {
-        for entry in members {
-            let (id, path) = parse_member(entry.as_str().unwrap())?;
-            let canonical = std::fs::canonicalize(path)?;
-            *entry = json!(format!(
-                "{id}={}",
-                canonical
-                    .to_str()
-                    .ok_or_else(|| ArgosError::Invalid("replacement path must be UTF-8".into()))?
-            ));
-        }
-    }
     let mut stream = UnixStream::connect(path)?;
     write_frame(&mut stream, &serde_json::to_vec(&request)?)?;
     let reply: Value = serde_json::from_slice(&read_frame(&mut stream)?)?;
@@ -564,14 +464,6 @@ mod tests {
             },
         )
         .unwrap();
-        let reply = control_request(
-            &socket,
-            &ControlRequest::ExtendMetadata {
-                bytes: 12 * 1024 * 1024,
-            },
-        )
-        .unwrap();
-        assert_eq!(reply["epoch"], 1);
         file.seek(SeekFrom::Start(0)).unwrap();
         let mut contents = Vec::new();
         file.read_to_end(&mut contents).unwrap();
@@ -583,7 +475,6 @@ mod tests {
                 remove: Vec::new(),
                 k: 2,
                 m: 2,
-                metadata_bytes: None,
             },
         )
         .unwrap();
@@ -616,11 +507,10 @@ mod tests {
                 remove: vec!["disk-0000".into()],
                 k: 2,
                 m: 1,
-                metadata_bytes: None,
             },
         )
         .unwrap();
-        assert_eq!(reply["epoch"], 3);
+        assert_eq!(reply["epoch"], 2);
         file.seek(SeekFrom::Start(0)).unwrap();
         contents.clear();
         file.read_to_end(&mut contents).unwrap();
@@ -808,11 +698,15 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let server = Server::start(&socket, fs.state.clone(), None).unwrap();
         assert!(Server::start(&socket, fs.state.clone(), None).is_err());
-        assert!(control_request(&socket, &ControlRequest::ExtendMetadata { bytes: 1 }).is_err());
+        {
+            let mut guard = fs.state.write();
+            if let MountedFilesystem::Pool(pool) = &mut guard.fs {
+                pool.fs.fence_configuration();
+            }
+        }
         let info = control_request(&socket, &ControlRequest::Info).unwrap();
         assert_eq!(info["fenced"], true);
         assert!(info["disk_health"].is_null());
-        assert!(info["minimum_backed_free_pages"].is_null());
         assert!(fs.state.read().fs.stat("live", 1).is_err());
         assert!(control_request(&socket, &ControlRequest::Health).is_err());
         assert!(control_request(
