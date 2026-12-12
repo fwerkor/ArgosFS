@@ -54,7 +54,7 @@ and small-file deletion. Neither small-file phase fsyncs every file.
 Quick runs use 16 MiB and 256 small files, full runs use 128 MiB and 2048.
 Scenario order rotates between repetitions.
 
-Rust CI uses quick with three repetitions; weekly high-intensity CI uses
+Rust CI uses quick with three repetitions; High-intensity chaos CI uses
 full with five repetitions and reuses its shared x86_64 release build.
 The standalone Performance report workflow has no schedule and remains
 available for manual dispatch. Only the checked-out ArgosFS revision is benchmarked. The retained historical acceptance baseline is

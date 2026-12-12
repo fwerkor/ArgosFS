@@ -116,7 +116,7 @@ drill must complete successfully; hitting a deadline never counts as a pass.
 Use `--profile` to select compression, caching, encryption and the default
 stripe layout. Override the default layout independently with
 `--geometry compact|wide` on `run`, `model` and `mixed`.
-Weekly CI assigns independent 30-minute campaigns to each seed/profile for
+High-intensity chaos CI assigns independent 30-minute campaigns to each seed/profile for
 model and crash workloads, and to the mixed workload. Model and mixed
 campaigns complete whole iterations with fresh replayable seeds; crash
 campaigns retain the same pool throughout. Deterministic boundary sweeps

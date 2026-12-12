@@ -1,4 +1,4 @@
-name: Weekly high-intensity chaos CI
+name: High-intensity chaos CI
 
 on:
   schedule:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       seeds:
-        description: Optional comma-separated replay seeds; leave empty for the full weekly campaign
+        description: Optional comma-separated replay seeds; leave empty for the full campaign
         required: false
         default: ""
 permissions:
@@ -75,7 +75,7 @@ jobs:
           PY
           cat "$SEED_MANIFEST"
 
-      - name: Summarize weekly matrices
+      - name: Summarize test matrices
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -88,7 +88,7 @@ jobs:
             start_time=unavailable
           fi
           {
-            echo "### Weekly chaos run"
+            echo "### High-intensity chaos run"
             echo
             echo "- Start time: $start_time"
             echo "- Seed source: ${{ steps.seeds.outputs.source }}"
@@ -521,7 +521,7 @@ jobs:
     uses: ./.github/workflows/capos-full-qemu.yml
 
   weekly-required:
-    name: Weekly chaos gate
+    name: Chaos gate
     runs-on: ubuntu-24.04
     needs:
       - prepare-matrix
@@ -535,7 +535,7 @@ jobs:
       - performance-validation
     if: always()
     steps:
-      - name: Verify all weekly matrices
+      - name: Verify all test matrices
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
@@ -550,12 +550,12 @@ jobs:
               if result["result"] != "success"
           }
           if failed:
-              raise SystemExit(f"weekly chaos gates did not all pass: {failed}")
-          print("weekly core, atest, FUSE, storage-fault, coverage-fuzz, QEMU, and full performance matrices passed")
+              raise SystemExit(f"chaos gates did not all pass: {failed}")
+          print("core, atest, FUSE, storage-fault, coverage-fuzz, QEMU, and full performance matrices passed")
           PY
 
   open-issue-on-failure:
-    name: Open issue on weekly failure
+    name: Open issue on failure
     needs:
       - prepare-matrix
       - weekly-required
@@ -576,7 +576,7 @@ jobs:
           set -euo pipefail
           existing="$(gh issue list --repo "$REPO" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')"
           body="$(cat <<EOF
-          Weekly chaos CI failed or was cancelled.
+          High-intensity chaos CI failed or was cancelled.
 
           - Run: $RUN_URL
           - Commit: $HEAD_SHA

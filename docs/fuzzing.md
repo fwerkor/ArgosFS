@@ -27,11 +27,11 @@ scripts/ci/run-fuzz.sh metadata_delta 300 1
 ```
 
 Crash artifacts are written under `fuzz/artifacts/<target>/`. The committed
-corpus is only a bootstrap. Weekly CI restores a target-and-shard-specific
+corpus is only a bootstrap. High-intensity chaos CI restores a target-and-shard-specific
 cached corpus and saves the evolved corpus back under a new cache key, so
 coverage accumulates across runs while shards remain independent.
 
 Pull-request CI only performs a short smoke run to catch broken harnesses.
-The weekly chaos workflow is the high-intensity gate: every target runs in
+High-intensity chaos CI is the high-intensity gate: every target runs in
 three independent 30-minute shards, for nine aggregate libFuzzer hours per
 week, in parallel with the existing model/FUSE/fault/QEMU matrices.
