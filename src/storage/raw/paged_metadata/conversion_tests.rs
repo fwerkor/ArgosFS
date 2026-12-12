@@ -19,7 +19,7 @@ fn layout_for(devices: &[&str], k: usize, m: usize) -> ObjectLayout {
 fn plaintext_conversion_rewrites_every_object_and_resumes_after_interruption() {
     let (_dir, backend, arenas, regions) = fixture_managed(2, 64);
     let mut graph = ManagedObjectGraph::initialize(
-        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
+        format_tree(backend.clone(), POOL, arenas.clone()).unwrap(),
         regions.clone(),
     )
     .unwrap();
@@ -41,8 +41,7 @@ fn plaintext_conversion_rewrites_every_object_and_resumes_after_interruption() {
     assert!(partial.rekeyed > 0);
     drop(graph);
     // Resume on a reopened handle; the durable cursor must not restart.
-    let mut graph =
-        ManagedObjectGraph::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    let mut graph = ManagedObjectGraph::open(open_tree(backend, POOL, arenas).unwrap()).unwrap();
     assert!(graph.scrub_progress().unwrap().is_some_and(|p| !p.complete));
     // The key registry survives reopen but the passphrase does not, so the
     // sweep must refuse to continue until the epoch is unlocked again.
@@ -67,11 +66,9 @@ fn plaintext_conversion_rewrites_every_object_and_resumes_after_interruption() {
 #[test]
 fn plaintext_conversion_is_required_before_any_new_plaintext_write() {
     let (_dir, backend, arenas, regions) = fixture_managed(1, 32);
-    let mut graph = ManagedObjectGraph::initialize(
-        TypedMetadata::format(backend, POOL, arenas).unwrap(),
-        regions,
-    )
-    .unwrap();
+    let mut graph =
+        ManagedObjectGraph::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
     let data = vec![9; 4096];
     let layout = layout_for(&["disk-0000"], 1, 0);
     graph.write_plain("live", key(0), &data, &layout).unwrap();
@@ -96,11 +93,9 @@ fn plaintext_conversion_is_required_before_any_new_plaintext_write() {
 fn tier_policy_reencodes_objects_and_reports_per_tier_usage() {
     use crate::control::autopilot::{PlacementPolicy, TierPolicy};
     let (_dir, backend, arenas, regions) = fixture_managed(1, 256);
-    let mut fs = ManagedFilesystem::initialize(
-        TypedMetadata::format(backend, POOL, arenas).unwrap(),
-        regions,
-    )
-    .unwrap();
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
     let layout = ObjectLayout {
         data_shards: 1,
         parity_shards: 0,
@@ -151,11 +146,9 @@ fn tier_policy_reencodes_objects_and_reports_per_tier_usage() {
 fn tier_policy_demotes_idle_candidates_to_cold() {
     use crate::control::autopilot::{PlacementPolicy, TierPolicy};
     let (_dir, backend, arenas, regions) = fixture_managed(1, 64);
-    let mut fs = ManagedFilesystem::initialize(
-        TypedMetadata::format(backend, POOL, arenas).unwrap(),
-        regions,
-    )
-    .unwrap();
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
     let layout = ObjectLayout {
         data_shards: 1,
         parity_shards: 0,

@@ -1634,30 +1634,15 @@ pub(super) fn set_child(
 #[cfg(test)]
 mod private_cow_tests {
     use super::*;
-    use crate::storage::raw::paged_metadata::Arena;
     #[test]
     fn typed_inode_updates_do_not_construct_namespace_nodes_until_certification() {
-        let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("typed-inode-workset.img");
-        std::fs::File::create(&image)
-            .unwrap()
-            .set_len(16 * 1024 * 1024)
-            .unwrap();
-        let backend = std::sync::Arc::new(
-            crate::backend::FileBlockBackend::open_loop(&[image], true).unwrap(),
-        );
-        let tree = TypedMetadata::format(
-            backend,
-            [20; 16],
-            vec![Arena {
-                disk_id: "disk-0000".into(),
-                offset: 0,
-                length: 16 * 1024 * 1024,
-            }],
-        )
-        .unwrap();
-        let mut graph =
-            ObjectGraph::initialize_with(tree, false, TypedChanges::new(), Some(65536)).unwrap();
+        let (_dir, backend, arenas) = crate::storage::raw::paged_metadata::tests::fixture(1, 512);
+        let seed =
+            crate::storage::raw::paged_metadata::tests::seed_region_changes(&*backend, &arenas);
+        let tree =
+            crate::storage::raw::paged_metadata::tests::format_tree(backend, [20; 16], arenas)
+                .unwrap();
+        let mut graph = ObjectGraph::initialize_with(tree, false, seed, Some(65536)).unwrap();
         let mut edit = Edit::new(&graph.tree).unwrap();
         let mut file = inode(&edit, "live", 1).unwrap();
         file.id = edit.id().unwrap();
@@ -1709,27 +1694,13 @@ mod private_cow_tests {
 
     #[test]
     fn exclusive_unpublished_namespace_id_is_reused_but_certified_id_is_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("namespace-reuse.img");
-        std::fs::File::create(&image)
-            .unwrap()
-            .set_len(16 * 1024 * 1024)
-            .unwrap();
-        let backend = std::sync::Arc::new(
-            crate::backend::FileBlockBackend::open_loop(&[image], true).unwrap(),
-        );
-        let tree = TypedMetadata::format(
-            backend,
-            [19; 16],
-            vec![Arena {
-                disk_id: "disk-0000".into(),
-                offset: 0,
-                length: 16 * 1024 * 1024,
-            }],
-        )
-        .unwrap();
-        let mut graph =
-            ObjectGraph::initialize_with(tree, false, TypedChanges::new(), Some(65536)).unwrap();
+        let (_dir, backend, arenas) = crate::storage::raw::paged_metadata::tests::fixture(1, 512);
+        let seed =
+            crate::storage::raw::paged_metadata::tests::seed_region_changes(&*backend, &arenas);
+        let tree =
+            crate::storage::raw::paged_metadata::tests::format_tree(backend, [19; 16], arenas)
+                .unwrap();
+        let mut graph = ObjectGraph::initialize_with(tree, false, seed, Some(65536)).unwrap();
         graph.tree.set_deferred(true).unwrap();
         let certified = Edit::new(&graph.tree)
             .unwrap()

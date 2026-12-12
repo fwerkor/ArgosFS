@@ -383,55 +383,19 @@ difference between old and new data spans, so merging a reclaimed island into
 the primary span cannot free previously allocated data again. Foreground
 metadata growth still reserves from the primary contiguous free tail.
 
-`argosfs managed compact-metadata` (also available through mounted control)
-packs the certified graph into a disjoint bank, with a target sized from the
-authenticated free-page count and staging headroom. The logical object IDs,
-namespace roots and snapshot contents are unchanged. After publishing the
-new configuration, reclaim returns eligible old-bank reservations. Switching
-back into the genesis bank can release the secondary bank entirely. This is
-a bounded-by-live-metadata maintenance operation, not foreground compaction.
+## Unified BlockTree shared-allocator metadata
 
-Newly formatted members reserve a sparse radix map for the full physical
-metadata/data address space, removing the prior sixteen-times-initial-size
-ceiling. The format feature bit makes the geometry mandatory. The reserve
-grows with device capacity (approximately 0.6% for the three-slot radix map),
-with no need to write every radix slot at format time. Physical capacity,
-the contiguous data boundary and the per-epoch segment count still bound
-growth; compaction requires enough staging capacity.
+All freshly formatted managed pools use the unified ZFS-style `BlockTree`
+storage engine (identified by `REQUIRED_FEATURE_MANAGED_BLOCK_TREE`). Both
+bulk metadata blocks and file data blocks share the same per-member physical
+`DataRegion` (`REGION` domain 8 and `FREE` domain 9), checksums, compression,
+encryption, scrub, rebuild, snapshot, and deferred-reclamation paths.
 
-## Append-only segmented metadata
-
-All freshly formatted managed pools use a stable virtual metadata
-address space. The member-local radix allocator has a fixed geometry
-reserved at genesis, sized for up to sixteen times the original metadata
-region (also bounded by device capacity). Only the backed prefix of
-logical pages is eligible for allocation. Appended segments are taken
-from contiguous free data tails and are translated to physical ranges,
-including I/O spanning segment boundaries. Existing roots, page IDs,
-allocator addresses and logical checksums are unchanged.
-
-`managed extend-metadata --bytes N` and the corresponding mounted
-control command first commit a bounded data-tail reservation in the
-current tree, certify it on all members, and then publish a configuration
-epoch with the appended segments. If publication is interrupted before
-the configuration becomes authoritative, reopen recognizes the durable
-reservation; retry with the same extension size. The reservation remains
-unavailable to data allocation. No full-tree copy is performed. The
-mounted control command briefly excludes foreground transactions while
-reserving and publishing; no claim of lock-free growth is made.
-
-The segment feature bit is mandatory. Extension currently requires all
-members for extension, enough existing metadata headroom to commit the
-reservation, and a contiguous free data tail. Joint-quorum member
-addition, removal after evacuation, and replacement use a second,
-disjoint virtual bank per retained member. Staging copies the logical
-tree into the inactive bank; publication changes the active bank, and
-the prior active bank remains reserved for reuse on the next topology
-change. An ordinary extension never copies the tree. The epoch validates
-the exact physical partition of both banks and their allocator maps,
-including the reserved data tail. Pending extensions must be completed
-before changing membership. Unused active tail segments can be reclaimed without relocation; full compaction remains open. Segment limits are 128 per member, the genesis allocator
-maximum and the encoded epoch slot size.
+Only a fixed 256 KiB replicated root ring per member (two 64 KiB root slots
+and two 4 KiB quorum certificate slots) is reserved outside the shared
+`DataRegion`. There is no separate fixed metadata arena, no radix allocation
+map, no virtual metadata bank translation, and no manual metadata extension
+or compaction required.
 
 ## Managed joint-quorum topology changes
 
@@ -441,20 +405,19 @@ held under its exclusive local lease throughout the switch. The genesis
 catalog is copied to newly initialized members; their unique device UUID,
 monotonically allocated disk ID and exact superblock identity are part
 of the authenticated configuration descriptor. The descriptor includes
-both old and new memberships and the new write layout. Old data objects
-retain their original encodings and stable identity.
+both old and new memberships and the new write layout. Existing metadata
+and data blocks keep their self-describing `BlockPtr` layouts and are not
+rewritten during reconfiguration.
 
-The staged tree transfers all namespace, snapshot, clone, allocation and
-key records. It adds new empty-region free indexes, removes only fully
-free/ownerless old regions, and certifies and audits the new graph. The
-union receives the new votes before any certificate. Recovery counts
-votes separately against the old and new identities; a new majority
-alone is insufficient. After certification, the selected new quorum can
-open without retired devices. A retired device is never included in the
-new I/O backend. If neither configuration has a majority, recovery
-requires the entire old/new union and an adjacent predecessor; the
-staged tree is audited before reconciliation. Any ambiguous failure
-requires reopening under local leases.
+The staged transition updates only the `REGION`/`FREE` geometry delta and
+certifies the new root under the joint epoch. The union receives the new
+votes before any certificate. Recovery counts votes separately against the
+old and new identities; a new majority alone is insufficient. After
+certification, the selected new quorum can open without retired devices.
+A retired device is never included in the new I/O backend. If neither
+configuration has a majority, recovery requires the entire old/new union
+and an adjacent predecessor; the staged tree is audited before
+reconciliation. Any ambiguous failure requires reopening under local leases.
 
 The existing evacuation API moves all live and snapshot-only object
 placements, then waits for retirement GC. Removing a still-owned device
@@ -495,48 +458,6 @@ metadata audit precedes repair of the damaged slot. A damaged certificate
 must have an intact matching vote to bound its epoch; simultaneous
 unbounded damage fails closed. Tests exercise both cases and subsequent
 configuration changes.
-
-## Erasure-coded metadata (experimental)
-
-A new pool can opt into pool-wide erasure-coded bulk metadata with
-`--ec-metadata` (or `managed mkfs --ec-metadata`). The format is marked by
-`REQUIRED_FEATURE_MANAGED_EC_METADATA`; older binaries reject it instead of
-treating EC shards as a full replica.
-
-The logical metadata arena differs from the v3 per-member replica model:
-
-- there is one logical metadata tree for the pool;
-- its 4 KiB pages remain the existing authenticated page format;
-- consecutive pages are packed into one physical block whose size is the
-  pool's data block size (64 KiB by default);
-- each block is encoded with the same `RsCodec` and `k+m` geometry as data;
-- one shard is stored on each member in the physical metadata region;
-- the logical arena is fully addressed by its shard banks, so there is no
-  append-only per-member metadata tail to grow or compact.
-
-Each logical block has two shard banks and a generation number in the shard
-header. A write goes to the alternate bank with the next generation, so a torn
-or lost block write cannot destroy the previous generation that an older
-retained root may still reference. A read selects the newest generation with
-at least `k` verifiable shards and reconstructs the block when some members are
-missing or a shard fails its digest. Every shard header carries the logical
-block digest, its own shard digest, the pool UUID, block index, geometry and
-generation. Unwritten blocks read as zeros; a non-zero block with no
-reconstructible generation is an error, not a silent zero-fill.
-
-Data reads and writes continue to use the existing object graph and data
-layout. The physical members available for data are tracked separately from
-the single logical metadata member, so a degraded EC pool still knows which
-data shards are reachable.
-
-Slot replacement works without re-encoding unrelated blocks. A present member
-copies its metadata shard region and rebuilds its data shards in the existing
-slot. A missing member scans the current metadata generations, reconstructs
-each block from the surviving shards, and writes only that member's shard.
-Initial limitations: `k`/`m` reshape, add/remove/compact and metadata extension
-are rejected on EC pools. Metadata scrub/repair reporting is not yet split
-into block-level counters; metadata reads reconstruct damaged blocks on
-demand.
 
 ## Missing-member replacement
 
@@ -587,11 +508,12 @@ mkdir -m 700 /run/user/$(id -u)/argosfs-control
 argosfs managed mount --images a.img,b.img,c.img --write \
   --control-socket /run/user/$(id -u)/argosfs-control/pool.sock /mnt/pool
 argosfs managed control --socket /run/user/$(id -u)/argosfs-control/pool.sock \
-  extend-metadata --bytes 33554432
+  grow-members
 ```
 
-Control commands include info, snapshot, extend-metadata, reconfigure,
-start-evacuation, evacuation-step, cancel-evacuation and replace-missing.
+Control commands include info, health, audit, snapshot, grow-members,
+reclaim-metadata, reconfigure, start-evacuation, evacuation-step and
+cancel-evacuation.
 Use a separate terminal for control commands. The server retains the
 pool envelope and local device leases. Configuration operations acquire
 the existing request-state lock, so foreground requests pause during

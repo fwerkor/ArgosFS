@@ -1,30 +1,50 @@
 #![no_main]
 mod tree_fixture;
-use argosfs::storage::raw::paged_metadata::{TypedKey, TypedMetadata};
+use argosfs::storage::raw::paged_metadata::{
+    objects::{ManagedFilesystem, NamespaceKind},
+    TypedKey, TypedMetadata,
+};
 use libfuzzer_sys::fuzz_target;
 use std::collections::BTreeMap;
 use tree_fixture::Memory;
 
 fuzz_target!(|data: &[u8]| {
     let io = Memory::new();
-    let mut tree = TypedMetadata::format(io.clone(), [17; 16], Memory::arenas()).unwrap();
+    let tree = TypedMetadata::format(
+        io.clone(),
+        [17; 16],
+        Memory::arenas(),
+        Memory::write_layout(),
+    )
+    .unwrap();
+    let mut fs = ManagedFilesystem::initialize(tree, Memory::regions()).unwrap();
     let mut oracle = BTreeMap::new();
     for chunk in data.chunks(17).take(32) {
-        let k = TypedKey::new(42, &chunk[..1]).unwrap();
-        let v = (chunk[0] & 3 != 0).then(|| chunk[1..].repeat(1 + usize::from(chunk[0] % 64)));
-        tree.commit(&BTreeMap::from([(k.clone(), v.clone())]))
-            .unwrap();
-        if let Some(v) = v {
-            oracle.insert(k, v);
-        } else {
-            oracle.remove(&k);
+        let name = format!("f{:02x}", chunk[0] % 32);
+        let exists = fs.lookup("live", 1, name.as_bytes()).unwrap().is_some();
+        if chunk[0] & 3 != 0 {
+            if !exists {
+                let id = fs
+                    .create("live", 1, name.as_bytes(), NamespaceKind::File, 0o600, 0, 0)
+                    .unwrap();
+                oracle.insert(name, id);
+            }
+        } else if exists {
+            fs.unlink("live", 1, name.as_bytes()).unwrap();
+            oracle.remove(&name);
         }
     }
-    assert_eq!(tree.records().unwrap(), oracle);
-    let txid = tree.txid();
-    drop(tree);
-    let tree = TypedMetadata::open(io, [17; 16], Memory::arenas()).unwrap();
-    assert_eq!(tree.txid(), txid);
-    assert_eq!(tree.records().unwrap(), oracle);
-    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    let txid = fs.txid();
+    fs.audit().unwrap();
+    drop(fs);
+    let _ = TypedKey::new(42, b"ok").unwrap();
+    let fs = ManagedFilesystem::open(
+        TypedMetadata::open(io, [17; 16], Memory::arenas(), 0, Memory::write_layout()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs.txid(), txid);
+    for (name, id) in &oracle {
+        assert_eq!(fs.lookup("live", 1, name.as_bytes()).unwrap(), Some(*id));
+    }
+    fs.audit().unwrap();
 });

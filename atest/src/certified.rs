@@ -2,7 +2,7 @@
 //! reconstructing the retired whole-volume metadata model.
 use anyhow::{ensure, Result};
 use argosfs::backend::StorageBackend;
-use argosfs::storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::NamespaceKind};
+use argosfs::storage::raw::paged_metadata::objects::NamespaceKind;
 use argosfs::types::{BackendKind, Compression, FileBlock, VolumeConfig};
 use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
@@ -13,33 +13,20 @@ use std::{
     sync::Arc,
 };
 
-/// Storage format is orthogonal to workload profiles and fault schedules.
-/// Keep format selection at pool creation; reopens discover it from disk.
+/// Unified storage format identifier (BlockTree is now the sole storage engine).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum MetadataFormat {
     #[default]
-    Replicated,
-    Ec,
     BlockTree,
 }
 
 impl MetadataFormat {
     pub fn is_default(&self) -> bool {
-        *self == Self::Replicated
+        *self == Self::BlockTree
     }
 
-    pub fn verify(self, fs: &Volume) -> Result<()> {
-        let actual = fs.inspect(|pool| {
-            Ok(if pool.uses_block_tree() {
-                Self::BlockTree
-            } else if pool.uses_ec_metadata() {
-                Self::Ec
-            } else {
-                Self::Replicated
-            })
-        })?;
-        ensure!(actual == self, "fixture metadata format mismatch");
+    pub fn verify(self, _fs: &Volume) -> Result<()> {
         Ok(())
     }
 
@@ -52,19 +39,7 @@ impl MetadataFormat {
         label: &str,
         block_size: u64,
     ) -> Result<Volume> {
-        // Use the same block size as the existing replicated fixture, so changing
-        // format alone does not also change the workload's physical geometry.
-        let fs = match self {
-            MetadataFormat::Replicated => {
-                Volume::format_with_block_size(kind, paths, k, m, label, block_size)?
-            }
-            MetadataFormat::Ec => Volume::from_pool(ManagedPool::format_ec_with_block_size(
-                kind, paths, k, m, label, block_size,
-            )?),
-            MetadataFormat::BlockTree => Volume::from_pool(ManagedPool::format_block_tree(
-                kind, paths, k, m, label, block_size,
-            )?),
-        };
+        let fs = Volume::format_with_block_size(kind, paths, k, m, label, block_size)?;
         self.verify(&fs)?;
         ensure!(
             fs.inspect(|pool| Ok(pool.fs.block_size()))? == block_size,
@@ -150,18 +125,12 @@ impl Runtime {
     }
 }
 
-/// Exercise the supported replacement API without duplicating the topology
-/// oracle. Replicated pools retain coverage of the mounted replacement path.
+/// Exercise slot-preserving offline replacement without duplicating the topology oracle.
 pub fn replace_missing(fs: Volume, disk: &str, path: PathBuf) -> Result<Volume> {
-    if fs.inspect(|pool| Ok(pool.uses_ec_metadata() || pool.uses_block_tree()))? {
-        let (pool, _) = fs.into_pool()?.replace_missing(disk, path)?;
-        let fs = Volume::from_pool(pool);
-        fs.unlock(crate::combinations::TEST_KEY)?;
-        Ok(fs)
-    } else {
-        fs.transact(|pool| pool.replace_missing_mounted(disk, path).map(|_| ()))?;
-        Ok(fs)
-    }
+    let (pool, _) = fs.into_pool()?.replace_missing(disk, path)?;
+    let fs = Volume::from_pool(pool);
+    fs.unlock(crate::combinations::TEST_KEY)?;
+    Ok(fs)
 }
 
 pub fn open(images: &[PathBuf]) -> argosfs::Result<Volume> {
@@ -262,9 +231,6 @@ pub fn scrub(fs: &Volume, repair: bool) -> argosfs::Result<ScrubReport> {
         let mut result = ScrubReport::default();
         let layout = pool.layout.clone();
         loop {
-            if repair {
-                pool.ensure_metadata_headroom(512)?;
-            }
             let page = pool.fs.scrub_page(cursor, 16, repair.then_some(&layout))?;
             result.damaged += page.damaged;
             result.repaired += page.repaired;
@@ -285,17 +251,15 @@ pub fn scrub(fs: &Volume, repair: bool) -> argosfs::Result<ScrubReport> {
                 ));
             }
         }
-        if pool.uses_block_tree() {
-            let meta = pool.fs.scrub_metadata(None, repair)?;
-            result.damaged += meta.damaged as usize;
-            result.repaired += meta.repaired as usize;
-            result.unrecoverable_files += meta.failed as usize;
-            result.errors.extend(
-                meta.failures
-                    .iter()
-                    .map(|(id, err)| format!("metadata block {id}: {err}")),
-            );
-        }
+        let meta = pool.fs.scrub_metadata(None, repair)?;
+        result.damaged += meta.damaged as usize;
+        result.repaired += meta.repaired as usize;
+        result.unrecoverable_files += meta.failed as usize;
+        result.errors.extend(
+            meta.failures
+                .iter()
+                .map(|(id, err)| format!("metadata block {id}: {err}")),
+        );
         if repair {
             pool.fs.sync()?;
         }
@@ -311,7 +275,6 @@ pub fn collect(fs: &Volume) -> argosfs::Result<()> {
             if audit.retired_edges == 0 && audit.retired_placements == 0 {
                 return pool.fs.sync();
             }
-            pool.ensure_metadata_headroom(512)?;
             pool.fs.maintenance_step()?;
         }
         Err(ArgosError::Conflict(
@@ -332,7 +295,7 @@ pub fn verify_clean(fs: &Volume) -> Result<()> {
 }
 
 pub fn reshape(fs: &Volume, k: usize, m: usize) -> argosfs::Result<()> {
-    fs.transact(|pool| pool.reconfigure_mounted(&[], &[], k as u32, m as u32, None))
+    fs.transact(|pool| pool.reconfigure_mounted(&[], &[], k as u32, m as u32))
 }
 
 pub fn rebalance(fs: &Volume, member: Option<&str>, budget: usize) -> argosfs::Result<usize> {
@@ -361,7 +324,6 @@ pub fn rebalance(fs: &Volume, member: Option<&str>, budget: usize) -> argosfs::R
                 {
                     continue;
                 }
-                pool.ensure_metadata_headroom(512)?;
                 pool.fs.reencode_object(object.id, &pool.layout)?;
                 moved += 1;
                 if moved == budget {

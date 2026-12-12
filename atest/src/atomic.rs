@@ -43,13 +43,12 @@ pub enum Mutation {
     Punch,
     SnapshotDelete,
     Rollback,
-    MetadataGrow,
     Collect,
     Convert,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 14] = [
         Self::Rename,
         Self::Delete,
         Self::Overwrite,
@@ -62,7 +61,6 @@ impl Mutation {
         Self::Punch,
         Self::SnapshotDelete,
         Self::Rollback,
-        Self::MetadataGrow,
         Self::Collect,
         Self::Convert,
     ];
@@ -164,9 +162,6 @@ pub fn worker(config: MutationConfig) -> Result<()> {
             }
             WorkerAction::Namespace(Mutation::Rollback) => {
                 fs.transact(|p| p.fs.rollback("live", SNAP))?
-            }
-            WorkerAction::Namespace(Mutation::MetadataGrow) => {
-                fs.transact(|p| p.extend_metadata_mounted(2 * 1024 * 1024))?
             }
             WorkerAction::Namespace(Mutation::Collect) => certified::collect(&fs)?,
             WorkerAction::Namespace(Mutation::Convert) => fs.transact(|p| {
@@ -410,7 +405,6 @@ struct Prepared {
     source: u64,
     target: u64,
     before_txid: u64,
-    before_epoch: u64,
     clock_seconds: u64,
 }
 
@@ -451,7 +445,6 @@ fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
         fs.transact(|p| p.fs.delete_view("atomic-garbage-view"))?;
     }
     fs.sync()?;
-    let before_epoch = fs.inspect(|p| Ok(p.metadata_epoch()))?;
     let before_txid = fs.txid();
     let clock_seconds = (argosfs::util::now_f64() as u64).saturating_add(1);
     drop(fs);
@@ -460,7 +453,6 @@ fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
         source,
         target,
         before_txid,
-        before_epoch,
         clock_seconds,
     })
 }
@@ -479,7 +471,6 @@ fn exercise_prepared(
         source,
         target,
         before_txid,
-        before_epoch,
         ..
     } = prepared;
     let (source, target, before_txid) = (*source, *target, *before_txid);
@@ -547,7 +538,7 @@ fn exercise_prepared(
             new_source = Some((source, NEW.to_vec()));
             new_anchor = new_source.clone();
         }
-        Mutation::MetadataGrow | Mutation::Collect | Mutation::Convert => {}
+        Mutation::Collect | Mutation::Convert => {}
     }
     let observe = |fs: &Volume| -> Result<_> {
         Ok((
@@ -641,14 +632,6 @@ fn exercise_prepared(
         "durable transaction ID regressed"
     );
 
-    if matches!(operation, Mutation::MetadataGrow) {
-        let block_tree = fs.inspect(|p| Ok(p.uses_block_tree()))?;
-        let epoch = fs.inspect(|p| Ok(p.metadata_epoch()))?;
-        ensure!(
-            epoch >= *before_epoch && (block_tree || synced.is_none() || epoch > *before_epoch),
-            "metadata growth lost acknowledged epoch"
-        );
-    }
     if matches!(operation, Mutation::Collect) && synced.is_some() {
         let audit = fs.inspect(|p| p.fs.audit())?;
         ensure!(

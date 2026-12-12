@@ -1038,7 +1038,7 @@ mod tests {
                 },
                 32 * 1024 * 1024,
                 "argosfs-atest-unit",
-                MetadataFormat::Replicated,
+                MetadataFormat::BlockTree,
             )
             .unwrap();
             ensure_dir(&fs, "/committed").unwrap();
@@ -1121,7 +1121,7 @@ mod tests {
             },
             32 * 1024 * 1024,
             "argosfs-atest-unit",
-            MetadataFormat::Replicated,
+            MetadataFormat::BlockTree,
         )
         .unwrap();
         ensure_dir(&fs, "/committed").unwrap();
@@ -1242,7 +1242,7 @@ mod tests {
                 },
                 32 * 1024 * 1024,
                 "argosfs-atest-unit",
-                MetadataFormat::Replicated,
+                MetadataFormat::BlockTree,
             )
             .unwrap();
             ensure_dir(&fs, "/committed").unwrap();

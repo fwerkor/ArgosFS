@@ -301,7 +301,7 @@ impl ManagedObjectGraph {
             meta_damaged: 0,
             meta_repaired: 0,
             meta_failed: 0,
-            meta_complete: !self.graph.tree.is_block_tree(),
+            meta_complete: false,
         };
         tx.put(scrub_key(), &progress)?;
         let changes = tx.finish()?;
@@ -326,7 +326,7 @@ impl ManagedObjectGraph {
         if let Some(epoch) = progress.rekey_epoch {
             self.require_rekey_keys(epoch)?;
         }
-        if self.graph.tree.is_block_tree() && !progress.meta_complete {
+        if !progress.meta_complete {
             let meta =
                 self.scrub_metadata(progress.repair_layout.as_ref(), progress.repair_original)?;
             progress.meta_scanned = progress
@@ -455,9 +455,7 @@ impl ManagedObjectGraph {
         }
         let (encoding, _) = codec::encode(b"validate layout", &layout)?;
         self.ensure_layout_available(&encoding)?;
-        if self.graph.tree.is_block_tree() {
-            self.set_metadata_write_layout(&layout)?;
-        }
+        self.set_metadata_write_layout(&layout)?;
         let progress = EvacuationProgress {
             disk: disk.into(),
             layout,
@@ -501,22 +499,17 @@ impl ManagedObjectGraph {
             p.scanned = !more;
         }
         if p.scanned {
-            if self.graph.tree.is_block_tree() {
-                self.evacuate_metadata_from_member(&p.disk, &p.layout)?;
-            }
+            self.evacuate_metadata_from_member(&p.disk, &p.layout)?;
             if self.can_collect_placements() {
                 self.rotate()?;
                 self.collect_retired_batch()?;
             }
             let data_empty = !self.graph.has_data_on_disk(&p.disk)?;
-            let meta_empty = if self.graph.tree.is_block_tree() {
-                self.capacity_usage()?
-                    .into_iter()
-                    .find(|u| u.disk_id == p.disk)
-                    .is_some_and(|u| u.free == u.capacity)
-            } else {
-                true
-            };
+            let meta_empty = self
+                .capacity_usage()?
+                .into_iter()
+                .find(|u| u.disk_id == p.disk)
+                .is_some_and(|u| u.free == u.capacity);
             p.complete = data_empty && meta_empty;
         }
         let mut tx = edit::Edit::new(&self.graph.tree)?;

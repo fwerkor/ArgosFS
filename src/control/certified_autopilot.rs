@@ -115,7 +115,6 @@ pub fn run(
     };
     let mut result = serde_json::Value::Null;
     if !dry_run && pause.is_none() {
-        pool.ensure_metadata_headroom(512)?;
         match planned {
             "resume-evacuation" => {
                 result = json!(pool.fs.evacuation_step(budget)?);

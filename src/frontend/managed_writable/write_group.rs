@@ -436,12 +436,20 @@ mod tests {
         let mount = ManagedWritable::new_pool(pool, "live".into(), layout).unwrap();
         let mut state = mount.state.write();
         state.fs.set_deferred_metadata(false).unwrap();
+        let root_base = match &state.fs {
+            MountedFilesystem::Pool(pool) => pool.metadata_arenas()[0].offset,
+            _ => 0,
+        };
         let faults = injected.get().unwrap();
-        faults.set_errno_offline("disk-0002", true);
+        // Make a partial metadata commit (root write fails on disk-0002) so
+        // disk-0002 is stale, then put disk-0002 into EIO.
+        faults.set_root_failure_at("disk-0002", root_base, true);
         let failed = state
             .fs
             .create("live", 1, b"failed-write", NamespaceKind::File, 0o600, 0, 0)
             .unwrap();
+        faults.set_root_failure_at("disk-0002", root_base, false);
+        faults.set_errno_offline("disk-0002", true);
         let writer = state.handle(failed, libc::O_RDWR, false).unwrap();
         let reader = state.handle(ino, libc::O_RDONLY, false).unwrap();
         let layout = state.layout.clone();
@@ -453,8 +461,11 @@ mod tests {
         assert_eq!(state.fs.read_at("live", ino, 0, 8).unwrap(), b"original");
         state.flush_handle(INodeNo(ino), reader).unwrap();
         faults.set_errno_offline("disk-0002", false);
-        state.fs.sync().unwrap();
-        state.fs.audit().unwrap();
+        drop(state);
+        drop(mount);
+        drop(injected);
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        pool.fs.audit().unwrap();
     }
 
     #[test]

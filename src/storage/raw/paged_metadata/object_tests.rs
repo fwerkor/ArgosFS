@@ -55,10 +55,9 @@ fn settle(graph: &mut ObjectGraph) {
 #[test]
 fn object_graph_shared_roots_relocation_and_bounded_retirement() {
     let (_dir, backend, arenas) = fixture(1, 4096);
-    let mut graph = ObjectGraph::initialize(
-        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
-    )
-    .unwrap();
+    let mut graph =
+        ObjectGraph::initialize(format_tree(backend.clone(), POOL, arenas.clone()).unwrap())
+            .unwrap();
     let data = vec![7; 4096];
     let first = graph
         .write_new(
@@ -161,7 +160,7 @@ fn object_graph_shared_roots_relocation_and_bounded_retirement() {
     );
     graph.delete_view("clone").unwrap();
     drop(graph);
-    let mut graph = ObjectGraph::open(TypedMetadata::open(backend, POOL, arenas).unwrap()).unwrap();
+    let mut graph = ObjectGraph::open(open_tree(backend, POOL, arenas).unwrap()).unwrap();
     settle(&mut graph);
     assert_eq!(graph.object_references(first).unwrap(), Some(39));
     assert_eq!(graph.object_references(replacement).unwrap(), Some(1));
@@ -180,10 +179,9 @@ fn object_graph_shared_roots_relocation_and_bounded_retirement() {
 fn object_graph_lost_certificate_and_gc_resume() {
     let (_dir, backend, arenas) = fixture(3, 1024);
     let faults = Arc::new(FaultBackend::new(backend));
-    let mut graph = ObjectGraph::initialize(
-        TypedMetadata::format(faults.clone(), POOL, arenas.clone()).unwrap(),
-    )
-    .unwrap();
+    let mut graph =
+        ObjectGraph::initialize(format_tree(faults.clone(), POOL, arenas.clone()).unwrap())
+            .unwrap();
     let data = vec![3; 4096];
     let id = graph
         .write_new(
@@ -204,8 +202,7 @@ fn object_graph_lost_certificate_and_gc_resume() {
     drop(graph);
     faults.failures.lock().clear();
     let mut graph =
-        ObjectGraph::open(TypedMetadata::open(faults.clone(), POOL, arenas.clone()).unwrap())
-            .unwrap();
+        ObjectGraph::open(open_tree(faults.clone(), POOL, arenas.clone()).unwrap()).unwrap();
     assert_eq!(graph.resolve("saved", block(0)).unwrap().unwrap().id, id);
     graph.unmap("live", block(0)).unwrap();
     graph.delete_view("saved").unwrap();
@@ -222,7 +219,7 @@ fn object_graph_lost_certificate_and_gc_resume() {
     ));
     drop(graph);
     faults.failures.lock().clear();
-    let mut graph = ObjectGraph::open(TypedMetadata::open(faults, POOL, arenas).unwrap()).unwrap();
+    let mut graph = ObjectGraph::open(open_tree(faults, POOL, arenas).unwrap()).unwrap();
     assert_eq!(graph.audit().unwrap().retired_edges, before - 1);
     settle(&mut graph);
     assert_eq!(graph.audit().unwrap().objects, 0);
@@ -235,11 +232,11 @@ fn object_graph_reads_verified_bytes_from_new_physical_location() {
     let paths = (0..2)
         .map(|i| dir.path().join(format!("{i}.img")))
         .collect::<Vec<_>>();
-    let arena_len = 8 * 1024 * 1024u64;
+    let arena_len = crate::storage::raw::paged_metadata::block_tree::ROOT_RING_SIZE;
     for path in &paths {
         File::create(path)
             .unwrap()
-            .set_len(arena_len + 8192)
+            .set_len(arena_len + 8 * 1024 * 1024)
             .unwrap();
     }
     let backend = Arc::new(FileBlockBackend::open_loop(&paths, true).unwrap());
@@ -250,10 +247,9 @@ fn object_graph_reads_verified_bytes_from_new_physical_location() {
             length: arena_len,
         })
         .collect::<Vec<_>>();
-    let mut graph = ObjectGraph::initialize(
-        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
-    )
-    .unwrap();
+    let mut graph =
+        ObjectGraph::initialize(format_tree(backend.clone(), POOL, arenas.clone()).unwrap())
+            .unwrap();
     let bytes = (0..4096).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     let decode = |encoding: &FileBlock| -> Result<Vec<u8>> {
         let Some(ShardLocation::RawExtent(extent)) = &encoding.shards[0].location else {
@@ -285,8 +281,7 @@ fn object_graph_reads_verified_bytes_from_new_physical_location() {
         .unwrap();
     // Read the historical view through current placement, not old device.
     drop(graph);
-    let graph =
-        ObjectGraph::open(TypedMetadata::open(backend.clone(), POOL, arenas).unwrap()).unwrap();
+    let graph = ObjectGraph::open(open_tree(backend.clone(), POOL, arenas).unwrap()).unwrap();
     let object = graph.resolve("saved", block(0)).unwrap().unwrap();
     assert_eq!(object.id, id);
     assert_eq!(object.placement.revision, 2);
@@ -306,10 +301,9 @@ fn object_graph_reads_verified_bytes_from_new_physical_location() {
 #[test]
 fn object_graph_differential_views_after_random_edits_and_reopen() {
     let (_dir, backend, arenas) = fixture(1, 4096);
-    let mut graph = ObjectGraph::initialize(
-        TypedMetadata::format(backend.clone(), POOL, arenas.clone()).unwrap(),
-    )
-    .unwrap();
+    let mut graph =
+        ObjectGraph::initialize(format_tree(backend.clone(), POOL, arenas.clone()).unwrap())
+            .unwrap();
     let data = vec![42; 4096];
     let first = graph
         .write_new(
@@ -369,10 +363,8 @@ fn object_graph_differential_views_after_random_edits_and_reopen() {
         if step % 12 == 11 {
             graph.audit().unwrap();
             drop(graph);
-            graph = ObjectGraph::open(
-                TypedMetadata::open(backend.clone(), POOL, arenas.clone()).unwrap(),
-            )
-            .unwrap();
+            graph = ObjectGraph::open(open_tree(backend.clone(), POOL, arenas.clone()).unwrap())
+                .unwrap();
             for (name, expected) in &model {
                 for pos in 0..56 {
                     assert_eq!(

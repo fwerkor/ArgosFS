@@ -252,7 +252,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        operations: ["rename,delete,overwrite,range", "truncate,link,quota,xattr", "exchange,punch,snapshotdelete,rollback", "metadatagrow,collect"]
+        operations: ["rename,delete,overwrite,range", "truncate,link,quota,xattr", "exchange,punch,snapshotdelete,rollback", "collect"]
     steps:
       - uses: actions/checkout@v7
       - name: Install system dependencies

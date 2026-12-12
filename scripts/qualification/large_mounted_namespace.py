@@ -261,7 +261,6 @@ def qualification(args, work):
         # Real mounted maintenance, followed by additional writes and
         # incremental rsync. No offline format or replacement.
         for cycle in range(2):
-            pool.record(f"compact-{cycle}", pool.control("compact-metadata"))
             pool.record(f"reclaim-{cycle}", pool.control("reclaim-metadata"))
             pool.ensure_writable()
         assert fixture.last is not None

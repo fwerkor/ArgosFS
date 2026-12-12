@@ -42,7 +42,7 @@ enum Command {
 #[derive(Parser)]
 struct RunArgs {
     /// Metadata format of the test pool.
-    #[arg(long, value_enum, default_value = "replicated")]
+    #[arg(long, value_enum, default_value = "block-tree")]
     metadata_format: MetadataFormat,
     /// New directory for images, logs, and the oracle (must not exist). Removed on success unless --keep-work-dir.
     #[arg(long)]
@@ -164,7 +164,7 @@ struct ModelArgs {
     #[arg(
         long,
         value_enum,
-        default_value = "replicated",
+        default_value = "block-tree",
         conflicts_with = "replay"
     )]
     metadata_format: MetadataFormat,
@@ -201,7 +201,7 @@ struct ModelArgs {
 
 #[derive(Parser)]
 struct MixedArgs {
-    #[arg(long, value_enum, default_value = "replicated")]
+    #[arg(long, value_enum, default_value = "block-tree")]
     metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
@@ -216,13 +216,13 @@ struct MixedArgs {
 
 #[derive(Parser)]
 struct SweepArgs {
-    #[arg(long, value_enum, default_value = "replicated")]
+    #[arg(long, value_enum, default_value = "block-tree")]
     metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
     #[arg(long, default_value_t = 512)]
     max_boundaries: u64,
-    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr,exchange,punch,snapshotdelete,rollback,metadatagrow,collect,convert.
+    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr,exchange,punch,snapshotdelete,rollback,collect,convert.
     #[arg(long, value_delimiter = ',')]
     operations: Vec<String>,
 }

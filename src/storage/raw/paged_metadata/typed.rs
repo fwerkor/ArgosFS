@@ -1,5 +1,5 @@
 //! Versioned authenticated record envelope and record-reader interface.
-use super::{CertifiedReader, ScanPage, ScanWindow, TypedKey, TypedMetadata};
+use super::{ScanPage, ScanWindow, TypedKey, TypedMetadata};
 use crate::error::{ArgosError, Result};
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -137,15 +137,6 @@ pub trait RecordRead {
 }
 
 impl RecordRead for TypedMetadata {
-    fn get_record(&self, key: TypedKey) -> Result<Option<Vec<u8>>> {
-        self.get(key)
-    }
-    fn scan_records(&self, window: &ScanWindow<TypedKey>) -> Result<ScanPage<TypedKey>> {
-        self.scan(window)
-    }
-}
-
-impl RecordRead for CertifiedReader<TypedKey> {
     fn get_record(&self, key: TypedKey) -> Result<Option<Vec<u8>>> {
         self.get(key)
     }

@@ -69,9 +69,8 @@ pub const REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH: u64 = 1 << 16;
 pub const REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS: u64 = 1 << 17;
 /// Configuration votes may reference authenticated external payload extents.
 pub const REQUIRED_FEATURE_MANAGED_ELASTIC_VOTES: u64 = 1 << 18;
-/// Bulk metadata is a pool-wide logical arena stored as erasure-coded blocks
-/// instead of a complete replica per member. Experimental opt-in format.
-pub const REQUIRED_FEATURE_MANAGED_EC_METADATA: u64 = 1 << 19;
+// Bit 19 (REQUIRED_FEATURE_MANAGED_EC_METADATA) is retired and intentionally
+// excluded from SUPPORTED_REQUIRED_FEATURE_FLAGS.
 /// ZFS-style shared block allocation and self-describing erasure-coded
 /// `BlockPtr` metadata tree. Data and metadata share the same per-member
 /// physical allocator, scrub, rebuild, snapshot, and deferred-reclamation paths.
@@ -105,7 +104,6 @@ const SUPPORTED_REQUIRED_FEATURE_FLAGS: u64 = REQUIRED_FEATURE_DELTA_INTEGRITY
     | REQUIRED_FEATURE_MANAGED_COMPACT_EPOCH
     | REQUIRED_FEATURE_MANAGED_ELASTIC_ADDRESS
     | REQUIRED_FEATURE_MANAGED_ELASTIC_VOTES
-    | REQUIRED_FEATURE_MANAGED_EC_METADATA
     | REQUIRED_FEATURE_MANAGED_BLOCK_TREE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

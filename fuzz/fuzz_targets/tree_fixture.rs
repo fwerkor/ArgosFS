@@ -28,8 +28,36 @@ impl Memory {
             .map(|i| Arena {
                 disk_id: format!("disk-{i:04}"),
                 offset: 0,
-                length: SIZE,
+                length: 256 * 1024,
             })
+            .collect()
+    }
+    pub fn write_layout() -> argosfs::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout
+    {
+        argosfs::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
+            k: 2,
+            m: 1,
+            devices: (0..3).map(|i| format!("disk-{i:04}")).collect(),
+            compression: argosfs::types::Compression::Lz4,
+            compression_level: 0,
+            digest_alg:
+                argosfs::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
+            key_epoch: 0,
+            key: None,
+        }
+    }
+    pub fn regions() -> Vec<argosfs::storage::raw::paged_metadata::objects::DataRegion> {
+        Self::arenas()
+            .into_iter()
+            .map(
+                |a| argosfs::storage::raw::paged_metadata::objects::DataRegion {
+                    disk_id: a.disk_id,
+                    start: a.length,
+                    end: SIZE,
+                    block_size: 4096,
+                    additional: Vec::new(),
+                },
+            )
             .collect()
     }
     pub fn arm(&self, member: usize, after: usize) {

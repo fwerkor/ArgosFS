@@ -1287,32 +1287,17 @@ impl<'a> Edit<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::raw::paged_metadata::Arena;
     use crate::types::Compression;
 
     #[test]
     fn net_reference_edits_do_not_rewrite_unchanged_ledgers() {
-        let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("ledger.img");
-        std::fs::File::create(&image)
-            .unwrap()
-            .set_len(16 * 1024 * 1024)
-            .unwrap();
-        let backend = std::sync::Arc::new(
-            crate::backend::FileBlockBackend::open_loop(&[image], true).unwrap(),
-        );
-        let tree = TypedMetadata::format(
-            backend,
-            [19; 16],
-            vec![Arena {
-                disk_id: "disk-0000".into(),
-                offset: 0,
-                length: 16 * 1024 * 1024,
-            }],
-        )
-        .unwrap();
-        let graph =
-            ObjectGraph::initialize_with(tree, false, TypedChanges::new(), Some(65536)).unwrap();
+        let (_dir, backend, arenas) = crate::storage::raw::paged_metadata::tests::fixture(1, 512);
+        let seed =
+            crate::storage::raw::paged_metadata::tests::seed_region_changes(&*backend, &arenas);
+        let tree =
+            crate::storage::raw::paged_metadata::tests::format_tree(backend, [19; 16], arenas)
+                .unwrap();
+        let graph = ObjectGraph::initialize_with(tree, false, seed, Some(65536)).unwrap();
         let mut edit = Edit::new(&graph.tree).unwrap();
         let root = edit.view("live").unwrap().namespace.unwrap();
         let ledger_key = namespace::node_ref_key(2);
@@ -1327,25 +1312,10 @@ mod tests {
 
     #[test]
     fn sparse_shared_refs_and_unchanged_lifecycle_do_not_materialize() {
-        let dir = tempfile::tempdir().unwrap();
-        let image = dir.path().join("object-count.img");
-        std::fs::File::create(&image)
-            .unwrap()
-            .set_len(16 * 1024 * 1024)
-            .unwrap();
-        let backend = std::sync::Arc::new(
-            crate::backend::FileBlockBackend::open_loop(&[image], true).unwrap(),
-        );
-        let tree = TypedMetadata::format(
-            backend,
-            [19; 16],
-            vec![Arena {
-                disk_id: "disk-0000".into(),
-                offset: 0,
-                length: 16 * 1024 * 1024,
-            }],
-        )
-        .unwrap();
+        let (_dir, backend, arenas) = crate::storage::raw::paged_metadata::tests::fixture(1, 512);
+        let tree =
+            crate::storage::raw::paged_metadata::tests::format_tree(backend, [19; 16], arenas)
+                .unwrap();
         let graph = ObjectGraph::initialize(tree).unwrap();
         let mut edit = Edit::new(&graph.tree).unwrap();
         // Unshared block (0 -> 1) writes zero SHARED_REF records.
