@@ -304,6 +304,32 @@ fn torn_body_and_minority_root_preserve_previous_quorum() {
 }
 
 #[test]
+fn an_ambiguous_root_keeps_the_member_for_the_next_barrier() {
+    let (_dir, backend, arenas) = fixture(3, 1024);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut tree = format_standalone(faults.clone(), POOL, arenas.clone()).unwrap();
+    let key = TypedKey::new(2, b"ambiguous").unwrap();
+    tree.commit(&BTreeMap::from([(key.clone(), Some(b"old".to_vec()))]))
+        .unwrap();
+
+    // One member's root write reaches the device but the acknowledgement is
+    // lost. The commit still has a quorum, so it must not drop that member
+    // from the configured set: the next barrier has to be able to repair it.
+    *faults.failures.lock() = BTreeMap::from([("disk-0002".into(), Phase::Root)]);
+    let committed = tree
+        .commit(&BTreeMap::from([(key.clone(), Some(b"new".to_vec()))]))
+        .unwrap();
+    assert_eq!(committed.txid, 3);
+    assert_eq!(tree.block_tree().present_members(), 3);
+    assert_eq!(tree.replica_health().certified, 2);
+
+    faults.failures.lock().clear();
+    tree.confirm_all(3).unwrap();
+    assert_eq!(tree.replica_health().certified, 3);
+    assert_eq!(tree.get(key).unwrap(), Some(b"new".to_vec()));
+}
+
+#[test]
 fn sampled_payload_verification_flushes_each_device_and_checks_first_extent() {
     use std::sync::atomic::Ordering;
     let (_dir, backend, arenas) = fixture(1, 32);

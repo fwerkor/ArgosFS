@@ -199,6 +199,20 @@ impl BlockTree {
                     members.push(member);
                 }
                 Err(err @ ArgosError::IncompatibleFormat(_)) => return Err(err),
+                Err(err) if err.is_fatal_device_error() => {
+                    // The write layout is the set of members the caller
+                    // expects to be present. A member in that set whose root
+                    // ring cannot be read must stay in `members` as an empty
+                    // repair target, so the all-member barrier can rewrite the
+                    // current root (or report a device-specific failure).
+                    // Dropping it here leaves a non-degraded pool that opens
+                    // but cannot write. Arenas deliberately left out of the
+                    // layout (missing/degraded replacement) are skipped so
+                    // replacement can operate on the survivors.
+                    if write_layout.devices.iter().any(|d| d == &arena.disk_id) {
+                        members.push(RootMember::unreadable(arena.clone())?);
+                    }
+                }
                 Err(_) => {}
             }
         }
@@ -1806,16 +1820,20 @@ impl BlockTree {
             }
         }
         if !ambiguous.is_empty() {
-            let mut idx = 0usize;
-            self.members.retain(|_| {
-                let keep = !ambiguous.contains(&idx);
-                idx += 1;
-                keep
-            });
+            // Keep the ambiguous member in `members`. Its root or certificate
+            // write may have reached the device even though the acknowledgement
+            // did not, so it is not safe to read from it (`available`). It is
+            // still a configured member: the next all-member barrier can
+            // rewrite the current root/certificate once the device answers
+            // again. Dropping it here shrinks `members` below the configured
+            // count and leaves a live volume whose next write fails with
+            // `need N, have N-1` even after the outage has cleared.
             self.available = self
                 .members
                 .iter()
-                .map(|m| m.arena.disk_id.clone())
+                .enumerate()
+                .filter(|(idx, _)| !ambiguous.contains(idx))
+                .map(|(_, m)| m.arena.disk_id.clone())
                 .collect();
         }
         if certified < self.quorum {
