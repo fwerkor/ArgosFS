@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use argosfs_atest::certified::MetadataFormat;
 use argosfs_atest::fault::FaultConfig;
 use argosfs_atest::geometry::{Geometry, GeometryMode};
-use argosfs_atest::supervisor::{run, RunConfig};
+use argosfs_atest::supervisor::{resolve_seed, run, RunConfig};
 use argosfs_atest::workload::{run_worker, WorkerConfig};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -170,7 +170,8 @@ struct ModelArgs {
     metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
-    #[arg(long, default_value_t = 1, value_parser = parse_seed)]
+    /// 64-bit seed. Zero chooses a random seed.
+    #[arg(long, default_value_t = 0, value_parser = parse_seed)]
     seed: u64,
     #[arg(long, default_value_t = 64)]
     operations: usize,
@@ -205,7 +206,8 @@ struct MixedArgs {
     metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
-    #[arg(long, default_value_t = 1, value_parser = parse_seed)]
+    /// 64-bit seed. Zero chooses a random seed.
+    #[arg(long, default_value_t = 0, value_parser = parse_seed)]
     seed: u64,
     #[arg(long, default_value_t = 2)]
     rounds: usize,
@@ -247,13 +249,17 @@ fn dispatch() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
         }
-        Command::Mixed(args) => argosfs_atest::mixed::run(
-            &args.work_dir,
-            args.seed,
-            args.rounds,
-            args.metadata_format,
-            args.geometry,
-        ),
+        Command::Mixed(args) => {
+            let seed = resolve_seed(args.seed);
+            eprintln!("atest mixed: seed {seed}");
+            argosfs_atest::mixed::run(
+                &args.work_dir,
+                seed,
+                args.rounds,
+                args.metadata_format,
+                args.geometry,
+            )
+        }
         Command::Sweep(args) => {
             use argosfs_atest::atomic::Mutation;
             let ops = if args.operations.is_empty() {
@@ -280,16 +286,13 @@ fn dispatch() -> Result<()> {
             let trace = if let Some(path) = args.replay {
                 serde_json::from_slice(&std::fs::read(path)?)?
             } else {
-                let mut trace = argosfs_atest::model::Trace::generate(
-                    args.seed,
-                    args.operations,
-                    args.topology,
-                );
+                let seed = resolve_seed(args.seed);
+                eprintln!("atest model: seed {seed}");
+                let mut trace =
+                    argosfs_atest::model::Trace::generate(seed, args.operations, args.topology);
                 trace.topology_faults = args.topology_faults;
                 trace.metadata_format = args.metadata_format;
-                trace.geometry = args
-                    .geometry
-                    .map(|mode| Geometry::generate(args.seed, mode));
+                trace.geometry = args.geometry.map(|mode| Geometry::generate(seed, mode));
                 if let Some(profile) = args.profile {
                     let mut trace = trace.with_profile(profile, args.topology);
                     trace.directory_entries = args.directory_entries;

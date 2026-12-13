@@ -114,11 +114,7 @@ impl SupervisorRng {
 
 pub fn run(config: RunConfig) -> Result<RunOutcome> {
     validate(&config)?;
-    let seed = if config.seed == 0 {
-        entropy_seed()
-    } else {
-        config.seed
-    };
+    let seed = resolve_seed(config.seed);
     let work_dir = match &config.work_dir {
         Some(path) => path.clone(),
         None => std::env::temp_dir().join(format!("argosfs-atest-{seed:016x}")),
@@ -999,6 +995,16 @@ fn summarize_faults(path: &Path) -> Result<BTreeMap<String, u64>> {
     Ok(counts)
 }
 
+/// Resolve a CLI seed: zero asks for a fresh random seed, matching the
+/// per-run seed that OpenZFS ztest prints for replay.
+pub fn resolve_seed(seed: u64) -> u64 {
+    if seed == 0 {
+        entropy_seed().max(1)
+    } else {
+        seed
+    }
+}
+
 fn entropy_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1012,6 +1018,13 @@ mod tests {
     use super::*;
     use crate::oracle::FileRecord;
     use argosfs::types::ShardLocation;
+
+    /// Omitting --seed must give a fresh run, never replay an implicit seed 1.
+    #[test]
+    fn zero_seed_resolves_to_a_random_seed() {
+        assert_eq!(resolve_seed(42), 42);
+        assert_ne!(resolve_seed(0), 0);
+    }
 
     /// A damaged scratch file must not be reported as durable data loss. Only
     /// the host-side oracle names data that recovery promises to preserve.
