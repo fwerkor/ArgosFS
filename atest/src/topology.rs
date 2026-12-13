@@ -84,6 +84,12 @@ fn concurrent(
         let expected = worker
             .join()
             .map_err(|_| anyhow::anyhow!("foreground writer panic"))??;
+        // Returned writes are only acknowledged, not necessarily durable: a
+        // caller may drop/reopen the volume (the rejected-reshape validation
+        // fences the handle), and unsynced sentinel bytes would then roll
+        // back before the caller compares against this returned image.  Commit
+        // them before handing the acknowledged state back.
+        fs.sync()?;
         ensure!(
             fs.read_file(SENTINEL, true)? == expected,
             "maintenance changed acknowledged data"
