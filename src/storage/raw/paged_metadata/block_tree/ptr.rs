@@ -590,7 +590,7 @@ pub fn read_shards(
         }
         let mut buf = vec![0u8; shard_size];
         if backend
-            .read_shard_at(&shard.disk_id, shard.offset, &mut buf)
+            .read_metadata_shard_at(&shard.disk_id, shard.offset, &mut buf)
             .is_ok()
             && ptr.digest_alg.digest(&buf) == shard.digest
         {

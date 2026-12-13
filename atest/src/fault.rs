@@ -793,6 +793,18 @@ impl StorageBackend for FaultBackend {
         self.read_impl(device_id, offset, buf, true)
     }
 
+    fn read_metadata_shard_at(
+        &self,
+        device_id: &DeviceId,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        // Metadata shards live in the metadata redundancy domain even when
+        // their physical extents share the payload address range.  Keeping
+        // `shard_read` false applies the metadata write/bit-rot policy.
+        self.read_impl(device_id, offset, buf, false)
+    }
+
     fn write_at(&self, device_id: &DeviceId, offset: u64, data: &[u8]) -> Result<()> {
         self.write_impl(device_id, offset, data, false)
     }
@@ -800,6 +812,17 @@ impl StorageBackend for FaultBackend {
     fn write_shard_batch(&self, device_id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
         for (offset, data) in writes {
             self.write_impl(device_id, *offset, data, true)?;
+        }
+        Ok(())
+    }
+
+    fn write_metadata_shard_batch(
+        &self,
+        device_id: &DeviceId,
+        writes: &[(u64, &[u8])],
+    ) -> Result<()> {
+        for (offset, data) in writes {
+            self.write_impl(device_id, *offset, data, false)?;
         }
         Ok(())
     }
@@ -1143,6 +1166,29 @@ mod tests {
         let mut read = [0; 64];
         fault.read_at(&disk, 48 * 1024, &mut read).unwrap();
         assert_eq!(stats.snapshot().durable_bit_rots, 1);
+    }
+
+    #[test]
+    fn metadata_shard_io_uses_metadata_fault_policy() {
+        let mut config = quiet_config();
+        config.durable_bit_rot = 1.0;
+        config.write_bit_rot = 1.0;
+        config.metadata_write_fault_scale = 0.0;
+        let (fault, inner, stats) = backend(config);
+        let disk = "disk-0000".to_string();
+        let original = [0x5A; 64];
+        fault.arm();
+        fault
+            .write_metadata_shard_batch(&disk, &[(48 * 1024, &original)])
+            .unwrap();
+        assert_eq!(&inner.bytes(&disk)[48 * 1024..48 * 1024 + 64], &original);
+        let mut read = [0; 64];
+        fault
+            .read_metadata_shard_at(&disk, 48 * 1024, &mut read)
+            .unwrap();
+        assert_eq!(read, original);
+        assert_eq!(stats.snapshot().write_bit_rots, 0);
+        assert_eq!(stats.snapshot().durable_bit_rots, 0);
     }
 
     #[test]

@@ -285,6 +285,30 @@ impl StorageBackend for GuardedBackend {
         self.read_with_policy(device_id, offset, buf, true)
     }
 
+    fn read_metadata_shard_at(
+        &self,
+        device_id: &String,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let inner = self.inner.clone();
+        let id = device_id.clone();
+        let length = buf.len();
+        let data = self.run(device_id, "read metadata shard", move || {
+            let mut data = vec![0u8; length];
+            inner.read_metadata_shard_at(&id, offset, &mut data)?;
+            Ok(data)
+        })?;
+        if data.len() != buf.len() {
+            return Err(ArgosError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("short read on {device_id} at offset {offset}"),
+            )));
+        }
+        buf.copy_from_slice(&data);
+        Ok(())
+    }
+
     fn read_shard_owned(&self, device_id: &String, offset: u64, buf: Vec<u8>) -> Result<Vec<u8>> {
         let inner = self.inner.clone();
         let id = device_id.clone();
@@ -332,6 +356,26 @@ impl StorageBackend for GuardedBackend {
                 .map(|(offset, data)| (*offset, data.as_slice()))
                 .collect();
             inner.write_shard_batch(&id, &ranges)
+        })
+    }
+
+    fn write_metadata_shard_batch(
+        &self,
+        device_id: &String,
+        writes: &[(u64, &[u8])],
+    ) -> Result<()> {
+        let inner = self.inner.clone();
+        let id = device_id.clone();
+        let owned: Vec<_> = writes
+            .iter()
+            .map(|(offset, data)| (*offset, data.to_vec()))
+            .collect();
+        self.run(device_id, "write metadata shard batch", move || {
+            let ranges: Vec<_> = owned
+                .iter()
+                .map(|(offset, data)| (*offset, data.as_slice()))
+                .collect();
+            inner.write_metadata_shard_batch(&id, &ranges)
         })
     }
 

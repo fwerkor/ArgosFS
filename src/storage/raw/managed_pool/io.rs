@@ -50,6 +50,9 @@ impl StorageBackend for Router {
     fn read_shard_at(&self, id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.0.read().read_shard_at(id, offset, buf)
     }
+    fn read_metadata_shard_at(&self, id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.0.read().read_metadata_shard_at(id, offset, buf)
+    }
     fn read_recovery_at(&self, id: &DeviceId, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.0.read().read_recovery_at(id, offset, buf)
     }
@@ -61,6 +64,9 @@ impl StorageBackend for Router {
     }
     fn write_shard_batch(&self, id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
         self.0.read().write_shard_batch(id, writes)
+    }
+    fn write_metadata_shard_batch(&self, id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
+        self.0.read().write_metadata_shard_batch(id, writes)
     }
     fn write_owned_batch(
         &self,

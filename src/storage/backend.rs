@@ -67,6 +67,32 @@ pub trait StorageBackend: Send + Sync {
     fn write_shard_batch(&self, device_id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
         self.write_batch(device_id, writes)
     }
+    /// Read a metadata block shard.
+    ///
+    /// Metadata and payload shards share the same physical address space, so
+    /// fault-injection and verification backends need this separate entry
+    /// point to keep metadata I/O out of the payload redundancy domain.
+    fn read_metadata_shard_at(
+        &self,
+        device_id: &DeviceId,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        self.read_shard_at(device_id, offset, buf)
+    }
+    /// Persist metadata block shards at physical extents.
+    ///
+    /// This mirrors [`write_shard_batch`](Self::write_shard_batch) for the
+    /// metadata redundancy domain. Dynamic metadata segments can share the
+    /// payload address range, so callers must not infer the domain from the
+    /// physical offset.
+    fn write_metadata_shard_batch(
+        &self,
+        device_id: &DeviceId,
+        writes: &[(u64, &[u8])],
+    ) -> Result<()> {
+        self.write_shard_batch(device_id, writes)
+    }
     /// Owned batches allow a deadline worker to transfer its payloads into
     /// the optional asynchronous backend without another copy.
     fn write_owned_batch(
