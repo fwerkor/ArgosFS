@@ -2,11 +2,6 @@ name: Release
 
 on:
   workflow_dispatch:
-    inputs:
-      publish_aur:
-        description: Publish AUR source and binary packages
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -236,68 +231,3 @@ jobs:
         run: |
           test -n "${CARGO_REGISTRY_TOKEN}" || { echo 'Configure crates.io Trusted Publisher, or a bootstrap token.' >&2; exit 1; }
           cargo publish --locked
-
-  aur:
-    if: ${{ inputs.publish_aur }}
-    name: Publish AUR source and binary packages
-    needs: [prepare, github-release]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    env:
-      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Require AUR credentials
-        run: |
-          test -n "${AUR_SSH_PRIVATE_KEY}" || {
-            echo 'Missing repository secret AUR_SSH_PRIVATE_KEY. Add its public key to your AUR account.' >&2
-            exit 1
-          }
-      - uses: webfactory/ssh-agent@v0.10.0
-        with:
-          ssh-private-key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-      - name: Configure verified AUR SSH host key
-        run: |
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          ssh-keyscan -T 10 -t ed25519 aur.archlinux.org > ~/.ssh/known_hosts
-          test -s ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Download and verify published release archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist
-          (cd dist && sha256sum -c SHA256SUMS)
-          python3 scripts/release/release.py aur --version "${VERSION}" --dist dist --out aur
-      - name: Generate and validate Arch package metadata
-        run: |
-          set -euo pipefail
-          for package in argosfs argosfs-bin; do
-            docker run --rm -v "${PWD}/aur/${package}:/src:ro" archlinux:base-devel \
-              bash -c 'useradd -m builder && cp /src/PKGBUILD /home/builder/PKGBUILD && su builder -c "cd ~ && makepkg --printsrcinfo"' \
-              > "aur/${package}/.SRCINFO"
-            test -s "aur/${package}/.SRCINFO"
-          done
-      - name: Push AUR packages
-        run: |
-          set -euo pipefail
-          for package in argosfs argosfs-bin; do
-            git clone "ssh://aur@aur.archlinux.org/${package}.git" "aur-remote-${package}"
-            cp "aur/${package}/PKGBUILD" "aur-remote-${package}/"
-            cp "aur/${package}/.SRCINFO" "aur-remote-${package}/"
-            cd "aur-remote-${package}"
-            git config user.name 'ArgosFS Release Bot'
-            git config user.email 'fwerkor@users.noreply.github.com'
-            git add PKGBUILD .SRCINFO
-            if ! git diff --cached --quiet; then
-              git commit -m "Release ArgosFS ${{ needs.prepare.outputs.version }}"
-              git push origin HEAD:master
-            fi
-            cd ..
-          done
