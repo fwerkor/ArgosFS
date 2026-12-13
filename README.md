@@ -108,13 +108,12 @@ reuse. The data plane uses mature crates rather than hand-rolled primitives:
 
 ## Installation and releases
 
-Official release archives, checksums, crates.io, AUR, and Nix flake instructions
-are described in [the release guide](docs/releasing.md). Once the first
-crates.io and AUR releases have been published, installation options include:
+Official release archives, checksums, crates.io, and Nix flake instructions
+are described in [the release guide](docs/releasing.md). Installation options
+include:
 
 ~~~bash
 cargo install argosfs --locked
-# Arch Linux (AUR helper required): yay -S argosfs or yay -S argosfs-bin
 nix profile install github:fwerkor/ArgosFS
 ~~~
 

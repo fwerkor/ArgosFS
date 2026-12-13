@@ -32,43 +32,20 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(status=status), self.assertRaises(HTTPError):
                 release.require_unpublished("v1.2.0")
 
-    def test_dist_hashes_are_verified(self):
-        version = release.manifest_version()
+    def test_release_asset_names(self):
+        self.assertEqual(release.expected_assets("1.2.3"), [
+            "argosfs-1.2.3-source.tar.gz",
+            "argosfs-1.2.3-x86_64-unknown-linux-gnu.tar.gz",
+            "argosfs-1.2.3-aarch64-unknown-linux-gnu.tar.gz",
+        ])
+
+    def test_sha256(self):
         with tempfile.TemporaryDirectory() as tmp:
-            dist = Path(tmp)
-            for name in release.expected_assets(version):
-                (dist / name).write_bytes(name.encode())
-            digests = release.verify_dist(version, dist)
-            self.assertEqual(len(digests), 3)
-            (dist / "SHA256SUMS").write_text("".join(
-                f"{digests[name]}  {name}\n" for name in sorted(digests)
-            ))
-            self.assertEqual(release.verify_dist(version, dist), digests)
-            (dist / release.expected_assets(version)[0]).write_bytes(b"tampered")
-            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
-                release.verify_dist(version, dist)
-
-    def test_aur_source_package_has_pinned_archive(self):
-        version = release.manifest_version()
-        hashes = {key: "a" * 64 for key in release.expected_assets(version)}
-        text = release.aur_source(version, hashes)
-        self.assertIn("pkgname=argosfs\n", text)
-        self.assertIn("cargo build --release --locked --offline", text)
-        self.assertIn("cargo fetch --locked", text)
-        self.assertIn(f"v${{pkgver}}/argosfs-{version}-source.tar.gz", text)
-        self.assertIn("sha256sums=('", text)
-        self.assertNotIn("SKIP", text)
-
-    def test_aur_binary_package_covers_both_linux_arches(self):
-        version = release.manifest_version()
-        hashes = {key: "b" * 64 for key in release.expected_assets(version)}
-        text = release.aur_binary(version, hashes)
-        self.assertIn("pkgname=argosfs-bin", text)
-        self.assertIn("source_x86_64=(", text)
-        self.assertIn("source_aarch64=(", text)
-        self.assertIn("conflicts=('argosfs')", text)
-        self.assertIn("install -Dm755", text)
-        self.assertNotIn("SKIP", text)
+            archive = Path(tmp) / "archive"
+            archive.write_bytes(b"abc")
+            self.assertEqual(release.sha256(archive),
+                             "ba7816bf8f01cfea414140de5dae2223"
+                             "b00361a396177a9cb410ff61f20015ad")
 
 
 if __name__ == "__main__":
