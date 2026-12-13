@@ -1619,13 +1619,13 @@ impl BlockTree {
                         let rel = (off - run_start) as usize;
                         buf[rel..rel + data.len()].copy_from_slice(data);
                     }
-                    backend.write_shard_batch(disk, &[(run_start, buf.as_slice())])?;
+                    backend.write_metadata_shard_batch(disk, &[(run_start, buf.as_slice())])?;
                 } else {
                     let writes: Vec<(u64, &[u8])> = entries[i..j]
                         .iter()
                         .map(|&(off, _, data)| (off, data))
                         .collect();
-                    backend.write_shard_batch(disk, &writes)?;
+                    backend.write_metadata_shard_batch(disk, &writes)?;
                 }
                 i = j;
             }
@@ -2125,7 +2125,10 @@ impl BlockTree {
                                 let bytes = &recovered[slot];
                                 let res = self
                                     .backend
-                                    .write_shard_batch(&shard.disk_id, &[(shard.offset, bytes)])
+                                    .write_metadata_shard_batch(
+                                        &shard.disk_id,
+                                        &[(shard.offset, bytes)],
+                                    )
                                     .and_then(|()| self.backend.flush_device(&shard.disk_id))
                                     .and_then(|()| {
                                         let _ = self.backend.drop_cache(
@@ -2134,7 +2137,7 @@ impl BlockTree {
                                             bytes.len() as u64,
                                         );
                                         let mut check = vec![0u8; bytes.len()];
-                                        self.backend.read_shard_at(
+                                        self.backend.read_metadata_shard_at(
                                             &shard.disk_id,
                                             shard.offset,
                                             &mut check,
@@ -2195,7 +2198,7 @@ impl BlockTree {
                 .then(|| {
                     let mut buf = vec![0u8; ptr.shard_size as usize];
                     self.backend
-                        .read_shard_at(&disk_id, shard.offset, &mut buf)
+                        .read_metadata_shard_at(&disk_id, shard.offset, &mut buf)
                         .ok()
                         .filter(|()| ptr.digest_alg.digest(&buf) == shard.digest)
                         .map(|()| buf)
@@ -2481,12 +2484,12 @@ fn flush_replacement_batch(
         .iter()
         .map(|(off, bytes)| (*off, bytes.as_slice()))
         .collect::<Vec<_>>();
-    destination.write_shard_batch(disk, &writes)?;
+    destination.write_metadata_shard_batch(disk, &writes)?;
     destination.flush_device(disk)?;
     for (off, expected) in batch {
         let _ = destination.drop_cache(disk, *off, expected.len() as u64);
         let mut actual = vec![0u8; expected.len()];
-        destination.read_shard_at(disk, *off, &mut actual)?;
+        destination.read_metadata_shard_at(disk, *off, &mut actual)?;
         if actual != *expected {
             return Err(ArgosError::Checksum(
                 "replacement metadata shard readback mismatch".into(),

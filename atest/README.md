@@ -53,9 +53,13 @@ The fault backend wraps the normal loop/raw backend:
 
 Fault streams derive from `--seed` and cycle number; concurrent operation ordering may vary between runs. Injection is disabled while
 the pool is opened and only armed after mount, so recovery itself is clean; the
-crash is what exercises recovery. By default, durable read/write bit rot is
-restricted to the data region, and metadata/journal write faults run at a lower
-rate so one injected metadata error does not immediately fence the whole pool.
+crash is what exercises recovery. Metadata block shards are classified by I/O
+role through the backend's metadata-shard entry points, not by physical offset,
+because dynamically grown metadata can share the payload address range. By
+default, durable read/write bit rot is restricted to payload shards; use
+`--bit-rot-metadata` to include metadata. Metadata/journal write faults run at
+a lower rate so one injected metadata error does not immediately fence the
+whole pool.
 
 ## What it verifies
 
