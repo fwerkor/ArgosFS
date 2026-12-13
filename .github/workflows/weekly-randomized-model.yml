@@ -2,8 +2,8 @@ name: High-intensity chaos CI
 
 on:
   schedule:
-    # Wednesday 03:00 Asia/Shanghai (UTC+8).
-    - cron: "0 19 * * 2"
+    # Daily at 03:00 Asia/Shanghai (UTC+8).
+    - cron: "0 19 * * *"
   workflow_dispatch:
     inputs:
       seeds:
