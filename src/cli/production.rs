@@ -16,7 +16,7 @@ pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Re
                 .or_else(|| storage.devices.first())
                 .context("host selector requires the volume root")?;
             let paths = host_pool_members(root)?
-                .with_context(|| format!("{} is not a segmented host volume", root.display()))?;
+                .with_context(|| format!("{} is not a managed host volume", root.display()))?;
             (BackendKind::Host, paths)
         }
     };
@@ -789,7 +789,7 @@ pub(super) fn add_host_member(
     if !root.is_dir() {
         bail!("add-disk requires a host volume directory; use managed reconfigure for block pools");
     }
-    let mut pool = open_location(root, false)?.context("not a segmented host volume")?;
+    let mut pool = open_location(root, false)?.context("not a managed host volume")?;
     let before = pool.available.iter().cloned().collect::<BTreeSet<_>>();
     let bytes = capacity.unwrap_or(
         pool.member_devices()?
@@ -863,7 +863,7 @@ pub(super) fn remove_host_member(root: &Path, disk: &str) -> Result<u64> {
             "remove-disk requires a host volume directory; use managed reconfigure for block pools"
         );
     }
-    let mut pool = open_location(root, false)?.context("not a segmented host volume")?;
+    let mut pool = open_location(root, false)?.context("not a managed host volume")?;
     let device = pool
         .member_devices()?
         .into_iter()

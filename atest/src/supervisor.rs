@@ -1,7 +1,7 @@
 //! Supervisor: create a pool, repeatedly kill a workload child, and verify
 //! crash recovery plus parity repair from a host-side oracle.
 
-use crate::certified::{self, MetadataFormat};
+use crate::certified;
 use crate::fault::{FaultBackend, FaultConfig, FaultStats, RecoveryFault};
 use crate::geometry::{Geometry, GeometryMode};
 use crate::oracle::Oracle;
@@ -26,7 +26,6 @@ const SENTINEL_SIGKILL: i32 = libc::SIGKILL;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RunOutcome {
-    pub metadata_format: MetadataFormat,
     pub seed: u64,
     pub geometry: Geometry,
     pub cycles: usize,
@@ -58,7 +57,6 @@ pub struct ParityDrillReport {
 
 #[derive(Clone, Debug)]
 pub struct RunConfig {
-    pub metadata_format: MetadataFormat,
     pub work_dir: Option<PathBuf>,
     pub keep_work_dir: bool,
     pub cycles: usize,
@@ -167,7 +165,6 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
             volume_config,
             &geometry.image_sizes,
             "argosfs-atest",
-            config.metadata_format,
         )
         .context("create certified atest loop pool")?;
         if config
@@ -337,7 +334,6 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     };
 
     let outcome = RunOutcome {
-        metadata_format: config.metadata_format,
         seed,
         geometry,
         cycles: cycles_done,
@@ -1051,7 +1047,6 @@ mod tests {
                 },
                 32 * 1024 * 1024,
                 "argosfs-atest-unit",
-                MetadataFormat::BlockTree,
             )
             .unwrap();
             ensure_dir(&fs, "/committed").unwrap();
@@ -1134,7 +1129,6 @@ mod tests {
             },
             32 * 1024 * 1024,
             "argosfs-atest-unit",
-            MetadataFormat::BlockTree,
         )
         .unwrap();
         ensure_dir(&fs, "/committed").unwrap();
@@ -1255,7 +1249,6 @@ mod tests {
                 },
                 32 * 1024 * 1024,
                 "argosfs-atest-unit",
-                MetadataFormat::BlockTree,
             )
             .unwrap();
             ensure_dir(&fs, "/committed").unwrap();

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host-volume CLI feature matrix.
 #
-# A host volume is a segmented pool whose members are sparse files under
+# A host volume is a managed pool whose members are sparse files under
 # `ROOT/.argosfs/host`. This exercises the operations that reach it through the
 # certified engine: formatting, namespace tools, extended attributes, ACLs,
 # snapshots, encryption including conversion of existing plaintext, and the
@@ -31,7 +31,7 @@ rng = random.Random(0xA2605F5)
 (root / "random.bin").write_bytes(bytes(rng.getrandbits(8) for _ in range(64 * 1024)))
 PY
 
-# Format a three-member host volume; the metadata is the segmented format.
+# Format a three-member host volume; the metadata is the BlockTree format.
 "$argosfs" mkfs "$volume" --disks 3 --k 2 --m 1 >"$artifacts/logs/mkfs.json"
 python3 - <<'PY' "$volume"
 import json, sys

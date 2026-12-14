@@ -18,7 +18,7 @@ and makes it the default rootfs image type, selecting `argosfs`, `kmod-fuse`,
 `libfuse3`, and `fuse3-utils`.
 The package source URL is the GitHub repository, not a local relative checkout.
 
-The image builder creates a loop-backed segmented pool and imports the
+The image builder creates a loop-backed BlockTree pool and imports the
 prepared CapOS root tree:
 
 ```bash
@@ -53,8 +53,7 @@ argosfs managed reconfigure --images disk0.img,disk1.img \
 
 All current members and added devices must be present and exclusively leased
 for a configuration change, and a removed member must be fully evacuated first.
-The segmented engine has no `reshape` command; a joint-quorum epoch replaces
-the old in-place arena pair.
+A joint-quorum epoch changes membership and the active write layout without rewriting existing blocks.
 
 ## initramfs Flow
 

@@ -1,4 +1,4 @@
-//! Managed metadata pool envelope with segmented storage and certified epochs. All geometry is
+//! Managed metadata pool envelope with shared block storage and certified epochs. All geometry is
 //! replicated in an immutable catalog, read under exclusive local leases.
 use super::{
     format::*,

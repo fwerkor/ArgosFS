@@ -18,7 +18,7 @@ selects the raw backend.
 
 ## Metadata format
 
-Host, raw and loop volumes use the same certified segmented metadata engine.
+Host, raw and loop volumes use the same certified BlockTree engine.
 There is no legacy format selection or migration. Back up data before
 reformatting an incompatible pool. See [metadata engine](metadata-engine.md).
 

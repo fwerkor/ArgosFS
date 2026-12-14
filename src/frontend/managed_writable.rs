@@ -199,9 +199,6 @@ impl State {
             .lookup(&self.fs, &self.view, parent, name.as_bytes())?
             .ok_or_else(|| ArgosError::NotFound("directory entry".into()))
     }
-    fn metadata_headroom(&mut self) -> Result<()> {
-        Ok(())
-    }
     fn refresh_statfs(&self) -> Result<()> {
         let result = (|| {
             let usage = self.fs.capacity_usage()?;
@@ -244,10 +241,7 @@ impl State {
         }
         self.ops = self.ops.wrapping_add(1);
         if self.ops.is_multiple_of(8) {
-            if let Err(e) = self
-                .metadata_headroom()
-                .and_then(|_| self.fs.maintenance_step())
-            {
+            if let Err(e) = self.fs.maintenance_step() {
                 eprintln!("metadata maintenance: {e}");
             }
         }
@@ -256,7 +250,6 @@ impl State {
         }
     }
     fn remove(&mut self, who: &Identity, parent: u64, name: &OsStr, dir: bool) -> Result<()> {
-        self.metadata_headroom()?;
         let id = self.child(parent, name)?;
         let node = self.stat(id)?;
         who.delete(&self.stat(parent)?, &node)?;
@@ -357,7 +350,7 @@ impl DeferredWorker {
                             0
                         };
                         for _ in 0..steps {
-                            match s.metadata_headroom().and_then(|_| s.fs.maintenance_step()) {
+                            match s.fs.maintenance_step() {
                                 Ok(0) => break,
                                 Ok(_) => drained = true,
                                 Err(e) => {
@@ -829,7 +822,6 @@ impl Filesystem for ManagedWritable {
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                s.metadata_headroom()?;
                 let n = s.stat(ino.0)?;
                 let acl_authorized = n.nfs4_acl.is_some();
                 let owner_or_root = who.uid == 0 || who.uid == n.uid;
@@ -949,7 +941,6 @@ impl Filesystem for ManagedWritable {
                     return Err(ArgosError::IsDirectory(ino.0.to_string()));
                 }
                 if flags.0 & libc::O_TRUNC != 0 && flags.0 & libc::O_ACCMODE != libc::O_RDONLY {
-                    s.metadata_headroom()?;
                     let State {
                         fs, view, layout, ..
                     } = &mut *s;
@@ -992,11 +983,7 @@ impl Filesystem for ManagedWritable {
                 reply.error(Errno::EBADF);
                 return;
             }
-            if let Err(e) = s
-                .stat(ino.0)
-                .and_then(|n| who.check(&n, WRITE_DATA))
-                .and_then(|_| s.metadata_headroom())
-            {
+            if let Err(e) = s.stat(ino.0).and_then(|n| who.check(&n, WRITE_DATA)) {
                 reply.error(errno(&e));
                 return;
             }
@@ -1127,12 +1114,6 @@ impl Filesystem for ManagedWritable {
                 const CHUNK: u64 = 1024 * 1024;
                 let mut copied = 0u64;
                 while copied < len {
-                    if let Err(e) = s.metadata_headroom() {
-                        if copied > 0 {
-                            break;
-                        }
-                        return Err(e);
-                    }
                     let State {
                         fs, view, layout, ..
                     } = &mut *s;
@@ -1318,7 +1299,6 @@ impl Filesystem for ManagedWritable {
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                s.metadata_headroom()?;
                 let parent_node = s.stat(parent.0)?;
                 let kind = if mode & libc::S_IFMT == libc::S_IFDIR {
                     NamespaceKind::Directory
@@ -1375,7 +1355,6 @@ impl Filesystem for ManagedWritable {
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                s.metadata_headroom()?;
                 who.create(&s.stat(parent.0)?, NamespaceKind::Directory)?;
                 let State { fs, view, .. } = &mut *s;
                 let id = fs.create_with_umask(
@@ -1433,7 +1412,6 @@ impl Filesystem for ManagedWritable {
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                s.metadata_headroom()?;
                 if !flags.is_empty()
                     && flags != RenameFlags::RENAME_NOREPLACE
                     && flags != RenameFlags::RENAME_EXCHANGE
@@ -1500,7 +1478,6 @@ impl Filesystem for ManagedWritable {
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                s.metadata_headroom()?;
                 who.create(&s.stat(newparent.0)?, NamespaceKind::File)?;
                 // NFSv4 links need APPEND_DATA on the target itself, not just
                 // the destination directory.
@@ -1534,7 +1511,6 @@ impl Filesystem for ManagedWritable {
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                s.metadata_headroom()?;
                 who.create(&s.stat(parent.0)?, NamespaceKind::Symlink)?;
                 let State { fs, view, .. } = &mut *s;
                 let id = fs.symlink(view, parent.0, &name, &target, who.uid, who.gid)?;
@@ -1839,7 +1815,6 @@ impl Filesystem for ManagedWritable {
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                s.metadata_headroom()?;
                 let n = s.stat(ino.0)?;
                 if who.uid != 0 && (name.starts_with("trusted.") || name.starts_with("security.")) {
                     return Err(ArgosError::PermissionDenied(
@@ -1882,7 +1857,6 @@ impl Filesystem for ManagedWritable {
         self.workers.submit(move || {
             let mut s = state.write();
             let result = (|| {
-                s.metadata_headroom()?;
                 let n = s.stat(ino.0)?;
                 if who.uid != 0 && (name.starts_with("trusted.") || name.starts_with("security.")) {
                     return Err(ArgosError::PermissionDenied(

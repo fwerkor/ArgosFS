@@ -285,12 +285,6 @@ fn execute_contiguous(state: &mut State, group: Vec<Job>) {
 }
 
 fn execute(state: &mut State, group: Vec<Job>) {
-    if let Err(err) = state.metadata_headroom() {
-        for job in group {
-            (job.reply)(Err(errno(&err)));
-        }
-        return;
-    }
     if group.len() > 1 && group[0].ino == group[1].ino {
         execute_contiguous(state, group);
         return;
