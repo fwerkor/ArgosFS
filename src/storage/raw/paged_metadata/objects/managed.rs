@@ -1596,11 +1596,14 @@ impl ManagedObjectGraph {
                 Err(error) => return Err(error),
             }
         };
+        // A fragmented FREE tree can retire more than 512 metadata blocks
+        // per edit. Let explicit maintenance drain several foreground batches
+        // so cleanup does not exhaust the reserve while deleting objects.
         let meta = self
             .graph
             .tree
             .block_tree_mut()
-            .collect_retired_metadata(512)?;
+            .collect_retired_metadata(4 * super::super::block_tree::AUTO_RECLAIM_BATCH)?;
         self.graph.tree.sync_block_tree_state();
         done += meta;
         Ok(done)
