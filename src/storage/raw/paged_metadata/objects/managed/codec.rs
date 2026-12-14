@@ -20,6 +20,18 @@ fn layout_id(k: usize, m: usize) -> String {
     format!("managed-rs-v1:{k}:{m}")
 }
 
+fn devices_distinct(devices: &[String]) -> bool {
+    for index in 1..devices.len() {
+        if devices[..index]
+            .iter()
+            .any(|prior| prior == &devices[index])
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn geometry(encoding: &FileBlock) -> Result<(usize, usize)> {
     let Some(tail) = encoding.layout_id.strip_prefix("managed-rs-v1:") else {
         return Err(ArgosError::IncompatibleFormat(
@@ -102,7 +114,7 @@ fn encode_with(
         || data.len() > MAX_PAYLOAD
         || k == 0
         || layout.devices.len() != count
-        || layout.devices.iter().collect::<BTreeSet<_>>().len() != count
+        || !devices_distinct(&layout.devices)
     {
         return Err(invalid(
             "managed RS requires distinct devices and bounded nonempty data",
@@ -143,7 +155,8 @@ fn encode_with(
             .chunks_exact(shard_size)
             .map(<[u8]>::to_vec)
             .collect::<Vec<_>>();
-        RsCodec::new(k, m)?.encode(&data_shards)?
+        // `encode` would clone these shards again before parity generation.
+        RsCodec::new(k, m)?.encode_owned(data_shards)?
     };
     // With a single uncompressed plaintext shard the raw and shard
     // digests cover exactly the same bytes. The allocator independently
@@ -207,18 +220,35 @@ fn decode_with(
     decode_data(encoding, recovered.into_iter().take(k).collect(), cipher)
 }
 
+fn owned_prefix(mut shards: Vec<Vec<u8>>, compressed_size: usize) -> Vec<u8> {
+    if shards.len() == 1 {
+        let mut data = shards.pop().unwrap();
+        data.truncate(compressed_size);
+        return data;
+    }
+    copy_prefix(shards.iter().map(Vec::as_slice), compressed_size)
+}
+
+fn copy_prefix<'a>(shards: impl IntoIterator<Item = &'a [u8]>, compressed_size: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(compressed_size);
+    for shard in shards {
+        let need = compressed_size.saturating_sub(out.len());
+        if need == 0 {
+            break;
+        }
+        let n = need.min(shard.len());
+        out.extend_from_slice(&shard[..n]);
+    }
+    out
+}
+
 fn decode_ptr_data(
     ptr: &BlockPtr,
-    mut shards: Vec<Vec<u8>>,
+    shards: Vec<Vec<u8>>,
     cipher: Option<&ObjectCipher<'_>>,
 ) -> Result<Vec<u8>> {
-    let mut compressed = if shards.len() == 1 {
-        shards.pop().unwrap()
-    } else {
-        shards.into_iter().flatten().collect::<Vec<_>>()
-    };
+    let mut compressed = owned_prefix(shards, ptr.physical_size as usize);
     let raw_size = ptr.logical_size as usize;
-    compressed.truncate(ptr.physical_size as usize);
     if ptr.key_epoch > 0 {
         let cipher = cipher
             .filter(|c| c.epoch == ptr.key_epoch)
@@ -255,15 +285,33 @@ fn decode_ptr_data(
 
 fn decode_data(
     encoding: &FileBlock,
-    mut shards: Vec<Vec<u8>>,
+    shards: Vec<Vec<u8>>,
     cipher: Option<&ObjectCipher<'_>>,
 ) -> Result<Vec<u8>> {
-    let mut compressed = if shards.len() == 1 {
-        shards.pop().unwrap()
-    } else {
-        shards.into_iter().flatten().collect::<Vec<_>>()
-    };
-    compressed.truncate(encoding.compressed_size);
+    decode_compressed(
+        encoding,
+        owned_prefix(shards, encoding.compressed_size),
+        cipher,
+    )
+}
+
+fn decode_data_refs(
+    encoding: &FileBlock,
+    shards: &[Vec<u8>],
+    cipher: Option<&ObjectCipher<'_>>,
+) -> Result<Vec<u8>> {
+    decode_compressed(
+        encoding,
+        copy_prefix(shards.iter().map(Vec::as_slice), encoding.compressed_size),
+        cipher,
+    )
+}
+
+fn decode_compressed(
+    encoding: &FileBlock,
+    mut compressed: Vec<u8>,
+    cipher: Option<&ObjectCipher<'_>>,
+) -> Result<Vec<u8>> {
     if let Some(epoch) = encoding_epoch(encoding)? {
         let cipher = cipher
             .filter(|c| c.epoch == epoch)
@@ -325,7 +373,8 @@ struct PoolWork {
     jobs: std::sync::Arc<[(usize, u64, Vec<u8>)]>,
     layout: ObjectLayout,
     algorithm: ContentDigest,
-    results: std::sync::Arc<std::sync::Mutex<Vec<Option<EncodeOutcome>>>>,
+    results: std::sync::Arc<Vec<std::sync::Mutex<Option<EncodeOutcome>>>>,
+    submitter: std::thread::Thread,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Counts finished jobs, not workers. A worker that never dequeues its
     /// batch contributes nothing and cannot satisfy the barrier.
@@ -351,16 +400,23 @@ impl EncodePool {
                             let (slot, _id, data) = &work.jobs[index];
                             let encoded = encode_plaintext(data, &work.layout, work.algorithm);
                             // Each slot is written exactly once and only read
-                            // after the batch completes, so the lock is held for
-                            // one store, never across hashing.
-                            work.results.lock().expect("encode results")[*slot] = Some(encoded);
+                            // after the batch completes. A private mutex keeps
+                            // that store off the other workers' critical path.
+                            *work.results[*slot].lock().expect("encode results") = Some(encoded);
                             done += 1;
                         }
                         // Count what this worker actually finished, not the
                         // batch size, or several workers would each claim the
                         // whole batch and the submitter would stop early.
-                        work.completed
+                        let previous = work
+                            .completed
                             .fetch_add(done, std::sync::atomic::Ordering::Release);
+                        if done > 0
+                            && previous < work.jobs.len()
+                            && previous + done >= work.jobs.len()
+                        {
+                            work.submitter.unpark();
+                        }
                     }
                 })
                 .expect("spawn encode worker");
@@ -388,15 +444,16 @@ impl EncodePool {
             .enumerate()
             .map(|(index, data)| (index, id_seed + index as u64, data.to_vec()))
             .collect();
-        let results = std::sync::Arc::new(std::sync::Mutex::new(
+        let results = std::sync::Arc::new(
             (0..total)
-                .map(|_| None::<EncodeOutcome>)
+                .map(|_| std::sync::Mutex::new(None::<EncodeOutcome>))
                 .collect::<Vec<_>>(),
-        ));
+        );
         let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let workers = self.workers.min(total);
         let _ = encrypted;
         let completed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let submitter = std::thread::current();
         for sender in self.inboxes.iter().take(workers) {
             let work = PoolWork {
                 jobs: std::sync::Arc::clone(&work_jobs),
@@ -405,6 +462,7 @@ impl EncodePool {
                 results: results.clone(),
                 next: next.clone(),
                 completed: completed.clone(),
+                submitter: submitter.clone(),
             };
             sender
                 .send(work)
@@ -422,7 +480,7 @@ impl EncodePool {
             }
             let (slot, _id, data) = &work_jobs[index];
             let encoded = encode_plaintext(data, layout, algorithm);
-            results.lock().expect("encode results")[*slot] = Some(encoded);
+            *results[*slot].lock().expect("encode results") = Some(encoded);
             completed.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         while completed.load(std::sync::atomic::Ordering::Acquire) < total {
@@ -431,13 +489,17 @@ impl EncodePool {
                     "payload encode workers did not complete".into(),
                 ));
             }
-            std::thread::yield_now();
+            // An earlier `unpark` makes the next `park_timeout` return at once.
+            std::thread::park_timeout(std::time::Duration::from_millis(50));
         }
         let collected = results
-            .lock()
-            .expect("encode results")
-            .drain(..)
-            .map(|slot| slot.expect("encode slot"))
+            .iter()
+            .map(|slot| {
+                slot.lock()
+                    .expect("encode results")
+                    .take()
+                    .expect("encode slot")
+            })
             .collect();
         collected
     }
@@ -736,7 +798,7 @@ impl ManagedObjectGraph {
             // verified. No shard is missing, so recovery is unnecessary.
             // Decode the data shards, authenticate the raw digest/AEAD, and
             // compare exact bytes to the input.
-            let decoded = decode_data(encoding, payloads[..k].to_vec(), cipher.as_ref())?;
+            let decoded = decode_data_refs(encoding, &payloads[..k], cipher.as_ref())?;
             if decoded != source {
                 return Err(ArgosError::Checksum(
                     "native decoded source mismatch".into(),
@@ -771,9 +833,55 @@ impl ManagedObjectGraph {
         self.write_native_with_edit(view, key, data, layout, |_| Ok(()))
     }
     pub fn read_plain(&self, view: &str, key: BlockKey) -> Result<Option<Vec<u8>>> {
+        match self.graph.lookup(view, key)? {
+            Some(db) => self.materialize(&db).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Copy one validated subrange into `dst`. A plaintext cache hit copies
+    /// only that range. `Ok(None)` is a hole; `Ok(Some(n))` is the number of
+    /// bytes written, which can be shorter than `dst` at the end of a block.
+    pub fn copy_plain_range(
+        &self,
+        view: &str,
+        key: BlockKey,
+        within: usize,
+        dst: &mut [u8],
+    ) -> Result<Option<usize>> {
         let Some(db) = self.graph.lookup(view, key)? else {
             return Ok(None);
         };
+        if db.external_layout.is_some() {
+            return Err(ArgosError::IncompatibleFormat(
+                "unknown managed object encoding".into(),
+            ));
+        }
+        let epoch = db.key_epoch();
+        if epoch.is_none() && self.active_key_epoch()?.is_some() {
+            return Err(corrupt("plaintext object in encrypted graph"));
+        }
+        let expected = db.ptr.logical_size as usize;
+        if epoch.is_none() && self.block_cache.is_some() && within < expected {
+            let n = dst.len().min(expected - within);
+            let digest = db.digest_string();
+            let cache_key = format!("object:{}:{digest}", db.object);
+            if self.block_cache.as_ref().is_some_and(|cache| {
+                cache.copy_range(&cache_key, Some(&digest), expected, within, &mut dst[..n])
+            }) {
+                return Ok(Some(n));
+            }
+        }
+        let data = self.materialize(&db)?;
+        if within >= data.len() {
+            return Ok(Some(0));
+        }
+        let n = dst.len().min(data.len() - within);
+        dst[..n].copy_from_slice(&data[within..within + n]);
+        Ok(Some(n))
+    }
+
+    fn materialize(&self, db: &DataBlock) -> Result<Vec<u8>> {
         if db.external_layout.is_some() {
             return Err(ArgosError::IncompatibleFormat(
                 "unknown managed object encoding".into(),
@@ -788,13 +896,13 @@ impl ManagedObjectGraph {
         let digest_str = self.block_cache.as_ref().map(|_| db.digest_string());
         let cache_key = digest_str
             .as_deref()
-            .map(|d| format!("object:{}:{}", db.object, d));
+            .map(|d| format!("object:{}:{d}", db.object));
         if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
             if epoch.is_some() {
                 cache.remove(key);
             } else if let Some(data) = cache.get(key, digest_str.as_deref()) {
                 if ptr.logical_size as usize == data.len() {
-                    return Ok(Some(data));
+                    return Ok(data);
                 }
                 cache.remove(key);
             }
@@ -824,14 +932,14 @@ impl ManagedObjectGraph {
                 )?
             }
         } else {
-            self.decode_data_block_data(&db, shards)?
+            self.decode_data_block_data(db, shards)?
         };
         if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
             if epoch.is_none() {
                 let _ = cache.put(key, &data);
             }
         }
-        Ok(Some(data))
+        Ok(data)
     }
     pub(super) fn reencode_data_db(
         &mut self,

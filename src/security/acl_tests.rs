@@ -33,11 +33,11 @@ fn inode(kind: NodeKind, mode: u32, uid: u32, gid: u32) -> NamespaceInode {
     }
 }
 fn evaluate_access_with_groups(inode: &NamespaceInode, uid: u32, gids: &[u32], mask: i32) -> bool {
-    Identity {
+    Identity::fixed(
         uid,
-        gid: gids.first().copied().unwrap_or(u32::MAX),
-        groups: Some(gids.to_vec()),
-    }
+        gids.first().copied().unwrap_or(u32::MAX),
+        Some(gids.to_vec()),
+    )
     .check(inode, access_mask(mask))
     .is_ok()
 }
@@ -250,13 +250,9 @@ fn nfs4_evaluation_covers_ordering_principals_and_distinct_append_right() {
         &[4000],
         libc::W_OK
     ));
-    assert!(Identity {
-        uid: 5000,
-        gid: 4000,
-        groups: Some(vec![4000])
-    }
-    .check(&file, nfs4::APPEND_DATA | nfs4::EXECUTE)
-    .is_ok());
+    assert!(Identity::fixed(5000, 4000, Some(vec![4000]))
+        .check(&file, nfs4::APPEND_DATA | nfs4::EXECUTE)
+        .is_ok());
     assert!(!evaluate_access_with_groups(
         &file,
         5000,

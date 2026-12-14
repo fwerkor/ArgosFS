@@ -292,11 +292,7 @@ mod tests {
                 spec,
                 name: name.to_vec(),
                 flags: libc::O_RDWR,
-                who: Identity {
-                    uid: spec.uid,
-                    gid: spec.gid,
-                    groups: Some(vec![spec.gid]),
-                },
+                who: Identity::fixed(spec.uid, spec.gid, Some(vec![spec.gid])),
                 reply: Some(Box::new(move |result| {
                     let _ = reply.send(result);
                 })),

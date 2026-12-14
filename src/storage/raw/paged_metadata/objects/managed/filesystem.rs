@@ -2081,12 +2081,9 @@ impl ManagedFilesystem {
                 .any(|(_, _, data)| data.len() > Self::MAX_COMPOUND_WRITE_BYTES)
             || writes.iter().map(|(_, _, data)| data.len()).sum::<usize>()
                 > Self::MAX_COMPOUND_WRITE_BYTES
-            || writes
-                .iter()
-                .map(|(ino, _, _)| ino)
-                .collect::<BTreeSet<_>>()
-                .len()
-                != writes.len()
+            || writes.iter().enumerate().any(|(index, (ino, _, _))| {
+                writes[..index].iter().any(|(other, _, _)| other == ino)
+            })
         {
             return Err(invalid(
                 "invalid compound independent-write budget or duplicate inode",
@@ -2116,7 +2113,11 @@ impl ManagedFilesystem {
         // hashing happens, so this pass runs on several threads. Extent
         // allocation stays in the ordered pass below because it mutates the
         // transaction.
-        let mut plan: Vec<(BlockKey, std::borrow::Cow<'_, [u8]>, ObjectLayout)> = Vec::new();
+        let mut plan: Vec<(
+            BlockKey,
+            std::borrow::Cow<'_, [u8]>,
+            std::sync::Arc<ObjectLayout>,
+        )> = Vec::new();
         for &(ino, offset, data) in writes {
             let mut node = ns::inode(&tx, view, ino)?;
             if node.kind != NamespaceKind::File {
@@ -2126,7 +2127,12 @@ impl ManagedFilesystem {
                 continue;
             }
             accepted_bytes = accepted_bytes.saturating_add(data.len());
-            let placement = preferred_layout(layout, &observations, node.storage_class, ino);
+            let placement = std::sync::Arc::new(preferred_layout(
+                layout,
+                &observations,
+                node.storage_class,
+                ino,
+            ));
             let logical_end = offset
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| invalid("file offset overflow"))?;
@@ -2164,7 +2170,7 @@ impl ManagedFilesystem {
                     partial[within..within + amount].copy_from_slice(input);
                     std::borrow::Cow::Owned(partial)
                 };
-                plan.push((key, bytes, placement.clone()));
+                plan.push((key, bytes, std::sync::Arc::clone(&placement)));
                 done += amount;
             }
             node.size = node.size.max(logical_end);
@@ -2518,19 +2524,15 @@ impl ManagedFilesystem {
             let start = current / self.block_size * self.block_size;
             let within = (current - start) as usize;
             let amount = (self.block_size as usize - within).min(count - done);
-            if let Some(block) = self.inner.read_plain(
+            let _copied = self.inner.copy_plain_range(
                 view,
                 BlockKey {
                     inode: ino,
                     offset: start,
                 },
-            )? {
-                if within < block.len() {
-                    let available = amount.min(block.len() - within);
-                    output[done..done + available]
-                        .copy_from_slice(&block[within..within + available]);
-                }
-            }
+                within,
+                &mut output[done..done + amount],
+            )?;
             done += amount;
         }
         Ok(output)

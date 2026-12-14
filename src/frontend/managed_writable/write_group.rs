@@ -231,9 +231,13 @@ fn execute_contiguous(state: &mut State, group: Vec<Job>) {
             return;
         }
     };
-    let mut data = Vec::with_capacity(group.iter().map(|job| job.data.len()).sum());
-    for job in &group {
-        data.extend_from_slice(&job.data);
+    let lengths = group.iter().map(|job| job.data.len()).collect::<Vec<_>>();
+    let mut group = group;
+    let extra = lengths.iter().skip(1).sum::<usize>();
+    let mut data = std::mem::take(&mut group[0].data);
+    data.reserve(extra);
+    for job in &mut group[1..] {
+        data.append(&mut job.data);
     }
     let before = state.fs.txid();
     let result = state
@@ -247,8 +251,8 @@ fn execute_contiguous(state: &mut State, group: Vec<Job>) {
     match result {
         Ok(_) => {
             state.maintenance();
-            for job in group {
-                (job.reply)(Ok(job.data.len()));
+            for (job, len) in group.into_iter().zip(lengths) {
+                (job.reply)(Ok(len));
             }
         }
         Err(error)
@@ -257,7 +261,14 @@ fn execute_contiguous(state: &mut State, group: Vec<Job>) {
                 && retryable(&error) =>
         {
             // Preserve partial success at a quota or capacity boundary. The
-            // failed combined edit did not publish any of its data.
+            // failed combined edit did not publish any of its data. The
+            // merged buffer owns the bytes, so split them back per request.
+            let mut cursor = 0;
+            for (job, len) in group.iter_mut().zip(&lengths) {
+                job.data = data[cursor..cursor + len].to_vec();
+                cursor += len;
+            }
+            drop(data);
             for job in group {
                 match offset(state, &job) {
                     Ok(at) => individual(state, job, at),
