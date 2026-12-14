@@ -1,4 +1,4 @@
-//! Administration of the segmented metadata pool.
+//! Administration of the managed pool.
 use super::*;
 use crate::storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::ObjectLayout};
 
@@ -95,9 +95,6 @@ pub(super) enum ManagedCommand {
         label: String,
         #[arg(long, default_value = "64KiB", value_parser = parse_byte_size_u64)]
         chunk_size: u64,
-        /// Compatibility no-op: block-tree is now the sole unified storage engine.
-        #[arg(long, hide = true)]
-        block_tree: bool,
         #[arg(long)]
         encrypt_key_file: Option<PathBuf>,
     },
@@ -331,7 +328,6 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             parity_shards,
             label,
             chunk_size,
-            block_tree: _,
             encrypt_key_file,
         } => {
             if storage.degraded || !storage.key_files.is_empty() {

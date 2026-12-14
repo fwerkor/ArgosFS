@@ -11,7 +11,7 @@ runs, so do not use it for routine Prometheus scrapes.
 The mount counters include write/create transactions, grouped requests,
 transaction errors, sync requests/errors and the negotiated kernel-writeback
 state. The standard scrape additionally reports the certified transaction ID,
-metadata free pages, replica health, and member capacity and usage. The
+root certification health and member capacity and usage. The
 explicit full scrape adds tier statistics where applicable. Counters reset
 when the mount opens.
 
@@ -25,14 +25,14 @@ accounting stage:
 
 The last counter covers all data-plane writers, including repair, evacuation
 and relocation. Use `shard_payload_written / range_accepted` as the physical
-payload amplification ratio only over an isolated foreground run; metadata,
-journal and allocation I/O are intentionally excluded.
+payload amplification ratio only over an isolated foreground run; metadata
+and allocator I/O are intentionally excluded.
 
-`argosfs_metadata_body_pages_total{kind="logical"|"allocator"}` splits the
-physical body pages written for each replica plan between the logical metadata
-tree and the persistent allocator. Multiplying by the 4 KiB page size gives
-the body write bytes; compare that with `body` duration and payload bytes when
-investigating metadata write amplification.
+`argosfs_metadata_body_pages_total{kind="logical"|"allocator"}` reports metadata body accounting in 4 KiB units. BlockTree records staged
+logical block sizes rounded up to 4 KiB under `logical`; shared allocation
+records are part of that tree. This is not a physical shard-write byte counter.
+Compare with `body` duration and measured device I/O when investigating metadata
+write amplification.
 
 `argosfs_background_verify_objects_total{result="checked"|"damaged"|"repaired"}`
 counts objects examined by the delayed Autopilot payload verifier and the

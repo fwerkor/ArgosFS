@@ -13,51 +13,25 @@ use std::{
     sync::Arc,
 };
 
-/// Unified storage format identifier (BlockTree is now the sole storage engine).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub enum MetadataFormat {
-    #[default]
-    BlockTree,
-}
-
-impl MetadataFormat {
-    pub fn is_default(&self) -> bool {
-        *self == Self::BlockTree
-    }
-
-    pub fn verify(self, _fs: &Volume) -> Result<()> {
-        Ok(())
-    }
-
-    pub fn format(
-        self,
-        kind: BackendKind,
-        paths: &[PathBuf],
-        k: u32,
-        m: u32,
-        label: &str,
-        block_size: u64,
-    ) -> Result<Volume> {
-        let fs = Volume::format_with_block_size(kind, paths, k, m, label, block_size)?;
-        self.verify(&fs)?;
-        ensure!(
-            fs.inspect(|pool| Ok(pool.fs.block_size()))? == block_size,
-            "fixture block size mismatch"
-        );
-        Ok(fs)
-    }
-}
-
-pub fn create(
-    images: &[PathBuf],
-    config: VolumeConfig,
-    size: u64,
+pub fn format_pool(
+    kind: BackendKind,
+    paths: &[PathBuf],
+    k: u32,
+    m: u32,
     label: &str,
-    format: MetadataFormat,
+    block_size: u64,
 ) -> Result<Volume> {
+    let fs = Volume::format_with_block_size(kind, paths, k, m, label, block_size)?;
+    ensure!(
+        fs.inspect(|pool| Ok(pool.fs.block_size()))? == block_size,
+        "fixture block size mismatch"
+    );
+    Ok(fs)
+}
+
+pub fn create(images: &[PathBuf], config: VolumeConfig, size: u64, label: &str) -> Result<Volume> {
     let sizes = vec![size; images.len()];
-    create_sized(images, config, &sizes, label, format)
+    create_sized(images, config, &sizes, label)
 }
 
 pub fn create_sized(
@@ -65,7 +39,6 @@ pub fn create_sized(
     config: VolumeConfig,
     sizes: &[u64],
     label: &str,
-    format: MetadataFormat,
 ) -> Result<Volume> {
     ensure!(
         images.len() == config.k + config.m && images.len() == sizes.len(),
@@ -78,7 +51,7 @@ pub fn create_sized(
             .open(path)?
             .set_len(size)?;
     }
-    let fs = format.format(
+    let fs = format_pool(
         BackendKind::LoopBlock,
         images,
         config.k as u32,

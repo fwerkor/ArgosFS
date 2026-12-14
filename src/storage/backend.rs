@@ -63,7 +63,7 @@ pub trait StorageBackend: Send + Sync {
     }
     /// Persist payload shards at physical extents. Unlike metadata writes,
     /// these extents belong to the data redundancy domain, regardless of
-    /// where dynamically allocated metadata segments reside on the device.
+    /// where dynamically allocated metadata blocks reside on the device.
     fn write_shard_batch(&self, device_id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
         self.write_batch(device_id, writes)
     }
@@ -83,7 +83,7 @@ pub trait StorageBackend: Send + Sync {
     /// Persist metadata block shards at physical extents.
     ///
     /// This mirrors [`write_shard_batch`](Self::write_shard_batch) for the
-    /// metadata redundancy domain. Dynamic metadata segments can share the
+    /// metadata redundancy domain. Metadata blocks share the
     /// payload address range, so callers must not infer the domain from the
     /// physical offset.
     fn write_metadata_shard_batch(

@@ -162,12 +162,6 @@ fn execute(state: &mut State, mut group: Vec<Job>) {
         }
         return;
     }
-    if let Err(err) = state.metadata_headroom() {
-        for job in group {
-            job.complete(Err(errno(&err)));
-        }
-        return;
-    }
     group.retain_mut(|job| {
         let result = state
             .stat(job.spec.parent)
