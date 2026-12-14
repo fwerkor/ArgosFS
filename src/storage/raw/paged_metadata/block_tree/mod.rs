@@ -489,6 +489,18 @@ impl BlockTree {
         self.scan_in_root(self.current.tree.as_ref(), window)
     }
 
+    /// List the domains present in the current root Catalog node.
+    pub(crate) fn catalog_domains(&self) -> Result<Vec<u16>> {
+        let Some(root_ptr) = self.current.tree.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let node = self.read_node(root_ptr)?;
+        let BlockNode::Catalog(domains) = &*node else {
+            return Err(corrupt("block tree root is not a catalog"));
+        };
+        Ok(domains.iter().map(|(domain, _)| *domain).collect())
+    }
+
     fn scan_in_root(
         &self,
         root: Option<&BlockPtr>,
@@ -2011,6 +2023,75 @@ impl BlockTree {
             out.push(ptr);
         }
         Ok(out)
+    }
+
+    /// Visit every unique `BlockPtr` owned by metadata (live tree, snapshots,
+    /// snapshot deadlists, and retired metadata blocks) in bounded-memory
+    /// traversal order. The callback runs once per block ID; this is the
+    /// streaming counterpart of `all_owned_blocks` used by the exhaustive
+    /// allocator audit.
+    pub fn visit_owned_blocks(&self, mut visit: impl FnMut(&BlockPtr) -> Result<()>) -> Result<()> {
+        let max_id = self.current.next_block_id.saturating_sub(1);
+        let mut seen = crate::storage::raw::paged_metadata::spill::DiskBitset::new(max_id)?;
+        let mut stack = Vec::new();
+        if let Some(root) = &self.current.tree {
+            stack.push(root.clone());
+        }
+        while let Some(ptr) = stack.pop() {
+            if ptr.block_id == 0 || ptr.block_id > max_id {
+                return Err(corrupt("metadata block ID out of lifecycle bounds"));
+            }
+            if seen.mark(ptr.block_id)? {
+                continue;
+            }
+            visit(&ptr)?;
+            let node = self.read_node(&ptr)?;
+            for child in node.children() {
+                if child.block_id == 0 || child.block_id > max_id {
+                    return Err(corrupt("metadata block ID out of lifecycle bounds"));
+                }
+                if !seen.contains(child.block_id)? {
+                    stack.push(child.clone());
+                }
+            }
+        }
+        for &tag in b"DR" {
+            let prefix = meta_prefix(tag);
+            let end = prefix
+                .prefix_end()
+                .map_or(Bound::Unbounded, Bound::Excluded);
+            let mut start = Bound::Included(prefix);
+            loop {
+                let page = self.scan(&ScanWindow {
+                    start: start.clone(),
+                    end: end.clone(),
+                    max_records: 128,
+                    max_bytes: 1024 * 1024,
+                    order: ScanOrder::Ascending,
+                })?;
+                for (_, bytes) in &page.records {
+                    let ptr = if tag == b'D' {
+                        decode_record::<BlockPtr>(bytes)?
+                    } else {
+                        decode_record::<RetiredMetaBlock>(bytes)?.ptr
+                    };
+                    if ptr.block_id == 0 || ptr.block_id > max_id {
+                        return Err(corrupt("metadata block ID out of lifecycle bounds"));
+                    }
+                    if !seen.mark(ptr.block_id)? {
+                        visit(&ptr)?;
+                    }
+                }
+                let Some(last) = page.records.last().map(|(key, _)| key.clone()) else {
+                    break;
+                };
+                if !page.more {
+                    break;
+                }
+                start = Bound::Excluded(last);
+            }
+        }
+        Ok(())
     }
 
     /// Collect EVERY unique `BlockPtr` owned by metadata (live tree, snapshots,
