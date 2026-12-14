@@ -1331,11 +1331,10 @@ impl BlockTree {
         // Converging fixpoint loop:
         // Passes 0..3 seek exact-fit placement (zero slack).
         // If a FREE leaf boundary or compression boundary prevents exact-fit
-        // convergence by pass 3, passes 3..10 switch to fixed-slab mode:
+        // convergence by pass 3, passes 4..10 switch to fixed-slab mode:
         // allocate one constant `slab_bytes` per device so `space_changes` is
-        // bit-for-bit invariant across passes, and attach any tiny leftover
-        // tail (<= slab slack) to the root Catalog block's extent length (which
-        // is replaced and reclaimed on the very next commit).
+        // bit-for-bit invariant across retries. Each chunk's last resident
+        // owns its tail; only a contiguous final tail can go to the root.
         let mut known_killed: BTreeMap<u64, BlockPtr> = BTreeMap::new();
         let mut reserved_lens: Vec<u64> = Vec::new();
         let mut fixed_slab: Option<u64> = None;
@@ -1543,22 +1542,11 @@ impl BlockTree {
                 });
             }
 
-            known_killed = builder.killed;
-            let needed_total: u64 = builder.needed_lens.iter().sum();
-            reserved_lens = builder.needed_lens;
             if pass >= 3 {
-                let unused_chunk = builder
-                    .slab_alloc
-                    .as_ref()
-                    .is_some_and(|s| s.final_root_slacks().is_none());
-                let min_slab = needed_total.saturating_add(16 * 1024);
-                fixed_slab = Some(match fixed_slab {
-                    Some(_) if unused_chunk => needed_total,
-                    Some(prev) if prev >= needed_total && builder.all_placed => prev,
-                    Some(prev) => prev.saturating_add(32 * 1024).max(min_slab),
-                    None => min_slab,
-                });
+                fixed_slab = Some(builder.next_slab_size(fixed_slab));
             }
+            known_killed = builder.killed;
+            reserved_lens = builder.needed_lens;
         }
         Err(corrupt(format!(
             "shared metadata allocator failed to converge within pass bound ({})",
@@ -2453,23 +2441,12 @@ impl BlockTree {
                 })?;
                 return Ok(moved);
             }
+            if pass >= 3 {
+                fixed_slab = Some(builder.next_slab_size(fixed_slab));
+            }
             known_killed = builder.killed;
             known_replaced = builder.replaced_by;
-            let needed_total: u64 = builder.needed_lens.iter().sum();
             reserved_lens = builder.needed_lens;
-            if pass >= 3 {
-                let unused_chunk = builder
-                    .slab_alloc
-                    .as_ref()
-                    .is_some_and(|s| s.final_root_slacks().is_none());
-                let min_slab = needed_total.saturating_add(16 * 1024);
-                fixed_slab = Some(match fixed_slab {
-                    Some(_) if unused_chunk => needed_total,
-                    Some(prev) if prev >= needed_total && builder.all_placed => prev,
-                    Some(prev) => prev.saturating_add(32 * 1024).max(min_slab),
-                    None => min_slab,
-                });
-            }
         }
         Err(corrupt("metadata block rewrite failed to converge"))
     }
@@ -2513,7 +2490,7 @@ struct DiskSlabCursor {
 }
 
 impl DiskSlabCursor {
-    fn take(&mut self, ext_len: u64, next_hint: Option<u64>) -> Option<(String, u64, u64)> {
+    fn take(&mut self, ext_len: u64, remaining: &[u64]) -> Option<(String, u64, u64)> {
         let &(base, len) = self.chunks.get(self.chunk_idx)?;
         let rem = len.saturating_sub(self.used_in_chunk);
         if rem < ext_len {
@@ -2521,14 +2498,14 @@ impl DiskSlabCursor {
             return None;
         }
         let off = base + self.used_in_chunk;
-        // If another chunk follows AND the next block won't fit in the
-        // remaining tail of this chunk, fold the tail into THIS block's
-        // extent length right now (before encoding) so zero bytes are
-        // stranded between chunks!
-        let grant = if self.chunk_idx + 1 < self.chunks.len()
-            && next_hint.is_some_and(|nh| rem - ext_len < nh)
+        // Leave at least one block for each subsequent chunk, even if the
+        // next block would fit here. Fold only this chunk's contiguous tail
+        // into its last owner before the parent encodes the pointer.
+        let later_chunks = self.chunks.len() - self.chunk_idx - 1;
+        let grant = if later_chunks > 0
+            && (remaining.len() == later_chunks
+                || remaining.first().is_some_and(|&next| rem - ext_len < next))
         {
-            self.used_in_chunk = len;
             self.chunk_idx += 1;
             self.used_in_chunk = 0;
             rem
@@ -2563,11 +2540,12 @@ impl DiskSlabCursor {
 struct SlabAllocator {
     disks: Vec<DiskSlabCursor>,
     prev_lens: Vec<u64>,
+    packed: Option<std::vec::IntoIter<Vec<(String, u64, u64)>>>,
 }
 
 impl SlabAllocator {
     fn new(per_disk_chunks: Vec<(String, Vec<(u64, u64)>)>, prev_lens: &[u64]) -> Self {
-        let disks = per_disk_chunks
+        let disks: Vec<_> = per_disk_chunks
             .into_iter()
             .map(|(disk_id, chunks)| DiskSlabCursor {
                 disk_id,
@@ -2576,22 +2554,78 @@ impl SlabAllocator {
                 used_in_chunk: 0,
             })
             .collect();
+        let packed = if disks.iter().any(|d| d.chunks.len() > 1) {
+            Self::pack(&disks, prev_lens)
+        } else {
+            None
+        };
         Self {
             disks,
             prev_lens: prev_lens.to_vec(),
+            packed: packed.map(Vec::into_iter),
         }
     }
 
+    // Best-fit decreasing keeps small shards available to fill holes that
+    // sequential placement would strand. Return grants in tree-build order
+    // so every parent encodes its children's final offsets and lengths.
+    fn pack(disks: &[DiskSlabCursor], lens: &[u64]) -> Option<Vec<Vec<(String, u64, u64)>>> {
+        let mut order: Vec<_> = (0..lens.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(lens[i]));
+        let mut blocks = vec![Vec::new(); lens.len()];
+        for disk in disks {
+            let mut free = BTreeSet::new();
+            let mut empty = BTreeSet::new();
+            let mut last = vec![None; disk.chunks.len()];
+            for (i, &(_, len)) in disk.chunks.iter().enumerate() {
+                free.insert((len, i));
+                empty.insert((len, i));
+            }
+            for (pos, &block) in order.iter().enumerate() {
+                let len = lens[block];
+                // Every reservation must acquire an owner. When only one
+                // block per untouched chunk remains, stop filling old chunks.
+                let candidates = if order.len() - pos == empty.len() {
+                    &empty
+                } else {
+                    &free
+                };
+                let &(left, i) = candidates.range((len, 0)..).next()?;
+                free.remove(&(left, i));
+                empty.remove(&(left, i));
+                let (base, size) = disk.chunks[i];
+                free.insert((left - len, i));
+                blocks[block].push((disk.disk_id.clone(), base + (size - left), len));
+                last[i] = Some(block);
+            }
+            for (left, i) in free {
+                blocks[last[i]?].last_mut()?.2 += left;
+            }
+        }
+        Some(blocks)
+    }
+
     fn take(&mut self, block_idx: usize, ext_len: u64) -> Option<Vec<(String, u64, u64)>> {
-        let next_hint = self.prev_lens.get(block_idx + 1).copied();
+        if let Some(packed) = &mut self.packed {
+            let grant = packed.next()?;
+            if grant.iter().any(|e| e.2 < ext_len) {
+                return None;
+            }
+            return Some(grant);
+        }
+        let remaining = self.prev_lens.get(block_idx + 1..).unwrap_or_default();
         let mut out = Vec::with_capacity(self.disks.len());
         for cursor in &mut self.disks {
-            out.push(cursor.take(ext_len, next_hint)?);
+            out.push(cursor.take(ext_len, remaining)?);
         }
         Some(out)
     }
 
     fn final_root_slacks(&self) -> Option<Vec<u64>> {
+        if let Some(packed) = &self.packed {
+            // Tails are already owned, but a shorter build would leak grants.
+            return (packed.len() == 0).then(|| vec![0; self.disks.len()]);
+        }
         self.disks.iter().map(DiskSlabCursor::final_slack).collect()
     }
 }
@@ -2617,6 +2651,27 @@ enum EditVal<'a> {
 }
 
 impl<'a> TreeBuilder<'a> {
+    fn next_slab_size(&self, previous: Option<u64>) -> u64 {
+        let needed: u64 = self.needed_lens.iter().sum();
+        let minimum = needed.saturating_add(16 * 1024);
+        let (Some(prev), Some(slab)) = (previous, &self.slab_alloc) else {
+            return minimum;
+        };
+        // Changing the slab changes FREE and invalidates placement hints.
+        // Retry a sufficient reservation with the observed lengths first.
+        if prev >= needed && slab.prev_lens != self.needed_lens {
+            return prev;
+        }
+        if !self.all_placed {
+            return prev.saturating_add(32 * 1024).max(minimum);
+        }
+        if slab.final_root_slacks().is_none() {
+            needed
+        } else {
+            prev
+        }
+    }
+
     fn store_node(&mut self, node: BlockNode, replaced: Option<BlockPtr>) -> Result<BlockPtr> {
         let old_id = replaced.as_ref().map(|p| p.block_id);
         if let Some(old) = replaced {
@@ -3287,8 +3342,8 @@ mod slab_cursor_tests {
         let mut cur = cursor(vec![(0, 8192), (65536, 28672)]);
         // The last block fills the first chunk exactly; the cursor advances to
         // the untouched final chunk.
-        let _ = cur.take(4096, None).unwrap();
-        let taken = cur.take(4096, None).unwrap();
+        let _ = cur.take(4096, &[]).unwrap();
+        let taken = cur.take(4096, &[]).unwrap();
         assert_eq!(taken, ("disk-0000".to_string(), 4096, 4096));
         assert_eq!(cur.chunk_idx, 1);
         assert_eq!(cur.used_in_chunk, 0);
@@ -3300,11 +3355,63 @@ mod slab_cursor_tests {
         let mut cur = cursor(vec![(0, 4096), (65536, 28672)]);
         // A last block with a stale next-block hint folds the whole 4 KiB
         // chunk and advances the cursor into the untouched final chunk.
-        let taken = cur.take(4096, Some(4096)).unwrap();
+        let taken = cur.take(4096, &[4096]).unwrap();
         assert_eq!(taken, ("disk-0000".to_string(), 0, 4096));
         assert_eq!(cur.chunk_idx, 1);
         assert_eq!(cur.used_in_chunk, 0);
         assert_eq!(cur.final_slack(), None);
+    }
+
+    #[test]
+    fn fragmented_slab_preserves_large_slots_and_rejects_stale_plans() {
+        let make = || {
+            super::SlabAllocator::new(
+                vec![("a".into(), vec![(0, 8192), (32768, 8192)])],
+                &[4096, 8192, 4096],
+            )
+        };
+        let mut slab = make();
+        assert_eq!(slab.take(0, 4096).unwrap()[0].1, 32768);
+        assert_eq!(slab.take(1, 8192).unwrap()[0].1, 0);
+        assert_eq!(slab.final_root_slacks(), None);
+        assert_eq!(slab.take(2, 4096).unwrap()[0].1, 36864);
+        assert_eq!(slab.final_root_slacks(), Some(vec![0]));
+        assert!(slab.take(3, 4096).is_none());
+        assert!(make().take(0, 8192).is_none());
+    }
+
+    #[test]
+    fn fragmented_slab_distributes_more_slack_than_one_chunk_can_hold() {
+        let mut slab = super::SlabAllocator::new(
+            vec![
+                ("a".into(), vec![(0, 16384), (32768, 16384), (65536, 16384)]),
+                ("b".into(), vec![(0, 49152)]),
+            ],
+            &[4096; 4],
+        );
+        let mut placements = (0..4)
+            .map(|i| slab.take(i, 4096).unwrap())
+            .collect::<Vec<_>>();
+        let slack = slab.final_root_slacks().unwrap();
+        for (extent, tail) in placements.last_mut().unwrap().iter_mut().zip(slack) {
+            extent.2 += tail;
+        }
+        for disk in 0..2 {
+            let mut spans = placements
+                .iter()
+                .map(|block| (block[disk].1, block[disk].2));
+            for &(base, len) in &slab.disks[disk].chunks {
+                let mut end = base;
+                while end < base + len {
+                    let (offset, grant) = spans.next().unwrap();
+                    assert_eq!(offset, end);
+                    assert!(grant >= 4096);
+                    end += grant;
+                }
+                assert_eq!(end, base + len);
+            }
+            assert_eq!(spans.next(), None);
+        }
     }
 
     #[test]
@@ -3317,9 +3424,9 @@ mod slab_cursor_tests {
     #[test]
     fn used_final_chunk_reports_only_its_remaining_tail() {
         let mut cur = cursor(vec![(0, 4096), (8192, 16384)]);
-        let _ = cur.take(4096, None).unwrap();
+        let _ = cur.take(4096, &[]).unwrap();
         assert_eq!((cur.chunk_idx, cur.used_in_chunk), (1, 0));
-        let _ = cur.take(4096, None).unwrap();
+        let _ = cur.take(4096, &[]).unwrap();
         assert_eq!((cur.chunk_idx, cur.used_in_chunk), (1, 4096));
         assert_eq!(cur.final_slack(), Some(12288));
     }
