@@ -45,10 +45,12 @@ pub enum Mutation {
     Rollback,
     Collect,
     Convert,
+    SnapshotCreate,
+    Layout,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::Rename,
         Self::Delete,
         Self::Overwrite,
@@ -63,6 +65,8 @@ impl Mutation {
         Self::Rollback,
         Self::Collect,
         Self::Convert,
+        Self::SnapshotCreate,
+        Self::Layout,
     ];
 }
 
@@ -156,6 +160,14 @@ pub fn worker(config: MutationConfig) -> Result<()> {
             WorkerAction::Namespace(Mutation::Punch) => {
                 let ino = fs.resolve_path(SOURCE, true)?;
                 fs.transact(|p| p.fs.punch_hole("live", ino, 4093, 8197, &p.layout))?;
+            }
+            WorkerAction::Namespace(Mutation::SnapshotCreate) => {
+                fs.transact(|p| p.fs.fork_view("live", SNAP, false).map(|_| ()))?
+            }
+            WorkerAction::Namespace(Mutation::Layout) => {
+                let (k, m) = fs.inspect(|p| Ok((p.layout.data_shards, p.layout.parity_shards)))?;
+                let (k, m) = alternate_layout(k, m)?;
+                certified::reshape(&fs, k, m)?;
             }
             WorkerAction::Namespace(Mutation::SnapshotDelete) => {
                 fs.transact(|p| p.fs.delete_view(SNAP))?
@@ -406,6 +418,29 @@ struct Prepared {
     target: u64,
     before_txid: u64,
     clock_seconds: u64,
+    layout: (usize, usize, Vec<String>),
+}
+
+fn pool_layout(fs: &Volume) -> argosfs::Result<(usize, usize, Vec<String>)> {
+    fs.inspect(|p| {
+        Ok((
+            p.layout.data_shards,
+            p.layout.parity_shards,
+            p.layout.devices.clone(),
+        ))
+    })
+}
+
+fn alternate_layout(k: usize, m: usize) -> argosfs::Result<(usize, usize)> {
+    if k > 1 {
+        Ok((k - 1, m + 1))
+    } else if m > 0 {
+        Ok((k + 1, m - 1))
+    } else {
+        Err(ArgosError::Invalid(
+            "layout sweep needs multiple members".into(),
+        ))
+    }
 }
 
 fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
@@ -446,6 +481,7 @@ fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
     }
     fs.sync()?;
     let before_txid = fs.txid();
+    let layout = pool_layout(&fs)?;
     let clock_seconds = (argosfs::util::now_f64() as u64).saturating_add(1);
     drop(fs);
     Ok(Prepared {
@@ -454,6 +490,7 @@ fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
         target,
         before_txid,
         clock_seconds,
+        layout,
     })
 }
 
@@ -533,12 +570,13 @@ fn exercise_prepared(
             new_source = Some((source, bytes));
             new_anchor = new_source.clone();
         }
+        Mutation::SnapshotCreate => new_snapshot = Some(NEW.to_vec()),
         Mutation::SnapshotDelete => new_snapshot = None,
         Mutation::Rollback => {
             new_source = Some((source, NEW.to_vec()));
             new_anchor = new_source.clone();
         }
-        Mutation::Collect | Mutation::Convert => {}
+        Mutation::Collect | Mutation::Convert | Mutation::Layout => {}
     }
     let observe = |fs: &Volume| -> Result<_> {
         Ok((
@@ -603,26 +641,33 @@ fn exercise_prepared(
     }
 
     let found = observe(&fs)?;
-    let before = found
-        == (
-            old_source.clone(),
-            old_target,
-            old_source,
-            None,
-            None,
-            b"old".to_vec(),
-            old_snapshot,
-        );
-    let after = found
-        == (
-            new_source,
-            new_target,
-            new_anchor,
-            new_extra,
-            new_quota,
-            new_xattr,
-            new_snapshot,
-        );
+    let found_layout = pool_layout(&fs)?;
+    let mut new_layout = prepared.layout.clone();
+    if matches!(operation, Mutation::Layout) {
+        (new_layout.0, new_layout.1) = alternate_layout(new_layout.0, new_layout.1)?;
+    }
+    let before = found_layout == prepared.layout
+        && found
+            == (
+                old_source.clone(),
+                old_target,
+                old_source,
+                None,
+                None,
+                b"old".to_vec(),
+                old_snapshot,
+            );
+    let after = found_layout == new_layout
+        && found
+            == (
+                new_source,
+                new_target,
+                new_anchor,
+                new_extra,
+                new_quota,
+                new_xattr,
+                new_snapshot,
+            );
     ensure!(
         after || (synced.is_none() && before),
         "mixed or rolled-back transaction: {operation:?} cut {cut}"
@@ -650,11 +695,17 @@ fn exercise_prepared(
     );
     fs.sync()?;
     verify_clean(&fs)?;
-    ensure!(observe(&fs)? == found, "scrub changed transaction state");
+    ensure!(
+        observe(&fs)? == found && pool_layout(&fs)? == found_layout,
+        "scrub changed transaction state"
+    );
     drop(fs);
 
     let fs = certified::open(images).context("reopen after mutation recovery")?;
-    ensure!(observe(&fs)? == found, "recovery was not durable");
+    ensure!(
+        observe(&fs)? == found && pool_layout(&fs)? == found_layout,
+        "recovery was not durable"
+    );
     if found.6.is_some() {
         fs.transact(|p| p.fs.delete_view(SNAP))?;
     }

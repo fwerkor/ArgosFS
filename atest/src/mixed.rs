@@ -4,11 +4,13 @@
 use crate::certified::{self, verify_clean, MetadataFormat};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats};
 use crate::geometry::{Geometry, GeometryMode};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use argosfs::storage::backend::StorageBackend;
 use argosfs::{ArgosError, BackendKind, Compression, StorageTier, Volume, VolumeConfig};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
@@ -274,7 +276,7 @@ fn reopen_check(fs: Volume, images: &[PathBuf], sentinel: &[u8], shared: &[u8]) 
     let recovered = certified::open(images)?;
     ensure!(recovered.txid() >= txid, "durable transaction regressed");
     let root = recovered.resolve_path("/", true)?;
-    let expected = ["quota", "sentinel", "shared-anchor"]
+    let expected = ["evolving", "quota", "sentinel", "shared-anchor"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -315,7 +317,7 @@ fn mixed_pool(
     let sentinel = bytes(seed, 96 * 1024);
     fs.write_file("/sentinel", &sentinel, 0o644)?;
     quota(&fs, seed)?;
-    let verify = |pool: &Volume| -> Result<()> {
+    let verify_base = |pool: &Volume| -> Result<()> {
         ensure!(
             pool.read_file("/sentinel", true)? == sentinel,
             "sentinel changed"
@@ -332,7 +334,55 @@ fn mixed_pool(
         );
         Ok(())
     };
+    let generation_bytes = |round: usize| {
+        bytes(
+            seed ^ (round as u64).wrapping_mul(0x9e3779b97f4a7c15),
+            49000 + round * 137,
+        )
+    };
+    let verify_history = |pool: &Volume, round: usize| -> Result<()> {
+        ensure!(
+            pool.read_file("/evolving", true)? == generation_bytes(round),
+            "live generation {round} changed"
+        );
+        for generation in round.saturating_sub(2)..=round {
+            let expected = generation_bytes(generation);
+            let name = format!("mixed-history-{generation}");
+            let data = pool.inspect(|p| {
+                let ino = p.fs.resolve_path(&name, b"/evolving", true)?;
+                p.fs.read_at(&name, ino, 0, expected.len() + 1)
+            })?;
+            ensure!(
+                data == expected,
+                "retained generation {generation} changed in round {round}"
+            );
+        }
+        if round >= 3 {
+            let name = format!("mixed-history-{}", round - 3);
+            ensure!(
+                matches!(
+                    pool.inspect(|p| p.fs.view_writable(&name)),
+                    Err(ArgosError::NotFound(_))
+                ),
+                "deleted snapshot {name} reappeared"
+            );
+        }
+        Ok(())
+    };
     for round in 0..rounds {
+        fs.write_file("/evolving", &generation_bytes(round), 0o600)?;
+        fs.transact(|p| {
+            p.fs.fork_view("live", &format!("mixed-history-{round}"), false)?;
+            if round >= 3 {
+                p.fs.delete_view(&format!("mixed-history-{}", round - 3))?;
+            }
+            Ok(())
+        })?;
+        fs.sync()?;
+        let verify = |pool: &Volume| -> Result<()> {
+            verify_base(pool)?;
+            verify_history(pool, round)
+        };
         let devices = fs.inspect(|p| p.member_devices())?;
         let victim =
             devices[(seed.wrapping_add(round as u64) % devices.len() as u64) as usize].clone();
@@ -442,7 +492,11 @@ fn mixed_pool(
         certified::collect(&fs)?;
         certified::verify_clean(&fs)?;
     }
-    // Convert a populated certified pool, including the quota graph.
+    let verify = |pool: &Volume| -> Result<()> {
+        verify_base(pool)?;
+        verify_history(pool, rounds - 1)
+    };
+    // Convert a populated certified pool, including retained snapshots and the quota graph.
     fs.transact(|p| {
         let report =
             p.fs.convert_plaintext(crate::combinations::TEST_KEY, p.layout.clone())?;
@@ -469,6 +523,168 @@ fn mixed_pool(
     let fs = certified::open(&images)?;
     verify(&fs)?;
     certified::verify_clean(&fs)?;
+    Ok(())
+}
+
+/// A small, independent pool with a uniform layout. Discover metadata
+/// extents through the production I/O seam, not internal allocator offsets.
+/// Damage exactly the parity budget on distinct members, including both a
+/// data and a parity slot, and demand persistent repair.
+fn metadata_budget(dir: &Path, seed: u64) -> Result<()> {
+    fs::create_dir(dir)?;
+    let dir = fs::canonicalize(dir)?;
+    const K: usize = 3;
+    const M: usize = 2;
+    let images: Vec<_> = (0..K + M)
+        .map(|i| dir.join(format!("disk{i}.img")))
+        .collect();
+    let mut cfg = config(K, M);
+    cfg.l2_cache_bytes = 0;
+    let fs = certified::create(
+        &images,
+        cfg,
+        64 * 1024 * 1024,
+        "atest-meta-budget",
+        MetadataFormat::BlockTree,
+    )?;
+    let expected: Vec<_> = (0..20)
+        .map(|i| bytes(seed.wrapping_add(i), 33000 + i as usize * 137))
+        .collect();
+    for (i, data) in expected.iter().enumerate() {
+        fs.write_file(format!("/file{i}"), data, 0o600)?;
+    }
+    fs.transact(|p| p.fs.fork_view("live", "history", false).map(|_| ()))?;
+    let replacement = bytes(seed ^ 0x1234, 76001);
+    fs.write_file("/file0", &replacement, 0o600)?;
+    fs.sync()?;
+    let durable = fs.txid();
+    let devices = fs.inspect(|p| p.member_devices())?;
+    let layout = fs.inspect(|p| Ok(p.layout.devices.clone()))?;
+    let paths: BTreeMap<_, _> = devices.into_iter().map(|d| (d.device_id, d.path)).collect();
+    let verify = |fs: &Volume| -> Result<()> {
+        ensure!(
+            fs.txid() >= durable,
+            "metadata recovery rolled back durable root"
+        );
+        for (i, data) in expected.iter().enumerate() {
+            let path = format!("/file{i}");
+            let current = if i == 0 { &replacement } else { data };
+            ensure!(
+                fs.read_file(&path, true)? == *current,
+                "metadata recovery changed {path}"
+            );
+            let historic = fs.inspect(|p| {
+                let ino = p.fs.resolve_path("history", path.as_bytes(), true)?;
+                p.fs.read_at("history", ino, 0, data.len() + 1)
+            })?;
+            ensure!(
+                historic == *data,
+                "metadata recovery changed snapshot {path}"
+            );
+        }
+        Ok(())
+    };
+    drop(fs);
+
+    let backend = Arc::new(
+        FaultBackend::new(
+            FaultConfig::default(),
+            Arc::new(FaultStats::default()),
+            None,
+        )
+        .with_metadata_capture(),
+    );
+    let wrapper = backend.clone();
+    let fs = certified::open_with_backend(&images, move |inner| {
+        wrapper.set_inner(inner);
+        wrapper.clone() as Arc<dyn StorageBackend>
+    })?;
+    let report = fs.transact(|p| p.fs.scrub_metadata(None, false))?;
+    ensure!(
+        report.scanned > 0 && report.damaged == 0 && report.failed == 0,
+        "metadata fixture not clean: {report:?}"
+    );
+    verify(&fs)?;
+    let reads = backend.metadata_reads();
+    // Include the first data slot and the first parity slot.
+    let victims = BTreeSet::from([layout[0].clone(), layout[K].clone()]);
+    let mut damaged_members = BTreeSet::new();
+    let mut seen_offsets = BTreeSet::new();
+    let mut damaged_offsets = Vec::new();
+    drop(fs);
+    drop(backend);
+    for (id, offset, len) in reads {
+        if !victims.contains(&id) || len == 0 || !seen_offsets.insert((id.clone(), offset)) {
+            continue;
+        }
+        let path = fs::canonicalize(paths.get(&id).context("missing metadata member")?)?;
+        ensure!(
+            images.contains(&path),
+            "metadata fault target outside disposable pool"
+        );
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut byte = [0u8; 1];
+        file.read_exact_at(&mut byte, offset)?;
+        byte[0] ^= 1;
+        file.write_all_at(&byte, offset)?;
+        file.sync_all()?;
+        damaged_members.insert(id.clone());
+        damaged_offsets.push((id, offset, len));
+    }
+    ensure!(
+        damaged_members == victims,
+        "metadata parity budget was not exercised"
+    );
+    fs::write(
+        dir.join("damaged-metadata.json"),
+        serde_json::to_vec_pretty(&damaged_offsets)?,
+    )?;
+
+    let fs = Volume::open(BackendKind::LoopBlock, &images, false)?;
+    verify(&fs)?;
+    let report = fs.transact(|p| p.fs.scrub_metadata(None, true))?;
+    ensure!(
+        report.damaged > 0 && report.repaired == report.damaged && report.failed == 0,
+        "metadata parity-budget repair failed: {report:?}"
+    );
+    fs.sync()?;
+    drop(fs);
+    let backend = Arc::new(FaultBackend::new(
+        FaultConfig::default(),
+        Arc::new(FaultStats::default()),
+        None,
+    ));
+    let wrapper = backend.clone();
+    let fs = certified::open_with_backend(&images, move |inner| {
+        wrapper.set_inner(inner);
+        wrapper.clone() as Arc<dyn StorageBackend>
+    })?;
+    verify(&fs)?;
+    verify_clean(&fs)?;
+
+    // Make only metadata shards unavailable, leaving the payload and root
+    // certification paths accessible. One more missing shard must not be
+    // reported as a clean scrub. Restore the same devices and prove that
+    // this transient failure did not change acknowledged data.
+    backend.set_metadata_unavailable(layout.iter().take(M + 1).cloned().collect());
+    let report = fs.transact(|p| p.fs.scrub_metadata(None, false))?;
+    ensure!(
+        backend.metadata_fault_ios() > 0 && report.failed > 0,
+        "over-budget metadata loss was silently accepted: {report:?}"
+    );
+    backend.set_metadata_unavailable(BTreeSet::new());
+    verify(&fs)?;
+    verify_clean(&fs)?;
+    fs.sync()?;
+    drop(fs);
+    drop(backend);
+    let fs = certified::open(&images)?;
+    verify(&fs)?;
+    verify_clean(&fs)?;
+    println!(
+        "atest metadata budget: {} damaged physical extents, {M} member slots",
+        damaged_offsets.len()
+    );
     Ok(())
 }
 
@@ -654,6 +870,7 @@ pub fn run(
         &geometry,
         mode.is_some(),
     )?;
+    metadata_budget(&dir.join("metadata-budget"), seed)?;
     tiering(&dir.join("tiers"), seed, format)?;
     full(&dir.join("full"), seed, format, mode.is_some())?;
     println!("atest mixed: {rounds} rounds, seed={seed}");
@@ -663,6 +880,12 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_shard_budget_and_persistent_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        metadata_budget(&dir.path().join("pool"), 356).unwrap();
+    }
 
     #[test]
     fn legal_states_exclude_torn_mutations() {

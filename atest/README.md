@@ -70,9 +70,9 @@ whole pool.
   unrecoverable stripe in that case is a hard failure;
 - every remaining file in the host-side oracle must exist and match its BLAKE3
   digest;
-- after the random cycles, a deterministic parity drill damages one committed
-  data shard in a backing image and requires scrub to report a repaired file
-  (`damaged_files >= 1`, `repaired_files >= 1`) without losing the file.
+- after the random cycles, a deterministic parity drill damages exactly the
+  parity budget of a committed stripe, choosing one data slot and the remaining
+  parity slots, and requires persisted repair without losing oracle data.
 
 ### Expected loss
 
@@ -319,10 +319,29 @@ It also injects simultaneous outages up to the parity budget, returns members
 individually, and checks hard-link quota accounting, encryption conversion of the
 already reshaped pool, key rejection, L2 overwrite coherence, hot-tier
 migration on the host backend, and actual ENOSPC followed by extent reuse.
+A changing file and its three most recent read-only snapshots remain in the
+same pool across rounds; their independently generated contents and deleted
+snapshot names are verified after topology transitions and recovery.
+The high-intensity mixed campaigns use 16 compact or 12 wide rounds per pool.
+
+A separate disposable 3+2 fixture discovers actual metadata shard extents
+through the backend's metadata read hook. It corrupts observed extents on one
+data and one parity member, requires exact current and historical contents
+after cold reopen, scrubs and verifies persistent repair, and then tests
+metadata-only read errors beyond the parity budget. No allocator offset
+heuristics or whole-member outages are used for this drill.
+
+Clean-pool verification also checks data extent bounds, distinct shard slots
+and members, object enumeration progress and overlaps of physical data
+placements independently of the production audit. This is a cross-check of
+the exposed placement graph, not a second implementation of the allocator.
 
 `sweep` exercises rename replacement, unlink, overwrite, cross-block range
-write, truncate, hard link, quota, xattr, exchange, punch, snapshot deletion,
-rollback, metadata growth, GC and resumable plaintext conversion. Conversion
+write, truncate, hard link, quota, xattr, exchange, punch, snapshot creation
+and deletion, rollback, GC, layout changes and resumable plaintext conversion.
+Layout sweeps require exactly the old or new certified stripe geometry and
+member order, with no change to the content oracle; after sync only the new
+layout is legal. Conversion
 is a multi-transaction sweep: acknowledged conversions must have no plaintext
 live placements, while interrupted conversions must preserve bytes and resume. For each transaction, complete
 baseline runs measure mutating I/O calls through sync. Each trial restores the

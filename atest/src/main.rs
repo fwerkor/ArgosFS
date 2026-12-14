@@ -224,7 +224,7 @@ struct SweepArgs {
     work_dir: PathBuf,
     #[arg(long, default_value_t = 512)]
     max_boundaries: u64,
-    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr,exchange,punch,snapshotdelete,rollback,collect,convert.
+    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr,exchange,punch,snapshotcreate,snapshotdelete,rollback,collect,convert,layout.
     #[arg(long, value_delimiter = ',')]
     operations: Vec<String>,
 }
