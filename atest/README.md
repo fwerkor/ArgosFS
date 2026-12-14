@@ -347,7 +347,29 @@ evacuation, and physical member growth. They compare the exact old/new
 certified epoch, stripe geometry, member order, per-member usable capacity
 and historical data. The recovery candidate set includes an added member
 once its bootstrap is complete; there is no fallback that arbitrarily
-chooses an older epoch. After sync only the new state is legal. Conversion
+chooses an older epoch. After sync only the new state is legal. The sweep also covers the
+entire evacuation state machine and a scrub that repairs actual media damage,
+including resumable cursors, independent live and snapshot-only payloads,
+and the evacuated member's free capacity. Present and missing physical slot
+replacement are scanned through their destination writes and joint epoch
+publication. A missing-member predecessor must be readable with only the
+survivors before the test restores the original disk for final full-pool
+checks. A certified replacement must select the new physical path and reject
+a full-pool open using the old identity.
+
+Recovery-only sweeps activate the boundary counter before opening the pool.
+`recoverrepair` starts with damaged data and metadata shards on a single
+member; `recoverepoch` and `recoverepochmid` start from exact image bytes
+left by an interrupted configuration transaction at the last or middle
+observed mutation boundary. The second crash cannot change the epoch chosen
+by a clean control recovery or lose the pre-crash durable oracle. This
+enumerates the second crash at these representative starting states, not
+the Cartesian product of every first-crash and second-crash boundary.
+The replacement decorator measures destination/publication mutations while
+reading from the original claimed source; the final undecorated reopen is
+checked by the oracle rather than included in that mutation count.
+
+Conversion
 is a multi-transaction sweep: acknowledged conversions must have no plaintext
 live placements, while interrupted conversions must preserve bytes and resume. For each transaction, complete
 baseline runs measure mutating I/O calls through sync. Each trial restores the
@@ -377,6 +399,8 @@ cargo run --release -- mixed --work-dir /tmp/mixed --seed 356 --rounds 4 --names
 cargo run --release -- sweep --work-dir /tmp/sweep
 cargo run --release -- sweep --work-dir /tmp/sweep-other --operations delete,overwrite
 cargo run --release -- sweep --work-dir /tmp/sweep-topology --operations addmember,removemember,growmember
+cargo run --release -- sweep --work-dir /tmp/sweep-maintenance --operations evacuate,scrub,replacepresent,replacemissing
+cargo run --release -- sweep --work-dir /tmp/sweep-recovery --operations recoverrepair,recoverepoch,recoverepochmid
 ```
 
 The PR smoke and weekly gate use the default format. The weekly gate runs

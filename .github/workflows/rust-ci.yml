@@ -166,6 +166,7 @@ jobs:
           "$bin" mixed --work-dir "$root/mixed-356" --seed 356 --rounds 1
           "$bin" sweep --work-dir "$root/sweep-other" --operations delete,overwrite
           "$bin" sweep --work-dir "$root/sweep" --operations rename,range
+          "$bin" sweep --work-dir "$root/sweep-recovery" --operations replacemissing,recoverepochmid
           for seed in 356 357; do
             "$bin" model --work-dir "$root/combined-$seed" --seed "$seed" --operations 72 --topology --profile zstd-deferred --directory-entries 12
           done

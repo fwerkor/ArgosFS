@@ -707,6 +707,20 @@ impl ManagedFilesystem {
         }
         Ok(())
     }
+    /// The replacement source is read-only after synchronization. Pin its
+    /// original leases while a fault decorator routes destination writes
+    /// to a different physical member with the same logical slot.
+    pub(in crate::storage::raw) fn pin_replacement_source(
+        &mut self,
+        backend: Arc<dyn StorageBackend>,
+    ) {
+        self.inner
+            .graph
+            .tree
+            .block_tree_mut()
+            .replace_backend(backend);
+        self.inner.graph.tree.sync_block_tree_state();
+    }
     #[cfg(test)]
     pub(in crate::storage::raw) fn metadata_backend(&self) -> Arc<dyn StorageBackend> {
         self.inner.graph.tree.backend.clone()
