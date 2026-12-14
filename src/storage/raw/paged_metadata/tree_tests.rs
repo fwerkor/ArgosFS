@@ -504,3 +504,49 @@ fn default_build_rejects_alternate_digest_capability() {
         Err(ArgosError::IncompatibleFormat(_))
     ));
 }
+
+#[test]
+fn metadata_commit_parallelizes_wide_plan_batches_and_reopens() {
+    use crate::storage::raw::paged_metadata::block_tree::{
+        parallel_encode_stats, reset_parallel_encode_stats,
+    };
+    reset_parallel_encode_stats();
+    let (_dir, backend, arenas) = fixture(2, 4096);
+    let mut tree = format_standalone(backend.clone(), POOL, arenas.clone()).unwrap();
+    let changes = (0..600u64)
+        .map(|i| {
+            (
+                TypedKey::new(30, &i.to_be_bytes()).unwrap(),
+                Some(vec![i as u8; 512]),
+            )
+        })
+        .collect::<TypedChanges>();
+    let report = tree.commit(&changes).unwrap();
+    let (parallel_batches, parallel_nodes) = parallel_encode_stats();
+    assert!(
+        parallel_batches > 0 && parallel_nodes >= 4,
+        "expected wide commit to use parallel encode batches, got {parallel_batches} batches and {parallel_nodes} nodes"
+    );
+    let actual: BTreeMap<_, _> = tree
+        .records()
+        .unwrap()
+        .into_iter()
+        .filter(|(k, _)| k.domain() == 30)
+        .collect();
+    assert_eq!(actual.len(), 600);
+    for i in [0u64, 1, 255, 256, 599] {
+        let key = TypedKey::new(30, &i.to_be_bytes()).unwrap();
+        assert_eq!(actual.get(&key), Some(&vec![i as u8; 512]));
+    }
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    drop(tree);
+    let tree = open_tree(backend, POOL, arenas).unwrap();
+    assert_eq!(tree.root_hash(), report.root_hash);
+    let reopened: BTreeMap<_, _> = tree
+        .records()
+        .unwrap()
+        .into_iter()
+        .filter(|(k, _)| k.domain() == 30)
+        .collect();
+    assert_eq!(reopened, actual);
+}

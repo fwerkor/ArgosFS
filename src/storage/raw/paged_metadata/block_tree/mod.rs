@@ -1466,6 +1466,7 @@ impl BlockTree {
                 needed_lens: Vec::new(),
                 killed: BTreeMap::new(),
                 replaced_by: BTreeMap::new(),
+                plans: Vec::new(),
             };
             let mut new_tree_root =
                 builder.update_catalog(self.current.tree.as_ref(), &full_changes, snapshot)?;
@@ -2437,6 +2438,7 @@ impl BlockTree {
                 needed_lens: Vec::new(),
                 killed: BTreeMap::new(),
                 replaced_by: BTreeMap::new(),
+                plans: Vec::new(),
             };
             let mut new_tree_root = builder.update_catalog_with_rewrites(
                 self.current.tree.as_ref(),
@@ -2711,6 +2713,286 @@ impl SlabAllocator {
     }
 }
 
+// TreeBuilder records COW node contents as a plan first. This preserves the
+// exact node creation / block-ID / extent-placement order of the old sequential
+// builder, while letting `materialize_planned` encode independent ready nodes
+// concurrently before placing them in that same order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PlanPtr {
+    Existing(BlockPtr),
+    New(usize),
+}
+
+fn planned_block_ptr_encoded_len(layout: &BlockWriteLayout) -> usize {
+    let nonce = if layout.key.is_some() {
+        crate::data::crypto::NONCE_LEN
+    } else {
+        0
+    };
+    // Matches BlockPtr::encoded_len for a pointer emitted with `layout`.
+    1 + 8
+        + 8
+        + 2
+        + 2
+        + 4
+        + 4
+        + 4
+        + 1
+        + 1
+        + 8
+        + 1
+        + nonce
+        + 32
+        + 32
+        + 2
+        + layout
+            .devices
+            .iter()
+            .map(|disk_id| 2 + 2 + disk_id.len() + 8 + 8 + 32)
+            .sum::<usize>()
+}
+
+impl PlanPtr {
+    fn encoded_len(&self, layout: &BlockWriteLayout) -> usize {
+        match self {
+            Self::Existing(ptr) => ptr.encoded_len(),
+            Self::New(_) => planned_block_ptr_encoded_len(layout),
+        }
+    }
+
+    fn resolve(&self, finalized: &[BlockPtr]) -> Result<BlockPtr> {
+        match self {
+            Self::Existing(ptr) => Ok(ptr.clone()),
+            Self::New(index) => finalized
+                .get(*index)
+                .cloned()
+                .ok_or_else(|| corrupt("unresolved metadata plan child")),
+        }
+    }
+
+    fn push_dependency(&self, deps: &mut Vec<usize>) {
+        if let Self::New(index) = self {
+            deps.push(*index);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PlanValue {
+    Inline(Vec<u8>),
+    Blob { len: usize, first: PlanPtr },
+    Snapshot { txid: u64, root: PlanPtr },
+}
+
+impl PlanValue {
+    fn encoded_len(&self, layout: &BlockWriteLayout) -> usize {
+        1 + match self {
+            Self::Inline(bytes) => 4 + bytes.len(),
+            Self::Blob { first, .. } => 4 + first.encoded_len(layout),
+            Self::Snapshot { root, .. } => 8 + root.encoded_len(layout),
+        }
+    }
+
+    fn from_block_value(value: BlockValue) -> Self {
+        match value {
+            BlockValue::Inline(bytes) => Self::Inline(bytes),
+            BlockValue::Blob { len, first } => Self::Blob {
+                len,
+                first: PlanPtr::Existing(first),
+            },
+            BlockValue::Snapshot { txid, root } => Self::Snapshot {
+                txid,
+                root: PlanPtr::Existing(root),
+            },
+        }
+    }
+
+    fn resolve(&self, finalized: &[BlockPtr]) -> Result<BlockValue> {
+        Ok(match self {
+            Self::Inline(bytes) => BlockValue::Inline(bytes.clone()),
+            Self::Blob { len, first } => BlockValue::Blob {
+                len: *len,
+                first: first.resolve(finalized)?,
+            },
+            Self::Snapshot { txid, root } => BlockValue::Snapshot {
+                txid: *txid,
+                root: root.resolve(finalized)?,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PlanNode {
+    Leaf(Vec<(TypedKey, PlanValue)>),
+    Branch {
+        level: u8,
+        children: Vec<(TypedKey, PlanPtr)>,
+    },
+    Catalog(Vec<(u16, PlanPtr)>),
+    Blob {
+        next: Option<PlanPtr>,
+        data: Vec<u8>,
+    },
+}
+
+impl PlanNode {
+    fn max_key(&self) -> Option<TypedKey> {
+        match self {
+            Self::Leaf(entries) => entries.last().map(|(key, _)| key.clone()),
+            Self::Branch { children, .. } => children.last().map(|(key, _)| key.clone()),
+            Self::Catalog(_) | Self::Blob { .. } => None,
+        }
+    }
+
+    fn encoded_body_len(&self, layout: &BlockWriteLayout) -> usize {
+        match self {
+            Self::Leaf(entries) => entries
+                .iter()
+                .map(|(key, value)| key.encoded_len() + value.encoded_len(layout))
+                .sum(),
+            Self::Branch { children, .. } => children
+                .iter()
+                .map(|(key, ptr)| key.encoded_len() + ptr.encoded_len(layout))
+                .sum(),
+            Self::Catalog(roots) => roots
+                .iter()
+                .map(|(_, ptr)| 2 + ptr.encoded_len(layout))
+                .sum(),
+            Self::Blob { next, data } => {
+                1 + next.as_ref().map_or(0, |ptr| ptr.encoded_len(layout)) + 4 + data.len()
+            }
+        }
+    }
+
+    fn fits(&self, layout: &BlockWriteLayout) -> bool {
+        let count = match self {
+            Self::Leaf(entries) => entries.len(),
+            Self::Branch { children, .. } => children.len(),
+            Self::Catalog(roots) => roots.len(),
+            Self::Blob { .. } => 1,
+        };
+        if count <= 1 {
+            return true;
+        }
+        let limit = match self {
+            Self::Leaf(_) => node::LEAF_CAPACITY,
+            _ => node::BRANCH_CAPACITY,
+        };
+        node::HEADER_LEN + self.encoded_body_len(layout) <= limit
+    }
+
+    fn dependencies(&self) -> Vec<usize> {
+        let mut deps = Vec::new();
+        match self {
+            Self::Leaf(entries) => {
+                for (_, value) in entries {
+                    match value {
+                        PlanValue::Inline(_) => {}
+                        PlanValue::Blob { first, .. } => first.push_dependency(&mut deps),
+                        PlanValue::Snapshot { root, .. } => root.push_dependency(&mut deps),
+                    }
+                }
+            }
+            Self::Branch { children, .. } => {
+                for (_, ptr) in children {
+                    ptr.push_dependency(&mut deps);
+                }
+            }
+            Self::Catalog(roots) => {
+                for (_, ptr) in roots {
+                    ptr.push_dependency(&mut deps);
+                }
+            }
+            Self::Blob { next, .. } => {
+                if let Some(ptr) = next {
+                    ptr.push_dependency(&mut deps);
+                }
+            }
+        }
+        deps
+    }
+
+    fn resolve(&self, finalized: &[BlockPtr]) -> Result<BlockNode> {
+        Ok(match self {
+            Self::Leaf(entries) => BlockNode::Leaf(
+                entries
+                    .iter()
+                    .map(|(key, value)| Ok((key.clone(), value.resolve(finalized)?)))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            Self::Branch { level, children } => BlockNode::Branch {
+                level: *level,
+                children: children
+                    .iter()
+                    .map(|(key, ptr)| Ok((key.clone(), ptr.resolve(finalized)?)))
+                    .collect::<Result<Vec<_>>>()?,
+            },
+            Self::Catalog(roots) => BlockNode::Catalog(
+                roots
+                    .iter()
+                    .map(|(domain, ptr)| Ok((*domain, ptr.resolve(finalized)?)))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            Self::Blob { next, data } => BlockNode::Blob {
+                next: next
+                    .as_ref()
+                    .map(|ptr| ptr.resolve(finalized))
+                    .transpose()?,
+                data: data.clone(),
+            },
+        })
+    }
+}
+
+struct PlannedNode {
+    node: PlanNode,
+    replaced: Option<BlockPtr>,
+    deps: Vec<usize>,
+}
+
+#[cfg(test)]
+static PARALLEL_ENCODE_BATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static PARALLEL_ENCODED_NODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_parallel_encode_stats() {
+    PARALLEL_ENCODE_BATCHES.store(0, std::sync::atomic::Ordering::Relaxed);
+    PARALLEL_ENCODED_NODES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn parallel_encode_stats() -> (usize, usize) {
+    (
+        PARALLEL_ENCODE_BATCHES.load(std::sync::atomic::Ordering::Relaxed),
+        PARALLEL_ENCODED_NODES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn encode_planned_node(
+    block_id: u64,
+    node: BlockNode,
+    txid: u64,
+    layout: &BlockWriteLayout,
+    pool: &[u8; 16],
+    dry_run: bool,
+) -> Result<(BlockNode, ptr::EncodedBlock)> {
+    let (logical_bytes, logical_digest) = node.encode(layout.digest_alg)?;
+    let encoded = ptr::encode_block_mode(
+        &logical_bytes,
+        logical_digest,
+        block_id,
+        txid,
+        layout,
+        pool,
+        dry_run,
+    )?;
+    Ok((node, encoded))
+}
+
 struct TreeBuilder<'a> {
     tree: &'a BlockTree,
     txid: u64,
@@ -2724,11 +3006,12 @@ struct TreeBuilder<'a> {
     needed_lens: Vec<u64>,
     killed: BTreeMap<u64, BlockPtr>,
     replaced_by: BTreeMap<u64, BlockPtr>,
+    plans: Vec<PlannedNode>,
 }
 
 enum EditVal<'a> {
     Bytes(&'a [u8]),
-    Snapshot { txid: u64, root: BlockPtr },
+    Snapshot { txid: u64, root: PlanPtr },
 }
 
 impl<'a> TreeBuilder<'a> {
@@ -2753,74 +3036,179 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn store_node(&mut self, node: BlockNode, replaced: Option<BlockPtr>) -> Result<BlockPtr> {
-        let old_id = replaced.as_ref().map(|p| p.block_id);
-        if let Some(old) = replaced {
-            self.killed.insert(old.block_id, old);
+    fn plan_node(&mut self, node: PlanNode, replaced: Option<BlockPtr>) -> Result<PlanPtr> {
+        if let Some(old) = &replaced {
+            self.killed.insert(old.block_id, old.clone());
         }
-        let block_id = self.next_block_id;
-        self.next_block_id = block_id
-            .checked_add(1)
-            .ok_or_else(|| corrupt("metadata block ID exhausted"))?;
-        let dry_run = self.reserved_extents.is_none() && self.slab_alloc.is_none();
-        let (logical_bytes, logical_digest) = node.encode(self.layout.digest_alg)?;
-        let encoded = ptr::encode_block_mode(
-            &logical_bytes,
-            logical_digest,
-            block_id,
-            self.txid,
-            self.layout,
-            &self.tree.pool,
-            dry_run,
-        )?;
-        let ext_len = encoded.extent_len();
-        let idx = self.needed_lens.len();
-        self.needed_lens.push(ext_len);
-        let extents = if let Some(slab) = self.slab_alloc.as_mut() {
-            if let Some(exts) = slab.take(idx, ext_len) {
-                exts
-            } else {
-                self.all_placed = false;
-                encoded
-                    .devices
-                    .iter()
-                    .map(|d| (d.clone(), EXTENT_ALIGN * (idx as u64 + 1), ext_len))
-                    .collect()
-            }
-        } else if let Some(reserved) = self
-            .reserved_extents
-            .as_ref()
-            .and_then(|v| v.get(idx))
-            .filter(|exts| {
-                exts.len() == encoded.devices.len() && exts.iter().all(|(_, _, l)| *l >= ext_len)
-            })
-        {
-            reserved.clone()
-        } else {
-            self.all_placed = false;
-            encoded
-                .devices
-                .iter()
-                .map(|d| (d.clone(), EXTENT_ALIGN * (idx as u64 + 1), ext_len))
-                .collect()
-        };
-        let (ptr, shards) = encoded.finalize(extents)?;
-        if let Some(old_id) = old_id {
-            self.replaced_by.insert(old_id, ptr.clone());
+        let index = self.plans.len();
+        let deps = node.dependencies();
+        if deps.iter().any(|&dep| dep >= index) {
+            return Err(corrupt("metadata plan dependency order mismatch"));
         }
-        self.staged.push((ptr.clone(), shards));
-        self.new_nodes.push(node);
-        Ok(ptr)
+        self.plans.push(PlannedNode {
+            node,
+            replaced,
+            deps,
+        });
+        Ok(PlanPtr::New(index))
     }
 
-    fn store_blob(&mut self, bytes: &[u8]) -> Result<BlockValue> {
+    fn materialize_planned(&mut self) -> Result<Vec<BlockPtr>> {
+        // Plans are in the old `store_node` call order, so every child plan has
+        // a smaller index. A batch may extend while all of its dependencies are
+        // already finalized; those nodes are independent and encode on scoped
+        // worker threads. Block IDs and extent placement are still assigned in
+        // plan order below, keeping on-disk layout and convergence identical.
+        let plans = std::mem::take(&mut self.plans);
+        if plans.is_empty() {
+            return Ok(Vec::new());
+        }
+        let layout = self.layout;
+        let txid = self.txid;
+        let pool = self.tree.pool;
+        let dry_run = self.reserved_extents.is_none() && self.slab_alloc.is_none();
+        let mut finalized = Vec::with_capacity(plans.len());
+        let mut start = 0usize;
+        while start < plans.len() {
+            let mut end = start + 1;
+            while end < plans.len() && plans[end].deps.iter().all(|&dep| dep < start) {
+                end += 1;
+            }
+            let mut jobs = Vec::with_capacity(end - start);
+            for plan in &plans[start..end] {
+                let block_id = self.next_block_id;
+                self.next_block_id = block_id
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("metadata block ID exhausted"))?;
+                let node = plan.node.resolve(&finalized)?;
+                jobs.push((block_id, node));
+            }
+            let work_bytes: usize = jobs.iter().map(|(_, node)| node.encoded_body_len()).sum();
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 16)
+                .min(jobs.len());
+            let parallel = workers > 1 && (jobs.len() >= 4 || work_bytes >= 32 * 1024);
+            #[cfg(test)]
+            if parallel {
+                PARALLEL_ENCODE_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PARALLEL_ENCODED_NODES.fetch_add(jobs.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            let results: Vec<Result<(BlockNode, ptr::EncodedBlock)>> = if !parallel {
+                jobs.into_iter()
+                    .map(|(block_id, node)| {
+                        encode_planned_node(block_id, node, txid, layout, &pool, dry_run)
+                    })
+                    .collect()
+            } else {
+                let mut buckets: Vec<Vec<(usize, u64, BlockNode)>> =
+                    (0..workers).map(|_| Vec::new()).collect();
+                for (index, (block_id, node)) in jobs.into_iter().enumerate() {
+                    buckets[index % workers].push((index, block_id, node));
+                }
+                let partial = std::thread::scope(|scope| {
+                    let handles = buckets
+                        .into_iter()
+                        .map(|bucket| {
+                            scope.spawn(move || {
+                                bucket
+                                    .into_iter()
+                                    .map(|(index, block_id, node)| {
+                                        let result = encode_planned_node(
+                                            block_id, node, txid, layout, &pool, dry_run,
+                                        );
+                                        (index, result)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let mut encoded =
+                        Vec::<Option<Result<(BlockNode, ptr::EncodedBlock)>>>::with_capacity(
+                            end - start,
+                        );
+                    encoded.resize_with(end - start, || None);
+                    for handle in handles {
+                        let batch = handle.join().map_err(|_| {
+                            ArgosError::Message("metadata encode worker panicked".into())
+                        })?;
+                        for (index, result) in batch {
+                            encoded[index] = Some(result);
+                        }
+                    }
+                    Ok::<_, ArgosError>(encoded)
+                });
+                {
+                    let encoded = partial?;
+                    encoded
+                        .into_iter()
+                        .map(|result| {
+                            result.ok_or_else(|| corrupt("missing metadata encode result"))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                }
+            };
+            for (plan, result) in plans[start..end].iter().zip(results) {
+                let (node, encoded) = result?;
+                let ext_len = encoded.extent_len();
+                let idx = self.needed_lens.len();
+                self.needed_lens.push(ext_len);
+                let extents = if let Some(slab) = self.slab_alloc.as_mut() {
+                    if let Some(exts) = slab.take(idx, ext_len) {
+                        exts
+                    } else {
+                        self.all_placed = false;
+                        encoded
+                            .devices
+                            .iter()
+                            .map(|d| (d.clone(), EXTENT_ALIGN * (idx as u64 + 1), ext_len))
+                            .collect()
+                    }
+                } else if let Some(reserved) = self
+                    .reserved_extents
+                    .as_ref()
+                    .and_then(|v| v.get(idx))
+                    .filter(|exts| {
+                        exts.len() == encoded.devices.len()
+                            && exts.iter().all(|(_, _, l)| *l >= ext_len)
+                    })
+                {
+                    reserved.clone()
+                } else {
+                    self.all_placed = false;
+                    encoded
+                        .devices
+                        .iter()
+                        .map(|d| (d.clone(), EXTENT_ALIGN * (idx as u64 + 1), ext_len))
+                        .collect()
+                };
+                let (ptr, shards) = encoded.finalize(extents)?;
+                if let Some(old) = &plan.replaced {
+                    self.replaced_by.insert(old.block_id, ptr.clone());
+                }
+                self.staged.push((ptr.clone(), shards));
+                self.new_nodes.push(node);
+                finalized.push(ptr);
+            }
+            start = end;
+        }
+        Ok(finalized)
+    }
+
+    fn resolve_root(&mut self, planned: Option<PlanPtr>) -> Result<Option<BlockPtr>> {
+        let finalized = self.materialize_planned()?;
+        planned.map(|ptr| ptr.resolve(&finalized)).transpose()
+    }
+
+    fn plan_blob(&mut self, bytes: &[u8]) -> Result<PlanValue> {
         if bytes.len() <= INLINE_MAX {
-            return Ok(BlockValue::Inline(bytes.to_vec()));
+            return Ok(PlanValue::Inline(bytes.to_vec()));
         }
         let mut next = None;
         for chunk in bytes.chunks(BLOB_MAX).rev() {
-            let ptr = self.store_node(
-                BlockNode::Blob {
+            let ptr = self.plan_node(
+                PlanNode::Blob {
                     next,
                     data: chunk.to_vec(),
                 },
@@ -2828,7 +3216,7 @@ impl<'a> TreeBuilder<'a> {
             )?;
             next = Some(ptr);
         }
-        Ok(BlockValue::Blob {
+        Ok(PlanValue::Blob {
             len: bytes.len(),
             first: next.ok_or_else(|| corrupt("empty overflow blob"))?,
         })
@@ -2851,7 +3239,7 @@ impl<'a> TreeBuilder<'a> {
         &mut self,
         first: &BlockPtr,
         targets: &BTreeSet<u64>,
-    ) -> Result<(BlockPtr, bool)> {
+    ) -> Result<(PlanPtr, bool)> {
         let mut chain = Vec::new();
         let mut cur = Some(first.clone());
         let mut any_hit = false;
@@ -2868,11 +3256,11 @@ impl<'a> TreeBuilder<'a> {
             }
         }
         if !any_hit {
-            return Ok((first.clone(), false));
+            return Ok((PlanPtr::Existing(first.clone()), false));
         }
         let mut next = None;
         for (old_ptr, data) in chain.into_iter().rev() {
-            let new_ptr = self.store_node(BlockNode::Blob { next, data }, Some(old_ptr))?;
+            let new_ptr = self.plan_node(PlanNode::Blob { next, data }, Some(old_ptr))?;
             next = Some(new_ptr);
         }
         Ok((next.unwrap(), true))
@@ -2882,7 +3270,7 @@ impl<'a> TreeBuilder<'a> {
         &mut self,
         ptr: &BlockPtr,
         targets: &BTreeSet<u64>,
-    ) -> Result<(BlockPtr, bool)> {
+    ) -> Result<(PlanPtr, bool)> {
         let self_hit = targets.contains(&ptr.block_id);
         let node = self.tree.read_node_owned(ptr)?;
         match node {
@@ -2896,11 +3284,11 @@ impl<'a> TreeBuilder<'a> {
                 }
                 if changed {
                     Ok((
-                        self.store_node(BlockNode::Catalog(next), Some(ptr.clone()))?,
+                        self.plan_node(PlanNode::Catalog(next), Some(ptr.clone()))?,
                         true,
                     ))
                 } else {
-                    Ok((ptr.clone(), false))
+                    Ok((PlanPtr::Existing(ptr.clone()), false))
                 }
             }
             BlockNode::Branch { level, children } => {
@@ -2913,8 +3301,8 @@ impl<'a> TreeBuilder<'a> {
                 }
                 if changed {
                     Ok((
-                        self.store_node(
-                            BlockNode::Branch {
+                        self.plan_node(
+                            PlanNode::Branch {
                                 level,
                                 children: next,
                             },
@@ -2923,7 +3311,7 @@ impl<'a> TreeBuilder<'a> {
                         true,
                     ))
                 } else {
-                    Ok((ptr.clone(), false))
+                    Ok((PlanPtr::Existing(ptr.clone()), false))
                 }
             }
             BlockNode::Leaf(entries) => {
@@ -2931,11 +3319,11 @@ impl<'a> TreeBuilder<'a> {
                 let mut next = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
                     let new_v = match v {
-                        BlockValue::Inline(b) => BlockValue::Inline(b),
+                        BlockValue::Inline(b) => PlanValue::Inline(b),
                         BlockValue::Blob { len, first } => {
                             let (new_first, c) = self.rewrite_blob_chain(&first, targets)?;
                             changed |= c;
-                            BlockValue::Blob {
+                            PlanValue::Blob {
                                 len,
                                 first: new_first,
                             }
@@ -2943,7 +3331,7 @@ impl<'a> TreeBuilder<'a> {
                         BlockValue::Snapshot { txid, root } => {
                             let (new_root, c) = self.rewrite_node_if_needed(&root, targets)?;
                             changed |= c;
-                            BlockValue::Snapshot {
+                            PlanValue::Snapshot {
                                 txid,
                                 root: new_root,
                             }
@@ -2953,11 +3341,11 @@ impl<'a> TreeBuilder<'a> {
                 }
                 if changed {
                     Ok((
-                        self.store_node(BlockNode::Leaf(next), Some(ptr.clone()))?,
+                        self.plan_node(PlanNode::Leaf(next), Some(ptr.clone()))?,
                         true,
                     ))
                 } else {
-                    Ok((ptr.clone(), false))
+                    Ok((PlanPtr::Existing(ptr.clone()), false))
                 }
             }
             BlockNode::Blob { .. } => Err(corrupt("unexpected blob node in tree rewrite")),
@@ -2981,14 +3369,29 @@ impl<'a> TreeBuilder<'a> {
         snapshot: Option<&SnapshotEdit<TypedKey>>,
         rewrite_targets: &BTreeSet<u64>,
     ) -> Result<Option<BlockPtr>> {
-        let mut before: BTreeMap<u16, BlockPtr> = match root {
+        let planned = self.plan_catalog_with_rewrites(root, changes, snapshot, rewrite_targets)?;
+        self.resolve_root(planned)
+    }
+
+    fn plan_catalog_with_rewrites(
+        &mut self,
+        root: Option<&BlockPtr>,
+        changes: &TreeChanges<TypedKey>,
+        snapshot: Option<&SnapshotEdit<TypedKey>>,
+        rewrite_targets: &BTreeSet<u64>,
+    ) -> Result<Option<PlanPtr>> {
+        let before: BTreeMap<u16, BlockPtr> = match root {
             Some(ptr) => match &*self.tree.read_node(ptr)? {
                 BlockNode::Catalog(domains) => domains.iter().cloned().collect(),
                 _ => return Err(corrupt("block tree root is not a catalog")),
             },
             None => BTreeMap::new(),
         };
-        let mut roots = before.clone();
+        let before_plan: BTreeMap<u16, PlanPtr> = before
+            .iter()
+            .map(|(&d, p)| (d, PlanPtr::Existing(p.clone())))
+            .collect();
+        let mut roots = before_plan.clone();
 
         // Group ordinary key changes by domain.
         let mut by_domain: BTreeMap<u16, Vec<(&TypedKey, Option<EditVal<'_>>)>> = BTreeMap::new();
@@ -3022,10 +3425,20 @@ impl<'a> TreeBuilder<'a> {
                         && !before.contains_key(&SNAPSHOT_PIN_DOMAIN)
                         && !before.contains_key(&META_RETIRE_DOMAIN)
                     {
-                        root.cloned()
-                            .ok_or_else(|| corrupt("snapshot base missing"))?
+                        PlanPtr::Existing(
+                            root.cloned()
+                                .ok_or_else(|| corrupt("snapshot base missing"))?,
+                        )
                     } else {
-                        self.store_node(BlockNode::Catalog(captured), None)?
+                        self.plan_node(
+                            PlanNode::Catalog(
+                                captured
+                                    .into_iter()
+                                    .map(|(d, p)| (d, PlanPtr::Existing(p)))
+                                    .collect(),
+                            ),
+                            None,
+                        )?
                     };
                     by_domain.entry(SNAPSHOT_DOMAIN).or_default().push((
                         snap_key,
@@ -3073,6 +3486,10 @@ impl<'a> TreeBuilder<'a> {
                 }
                 (None, Some(edits)) => self.build_empty_domain(&edits)?,
                 (Some(ptr), None) if !rewrite_targets.is_empty() => {
+                    let ptr = match ptr {
+                        PlanPtr::Existing(ptr) => ptr,
+                        PlanPtr::New(_) => return Err(corrupt("unexpected planned domain root")),
+                    };
                     let (new_ptr, _) = self.rewrite_node_if_needed(&ptr, rewrite_targets)?;
                     Some(new_ptr)
                 }
@@ -3089,18 +3506,17 @@ impl<'a> TreeBuilder<'a> {
         }
 
         let catalog_hit = root.is_some_and(|r| rewrite_targets.contains(&r.block_id));
-        if roots == before && !catalog_hit {
-            return Ok(root.cloned());
+        if roots == before_plan && !catalog_hit {
+            return Ok(root.cloned().map(PlanPtr::Existing));
         }
-        before.clear();
         if roots.is_empty() {
             if let Some(old) = root {
                 self.killed.insert(old.block_id, old.clone());
             }
             return Ok(None);
         }
-        let new_catalog = self.store_node(
-            BlockNode::Catalog(roots.into_iter().collect()),
+        let new_catalog = self.plan_node(
+            PlanNode::Catalog(roots.into_iter().collect()),
             root.cloned(),
         )?;
         Ok(Some(new_catalog))
@@ -3109,15 +3525,15 @@ impl<'a> TreeBuilder<'a> {
     fn build_empty_domain(
         &mut self,
         edits: &[(&TypedKey, Option<EditVal<'_>>)],
-    ) -> Result<Option<BlockPtr>> {
+    ) -> Result<Option<PlanPtr>> {
         let mut entries = Vec::new();
         for &(key, ref val) in edits {
             let Some(val) = val else {
                 continue;
             };
             let bv = match val {
-                EditVal::Bytes(b) => self.store_blob(b)?,
-                EditVal::Snapshot { txid, root } => BlockValue::Snapshot {
+                EditVal::Bytes(b) => self.plan_blob(b)?,
+                EditVal::Snapshot { txid, root } => PlanValue::Snapshot {
                     txid: *txid,
                     root: root.clone(),
                 },
@@ -3133,24 +3549,24 @@ impl<'a> TreeBuilder<'a> {
 
     fn pack_and_store_leaves(
         &mut self,
-        entries: Vec<(TypedKey, BlockValue)>,
-    ) -> Result<Vec<(TypedKey, BlockPtr)>> {
+        entries: Vec<(TypedKey, PlanValue)>,
+    ) -> Result<Vec<(TypedKey, PlanPtr)>> {
         let mut out = Vec::new();
-        let mut cur: Vec<(TypedKey, BlockValue)> = Vec::new();
+        let mut cur: Vec<(TypedKey, PlanValue)> = Vec::new();
         for (k, v) in entries {
             cur.push((k, v));
-            let node = BlockNode::Leaf(cur);
-            if !node.fits() {
-                let BlockNode::Leaf(mut list) = node else {
+            let node = PlanNode::Leaf(cur);
+            if !node.fits(self.layout) {
+                let PlanNode::Leaf(mut list) = node else {
                     unreachable!()
                 };
                 let last = list.pop().unwrap();
                 let max = list.last().unwrap().0.clone();
-                let ptr = self.store_node(BlockNode::Leaf(list), None)?;
+                let ptr = self.plan_node(PlanNode::Leaf(list), None)?;
                 out.push((max, ptr));
                 cur = vec![last];
             } else {
-                let BlockNode::Leaf(list) = node else {
+                let PlanNode::Leaf(list) = node else {
                     unreachable!()
                 };
                 cur = list;
@@ -3158,7 +3574,7 @@ impl<'a> TreeBuilder<'a> {
         }
         if !cur.is_empty() {
             let max = cur.last().unwrap().0.clone();
-            let ptr = self.store_node(BlockNode::Leaf(cur), None)?;
+            let ptr = self.plan_node(PlanNode::Leaf(cur), None)?;
             out.push((max, ptr));
         }
         Ok(out)
@@ -3166,9 +3582,9 @@ impl<'a> TreeBuilder<'a> {
 
     fn build_branch_levels(
         &mut self,
-        mut items: Vec<(TypedKey, BlockPtr)>,
+        mut items: Vec<(TypedKey, PlanPtr)>,
         mut child_level: u8,
-    ) -> Result<Option<BlockPtr>> {
+    ) -> Result<Option<PlanPtr>> {
         if items.is_empty() {
             return Ok(None);
         }
@@ -3177,24 +3593,24 @@ impl<'a> TreeBuilder<'a> {
                 .checked_add(1)
                 .ok_or_else(|| corrupt("block tree height overflow"))?;
             let mut parents = Vec::new();
-            let mut cur: Vec<(TypedKey, BlockPtr)> = Vec::new();
+            let mut cur: Vec<(TypedKey, PlanPtr)> = Vec::new();
             for item in items {
                 cur.push(item);
-                let node = BlockNode::Branch {
+                let node = PlanNode::Branch {
                     level,
                     children: cur,
                 };
-                if !node.fits() {
-                    let BlockNode::Branch { mut children, .. } = node else {
+                if !node.fits(self.layout) {
+                    let PlanNode::Branch { mut children, .. } = node else {
                         unreachable!()
                     };
                     let last = children.pop().unwrap();
                     let max = children.last().unwrap().0.clone();
-                    let ptr = self.store_node(BlockNode::Branch { level, children }, None)?;
+                    let ptr = self.plan_node(PlanNode::Branch { level, children }, None)?;
                     parents.push((max, ptr));
                     cur = vec![last];
                 } else {
-                    let BlockNode::Branch { children, .. } = node else {
+                    let PlanNode::Branch { children, .. } = node else {
                         unreachable!()
                     };
                     cur = children;
@@ -3202,8 +3618,8 @@ impl<'a> TreeBuilder<'a> {
             }
             if !cur.is_empty() {
                 let max = cur.last().unwrap().0.clone();
-                let ptr = self.store_node(
-                    BlockNode::Branch {
+                let ptr = self.plan_node(
+                    PlanNode::Branch {
                         level,
                         children: cur,
                     },
@@ -3219,16 +3635,20 @@ impl<'a> TreeBuilder<'a> {
 
     fn apply_domain_edits(
         &mut self,
-        root: BlockPtr,
+        root: PlanPtr,
         edits: &[(&TypedKey, Option<EditVal<'_>>)],
         rewrite_targets: &BTreeSet<u64>,
-    ) -> Result<Option<BlockPtr>> {
+    ) -> Result<Option<PlanPtr>> {
+        let root_ptr = match &root {
+            PlanPtr::Existing(ptr) => ptr.clone(),
+            PlanPtr::New(_) => return Err(corrupt("domain root was not finalized")),
+        };
         let root_level = self
             .tree
-            .read_node(&root)?
+            .read_node(&root_ptr)?
             .level()
             .ok_or_else(|| corrupt("domain root is not leaf or branch"))?;
-        let pieces = self.apply_to_node(root, edits, rewrite_targets)?;
+        let pieces = self.apply_to_node(root_ptr, edits, rewrite_targets)?;
         self.build_branch_levels(pieces, root_level)
     }
 
@@ -3237,12 +3657,15 @@ impl<'a> TreeBuilder<'a> {
         ptr: BlockPtr,
         edits: &[(&TypedKey, Option<EditVal<'_>>)],
         rewrite_targets: &BTreeSet<u64>,
-    ) -> Result<Vec<(TypedKey, BlockPtr)>> {
+    ) -> Result<Vec<(TypedKey, PlanPtr)>> {
         let node = self.tree.read_node_owned(&ptr)?;
         match node {
             BlockNode::Leaf(entries) => {
                 // Merge sorted existing entries with sorted edits.
-                let mut map: BTreeMap<TypedKey, BlockValue> = entries.into_iter().collect();
+                let mut map: BTreeMap<TypedKey, PlanValue> = entries
+                    .into_iter()
+                    .map(|(k, v)| (k, PlanValue::from_block_value(v)))
+                    .collect();
                 let mut changed = rewrite_targets.contains(&ptr.block_id);
                 // Rewrite untouched blob/snapshot children if targeted.
                 if !rewrite_targets.is_empty() {
@@ -3253,23 +3676,35 @@ impl<'a> TreeBuilder<'a> {
                         }
                         if let Some(v) = map.get_mut(&k) {
                             match v {
-                                BlockValue::Blob { first, .. } => {
+                                PlanValue::Blob { first, .. } => {
+                                    let first_ptr = match first {
+                                        PlanPtr::Existing(ptr) => ptr.clone(),
+                                        PlanPtr::New(_) => {
+                                            return Err(corrupt("unexpected planned blob child"))
+                                        }
+                                    };
                                     let (new_first, c) =
-                                        self.rewrite_blob_chain(first, rewrite_targets)?;
+                                        self.rewrite_blob_chain(&first_ptr, rewrite_targets)?;
                                     if c {
                                         *first = new_first;
                                         changed = true;
                                     }
                                 }
-                                BlockValue::Snapshot { root, .. } => {
+                                PlanValue::Snapshot { root, .. } => {
+                                    let root_ptr = match root {
+                                        PlanPtr::Existing(ptr) => ptr.clone(),
+                                        PlanPtr::New(_) => {
+                                            return Err(corrupt("unexpected planned snapshot root"))
+                                        }
+                                    };
                                     let (new_root, c) =
-                                        self.rewrite_node_if_needed(root, rewrite_targets)?;
+                                        self.rewrite_node_if_needed(&root_ptr, rewrite_targets)?;
                                     if c {
                                         *root = new_root;
                                         changed = true;
                                     }
                                 }
-                                BlockValue::Inline(_) => {}
+                                PlanValue::Inline(_) => {}
                             }
                         }
                     }
@@ -3277,12 +3712,18 @@ impl<'a> TreeBuilder<'a> {
                 for &(key, ref val) in edits {
                     match val {
                         Some(edit_val) => {
-                            if let Some(BlockValue::Blob { first, .. }) = map.remove(key) {
-                                self.kill_blob_chain(&first)?;
+                            if let Some(PlanValue::Blob { first, .. }) = map.remove(key) {
+                                let first_ptr = match first {
+                                    PlanPtr::Existing(ptr) => ptr,
+                                    PlanPtr::New(_) => {
+                                        return Err(corrupt("unexpected planned blob child"))
+                                    }
+                                };
+                                self.kill_blob_chain(&first_ptr)?;
                             }
                             let bv = match edit_val {
-                                EditVal::Bytes(b) => self.store_blob(b)?,
-                                EditVal::Snapshot { txid, root } => BlockValue::Snapshot {
+                                EditVal::Bytes(b) => self.plan_blob(b)?,
+                                EditVal::Snapshot { txid, root } => PlanValue::Snapshot {
                                     txid: *txid,
                                     root: root.clone(),
                                 },
@@ -3292,8 +3733,14 @@ impl<'a> TreeBuilder<'a> {
                         }
                         None => {
                             if let Some(old) = map.remove(key) {
-                                if let BlockValue::Blob { first, .. } = old {
-                                    self.kill_blob_chain(&first)?;
+                                if let PlanValue::Blob { first, .. } = old {
+                                    let first_ptr = match first {
+                                        PlanPtr::Existing(ptr) => ptr,
+                                        PlanPtr::New(_) => {
+                                            return Err(corrupt("unexpected planned blob child"))
+                                        }
+                                    };
+                                    self.kill_blob_chain(&first_ptr)?;
                                 }
                                 changed = true;
                             }
@@ -3302,20 +3749,20 @@ impl<'a> TreeBuilder<'a> {
                 }
                 if !changed {
                     let max = map.keys().last().unwrap().clone();
-                    return Ok(vec![(max, ptr)]);
+                    return Ok(vec![(max, PlanPtr::Existing(ptr))]);
                 }
                 self.killed.insert(ptr.block_id, ptr);
                 if map.is_empty() {
                     return Ok(Vec::new());
                 }
-                let merged: Vec<(TypedKey, BlockValue)> = map.into_iter().collect();
-                let candidate = BlockNode::Leaf(merged);
-                if candidate.fits() {
+                let merged: Vec<(TypedKey, PlanValue)> = map.into_iter().collect();
+                let candidate = PlanNode::Leaf(merged);
+                if candidate.fits(self.layout) {
                     let max = candidate.max_key().unwrap();
-                    let new_ptr = self.store_node(candidate, None)?;
+                    let new_ptr = self.plan_node(candidate, None)?;
                     Ok(vec![(max, new_ptr)])
                 } else {
-                    let BlockNode::Leaf(entries) = candidate else {
+                    let PlanNode::Leaf(entries) = candidate else {
                         unreachable!()
                     };
                     self.pack_and_store_leaves(entries)
@@ -3323,8 +3770,7 @@ impl<'a> TreeBuilder<'a> {
             }
             BlockNode::Branch { level, children } => {
                 // Partition sorted `edits` across children ranges.
-                let mut new_children: Vec<(TypedKey, BlockPtr)> =
-                    Vec::with_capacity(children.len());
+                let mut new_children: Vec<(TypedKey, PlanPtr)> = Vec::with_capacity(children.len());
                 let mut changed = rewrite_targets.contains(&ptr.block_id);
                 let mut edit_idx = 0usize;
                 let last_child = children.len() - 1;
@@ -3345,7 +3791,7 @@ impl<'a> TreeBuilder<'a> {
                             changed |= c;
                             new_children.push((child_max, rewritten));
                         } else {
-                            new_children.push((child_max, child_ptr));
+                            new_children.push((child_max, PlanPtr::Existing(child_ptr)));
                         }
                     } else {
                         let replaced = self.apply_to_node(child_ptr, slice, rewrite_targets)?;
@@ -3355,7 +3801,7 @@ impl<'a> TreeBuilder<'a> {
                 }
                 if !changed {
                     let max = new_children.last().unwrap().0.clone();
-                    return Ok(vec![(max, ptr)]);
+                    return Ok(vec![(max, PlanPtr::Existing(ptr))]);
                 }
                 self.killed.insert(ptr.block_id, ptr);
                 if new_children.is_empty() {
@@ -3363,25 +3809,24 @@ impl<'a> TreeBuilder<'a> {
                 }
                 // Store 1 or more branch nodes at `level`.
                 let mut out = Vec::new();
-                let mut cur: Vec<(TypedKey, BlockPtr)> = Vec::new();
+                let mut cur: Vec<(TypedKey, PlanPtr)> = Vec::new();
                 for item in new_children {
                     cur.push(item);
-                    let node = BlockNode::Branch {
+                    let node = PlanNode::Branch {
                         level,
                         children: cur,
                     };
-                    if !node.fits() {
-                        let BlockNode::Branch { mut children, .. } = node else {
+                    if !node.fits(self.layout) {
+                        let PlanNode::Branch { mut children, .. } = node else {
                             unreachable!()
                         };
                         let last = children.pop().unwrap();
                         let max = children.last().unwrap().0.clone();
-                        let new_ptr =
-                            self.store_node(BlockNode::Branch { level, children }, None)?;
+                        let new_ptr = self.plan_node(PlanNode::Branch { level, children }, None)?;
                         out.push((max, new_ptr));
                         cur = vec![last];
                     } else {
-                        let BlockNode::Branch { children, .. } = node else {
+                        let PlanNode::Branch { children, .. } = node else {
                             unreachable!()
                         };
                         cur = children;
@@ -3389,8 +3834,8 @@ impl<'a> TreeBuilder<'a> {
                 }
                 if !cur.is_empty() {
                     let max = cur.last().unwrap().0.clone();
-                    let new_ptr = self.store_node(
-                        BlockNode::Branch {
+                    let new_ptr = self.plan_node(
+                        PlanNode::Branch {
                             level,
                             children: cur,
                         },
@@ -3408,6 +3853,41 @@ impl<'a> TreeBuilder<'a> {
 #[cfg(test)]
 mod slab_cursor_tests {
     use super::DiskSlabCursor;
+
+    #[test]
+    fn planned_block_ptr_length_matches_finalized_pointer() {
+        use super::{planned_block_ptr_encoded_len, ptr, BlockNode, BlockValue, TypedKey};
+        use crate::types::Compression;
+        let logical = BlockNode::Leaf(vec![(
+            TypedKey::new(30, b"k").unwrap(),
+            BlockValue::Inline(b"value".to_vec()),
+        )]);
+        let (bytes, digest) = logical.encode(ptr::BlockDigestAlg::Blake3).unwrap();
+        for (key_epoch, key) in [(0u64, None), (1u64, Some([7u8; 32]))] {
+            let layout = ptr::BlockWriteLayout {
+                k: 2,
+                m: 1,
+                devices: vec!["disk-0000".into(), "disk-0001".into(), "disk-0002".into()],
+                compression: Compression::Lz4,
+                compression_level: 0,
+                digest_alg: ptr::BlockDigestAlg::Blake3,
+                key_epoch,
+                key,
+            };
+            let encoded =
+                ptr::encode_block_mode(&bytes, digest, 9, 3, &layout, &[1u8; 16], false).unwrap();
+            let extents = encoded
+                .devices
+                .iter()
+                .map(|disk| (disk.clone(), 4096, encoded.extent_len()))
+                .collect();
+            let (pointer, _) = encoded.finalize(extents).unwrap();
+            assert_eq!(
+                pointer.encoded_len(),
+                planned_block_ptr_encoded_len(&layout)
+            );
+        }
+    }
 
     fn cursor(chunks: Vec<(u64, u64)>) -> DiskSlabCursor {
         DiskSlabCursor {

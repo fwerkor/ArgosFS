@@ -14,7 +14,7 @@ pub(crate) const LEAF_CAPACITY: usize = 16 * 1024;
 pub(crate) const BRANCH_CAPACITY: usize = 64 * 1024;
 pub(crate) const INLINE_MAX: usize = 4096;
 pub(crate) const BLOB_MAX: usize = 60 * 1024;
-const HEADER_LEN: usize = 16;
+pub(super) const HEADER_LEN: usize = 16;
 
 fn corrupt(message: impl Into<String>) -> ArgosError {
     ArgosError::CorruptedMetadata(message.into())
