@@ -108,6 +108,13 @@ pub(crate) fn meta_prefix(tag: u8) -> TypedKey {
     TypedKey::new(META_RETIRE_DOMAIN, &[tag]).expect("fixed meta prefix")
 }
 
+/// Keep the largest fixed-slab chunk last so any leftover capacity after the
+/// staged blocks are placed is the tail of the final chunk, adjacent to the
+/// root Catalog block where `final_root_slacks` can absorb it.
+pub(crate) fn order_slab_chunks(chunks: &mut [(u64, u64)]) {
+    chunks.sort_unstable_by_key(|&(offset, length)| (length, offset));
+}
+
 /// Overlay over the durable tree + pending commit changes for reading and
 /// mutating shared `REGION` / `FREE` records during a single commit pass.
 pub(crate) struct SpaceOverlay<'a, F, S>
@@ -406,6 +413,14 @@ where
             chunks.push((alloc_offset, take));
             remaining -= take;
         }
+        // Fill smaller chunks first and keep the largest chunk last.  The
+        // staged blocks consume chunks in order; with the largest last, any
+        // leftover capacity after the blocks are placed is the tail of the
+        // final chunk, adjacent to the root Catalog block, where
+        // `final_root_slacks` can absorb it.  With the previous descending
+        // order a small trailing chunk could remain entirely unused and
+        // unreachable from the root, forcing an oscillating slab retry.
+        order_slab_chunks(&mut chunks);
         Ok(chunks)
     }
 

@@ -3308,6 +3308,13 @@ mod slab_cursor_tests {
     }
 
     #[test]
+    fn slab_chunks_are_ordered_smallest_first_largest_last() {
+        let mut chunks = vec![(0, 32768), (32768, 4096), (65536, 8192)];
+        super::alloc::order_slab_chunks(&mut chunks);
+        assert_eq!(chunks, vec![(32768, 4096), (65536, 8192), (0, 32768)]);
+    }
+
+    #[test]
     fn used_final_chunk_reports_only_its_remaining_tail() {
         let mut cur = cursor(vec![(0, 4096), (8192, 16384)]);
         let _ = cur.take(4096, None).unwrap();
