@@ -21,7 +21,7 @@ use std::{
     ops::Bound,
 };
 
-mod audit;
+pub(crate) mod audit;
 mod digest;
 mod edit;
 use digest::ContentDigest;

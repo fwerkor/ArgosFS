@@ -296,6 +296,12 @@ pub(super) struct NsRef {
     records: u64,
 }
 
+impl NsRef {
+    pub(in crate::storage::raw::paged_metadata::objects) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 /// Four locality hints (one per key class), bound to an exact visible
 /// authenticated root. These are navigation hints, not authorization or
 /// inode caches. The destination leaf is still verified on every hit.
@@ -327,14 +333,14 @@ impl ReadHints {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-enum NsBody {
+pub(in crate::storage::raw::paged_metadata::objects) enum NsBody {
     Leaf(Vec<(NsKey, NsValue)>),
     Branch(Vec<NsRef>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct NsNode {
-    body: NsBody,
+    pub(in crate::storage::raw::paged_metadata::objects) body: NsBody,
     #[serde(skip)]
     refs: u64,
 }
@@ -373,6 +379,31 @@ pub(super) fn node_id(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(bytes[1..].try_into().unwrap()))
 }
 
+/// Read and verify one namespace node body against its immutable pointer and
+/// certified reference ledger. Used by the streaming exhaustive audit.
+pub(in crate::storage::raw::paged_metadata::objects) fn verify_node_for_audit(
+    tree: &TypedMetadata,
+    ptr: &NsRef,
+) -> Result<NsNode> {
+    let bytes = tree
+        .get(node_key(ptr.id))?
+        .ok_or_else(|| corrupt("missing namespace audit node"))?;
+    let mut node: NsNode = decode_record(&bytes)?;
+    if node.body.descriptor(ptr.id)? != *ptr {
+        return Err(corrupt("namespace audit identity mismatch"));
+    }
+    let ledger: NodeLedger<NsRef> = decode_record(
+        &tree
+            .get(node_ref_key(ptr.id))?
+            .ok_or_else(|| corrupt("missing namespace ownership ledger"))?,
+    )?;
+    if ledger.pointer != *ptr || ledger.refs == 0 {
+        return Err(corrupt("namespace reference ledger mismatch"));
+    }
+    node.refs = ledger.refs;
+    Ok(node)
+}
+
 pub(super) fn name_valid(name: &[u8]) -> bool {
     !name.is_empty()
         && name.len() <= 255
@@ -393,7 +424,10 @@ pub(super) fn validate_name(name: &[u8]) -> Result<()> {
 }
 
 impl NsBody {
-    fn descriptor(&self, id: u64) -> Result<NsRef> {
+    pub(in crate::storage::raw::paged_metadata::objects) fn descriptor(
+        &self,
+        id: u64,
+    ) -> Result<NsRef> {
         self.descriptor_from_canonical(id, &canonical_binary(self)?)
     }
 
@@ -1433,41 +1467,6 @@ impl Edit<'_> {
         }
         Ok((result, false))
     }
-}
-
-pub(super) fn audit_nodes(
-    nodes: &BTreeMap<u64, NsNode>,
-    roots: impl Iterator<Item = NsRef>,
-) -> Result<()> {
-    let mut pending = roots.collect::<Vec<_>>();
-    let mut seen = BTreeSet::new();
-    let mut counts = BTreeMap::<u64, u64>::new();
-    while let Some(ptr) = pending.pop() {
-        let count = counts.entry(ptr.id).or_default();
-        *count = count
-            .checked_add(1)
-            .ok_or_else(|| corrupt("namespace audit count overflow"))?;
-        let node = nodes
-            .get(&ptr.id)
-            .ok_or_else(|| corrupt("dangling namespace reference"))?;
-        if node.body.descriptor(ptr.id)? != ptr {
-            return Err(corrupt("namespace audit identity mismatch"));
-        }
-        if !seen.insert(ptr.id) {
-            continue;
-        }
-        if let NsBody::Branch(children) = &node.body {
-            pending.extend(children.iter().cloned());
-        }
-    }
-    if nodes.len() != counts.len()
-        || nodes
-            .iter()
-            .any(|(id, node)| counts.get(id) != Some(&node.refs) || node.refs == 0)
-    {
-        return Err(corrupt("namespace reference ledger mismatch"));
-    }
-    Ok(())
 }
 
 /// Exhaustive semantic audit of a published view. Intermediate retired

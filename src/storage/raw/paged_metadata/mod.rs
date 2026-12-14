@@ -7,6 +7,7 @@ pub(crate) use metrics::{
 };
 pub mod objects;
 mod payload;
+pub(crate) mod spill;
 pub mod typed;
 mod typed_cache;
 pub use typed_cache::{CacheInfo, RecordCache};
@@ -378,10 +379,6 @@ impl MetadataTree {
 
     pub fn features(&self) -> Result<MetadataFeatures> {
         Ok(self.block_tree.features())
-    }
-
-    pub(crate) fn metadata_owned_extents(&self) -> Result<Vec<crate::types::PhysicalExtent>> {
-        self.block_tree.owned_extents()
     }
 
     pub(crate) fn oldest_retained_root_txid(&self) -> Result<u64> {
@@ -1315,7 +1312,7 @@ impl MetadataTree {
 
     /// Full physical/semantic allocator audit; does not run on fast mount.
     pub fn audit_allocators(&self) -> BTreeMap<String, Result<()>> {
-        let check = self.block_tree.all_owned_blocks().map(|_| ());
+        let check = self.block_tree.visit_owned_blocks(|_| Ok(()));
         BTreeMap::from([("shared-block-tree".to_owned(), check)])
     }
 }
