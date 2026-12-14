@@ -304,7 +304,8 @@ Autopilot. Each shared-inode round checks its reads against legal intermediate
 states and its final bytes against all six serial orders of the three
 conflicting content mutations. The anchor hard link keeps that inode alive
 while another name is unlinked. Other files have exact independent oracles.
-It also injects simultaneous outages up to the parity budget, returns members
+It also injects simultaneous outages up to the recoverable budget across
+all reachable data and metadata layouts (including retained snapshots), returns members
 individually, and checks hard-link quota accounting, encryption conversion of the
 already reshaped pool, key rejection, L2 overwrite coherence, hot-tier
 migration on the host backend, and actual ENOSPC followed by extent reuse.

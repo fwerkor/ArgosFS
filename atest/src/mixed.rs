@@ -297,6 +297,92 @@ fn reopen_check(fs: Volume, images: &[PathBuf], sentinel: &[u8], shared: &[u8]) 
     Ok(recovered)
 }
 
+/// A failure set must leave at least k shards in every reachable layout,
+/// including historical data and metadata. Greedily extend a seed-rotated
+/// set up to the current write layout's parity budget.
+fn recoverable_outage(
+    candidates: &[String],
+    parity: usize,
+    layouts: &BTreeSet<(usize, Vec<String>)>,
+) -> Result<Vec<String>> {
+    let active: BTreeSet<_> = candidates.iter().collect();
+    ensure!(
+        active.len() == candidates.len(),
+        "duplicate outage candidates"
+    );
+    for (k, members) in layouts {
+        ensure!(
+            members.iter().filter(|id| active.contains(id)).count() >= *k,
+            "layout already below its reconstruction threshold: {k}, {members:?}"
+        );
+    }
+    let mut failed = Vec::new();
+    for candidate in candidates {
+        if failed.len() == parity {
+            break;
+        }
+        if layouts.iter().all(|(k, members)| {
+            members
+                .iter()
+                .filter(|id| active.contains(id) && *id != candidate && !failed.contains(*id))
+                .count()
+                >= *k
+        }) {
+            failed.push(candidate.clone());
+        }
+    }
+    ensure!(
+        !failed.is_empty(),
+        "no recoverable member outage in retained layouts"
+    );
+    Ok(failed)
+}
+
+fn outage_layouts(fs: &Volume) -> Result<BTreeSet<(usize, Vec<String>)>> {
+    fs.inspect(|p| {
+        let mut layouts = BTreeSet::new();
+        for (k, _, mut members) in p.fs.live_metadata_block_layouts()? {
+            members.sort_unstable();
+            layouts.insert((usize::from(k), members));
+        }
+        let mut cursor = None;
+        loop {
+            let (objects, more) = p.fs.objects_page(cursor, 128)?;
+            if more && objects.is_empty() {
+                return Err(ArgosError::CorruptedMetadata(
+                    "outage placement enumeration made no progress".into(),
+                ));
+            }
+            for object in objects {
+                cursor = Some(object.id);
+                let encoding = object.placement.encoding;
+                let (k, m) = encoding
+                    .layout_id
+                    .strip_prefix("managed-rs-v1:")
+                    .and_then(|s| s.split_once(':'))
+                    .and_then(|(k, m)| Some((k.parse::<usize>().ok()?, m.parse::<usize>().ok()?)))
+                    .filter(|(k, m)| *k > 0 && k.checked_add(*m) == Some(encoding.shards.len()))
+                    .ok_or_else(|| {
+                        ArgosError::CorruptedMetadata("invalid outage stripe layout".into())
+                    })?;
+                let mut members: Vec<_> = encoding.shards.into_iter().map(|s| s.disk_id).collect();
+                members.sort_unstable();
+                if members.windows(2).any(|pair| pair[0] == pair[1]) || members.len() != k + m {
+                    return Err(ArgosError::CorruptedMetadata(
+                        "duplicate outage stripe member".into(),
+                    ));
+                }
+                layouts.insert((k, members));
+            }
+            if !more {
+                break;
+            }
+        }
+        Ok(layouts)
+    })
+    .map_err(Into::into)
+}
+
 fn mixed_pool(
     dir: &Path,
     seed: u64,
@@ -382,8 +468,9 @@ fn mixed_pool(
             verify_history(pool, round)
         };
         let devices = fs.inspect(|p| p.member_devices())?;
-        let victim =
-            devices[(seed.wrapping_add(round as u64) % devices.len() as u64) as usize].clone();
+        let mut candidates: Vec<_> = devices.iter().map(|d| d.device_id.clone()).collect();
+        let start = (seed.wrapping_add(round as u64) % candidates.len() as u64) as usize;
+        candidates.rotate_left(start);
         fs.sync()?;
         drop(fs);
         let backend = Arc::new(FaultBackend::new(
@@ -398,13 +485,10 @@ fn mixed_pool(
         })?;
         runtime.apply(&fs, dir)?;
         let parity = fs.inspect(|p| Ok(p.layout.parity_shards))?;
-        let failed: Vec<_> = (0..parity)
-            .map(|i| {
-                devices[(seed as usize + round + i) % devices.len()]
-                    .device_id
-                    .clone()
-            })
-            .collect();
+        let layouts = outage_layouts(&fs)?;
+        let failed = recoverable_outage(&candidates, parity, &layouts)?;
+        let victim = &failed[0];
+        eprintln!("atest mixed round {round}: outage members {failed:?} (current parity {parity}, {} retained layouts)", layouts.len());
         let before = backend.failed_member_ios();
         for id in &failed {
             backend.fail_member(id.clone());
@@ -414,13 +498,14 @@ fn mixed_pool(
             backend.restore_one_member(id);
             let report = certified::scrub(&fs, false)?;
             ensure!(
-                report.unrecoverable_files == 0,
+                report.unrecoverable_files == 0 && report.errors.is_empty(),
                 "returning members lost data"
             );
         }
         let report = report?;
         ensure!(
             report.unrecoverable_files == 0
+                && report.errors.is_empty()
                 && report.damaged > 0
                 && backend.failed_member_ios() > before,
             "parity-budget outage did not exercise recoverable damage"
@@ -429,24 +514,17 @@ fn mixed_pool(
         // A real single-member outage is observable through the storage path.
         // Foreground transactions that encounter the unavailable shard retry
         // only after that specific fault is cleared; no generic EIO exemption.
-        let state = race(
-            &fs,
-            seed,
-            round * 4,
-            &sentinel,
-            Some(&victim.device_id),
-            || {
-                backend.fail_member(victim.device_id.clone());
-                let report = certified::scrub(&fs, false);
-                backend.restore_member();
-                let report = report?;
-                ensure!(
-                    report.unrecoverable_files == 0 && report.damaged > 0,
-                    "one-member outage lost data"
-                );
-                Ok(())
-            },
-        )?;
+        let state = race(&fs, seed, round * 4, &sentinel, Some(victim), || {
+            backend.fail_member(victim.clone());
+            let report = certified::scrub(&fs, false);
+            backend.restore_member();
+            let report = report?;
+            ensure!(
+                report.unrecoverable_files == 0 && report.damaged > 0,
+                "one-member outage lost data"
+            );
+            Ok(())
+        })?;
         ensure!(
             backend.failed_member_ios() > 0,
             "outage never reached storage"
@@ -1107,6 +1185,31 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outages_respect_retained_stripe_geometries() {
+        let ids: Vec<String> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let old = ids[..3].to_vec();
+        let layouts = BTreeSet::from([(2, old.clone()), (1, ids.clone())]);
+        assert_eq!(
+            recoverable_outage(&ids, 3, &layouts).unwrap(),
+            vec!["a", "d"]
+        );
+        let current = old.clone();
+        let layouts = BTreeSet::from([(2, old), (1, current.clone())]);
+        assert_eq!(
+            recoverable_outage(&current, 2, &layouts).unwrap(),
+            vec!["a"]
+        );
+        let layouts = BTreeSet::from([(1, current.clone())]);
+        assert_eq!(
+            recoverable_outage(&current, 2, &layouts).unwrap(),
+            vec!["a", "b"]
+        );
+    }
 
     #[test]
     fn directory_pagination_snapshot_and_reclamation() {
