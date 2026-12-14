@@ -2547,7 +2547,15 @@ impl DiskSlabCursor {
         if self.chunk_idx + 1 != self.chunks.len() {
             return None;
         }
-        let (_, len) = self.chunks[self.chunk_idx];
+        // The cursor can advance into the final chunk after a block folded the
+        // remaining tail of the previous chunk, without ever placing a block in
+        // the final chunk.  That chunk is not adjacent to the root extent, so
+        // its length must not be added to the root's shard lengths.  Returning
+        // None makes the planner retry with a tighter slab instead.
+        if self.used_in_chunk == 0 {
+            return None;
+        }
+        let (_, len) = self.chunks.get(self.chunk_idx)?;
         Some(len.saturating_sub(self.used_in_chunk))
     }
 }
@@ -3258,5 +3266,61 @@ impl<'a> TreeBuilder<'a> {
             }
             _ => Err(corrupt("unexpected node type in domain edit")),
         }
+    }
+}
+
+#[cfg(test)]
+mod slab_cursor_tests {
+    use super::DiskSlabCursor;
+
+    fn cursor(chunks: Vec<(u64, u64)>) -> DiskSlabCursor {
+        DiskSlabCursor {
+            disk_id: "disk-0000".into(),
+            chunks,
+            chunk_idx: 0,
+            used_in_chunk: 0,
+        }
+    }
+
+    #[test]
+    fn unused_final_chunk_after_exact_chunk_fill_has_no_root_slack() {
+        let mut cur = cursor(vec![(0, 8192), (65536, 28672)]);
+        // The last block fills the first chunk exactly; the cursor advances to
+        // the untouched final chunk.
+        let _ = cur.take(4096, None).unwrap();
+        let taken = cur.take(4096, None).unwrap();
+        assert_eq!(taken, ("disk-0000".to_string(), 4096, 4096));
+        assert_eq!(cur.chunk_idx, 1);
+        assert_eq!(cur.used_in_chunk, 0);
+        assert_eq!(cur.final_slack(), None);
+    }
+
+    #[test]
+    fn unused_final_chunk_after_tail_fold_has_no_root_slack() {
+        let mut cur = cursor(vec![(0, 4096), (65536, 28672)]);
+        // A last block with a stale next-block hint folds the whole 4 KiB
+        // chunk and advances the cursor into the untouched final chunk.
+        let taken = cur.take(4096, Some(4096)).unwrap();
+        assert_eq!(taken, ("disk-0000".to_string(), 0, 4096));
+        assert_eq!(cur.chunk_idx, 1);
+        assert_eq!(cur.used_in_chunk, 0);
+        assert_eq!(cur.final_slack(), None);
+    }
+
+    #[test]
+    fn slab_chunks_are_ordered_smallest_first_largest_last() {
+        let mut chunks = vec![(0, 32768), (32768, 4096), (65536, 8192)];
+        super::alloc::order_slab_chunks(&mut chunks);
+        assert_eq!(chunks, vec![(32768, 4096), (65536, 8192), (0, 32768)]);
+    }
+
+    #[test]
+    fn used_final_chunk_reports_only_its_remaining_tail() {
+        let mut cur = cursor(vec![(0, 4096), (8192, 16384)]);
+        let _ = cur.take(4096, None).unwrap();
+        assert_eq!((cur.chunk_idx, cur.used_in_chunk), (1, 0));
+        let _ = cur.take(4096, None).unwrap();
+        assert_eq!((cur.chunk_idx, cur.used_in_chunk), (1, 4096));
+        assert_eq!(cur.final_slack(), Some(12288));
     }
 }
