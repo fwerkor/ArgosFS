@@ -4,11 +4,13 @@
 use crate::certified::{self, verify_clean};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats};
 use crate::geometry::{Geometry, GeometryMode};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use argosfs::storage::backend::StorageBackend;
 use argosfs::{ArgosError, BackendKind, Compression, StorageTier, Volume, VolumeConfig};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
@@ -274,7 +276,7 @@ fn reopen_check(fs: Volume, images: &[PathBuf], sentinel: &[u8], shared: &[u8]) 
     let recovered = certified::open(images)?;
     ensure!(recovered.txid() >= txid, "durable transaction regressed");
     let root = recovered.resolve_path("/", true)?;
-    let expected = ["quota", "sentinel", "shared-anchor"]
+    let expected = ["evolving", "quota", "sentinel", "shared-anchor"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -295,11 +297,96 @@ fn reopen_check(fs: Volume, images: &[PathBuf], sentinel: &[u8], shared: &[u8]) 
     Ok(recovered)
 }
 
+/// A failure set must leave at least k shards in every reachable layout,
+/// including historical data and metadata. Greedily extend a seed-rotated
+/// set up to the current write layout's parity budget.
+fn recoverable_outage(
+    candidates: &[String],
+    parity: usize,
+    layouts: &BTreeSet<(usize, Vec<String>)>,
+) -> Result<Vec<String>> {
+    let active: BTreeSet<_> = candidates.iter().collect();
+    ensure!(
+        active.len() == candidates.len(),
+        "duplicate outage candidates"
+    );
+    for (k, members) in layouts {
+        ensure!(
+            members.iter().filter(|id| active.contains(id)).count() >= *k,
+            "layout already below its reconstruction threshold: {k}, {members:?}"
+        );
+    }
+    let mut failed = Vec::new();
+    for candidate in candidates {
+        if failed.len() == parity {
+            break;
+        }
+        if layouts.iter().all(|(k, members)| {
+            members
+                .iter()
+                .filter(|id| active.contains(id) && *id != candidate && !failed.contains(*id))
+                .count()
+                >= *k
+        }) {
+            failed.push(candidate.clone());
+        }
+    }
+    ensure!(
+        !failed.is_empty(),
+        "no recoverable member outage in retained layouts"
+    );
+    Ok(failed)
+}
+
+fn outage_layouts(fs: &Volume) -> Result<BTreeSet<(usize, Vec<String>)>> {
+    fs.inspect(|p| {
+        let mut layouts = BTreeSet::new();
+        for (k, _, mut members) in p.fs.live_metadata_block_layouts()? {
+            members.sort_unstable();
+            layouts.insert((usize::from(k), members));
+        }
+        let mut cursor = None;
+        loop {
+            let (objects, more) = p.fs.objects_page(cursor, 128)?;
+            if more && objects.is_empty() {
+                return Err(ArgosError::CorruptedMetadata(
+                    "outage placement enumeration made no progress".into(),
+                ));
+            }
+            for object in objects {
+                cursor = Some(object.id);
+                let encoding = object.placement.encoding;
+                let (k, m) = encoding
+                    .layout_id
+                    .strip_prefix("managed-rs-v1:")
+                    .and_then(|s| s.split_once(':'))
+                    .and_then(|(k, m)| Some((k.parse::<usize>().ok()?, m.parse::<usize>().ok()?)))
+                    .filter(|(k, m)| *k > 0 && k.checked_add(*m) == Some(encoding.shards.len()))
+                    .ok_or_else(|| {
+                        ArgosError::CorruptedMetadata("invalid outage stripe layout".into())
+                    })?;
+                let mut members: Vec<_> = encoding.shards.into_iter().map(|s| s.disk_id).collect();
+                members.sort_unstable();
+                if members.windows(2).any(|pair| pair[0] == pair[1]) || members.len() != k + m {
+                    return Err(ArgosError::CorruptedMetadata(
+                        "duplicate outage stripe member".into(),
+                    ));
+                }
+                layouts.insert((k, members));
+            }
+            if !more {
+                break;
+            }
+        }
+        Ok(layouts)
+    })
+    .map_err(Into::into)
+}
+
 fn mixed_pool(
     dir: &Path,
     seed: u64,
     rounds: usize,
-
     geometry: &Geometry,
     heterogeneous: bool,
 ) -> Result<()> {
@@ -314,7 +401,7 @@ fn mixed_pool(
     let sentinel = bytes(seed, 96 * 1024);
     fs.write_file("/sentinel", &sentinel, 0o644)?;
     quota(&fs, seed)?;
-    let verify = |pool: &Volume| -> Result<()> {
+    let verify_base = |pool: &Volume| -> Result<()> {
         ensure!(
             pool.read_file("/sentinel", true)? == sentinel,
             "sentinel changed"
@@ -331,10 +418,59 @@ fn mixed_pool(
         );
         Ok(())
     };
+    let generation_bytes = |round: usize| {
+        bytes(
+            seed ^ (round as u64).wrapping_mul(0x9e3779b97f4a7c15),
+            49000 + round * 137,
+        )
+    };
+    let verify_history = |pool: &Volume, round: usize| -> Result<()> {
+        ensure!(
+            pool.read_file("/evolving", true)? == generation_bytes(round),
+            "live generation {round} changed"
+        );
+        for generation in round.saturating_sub(2)..=round {
+            let expected = generation_bytes(generation);
+            let name = format!("mixed-history-{generation}");
+            let data = pool.inspect(|p| {
+                let ino = p.fs.resolve_path(&name, b"/evolving", true)?;
+                p.fs.read_at(&name, ino, 0, expected.len() + 1)
+            })?;
+            ensure!(
+                data == expected,
+                "retained generation {generation} changed in round {round}"
+            );
+        }
+        if round >= 3 {
+            let name = format!("mixed-history-{}", round - 3);
+            ensure!(
+                matches!(
+                    pool.inspect(|p| p.fs.view_writable(&name)),
+                    Err(ArgosError::NotFound(_))
+                ),
+                "deleted snapshot {name} reappeared"
+            );
+        }
+        Ok(())
+    };
     for round in 0..rounds {
+        fs.write_file("/evolving", &generation_bytes(round), 0o600)?;
+        fs.transact(|p| {
+            p.fs.fork_view("live", &format!("mixed-history-{round}"), false)?;
+            if round >= 3 {
+                p.fs.delete_view(&format!("mixed-history-{}", round - 3))?;
+            }
+            Ok(())
+        })?;
+        fs.sync()?;
+        let verify = |pool: &Volume| -> Result<()> {
+            verify_base(pool)?;
+            verify_history(pool, round)
+        };
         let devices = fs.inspect(|p| p.member_devices())?;
-        let victim =
-            devices[(seed.wrapping_add(round as u64) % devices.len() as u64) as usize].clone();
+        let mut candidates: Vec<_> = devices.iter().map(|d| d.device_id.clone()).collect();
+        let start = (seed.wrapping_add(round as u64) % candidates.len() as u64) as usize;
+        candidates.rotate_left(start);
         fs.sync()?;
         drop(fs);
         let backend = Arc::new(FaultBackend::new(
@@ -349,13 +485,10 @@ fn mixed_pool(
         })?;
         runtime.apply(&fs, dir)?;
         let parity = fs.inspect(|p| Ok(p.layout.parity_shards))?;
-        let failed: Vec<_> = (0..parity)
-            .map(|i| {
-                devices[(seed as usize + round + i) % devices.len()]
-                    .device_id
-                    .clone()
-            })
-            .collect();
+        let layouts = outage_layouts(&fs)?;
+        let failed = recoverable_outage(&candidates, parity, &layouts)?;
+        let victim = &failed[0];
+        eprintln!("atest mixed round {round}: outage members {failed:?} (current parity {parity}, {} retained layouts)", layouts.len());
         let before = backend.failed_member_ios();
         for id in &failed {
             backend.fail_member(id.clone());
@@ -365,13 +498,14 @@ fn mixed_pool(
             backend.restore_one_member(id);
             let report = certified::scrub(&fs, false)?;
             ensure!(
-                report.unrecoverable_files == 0,
+                report.unrecoverable_files == 0 && report.errors.is_empty(),
                 "returning members lost data"
             );
         }
         let report = report?;
         ensure!(
             report.unrecoverable_files == 0
+                && report.errors.is_empty()
                 && report.damaged > 0
                 && backend.failed_member_ios() > before,
             "parity-budget outage did not exercise recoverable damage"
@@ -380,24 +514,17 @@ fn mixed_pool(
         // A real single-member outage is observable through the storage path.
         // Foreground transactions that encounter the unavailable shard retry
         // only after that specific fault is cleared; no generic EIO exemption.
-        let state = race(
-            &fs,
-            seed,
-            round * 4,
-            &sentinel,
-            Some(&victim.device_id),
-            || {
-                backend.fail_member(victim.device_id.clone());
-                let report = certified::scrub(&fs, false);
-                backend.restore_member();
-                let report = report?;
-                ensure!(
-                    report.unrecoverable_files == 0 && report.damaged > 0,
-                    "one-member outage lost data"
-                );
-                Ok(())
-            },
-        )?;
+        let state = race(&fs, seed, round * 4, &sentinel, Some(victim), || {
+            backend.fail_member(victim.clone());
+            let report = certified::scrub(&fs, false);
+            backend.restore_member();
+            let report = report?;
+            ensure!(
+                report.unrecoverable_files == 0 && report.damaged > 0,
+                "one-member outage lost data"
+            );
+            Ok(())
+        })?;
         ensure!(
             backend.failed_member_ios() > 0,
             "outage never reached storage"
@@ -441,7 +568,11 @@ fn mixed_pool(
         certified::collect(&fs)?;
         certified::verify_clean(&fs)?;
     }
-    // Convert a populated certified pool, including the quota graph.
+    let verify = |pool: &Volume| -> Result<()> {
+        verify_base(pool)?;
+        verify_history(pool, rounds - 1)
+    };
+    // Convert a populated certified pool, including retained snapshots and the quota graph.
     fs.transact(|p| {
         let report =
             p.fs.convert_plaintext(crate::combinations::TEST_KEY, p.layout.clone())?;
@@ -468,6 +599,223 @@ fn mixed_pool(
     let fs = certified::open(&images)?;
     verify(&fs)?;
     certified::verify_clean(&fs)?;
+    Ok(())
+}
+
+/// A small, independent pool with a uniform layout. Discover metadata
+/// extents through the production I/O seam, not internal allocator offsets.
+/// Damage exactly the parity budget on distinct members, including both a
+/// data and a parity slot, and demand persistent repair.
+fn metadata_budget(dir: &Path, seed: u64) -> Result<()> {
+    fs::create_dir(dir)?;
+    let dir = fs::canonicalize(dir)?;
+    const K: usize = 3;
+    const M: usize = 2;
+    let images: Vec<_> = (0..K + M)
+        .map(|i| dir.join(format!("disk{i}.img")))
+        .collect();
+    let mut cfg = config(K, M);
+    cfg.l2_cache_bytes = 0;
+    let fs = certified::create(&images, cfg, 64 * 1024 * 1024, "atest-meta-budget")?;
+    let expected: Vec<_> = (0..20)
+        .map(|i| bytes(seed.wrapping_add(i), 33000 + i as usize * 137))
+        .collect();
+    for (i, data) in expected.iter().enumerate() {
+        fs.write_file(format!("/file{i}"), data, 0o600)?;
+    }
+    fs.transact(|p| p.fs.fork_view("live", "history", false).map(|_| ()))?;
+    let replacement = bytes(seed ^ 0x1234, 76001);
+    fs.write_file("/file0", &replacement, 0o600)?;
+    fs.sync()?;
+    let durable = fs.txid();
+    let devices = fs.inspect(|p| p.member_devices())?;
+    let layout = fs.inspect(|p| Ok(p.layout.devices.clone()))?;
+    let paths: BTreeMap<_, _> = devices.into_iter().map(|d| (d.device_id, d.path)).collect();
+    let verify = |fs: &Volume| -> Result<()> {
+        ensure!(
+            fs.txid() >= durable,
+            "metadata recovery rolled back durable root"
+        );
+        for (i, data) in expected.iter().enumerate() {
+            let path = format!("/file{i}");
+            let current = if i == 0 { &replacement } else { data };
+            ensure!(
+                fs.read_file(&path, true)? == *current,
+                "metadata recovery changed {path}"
+            );
+            let historic = fs.inspect(|p| {
+                let ino = p.fs.resolve_path("history", path.as_bytes(), true)?;
+                p.fs.read_at("history", ino, 0, data.len() + 1)
+            })?;
+            ensure!(
+                historic == *data,
+                "metadata recovery changed snapshot {path}"
+            );
+        }
+        Ok(())
+    };
+    drop(fs);
+
+    let backend = Arc::new(
+        FaultBackend::new(
+            FaultConfig::default(),
+            Arc::new(FaultStats::default()),
+            None,
+        )
+        .with_metadata_capture(),
+    );
+    let wrapper = backend.clone();
+    let fs = certified::open_with_backend(&images, move |inner| {
+        wrapper.set_inner(inner);
+        wrapper.clone() as Arc<dyn StorageBackend>
+    })?;
+    let report = fs.transact(|p| p.fs.scrub_metadata(None, false))?;
+    ensure!(
+        report.scanned > 0 && report.damaged == 0 && report.failed == 0,
+        "metadata fixture not clean: {report:?}"
+    );
+    verify(&fs)?;
+    let reads = backend.metadata_reads();
+    // Include the first data slot and the first parity slot.
+    let victims = BTreeSet::from([layout[0].clone(), layout[K].clone()]);
+    let mut damaged_members = BTreeSet::new();
+    let mut seen_offsets = BTreeSet::new();
+    let mut damaged_offsets = Vec::new();
+    drop(fs);
+    drop(backend);
+    for (id, offset, len) in reads {
+        if !victims.contains(&id) || len == 0 || !seen_offsets.insert((id.clone(), offset)) {
+            continue;
+        }
+        let path = fs::canonicalize(paths.get(&id).context("missing metadata member")?)?;
+        ensure!(
+            images.contains(&path),
+            "metadata fault target outside disposable pool"
+        );
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let mut byte = [0u8; 1];
+        file.read_exact_at(&mut byte, offset)?;
+        byte[0] ^= 1;
+        file.write_all_at(&byte, offset)?;
+        file.sync_all()?;
+        damaged_members.insert(id.clone());
+        damaged_offsets.push((id, offset, len));
+    }
+    ensure!(
+        damaged_members == victims,
+        "metadata parity budget was not exercised"
+    );
+    fs::write(
+        dir.join("damaged-metadata.json"),
+        serde_json::to_vec_pretty(&damaged_offsets)?,
+    )?;
+
+    let fs = Volume::open(BackendKind::LoopBlock, &images, false)?;
+    verify(&fs)?;
+    let report = fs.transact(|p| p.fs.scrub_metadata(None, true))?;
+    ensure!(
+        report.damaged > 0 && report.repaired == report.damaged && report.failed == 0,
+        "metadata parity-budget repair failed: {report:?}"
+    );
+    fs.sync()?;
+    drop(fs);
+    let backend = Arc::new(FaultBackend::new(
+        FaultConfig::default(),
+        Arc::new(FaultStats::default()),
+        None,
+    ));
+    let wrapper = backend.clone();
+    let fs = certified::open_with_backend(&images, move |inner| {
+        wrapper.set_inner(inner);
+        wrapper.clone() as Arc<dyn StorageBackend>
+    })?;
+    verify(&fs)?;
+    verify_clean(&fs)?;
+
+    // Make only metadata shards unavailable, leaving the payload and root
+    // certification paths accessible. One more missing shard must not be
+    // reported as a clean scrub. Restore the same devices and prove that
+    // this transient failure did not change acknowledged data.
+    backend.set_metadata_unavailable(layout.iter().take(M + 1).cloned().collect());
+    let report = fs.transact(|p| p.fs.scrub_metadata(None, false))?;
+    ensure!(
+        backend.metadata_fault_ios() > 0 && report.failed > 0,
+        "over-budget metadata loss was silently accepted: {report:?}"
+    );
+    backend.set_metadata_unavailable(BTreeSet::new());
+    verify(&fs)?;
+    verify_clean(&fs)?;
+    fs.sync()?;
+    drop(fs);
+    drop(backend);
+    let fs = certified::open(&images)?;
+    verify(&fs)?;
+    verify_clean(&fs)?;
+    // Replace a full parity budget of simultaneously missing physical
+    // members, preserving both the live generation and the historical one.
+    fs.sync()?;
+    drop(fs);
+    let surviving: Vec<_> = images
+        .iter()
+        .filter(|path| !victims.iter().any(|id| paths[id] == **path))
+        .cloned()
+        .collect();
+    let replacements: Vec<_> = victims
+        .iter()
+        .map(|id| -> Result<_> {
+            let path = dir.join(format!("replacement-{id}.img"));
+            File::create(&path)?.set_len(fs::metadata(&paths[id])?.len())?;
+            Ok((id.clone(), path))
+        })
+        .collect::<Result<_>>()?;
+    ensure!(
+        surviving.len() == K && replacements.len() == M,
+        "incorrect replacement fixture"
+    );
+    let fs = certified::open(&surviving)?;
+    verify(&fs)?;
+    let (pool, report) = fs
+        .into_pool()?
+        .replace_missing_members(replacements.clone())?;
+    let fs = Volume::from_pool(pool);
+    fs.unlock(crate::combinations::TEST_KEY)?;
+    ensure!(
+        report.objects > 0 && report.bytes > 0,
+        "replacement did not rebuild data"
+    );
+    verify(&fs)?;
+    verify_clean(&fs)?;
+    let mut current = surviving;
+    current.extend(replacements.into_iter().map(|(_, path)| path));
+    let actual: BTreeSet<_> = fs
+        .inspect(|p| p.member_devices())?
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    ensure!(
+        actual == current.iter().cloned().collect(),
+        "replacement member identity mismatch"
+    );
+    fs.sync()?;
+    drop(fs);
+    let mut stale = current.clone();
+    stale.extend(victims.iter().map(|id| paths[id].clone()));
+    ensure!(
+        certified::open(&stale).is_err(),
+        "retired physical identities were admitted"
+    );
+    let fs = certified::open(&current)?;
+    verify(&fs)?;
+    verify_clean(&fs)?;
+    println!(
+        "atest simultaneous replacement: {M} member slots, {} rebuilt objects",
+        report.objects
+    );
+
+    println!(
+        "atest metadata budget: {} damaged physical extents, {M} member slots",
+        damaged_offsets.len()
+    );
     Ok(())
 }
 
@@ -627,7 +975,191 @@ fn full(dir: &Path, seed: u64, heterogeneous: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn run(dir: &Path, seed: u64, rounds: usize, mode: Option<GeometryMode>) -> Result<()> {
+/// Check both public pagination contracts against a sorted independent name
+/// and inode oracle. Different page sizes exercise splits and rank boundaries.
+fn verify_directory(
+    fs: &Volume,
+    view: &str,
+    parent: u64,
+    expected: &BTreeMap<Vec<u8>, u64>,
+) -> Result<()> {
+    let mut remaining = expected.iter();
+    let mut offset = 0u64;
+    let mut after = None::<Vec<u8>>;
+    loop {
+        let limit = [1, 17, 127, 256, 1024][(offset as usize / 17) % 5];
+        let (page, more) = fs.inspect(|p| p.fs.readdir(view, parent, after.as_deref(), limit))?;
+        let (ranked, ranked_more) = fs.inspect(|p| p.fs.readdir_at(view, parent, offset, limit))?;
+        ensure!(
+            ranked == page && ranked_more == more,
+            "directory rank/key pagination disagrees at {offset} in {view}"
+        );
+        for (name, id) in &page {
+            ensure!(
+                remaining.next() == Some((name, id)),
+                "directory oracle mismatch at {offset} in {view}"
+            );
+            offset += 1;
+        }
+        if !more {
+            ensure!(
+                remaining.next().is_none(),
+                "directory enumeration ended early in {view}"
+            );
+            return Ok(());
+        }
+        ensure!(
+            !page.is_empty() && offset <= expected.len() as u64,
+            "directory pagination did not progress"
+        );
+        after = page.last().map(|(name, _)| name.clone());
+    }
+}
+
+/// A bounded, scalable namespace workload: batch creation, sorted/ranked
+/// enumeration, stable inode identities, live/snapshot isolation and cleanup
+/// across cold reopens. No expected directory state is read from the filesystem.
+fn large_namespace(dir: &Path, seed: u64, count: usize) -> Result<()> {
+    use argosfs::storage::raw::paged_metadata::objects::FileCreate;
+    ensure!(
+        (128..=1_000_000).contains(&count),
+        "namespace entries must be 128..=1000000"
+    );
+    fs::create_dir(dir)?;
+    let dir = fs::canonicalize(dir)?;
+    let images: Vec<_> = (0..3).map(|i| dir.join(format!("disk{i}.img"))).collect();
+    let mut cfg = config(2, 1);
+    cfg.l2_cache_bytes = 0;
+    let size = (count as u64 * 16384).max(128 * 1024 * 1024);
+    let mut fs = certified::create(&images, cfg, size, "atest-large-namespace")?;
+    let allocated = |fs: &Volume| -> Result<BTreeMap<String, u64>> {
+        Ok(fs.inspect(|p| {
+            Ok(p.fs
+                .capacity_usage()?
+                .into_iter()
+                .map(|d| (d.disk_id, d.capacity - d.free))
+                .collect())
+        })?)
+    };
+    fs.transact(|p| p.reclaim_metadata_mounted().map(|_| ()))?;
+    let baseline = allocated(&fs)?;
+    for round in 0..2 {
+        fs.transact(|p| p.fs.fork_view("live", "namespace-empty", false).map(|_| ()))?;
+        fs.mkdir("/many", 0o755)?;
+        let parent = fs.resolve_path("/many", true)?;
+        let mut expected = BTreeMap::new();
+        // Permute the sequential names deterministically by reversing fixed
+        // width bit groups; creation order differs from lexical order.
+        for start in (0..count).step_by(128) {
+            let names: Vec<_> = (start..count.min(start + 128))
+                .map(|i| format!("entry-{:016x}", (i as u64 ^ seed).reverse_bits()).into_bytes())
+                .collect();
+            let requests: Vec<_> = names
+                .iter()
+                .map(|name| FileCreate {
+                    parent,
+                    name,
+                    mode: 0o640,
+                    umask: 0,
+                    uid: 0,
+                    gid: 0,
+                })
+                .collect();
+            let ids = fs.transact(|p| p.fs.create_files("live", &requests))?;
+            ensure!(ids.len() == names.len(), "short namespace batch");
+            for (name, id) in names.into_iter().zip(ids) {
+                ensure!(
+                    expected.insert(name, id).is_none(),
+                    "duplicate generated name"
+                );
+            }
+        }
+        ensure!(
+            expected.values().copied().collect::<BTreeSet<_>>().len() == count,
+            "duplicate live inode identity"
+        );
+        verify_directory(&fs, "live", parent, &expected)?;
+        fs.transact(|p| {
+            p.fs.fork_view("live", "namespace-history", false)
+                .map(|_| ())
+        })?;
+        fs.sync()?;
+        let historic = expected.clone();
+
+        // Mutate sparse, deterministic positions spanning the entire tree.
+        // Bound the number of individually committed edits for million-entry
+        // runs; large directory scans themselves still cover every entry.
+        let step = count.div_ceil(64);
+        let selected: Vec<_> = expected.keys().step_by(step).cloned().collect();
+        for (i, name) in selected.into_iter().enumerate() {
+            let id = expected.remove(&name).context("missing expected entry")?;
+            fs.transact(|p| {
+                if i % 2 == 0 {
+                    p.fs.unlink("live", parent, &name)
+                } else {
+                    let new = format!("renamed-{i:08}");
+                    p.fs.rename("live", parent, &name, parent, new.as_bytes())?;
+                    expected.insert(new.into_bytes(), id);
+                    Ok(())
+                }
+            })?;
+        }
+        fs.sync()?;
+        let durable = fs.txid();
+        drop(fs);
+        fs = certified::open(&images)?;
+        ensure!(fs.txid() >= durable, "namespace generation rolled back");
+        verify_directory(&fs, "live", parent, &expected)?;
+        verify_directory(&fs, "namespace-history", parent, &historic)?;
+        verify_clean(&fs)?;
+
+        // Drop the whole populated generation without N individual fsyncs.
+        // This also tests bulk retirement through a rollback, while the
+        // populated historical root must remain independently readable.
+        fs.transact(|p| p.fs.rollback("live", "namespace-empty"))?;
+        ensure!(
+            certified::names(&fs, fs.resolve_path("/", true)?)?.is_empty(),
+            "rollback left live entries"
+        );
+        verify_directory(&fs, "namespace-history", parent, &historic)?;
+        fs.transact(|p| {
+            p.fs.delete_view("namespace-history")?;
+            p.fs.delete_view("namespace-empty")
+        })?;
+        fs.transact(|p| p.reclaim_metadata_mounted().map(|_| ()))?;
+        fs.sync()?;
+        drop(fs);
+        fs = certified::open(&images)?;
+        ensure!(
+            certified::names(&fs, fs.resolve_path("/", true)?)?.is_empty(),
+            "namespace cleanup left live entries"
+        );
+        verify_clean(&fs)?;
+        for (id, used) in allocated(&fs)? {
+            // A small retained COW root/allocator footprint is legitimate;
+            // bound it independently of the number of deleted files.
+            ensure!(
+                used <= baseline[&id] + 2 * 1024 * 1024,
+                "namespace round {round}: unreclaimed space on {id}: {used} vs {}",
+                baseline[&id]
+            );
+        }
+    }
+    println!("atest namespace: {count} entries, two generations and reclamation verified");
+    Ok(())
+}
+
+pub fn run(
+    dir: &Path,
+    seed: u64,
+    rounds: usize,
+    mode: Option<GeometryMode>,
+    namespace_entries: usize,
+) -> Result<()> {
+    ensure!(
+        namespace_entries == 0 || (128..=1_000_000).contains(&namespace_entries),
+        "namespace entries must be 0 or 128..=1000000"
+    );
     ensure!(rounds > 0 && rounds <= 32, "rounds must be in 1..=32");
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -640,8 +1172,12 @@ pub fn run(dir: &Path, seed: u64, rounds: usize, mode: Option<GeometryMode>) -> 
         serde_json::to_vec_pretty(&geometry)?,
     )?;
     mixed_pool(&dir.join("mixed"), seed, rounds, &geometry, mode.is_some())?;
+    metadata_budget(&dir.join("metadata-budget"), seed)?;
     tiering(&dir.join("tiers"), seed)?;
     full(&dir.join("full"), seed, mode.is_some())?;
+    if namespace_entries > 0 {
+        large_namespace(&dir.join("namespace"), seed, namespace_entries)?;
+    }
     println!("atest mixed: {rounds} rounds, seed={seed}");
     Ok(())
 }
@@ -649,6 +1185,43 @@ pub fn run(dir: &Path, seed: u64, rounds: usize, mode: Option<GeometryMode>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outages_respect_retained_stripe_geometries() {
+        let ids: Vec<String> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let old = ids[..3].to_vec();
+        let layouts = BTreeSet::from([(2, old.clone()), (1, ids.clone())]);
+        assert_eq!(
+            recoverable_outage(&ids, 3, &layouts).unwrap(),
+            vec!["a", "d"]
+        );
+        let current = old.clone();
+        let layouts = BTreeSet::from([(2, old), (1, current.clone())]);
+        assert_eq!(
+            recoverable_outage(&current, 2, &layouts).unwrap(),
+            vec!["a"]
+        );
+        let layouts = BTreeSet::from([(1, current.clone())]);
+        assert_eq!(
+            recoverable_outage(&current, 2, &layouts).unwrap(),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn directory_pagination_snapshot_and_reclamation() {
+        let dir = tempfile::tempdir().unwrap();
+        large_namespace(&dir.path().join("pool"), 356, 512).unwrap();
+    }
+
+    #[test]
+    fn metadata_shard_budget_and_persistent_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        metadata_budget(&dir.path().join("pool"), 356).unwrap();
+    }
 
     #[test]
     fn legal_states_exclude_torn_mutations() {

@@ -155,6 +155,10 @@ impl ManagedPool {
         next.replacements = ids.clone();
         member_header::preflight_empty(&destination, &fresh, false)?;
         epochs::encode(&next, &self.headers)?;
+        if self.io.is_decorated() {
+            self.fs
+                .pin_replacement_source(Arc::new(self.backend.clone()));
+        }
         let destination_io = self.io.select(&destination);
         let catalog = encode_catalog(&self.headers)?;
         member_header::initialize_member_headers(&*destination_io, &fresh)?;
@@ -224,6 +228,7 @@ impl ManagedPool {
         drop(union);
         drop(destination_io);
         drop(destination);
+        self.io.release(&self.backend)?;
         drop(self);
         let pool = ManagedPool::open(kind, &ordered, false)?;
         Ok((pool, report))

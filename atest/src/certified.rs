@@ -3,7 +3,7 @@
 use anyhow::{ensure, Result};
 use argosfs::backend::StorageBackend;
 use argosfs::storage::raw::paged_metadata::objects::NamespaceKind;
-use argosfs::types::{BackendKind, Compression, FileBlock, VolumeConfig};
+use argosfs::types::{BackendKind, Compression, FileBlock, ShardLocation, VolumeConfig};
 use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -256,8 +256,97 @@ pub fn collect(fs: &Volume) -> argosfs::Result<()> {
     })
 }
 
+/// Cross-check physical data extents through the public placement API rather
+/// than relying on the production allocator's audit to find double allocation.
+/// Shared blocks are enumerated once by stable object ID (including snapshots).
+fn verify_data_extents(fs: &Volume) -> Result<()> {
+    let mut by_disk = BTreeMap::<String, Vec<(u64, u64, u64)>>::new();
+    let sizes: BTreeMap<_, _> = fs
+        .inspect(|p| p.member_devices())?
+        .into_iter()
+        .filter_map(|d| {
+            std::fs::metadata(d.path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| (d.device_id, m.len()))
+        })
+        .collect();
+    let mut cursor = None;
+    loop {
+        let (objects, more) = fs.inspect(|p| p.fs.objects_page(cursor, 128))?;
+        ensure!(
+            !more || !objects.is_empty(),
+            "placement enumeration made no progress"
+        );
+        for object in objects {
+            ensure!(
+                cursor.is_none_or(|prev| object.id > prev),
+                "duplicate or unordered object ID {}",
+                object.id
+            );
+            cursor = Some(object.id);
+            let mut slots = BTreeSet::new();
+            let mut disks = BTreeSet::new();
+            for shard in &object.placement.encoding.shards {
+                ensure!(
+                    slots.insert(shard.slot) && disks.insert(&shard.disk_id),
+                    "duplicate stripe slot/member: {}",
+                    object.id
+                );
+                let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
+                    anyhow::bail!("object {} has no physical extent", object.id);
+                };
+                let end = extent
+                    .offset
+                    .checked_add(extent.length)
+                    .ok_or_else(|| anyhow::anyhow!("extent overflow"))?;
+                ensure!(
+                    extent.disk_id == shard.disk_id
+                        && shard.size > 0
+                        && extent.length >= shard.size as u64,
+                    "invalid shard extent for object {}",
+                    object.id
+                );
+                if let Some(size) = sizes.get(&extent.disk_id) {
+                    ensure!(
+                        end <= *size,
+                        "object {} extends beyond backing image",
+                        object.id
+                    );
+                }
+                by_disk.entry(extent.disk_id.clone()).or_default().push((
+                    extent.offset,
+                    end,
+                    object.id,
+                ));
+            }
+            ensure!(
+                !slots.is_empty() && slots.iter().copied().eq(0..slots.len()),
+                "noncontiguous shard slots for object {}",
+                object.id
+            );
+        }
+        if !more {
+            break;
+        }
+    }
+    for (disk, mut extents) in by_disk {
+        extents.sort_unstable();
+        for pair in extents.windows(2) {
+            ensure!(
+                pair[0].1 <= pair[1].0,
+                "overlapping data extents on {disk}: {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_clean(fs: &Volume) -> Result<()> {
     verify_structure(fs)?;
+    verify_data_extents(fs)?;
     fs.inspect(|pool| pool.fs.audit().map(|_| ()))?;
     let report = scrub(fs, false)?;
     ensure!(

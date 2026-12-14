@@ -25,6 +25,19 @@ impl PoolIo {
         Self { decorated }
     }
 
+    pub(super) fn is_decorated(&self) -> bool {
+        self.decorated.is_some()
+    }
+
+    /// Release the routed leases before a consuming operation reopens the
+    /// pool. A test observer may still retain the decorator for its counters.
+    pub(super) fn release(&self, backend: &FileBlockBackend) -> Result<()> {
+        if let Some((router, _)) = &self.decorated {
+            *router.0.write() = backend.subset_claimed(&BTreeSet::new())?;
+        }
+        Ok(())
+    }
+
     /// Select the physical member set for the next synchronous phase. The
     /// normal production path has no router or extra lock.
     pub(super) fn select(&self, backend: &FileBlockBackend) -> Arc<dyn StorageBackend> {

@@ -52,6 +52,7 @@ pub struct ParityDrillReport {
     pub damaged_files: u64,
     pub repaired_files: u64,
     pub reconstructed_shards: u64,
+    pub damaged_shards: Vec<(String, u64)>,
     pub unrecoverable_files: u64,
 }
 
@@ -837,10 +838,10 @@ fn classify_scrub_failures(
 /// Deterministic end-to-end parity check after the random cycles.
 ///
 /// Random bit rot can miss the data extents on a short run. This drill picks a
-/// committed file's data shard, damages it in the backing image, and requires
-/// scrub to detect, reconstruct from parity, and keep the oracle intact.
+/// committed file's stripe, damages exactly its parity budget across distinct
+/// data/parity slots, and requires persisted repair and the external oracle.
 fn run_parity_drill(images: &[PathBuf], oracle_path: &Path) -> Result<Option<ParityDrillReport>> {
-    let (path, disk_id, disk_path, offset, length) = {
+    let (path, candidates) = {
         let fs = certified::open(images).context("open pool for parity drill")?;
         let oracle = Oracle::load(oracle_path)?;
         if oracle.all_files().next().is_none() {
@@ -866,14 +867,20 @@ fn run_parity_drill(images: &[PathBuf], oracle_path: &Path) -> Result<Option<Par
                 if m == 0 {
                     continue;
                 }
-                for shard in &block.shards {
-                    if shard.slot >= k {
-                        continue;
-                    }
+                let mut selected = Vec::new();
+                let mut seen = BTreeSet::new();
+                // One data shard plus m-1 parity shards tests reconstruction of
+                // both kinds without ever exceeding the block's own budget.
+                for shard in block
+                    .shards
+                    .iter()
+                    .filter(|s| s.slot == 0 || s.slot >= k)
+                    .take(m)
+                {
                     let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
                         continue;
                     };
-                    if extent.length == 0 || shard.size == 0 {
+                    if extent.length == 0 || shard.size == 0 || !seen.insert(&extent.disk_id) {
                         continue;
                     }
                     let disk_path = fs::canonicalize(
@@ -881,50 +888,37 @@ fn run_parity_drill(images: &[PathBuf], oracle_path: &Path) -> Result<Option<Par
                             .get(&extent.disk_id)
                             .context("missing member path")?,
                     )?;
-                    if !images.contains(&disk_path) {
-                        bail!(
-                            "parity drill selected path outside the test pool: {}",
-                            disk_path.display()
-                        );
-                    }
-                    candidate = Some((
-                        path.clone(),
+                    ensure!(
+                        images.contains(&disk_path),
+                        "parity drill selected path outside the test pool"
+                    );
+                    selected.push((
                         extent.disk_id.clone(),
                         disk_path,
                         extent.offset,
                         extent.length.min(shard.size as u64),
                     ));
+                }
+                if selected.len() == m {
+                    candidate = Some((path.clone(), selected));
                     break 'paths;
                 }
             }
         }
-        let Some(candidate) = candidate else {
-            return Err(anyhow::anyhow!(
-                "parity drill could not find a committed data shard"
-            ));
-        };
         candidate
+            .context("parity drill could not find a committed stripe with a full parity budget")?
     };
 
-    let payload_len = length.min(4096) as usize;
-    let mut payload = vec![0u8; payload_len];
-    let damage_offset = offset + (length.saturating_sub(payload.len() as u64)) / 2;
-    {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&disk_path)
-            .with_context(|| format!("open backing image {}", disk_path.display()))?;
-        file.read_exact_at(&mut payload, damage_offset)?;
-        payload[0] ^= 1;
-        file.write_all_at(&payload, damage_offset)
-            .with_context(|| {
-                format!(
-                    "damage raw shard at {damage_offset} on {}",
-                    disk_path.display()
-                )
-            })?;
+    let mut damaged_shards = Vec::with_capacity(candidates.len());
+    for (disk_id, disk_path, offset, length) in candidates {
+        let damage_offset = offset + length / 2;
+        let file = OpenOptions::new().read(true).write(true).open(&disk_path)?;
+        let mut byte = [0u8; 1];
+        file.read_exact_at(&mut byte, damage_offset)?;
+        byte[0] ^= 1;
+        file.write_all_at(&byte, damage_offset)?;
         file.sync_all()?;
+        damaged_shards.push((disk_id, damage_offset));
     }
 
     let fs = certified::open(images).context("reopen pool for parity drill")?;
@@ -964,11 +958,12 @@ fn run_parity_drill(images: &[PathBuf], oracle_path: &Path) -> Result<Option<Par
     }
     Ok(Some(ParityDrillReport {
         path,
-        disk_id,
-        offset: damage_offset,
+        disk_id: damaged_shards[0].0.clone(),
+        offset: damaged_shards[0].1,
         damaged_files: report.damaged as u64,
         repaired_files: report.repaired as u64,
-        reconstructed_shards: report.repaired as u64,
+        reconstructed_shards: damaged_shards.len() as u64,
+        damaged_shards,
         unrecoverable_files: report.unrecoverable_files as u64,
     }))
 }
