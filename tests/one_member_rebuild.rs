@@ -158,6 +158,68 @@ fn managed_replace_missing_cli_rebuilds_degraded_five_plus_five_pool() {
 }
 
 #[test]
+fn managed_replace_missing_cli_rebuilds_degraded_parity_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 11);
+    let mut pool =
+        ManagedPool::format(BackendKind::LoopBlock, &paths[..10], 5, 5, "cli-parity").unwrap();
+    let expected = write_files(&mut pool, 20);
+    drop(pool);
+
+    // In a 5+5 layout slots 0..4 are data shards and 5..9 are parity, so
+    // disk-0005 holds parity only.  A parity-slot replacement must rebuild that
+    // one shard per stripe without evacuating or re-striping any other member.
+    let survivors = paths[..5]
+        .iter()
+        .cloned()
+        .chain(paths[6..10].iter().cloned())
+        .collect::<Vec<_>>();
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &survivors, true).unwrap();
+    assert_eq!(pool.available.len(), 9);
+    assert_reads(&pool, &expected);
+    drop(pool);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
+        .args([
+            "managed",
+            "replace-missing",
+            "--images",
+            &select_images(&survivors),
+            "--degraded",
+            "--offline-confirmed",
+            "--disk",
+            "disk-0005",
+            "--replacement",
+            paths[10].to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["rebuild"]["objects"].as_u64().unwrap() >= expected.len() as u64,
+        "{report}"
+    );
+    assert_eq!(report["epoch"].as_u64().unwrap(), 1);
+
+    let active = survivors
+        .iter()
+        .cloned()
+        .chain(std::iter::once(paths[10].clone()))
+        .collect::<Vec<_>>();
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &active, false).unwrap();
+    assert_eq!(pool.metadata_epoch(), 1);
+    assert_eq!(pool.available.len(), 10);
+    assert_reads(&pool, &expected);
+    pool.fs.audit().unwrap();
+}
+
+#[test]
 fn degraded_scrub_fails_before_scanning_and_names_replace_missing() {
     let dir = tempfile::tempdir().unwrap();
     let paths = images(&dir, 10);
