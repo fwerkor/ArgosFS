@@ -681,6 +681,67 @@ fn metadata_budget(dir: &Path, seed: u64) -> Result<()> {
     let fs = certified::open(&images)?;
     verify(&fs)?;
     verify_clean(&fs)?;
+    // Replace a full parity budget of simultaneously missing physical
+    // members, preserving both the live generation and the historical one.
+    fs.sync()?;
+    drop(fs);
+    let surviving: Vec<_> = images
+        .iter()
+        .filter(|path| !victims.iter().any(|id| paths[id] == **path))
+        .cloned()
+        .collect();
+    let replacements: Vec<_> = victims
+        .iter()
+        .map(|id| -> Result<_> {
+            let path = dir.join(format!("replacement-{id}.img"));
+            File::create(&path)?.set_len(fs::metadata(&paths[id])?.len())?;
+            Ok((id.clone(), path))
+        })
+        .collect::<Result<_>>()?;
+    ensure!(
+        surviving.len() == K && replacements.len() == M,
+        "incorrect replacement fixture"
+    );
+    let fs = certified::open(&surviving)?;
+    verify(&fs)?;
+    let (pool, report) = fs
+        .into_pool()?
+        .replace_missing_members(replacements.clone())?;
+    let fs = Volume::from_pool(pool);
+    fs.unlock(crate::combinations::TEST_KEY)?;
+    ensure!(
+        report.objects > 0 && report.bytes > 0,
+        "replacement did not rebuild data"
+    );
+    verify(&fs)?;
+    verify_clean(&fs)?;
+    let mut current = surviving;
+    current.extend(replacements.into_iter().map(|(_, path)| path));
+    let actual: BTreeSet<_> = fs
+        .inspect(|p| p.member_devices())?
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    ensure!(
+        actual == current.iter().cloned().collect(),
+        "replacement member identity mismatch"
+    );
+    fs.sync()?;
+    drop(fs);
+    let mut stale = current.clone();
+    stale.extend(victims.iter().map(|id| paths[id].clone()));
+    ensure!(
+        certified::open(&stale).is_err(),
+        "retired physical identities were admitted"
+    );
+    let fs = certified::open(&current)?;
+    verify(&fs)?;
+    verify_clean(&fs)?;
+    println!(
+        "atest simultaneous replacement: {M} member slots, {} rebuilt objects",
+        report.objects
+    );
+
     println!(
         "atest metadata budget: {} damaged physical extents, {M} member slots",
         damaged_offsets.len()
@@ -844,13 +905,198 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> R
     Ok(())
 }
 
+/// Check both public pagination contracts against a sorted independent name
+/// and inode oracle. Different page sizes exercise splits and rank boundaries.
+fn verify_directory(
+    fs: &Volume,
+    view: &str,
+    parent: u64,
+    expected: &BTreeMap<Vec<u8>, u64>,
+) -> Result<()> {
+    let mut remaining = expected.iter();
+    let mut offset = 0u64;
+    let mut after = None::<Vec<u8>>;
+    loop {
+        let limit = [1, 17, 127, 256, 1024][(offset as usize / 17) % 5];
+        let (page, more) = fs.inspect(|p| p.fs.readdir(view, parent, after.as_deref(), limit))?;
+        let (ranked, ranked_more) = fs.inspect(|p| p.fs.readdir_at(view, parent, offset, limit))?;
+        ensure!(
+            ranked == page && ranked_more == more,
+            "directory rank/key pagination disagrees at {offset} in {view}"
+        );
+        for (name, id) in &page {
+            ensure!(
+                remaining.next() == Some((name, id)),
+                "directory oracle mismatch at {offset} in {view}"
+            );
+            offset += 1;
+        }
+        if !more {
+            ensure!(
+                remaining.next().is_none(),
+                "directory enumeration ended early in {view}"
+            );
+            return Ok(());
+        }
+        ensure!(
+            !page.is_empty() && offset <= expected.len() as u64,
+            "directory pagination did not progress"
+        );
+        after = page.last().map(|(name, _)| name.clone());
+    }
+}
+
+/// A bounded, scalable namespace workload: batch creation, sorted/ranked
+/// enumeration, stable inode identities, live/snapshot isolation and cleanup
+/// across cold reopens. No expected directory state is read from the filesystem.
+fn large_namespace(dir: &Path, seed: u64, count: usize) -> Result<()> {
+    use argosfs::storage::raw::paged_metadata::objects::FileCreate;
+    ensure!(
+        (128..=1_000_000).contains(&count),
+        "namespace entries must be 128..=1000000"
+    );
+    fs::create_dir(dir)?;
+    let dir = fs::canonicalize(dir)?;
+    let images: Vec<_> = (0..3).map(|i| dir.join(format!("disk{i}.img"))).collect();
+    let mut cfg = config(2, 1);
+    cfg.l2_cache_bytes = 0;
+    let size = (count as u64 * 16384).max(128 * 1024 * 1024);
+    let mut fs = certified::create(
+        &images,
+        cfg,
+        size,
+        "atest-large-namespace",
+        MetadataFormat::BlockTree,
+    )?;
+    let allocated = |fs: &Volume| -> Result<BTreeMap<String, u64>> {
+        Ok(fs.inspect(|p| {
+            Ok(p.fs
+                .capacity_usage()?
+                .into_iter()
+                .map(|d| (d.disk_id, d.capacity - d.free))
+                .collect())
+        })?)
+    };
+    fs.transact(|p| p.reclaim_metadata_mounted().map(|_| ()))?;
+    let baseline = allocated(&fs)?;
+    for round in 0..2 {
+        fs.transact(|p| p.fs.fork_view("live", "namespace-empty", false).map(|_| ()))?;
+        fs.mkdir("/many", 0o755)?;
+        let parent = fs.resolve_path("/many", true)?;
+        let mut expected = BTreeMap::new();
+        // Permute the sequential names deterministically by reversing fixed
+        // width bit groups; creation order differs from lexical order.
+        for start in (0..count).step_by(128) {
+            let names: Vec<_> = (start..count.min(start + 128))
+                .map(|i| format!("entry-{:016x}", (i as u64 ^ seed).reverse_bits()).into_bytes())
+                .collect();
+            let requests: Vec<_> = names
+                .iter()
+                .map(|name| FileCreate {
+                    parent,
+                    name,
+                    mode: 0o640,
+                    umask: 0,
+                    uid: 0,
+                    gid: 0,
+                })
+                .collect();
+            let ids = fs.transact(|p| p.fs.create_files("live", &requests))?;
+            ensure!(ids.len() == names.len(), "short namespace batch");
+            for (name, id) in names.into_iter().zip(ids) {
+                ensure!(
+                    expected.insert(name, id).is_none(),
+                    "duplicate generated name"
+                );
+            }
+        }
+        ensure!(
+            expected.values().copied().collect::<BTreeSet<_>>().len() == count,
+            "duplicate live inode identity"
+        );
+        verify_directory(&fs, "live", parent, &expected)?;
+        fs.transact(|p| {
+            p.fs.fork_view("live", "namespace-history", false)
+                .map(|_| ())
+        })?;
+        fs.sync()?;
+        let historic = expected.clone();
+
+        // Mutate sparse, deterministic positions spanning the entire tree.
+        // Bound the number of individually committed edits for million-entry
+        // runs; large directory scans themselves still cover every entry.
+        let step = count.div_ceil(64);
+        let selected: Vec<_> = expected.keys().step_by(step).cloned().collect();
+        for (i, name) in selected.into_iter().enumerate() {
+            let id = expected.remove(&name).context("missing expected entry")?;
+            fs.transact(|p| {
+                if i % 2 == 0 {
+                    p.fs.unlink("live", parent, &name)
+                } else {
+                    let new = format!("renamed-{i:08}");
+                    p.fs.rename("live", parent, &name, parent, new.as_bytes())?;
+                    expected.insert(new.into_bytes(), id);
+                    Ok(())
+                }
+            })?;
+        }
+        fs.sync()?;
+        let durable = fs.txid();
+        drop(fs);
+        fs = certified::open(&images)?;
+        ensure!(fs.txid() >= durable, "namespace generation rolled back");
+        verify_directory(&fs, "live", parent, &expected)?;
+        verify_directory(&fs, "namespace-history", parent, &historic)?;
+        verify_clean(&fs)?;
+
+        // Drop the whole populated generation without N individual fsyncs.
+        // This also tests bulk retirement through a rollback, while the
+        // populated historical root must remain independently readable.
+        fs.transact(|p| p.fs.rollback("live", "namespace-empty"))?;
+        ensure!(
+            certified::names(&fs, fs.resolve_path("/", true)?)?.is_empty(),
+            "rollback left live entries"
+        );
+        verify_directory(&fs, "namespace-history", parent, &historic)?;
+        fs.transact(|p| {
+            p.fs.delete_view("namespace-history")?;
+            p.fs.delete_view("namespace-empty")
+        })?;
+        fs.transact(|p| p.reclaim_metadata_mounted().map(|_| ()))?;
+        fs.sync()?;
+        drop(fs);
+        fs = certified::open(&images)?;
+        ensure!(
+            certified::names(&fs, fs.resolve_path("/", true)?)?.is_empty(),
+            "namespace cleanup left live entries"
+        );
+        verify_clean(&fs)?;
+        for (id, used) in allocated(&fs)? {
+            // A small retained COW root/allocator footprint is legitimate;
+            // bound it independently of the number of deleted files.
+            ensure!(
+                used <= baseline[&id] + 2 * 1024 * 1024,
+                "namespace round {round}: unreclaimed space on {id}: {used} vs {}",
+                baseline[&id]
+            );
+        }
+    }
+    println!("atest namespace: {count} entries, two generations and reclamation verified");
+    Ok(())
+}
+
 pub fn run(
     dir: &Path,
     seed: u64,
     rounds: usize,
     format: MetadataFormat,
     mode: Option<GeometryMode>,
+    namespace_entries: usize,
 ) -> Result<()> {
+    ensure!(
+        namespace_entries == 0 || (128..=1_000_000).contains(&namespace_entries),
+        "namespace entries must be 0 or 128..=1000000"
+    );
     ensure!(rounds > 0 && rounds <= 32, "rounds must be in 1..=32");
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -873,6 +1119,9 @@ pub fn run(
     metadata_budget(&dir.join("metadata-budget"), seed)?;
     tiering(&dir.join("tiers"), seed, format)?;
     full(&dir.join("full"), seed, format, mode.is_some())?;
+    if namespace_entries > 0 {
+        large_namespace(&dir.join("namespace"), seed, namespace_entries)?;
+    }
     println!("atest mixed: {rounds} rounds, seed={seed}");
     Ok(())
 }
@@ -880,6 +1129,12 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_pagination_snapshot_and_reclamation() {
+        let dir = tempfile::tempdir().unwrap();
+        large_namespace(&dir.path().join("pool"), 356, 512).unwrap();
+    }
 
     #[test]
     fn metadata_shard_budget_and_persistent_repair() {

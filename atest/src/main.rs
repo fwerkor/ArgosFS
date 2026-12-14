@@ -211,6 +211,9 @@ struct MixedArgs {
     seed: u64,
     #[arg(long, default_value_t = 2)]
     rounds: usize,
+    /// Optional large-directory lifecycle fixture (0 disables it).
+    #[arg(long, default_value_t = 0)]
+    namespace_entries: usize,
     /// Seed-derived heterogeneous geometry for the concurrent pool.
     #[arg(long, value_enum)]
     geometry: Option<GeometryMode>,
@@ -224,7 +227,7 @@ struct SweepArgs {
     work_dir: PathBuf,
     #[arg(long, default_value_t = 512)]
     max_boundaries: u64,
-    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr,exchange,punch,snapshotcreate,snapshotdelete,rollback,collect,convert,layout.
+    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr,exchange,punch,snapshotcreate,snapshotdelete,rollback,collect,convert,layout,addmember,removemember,growmember.
     #[arg(long, value_delimiter = ',')]
     operations: Vec<String>,
 }
@@ -258,6 +261,7 @@ fn dispatch() -> Result<()> {
                 args.rounds,
                 args.metadata_format,
                 args.geometry,
+                args.namespace_entries,
             )
         }
         Command::Sweep(args) => {

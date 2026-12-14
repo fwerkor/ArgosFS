@@ -52,6 +52,8 @@ def main():
                         cmd += ["--directory-entries", "128"]
             elif args.suite == "mixed":
                 cmd += ["--rounds", "16" if args.variant == 0 else "12"]
+                if iteration == 0:
+                    cmd += ["--namespace-entries", "8192" if args.variant == 0 else "4096"]
             else:
                 cmd += [
                     "--profile", args.profile, "--duration-secs", str(args.seconds),

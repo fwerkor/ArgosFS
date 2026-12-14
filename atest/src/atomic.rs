@@ -7,6 +7,7 @@ use anyhow::{ensure, Context, Result};
 use argosfs::storage::backend::StorageBackend;
 use argosfs::{ArgosError, Volume};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::os::unix::process::ExitStatusExt;
@@ -22,6 +23,12 @@ const OLD: &[u8] = b"old target";
 const NEW: &[u8] = b"source data";
 const REPLACEMENT: &[u8] = b"replacement payload";
 const SNAP: &str = "atomic-snapshot";
+const GROW_BYTES: u64 = 16 * 1024 * 1024;
+const NEW_MEMBER: &str = "disk-new.img";
+
+fn extra_member(images: &[PathBuf]) -> PathBuf {
+    images[0].with_file_name(NEW_MEMBER)
+}
 
 fn payload() -> Vec<u8> {
     (0..49152)
@@ -47,10 +54,13 @@ pub enum Mutation {
     Convert,
     SnapshotCreate,
     Layout,
+    AddMember,
+    RemoveMember,
+    GrowMember,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 19] = [
         Self::Rename,
         Self::Delete,
         Self::Overwrite,
@@ -67,7 +77,17 @@ impl Mutation {
         Self::Convert,
         Self::SnapshotCreate,
         Self::Layout,
+        Self::AddMember,
+        Self::RemoveMember,
+        Self::GrowMember,
     ];
+
+    fn topology(self) -> bool {
+        matches!(
+            self,
+            Self::Layout | Self::AddMember | Self::RemoveMember | Self::GrowMember
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -168,6 +188,31 @@ pub fn worker(config: MutationConfig) -> Result<()> {
                 let (k, m) = fs.inspect(|p| Ok((p.layout.data_shards, p.layout.parity_shards)))?;
                 let (k, m) = alternate_layout(k, m)?;
                 certified::reshape(&fs, k, m)?;
+            }
+            WorkerAction::Namespace(Mutation::AddMember) => fs.transact(|p| {
+                p.reconfigure_mounted(
+                    &[extra_member(&config.images)],
+                    &[],
+                    (p.layout.data_shards + 1) as u32,
+                    p.layout.parity_shards as u32,
+                )
+            })?,
+            WorkerAction::Namespace(Mutation::RemoveMember) => fs.transact(|p| {
+                let disk = p
+                    .layout
+                    .devices
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| ArgosError::Invalid("missing member".into()))?;
+                p.reconfigure_mounted(
+                    &[],
+                    &[disk],
+                    (p.layout.data_shards - 1) as u32,
+                    p.layout.parity_shards as u32,
+                )
+            })?,
+            WorkerAction::Namespace(Mutation::GrowMember) => {
+                fs.transact(|p| p.grow_members_mounted().map(|_| ()))?;
             }
             WorkerAction::Namespace(Mutation::SnapshotDelete) => {
                 fs.transact(|p| p.fs.delete_view(SNAP))?
@@ -419,6 +464,8 @@ struct Prepared {
     before_txid: u64,
     clock_seconds: u64,
     layout: (usize, usize, Vec<String>),
+    epoch: u64,
+    capacities: BTreeMap<String, u64>,
 }
 
 fn pool_layout(fs: &Volume) -> argosfs::Result<(usize, usize, Vec<String>)> {
@@ -429,6 +476,20 @@ fn pool_layout(fs: &Volume) -> argosfs::Result<(usize, usize, Vec<String>)> {
             p.layout.devices.clone(),
         ))
     })
+}
+
+fn pool_capacities(fs: &Volume) -> argosfs::Result<BTreeMap<String, u64>> {
+    fs.inspect(|p| {
+        Ok(p.fs
+            .capacity_usage()?
+            .into_iter()
+            .map(|d| (d.disk_id, d.capacity))
+            .collect())
+    })
+}
+
+fn pool_epoch(fs: &Volume) -> argosfs::Result<u64> {
+    fs.inspect(|p| Ok(p.metadata_epoch()))
 }
 
 fn alternate_layout(k: usize, m: usize) -> argosfs::Result<(usize, usize)> {
@@ -463,7 +524,7 @@ fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
         fs.resolve_path("/", true)?,
         OsStr::new("atomic-anchor"),
     )?;
-    if matches!(operation, Mutation::SnapshotDelete | Mutation::Rollback) {
+    if operation.topology() || matches!(operation, Mutation::SnapshotDelete | Mutation::Rollback) {
         fs.transact(|p| p.fs.fork_view("live", SNAP, false).map(|_| ()))?;
         if matches!(operation, Mutation::Rollback) {
             initial = REPLACEMENT.to_vec();
@@ -479,9 +540,28 @@ fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
         fs.unlink_path("/atomic-garbage")?;
         fs.transact(|p| p.fs.delete_view("atomic-garbage-view"))?;
     }
+    if matches!(operation, Mutation::RemoveMember) {
+        fs.transact(|p| {
+            let mut target = p.layout.clone();
+            let disk = target
+                .devices
+                .pop()
+                .ok_or_else(|| ArgosError::Invalid("missing member".into()))?;
+            target.data_shards -= 1;
+            p.fs.start_evacuation(&disk, target)?;
+            for _ in 0..1024 {
+                if p.fs.evacuation_step(16)?.complete {
+                    return Ok(());
+                }
+            }
+            Err(ArgosError::Conflict("evacuation did not converge".into()))
+        })?;
+    }
     fs.sync()?;
     let before_txid = fs.txid();
     let layout = pool_layout(&fs)?;
+    let epoch = pool_epoch(&fs)?;
+    let capacities = pool_capacities(&fs)?;
     let clock_seconds = (argosfs::util::now_f64() as u64).saturating_add(1);
     drop(fs);
     Ok(Prepared {
@@ -491,6 +571,8 @@ fn prepare(fs: Volume, operation: Mutation) -> Result<Prepared> {
         before_txid,
         clock_seconds,
         layout,
+        epoch,
+        capacities,
     })
 }
 
@@ -525,7 +607,16 @@ fn exercise_prepared(
     )?;
     let synced = ack.map(|a| a.txid);
     let boundaries = ack.map(|a| a.boundaries);
-    let fs = certified::open(images)?;
+    let mut recovery_images = images.to_vec();
+    if matches!(operation, Mutation::AddMember) {
+        let added = extra_member(images);
+        if argosfs::storage::raw::managed_pool::ManagedPool::initialized_host_candidate(&added) {
+            recovery_images.push(added);
+        }
+    }
+    // All available identities must participate in election; never select
+    // the old generation simply because it is easier to reopen.
+    let fs = certified::open(&recovery_images)?;
     let old_source = Some((source, initial.clone()));
     let old_target = Some((target, OLD.to_vec()));
     let mut new_source = old_source.clone();
@@ -534,8 +625,9 @@ fn exercise_prepared(
     let mut new_extra = None;
     let mut new_quota = None;
     let mut new_xattr = b"old".to_vec();
-    let old_snapshot =
-        matches!(operation, Mutation::SnapshotDelete | Mutation::Rollback).then(|| NEW.to_vec());
+    let old_snapshot = (operation.topology()
+        || matches!(operation, Mutation::SnapshotDelete | Mutation::Rollback))
+    .then(|| NEW.to_vec());
     let mut new_snapshot = old_snapshot.clone();
     match operation {
         Mutation::Rename => {
@@ -576,7 +668,12 @@ fn exercise_prepared(
             new_source = Some((source, NEW.to_vec()));
             new_anchor = new_source.clone();
         }
-        Mutation::Collect | Mutation::Convert | Mutation::Layout => {}
+        Mutation::Collect
+        | Mutation::Convert
+        | Mutation::Layout
+        | Mutation::AddMember
+        | Mutation::RemoveMember
+        | Mutation::GrowMember => {}
     }
     let observe = |fs: &Volume| -> Result<_> {
         Ok((
@@ -642,11 +739,35 @@ fn exercise_prepared(
 
     let found = observe(&fs)?;
     let found_layout = pool_layout(&fs)?;
+    let found_epoch = pool_epoch(&fs)?;
+    let found_capacities = pool_capacities(&fs)?;
     let mut new_layout = prepared.layout.clone();
-    if matches!(operation, Mutation::Layout) {
-        (new_layout.0, new_layout.1) = alternate_layout(new_layout.0, new_layout.1)?;
+    let mut new_capacities = prepared.capacities.clone();
+    match operation {
+        Mutation::Layout => {
+            (new_layout.0, new_layout.1) = alternate_layout(new_layout.0, new_layout.1)?
+        }
+        Mutation::AddMember => {
+            new_layout.0 += 1;
+            let id = format!("disk-{:04}", new_layout.2.len());
+            new_capacities.insert(id.clone(), prepared.capacities[&new_layout.2[0]]);
+            new_layout.2.push(id);
+        }
+        Mutation::RemoveMember => {
+            new_layout.0 -= 1;
+            new_capacities.remove(&new_layout.2.pop().context("missing old member")?);
+        }
+        Mutation::GrowMember => {
+            *new_capacities
+                .get_mut(&new_layout.2[0])
+                .context("missing capacity")? += GROW_BYTES
+        }
+        _ => {}
     }
+    let new_epoch = prepared.epoch + u64::from(operation.topology());
     let before = found_layout == prepared.layout
+        && found_epoch == prepared.epoch
+        && found_capacities == prepared.capacities
         && found
             == (
                 old_source.clone(),
@@ -658,6 +779,8 @@ fn exercise_prepared(
                 old_snapshot,
             );
     let after = found_layout == new_layout
+        && found_epoch == new_epoch
+        && found_capacities == new_capacities
         && found
             == (
                 new_source,
@@ -670,7 +793,7 @@ fn exercise_prepared(
             );
     ensure!(
         after || (synced.is_none() && before),
-        "mixed or rolled-back transaction: {operation:?} cut {cut}"
+        "mixed or rolled-back transaction: {operation:?} cut {cut}, epoch={found_epoch}, layout={found_layout:?}, capacities={found_capacities:?}"
     );
     ensure!(
         fs.txid() >= synced.unwrap_or(before_txid).max(before_txid),
@@ -696,14 +819,20 @@ fn exercise_prepared(
     fs.sync()?;
     verify_clean(&fs)?;
     ensure!(
-        observe(&fs)? == found && pool_layout(&fs)? == found_layout,
+        observe(&fs)? == found
+            && pool_layout(&fs)? == found_layout
+            && pool_epoch(&fs)? == found_epoch
+            && pool_capacities(&fs)? == found_capacities,
         "scrub changed transaction state"
     );
     drop(fs);
 
-    let fs = certified::open(images).context("reopen after mutation recovery")?;
+    let fs = certified::open(&recovery_images).context("reopen after mutation recovery")?;
     ensure!(
-        observe(&fs)? == found && pool_layout(&fs)? == found_layout,
+        observe(&fs)? == found
+            && pool_layout(&fs)? == found_layout
+            && pool_epoch(&fs)? == found_epoch
+            && pool_capacities(&fs)? == found_capacities,
         "recovery was not durable"
     );
     if found.6.is_some() {
@@ -763,6 +892,11 @@ pub fn sweep(
         };
         let fs = certified::create(&images, config, 128 * 1024 * 1024, "atest-sweep", format)?;
         let prepared = prepare(fs, operation)?;
+        if matches!(operation, Mutation::GrowMember) {
+            let file = fs::OpenOptions::new().write(true).open(&images[0])?;
+            file.set_len(file.metadata()?.len() + GROW_BYTES)?;
+            file.sync_all()?;
+        }
         fs::rename(&active, &template)?;
         let trial = |cut: u64, name: &str| -> Result<(bool, Option<u64>)> {
             let root = phase.join(name);
@@ -770,6 +904,9 @@ pub fn sweep(
             fs::create_dir(&active)?;
             for (image, original) in images.iter().zip(&originals) {
                 fs::copy(original, image)?;
+            }
+            if matches!(operation, Mutation::AddMember) {
+                File::create(extra_member(&images))?.set_len(128 * 1024 * 1024)?;
             }
             let outcome = exercise_prepared(
                 &images,

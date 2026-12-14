@@ -329,7 +329,10 @@ through the backend's metadata read hook. It corrupts observed extents on one
 data and one parity member, requires exact current and historical contents
 after cold reopen, scrubs and verifies persistent repair, and then tests
 metadata-only read errors beyond the parity budget. No allocator offset
-heuristics or whole-member outages are used for this drill.
+heuristics or whole-member outages are used for this drill. After repair,
+the same pool loses both a data and a parity member; a single joint epoch
+replaces them together, reconstructs their data and metadata, rejects stale
+physical identities, and preserves the live and snapshot oracles.
 
 Clean-pool verification also checks data extent bounds, distinct shard slots
 and members, object enumeration progress and overlaps of physical data
@@ -339,9 +342,12 @@ the exposed placement graph, not a second implementation of the allocator.
 `sweep` exercises rename replacement, unlink, overwrite, cross-block range
 write, truncate, hard link, quota, xattr, exchange, punch, snapshot creation
 and deletion, rollback, GC, layout changes and resumable plaintext conversion.
-Layout sweeps require exactly the old or new certified stripe geometry and
-member order, with no change to the content oracle; after sync only the new
-layout is legal. Conversion
+Topology sweeps additionally cover member addition, removal after
+evacuation, and physical member growth. They compare the exact old/new
+certified epoch, stripe geometry, member order, per-member usable capacity
+and historical data. The recovery candidate set includes an added member
+once its bootstrap is complete; there is no fallback that arbitrarily
+chooses an older epoch. After sync only the new state is legal. Conversion
 is a multi-transaction sweep: acknowledged conversions must have no plaintext
 live placements, while interrupted conversions must preserve bytes and resume. For each transaction, complete
 baseline runs measure mutating I/O calls through sync. Each trial restores the
@@ -355,10 +361,22 @@ Every recovery must match the whole old or new state, and a completed sync
 requires the new state. This enumerates observed I/O ordinals, not every
 possible internal thread schedule or physical power-loss state.
 
+The optional mixed fixture `--namespace-entries N` (128–1,000,000)
+creates a single directory in shuffled batches, validates key-based and
+ordinal pagination with exact names and inode IDs, retains a populated
+snapshot through live renames/deletions and cold reopen, and rolls back
+to an empty generation. It deletes the retained views, reclaims the
+physical space and repeats the workload in the same pool, bounding
+post-cleanup allocation relative to its empty baseline. The high-intensity
+compact/wide campaigns run 8192/4096 entries respectively in their first
+iteration. The upper argument limit is not a claim of completed
+million-entry qualification.
+
 ```sh
-cargo run --release -- mixed --work-dir /tmp/mixed --seed 356 --rounds 4
+cargo run --release -- mixed --work-dir /tmp/mixed --seed 356 --rounds 4 --namespace-entries 8192
 cargo run --release -- sweep --work-dir /tmp/sweep
 cargo run --release -- sweep --work-dir /tmp/sweep-other --operations delete,overwrite
+cargo run --release -- sweep --work-dir /tmp/sweep-topology --operations addmember,removemember,growmember
 ```
 
 The PR smoke and weekly gate use the default format. The weekly gate runs
