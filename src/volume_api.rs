@@ -330,12 +330,7 @@ impl Volume {
     }
     pub fn check_access_inode(&self, ino: u64, uid: u32, gid: u32, mask: i32) -> Result<()> {
         let inode = self.attr_inode(ino)?;
-        crate::frontend::managed_permissions::Identity {
-            uid,
-            gid,
-            groups: Some(vec![gid]),
-        }
-        .check(
+        crate::frontend::managed_permissions::Identity::fixed(uid, gid, Some(vec![gid])).check(
             &inode,
             crate::frontend::managed_permissions::access_mask(mask),
         )
@@ -350,12 +345,8 @@ impl Volume {
     ) -> Result<usize> {
         self.transact(|p| {
             let inode = p.fs.stat(LIVE, ino)?;
-            crate::frontend::managed_permissions::Identity {
-                uid,
-                gid,
-                groups: Some(vec![gid]),
-            }
-            .check(&inode, crate::acl::nfs4::WRITE_DATA)?;
+            crate::frontend::managed_permissions::Identity::fixed(uid, gid, Some(vec![gid]))
+                .check(&inode, crate::acl::nfs4::WRITE_DATA)?;
             p.fs.write_at(LIVE, ino, offset, data, &p.layout)
         })
     }

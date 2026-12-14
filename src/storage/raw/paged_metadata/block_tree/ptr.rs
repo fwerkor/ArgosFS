@@ -541,7 +541,7 @@ pub fn encode_block_mode(
                 .chunks_exact(shard_size)
                 .map(<[u8]>::to_vec)
                 .collect::<Vec<_>>();
-            RsCodec::new(k, m)?.encode(&data_shards)?
+            RsCodec::new(k, m)?.encode_owned(data_shards)?
         };
         let shard_digests = shards
             .iter()

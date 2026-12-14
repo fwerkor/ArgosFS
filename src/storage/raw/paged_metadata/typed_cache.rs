@@ -4,7 +4,8 @@ use super::typed::RecordRead;
 use super::{ScanPage, ScanWindow, TreeKey, TypedKey};
 use crate::error::Result;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 struct Entry {
     generation: u64,
@@ -14,7 +15,9 @@ struct Entry {
 
 pub(super) struct State<K: TreeKey> {
     entries: BTreeMap<K, Entry>,
-    order: BTreeSet<(u64, K)>,
+    /// Generation to the key already stored in `entries`. Touching a hit
+    /// moves this link and does not clone the key bytes.
+    order: BTreeMap<u64, Arc<K>>,
     used: usize,
     next: u64,
     hits: u64,
@@ -25,7 +28,7 @@ impl<K: TreeKey> Default for State<K> {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
-            order: BTreeSet::new(),
+            order: BTreeMap::new(),
             used: 0,
             next: 0,
             hits: 0,
@@ -62,7 +65,7 @@ impl<K: TreeKey> State<K> {
 
     pub(super) fn remove(&mut self, key: &K) {
         if let Some(entry) = self.entries.remove(key) {
-            self.order.remove(&(entry.generation, key.clone()));
+            self.order.remove(&entry.generation);
             self.used -= entry.charge;
         }
     }
@@ -78,13 +81,18 @@ impl<K: TreeKey> State<K> {
             return;
         }
         while self.used > budget - charge {
-            let Some((_, oldest)) = self.order.first().cloned() else {
+            let Some(oldest) = self.order.keys().next().copied() else {
                 break;
             };
-            self.remove(&oldest);
+            let Some(shared) = self.order.remove(&oldest) else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(shared.as_ref()) {
+                self.used -= entry.charge;
+            }
         }
         let generation = self.generation();
-        self.order.insert((generation, key.clone()));
+        self.order.insert(generation, Arc::new(key.clone()));
         self.entries.insert(
             key,
             Entry {
@@ -100,9 +108,12 @@ impl<K: TreeKey> State<K> {
         let generation = self.generation();
         if let Some(entry) = self.entries.get_mut(key) {
             self.hits = self.hits.saturating_add(1);
-            self.order.remove(&(entry.generation, key.clone()));
+            let shared = self
+                .order
+                .remove(&entry.generation)
+                .expect("metadata cache lru link");
             entry.generation = generation;
-            self.order.insert((generation, key.clone()));
+            self.order.insert(generation, shared);
             Some(entry.value.clone())
         } else {
             self.misses = self.misses.saturating_add(1);

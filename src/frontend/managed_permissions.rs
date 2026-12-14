@@ -17,26 +17,55 @@ use crate::{
 pub(crate) struct Identity {
     pub uid: u32,
     pub gid: u32,
-    /// `None` means the supplementary groups could not be authenticated, so a
-    /// request whose decision depends on them must fail closed.
-    pub groups: Option<Vec<u32>>,
+    /// `None` after resolution means the supplementary groups could not be
+    /// authenticated, so a request whose decision depends on them must fail
+    /// closed. The slot stays empty until a check actually consults groups,
+    /// so an owner or root DAC decision does not read `/proc`.
+    groups: std::sync::OnceLock<Option<Vec<u32>>>,
+    /// Process to read when `groups` is still empty. Zero means the slot was
+    /// preset and must not touch `/proc`.
+    pid: u32,
 }
 
 impl Identity {
-    pub fn request(req: &Request) -> Self {
-        use super::credentials::{parse_status_groups_for_identity, read_proc_status};
-        let mut groups = read_proc_status(req.pid())
-            .and_then(|s| parse_status_groups_for_identity(&s, req.uid(), req.gid()));
-        if let Some(groups) = groups.as_mut() {
-            groups.push(req.gid());
-            groups.sort_unstable();
-            groups.dedup();
+    pub(crate) fn fixed(uid: u32, gid: u32, groups: Option<Vec<u32>>) -> Self {
+        let slot = std::sync::OnceLock::new();
+        let _ = slot.set(groups);
+        Self {
+            uid,
+            gid,
+            groups: slot,
+            pid: 0,
         }
+    }
+
+    pub fn request(req: &Request) -> Self {
         Self {
             uid: req.uid(),
             gid: req.gid(),
-            groups,
+            groups: std::sync::OnceLock::new(),
+            pid: req.pid(),
         }
+    }
+
+    pub(crate) fn groups(&self) -> Option<&Vec<u32>> {
+        self.groups
+            .get_or_init(|| {
+                if self.pid == 0 {
+                    return None;
+                }
+                use super::credentials::{parse_status_groups_for_identity, read_proc_status};
+                let mut groups = read_proc_status(self.pid).and_then(|status| {
+                    parse_status_groups_for_identity(&status, self.uid, self.gid)
+                });
+                if let Some(groups) = groups.as_mut() {
+                    groups.push(self.gid);
+                    groups.sort_unstable();
+                    groups.dedup();
+                }
+                groups
+            })
+            .as_ref()
     }
 
     fn group_member(&self, gid: u32, groups: &[u32]) -> bool {
@@ -50,7 +79,7 @@ impl Identity {
             return None;
         }
         let acl = node.nfs4_acl.as_ref()?;
-        let groups = self.groups.as_deref().unwrap_or(&[]);
+        let groups = self.groups().map(Vec::as_slice).unwrap_or(&[]);
         (decide(acl, node.uid, node.gid, self.uid, groups, mask) != Decision::Deny).then_some(true)
     }
 
@@ -85,7 +114,7 @@ impl Identity {
         if self.uid == node.uid {
             return Ok(mode & (right << 6) == right << 6);
         }
-        let groups = self.groups.as_ref().ok_or_else(|| {
+        let groups = self.groups().ok_or_else(|| {
             ArgosError::PermissionDenied("cannot authenticate supplementary groups".into())
         })?;
         if let Some(acl) = &node.posix_acl_access {
@@ -138,7 +167,7 @@ impl Identity {
                 ))
             };
         };
-        let groups = self.groups.as_ref().ok_or_else(|| {
+        let groups = self.groups().ok_or_else(|| {
             ArgosError::PermissionDenied("cannot authenticate supplementary groups".into())
         })?;
         if self.root(node, mask) == Some(true) {
@@ -180,7 +209,7 @@ impl Identity {
                 ))
             };
         }
-        let groups = self.groups.as_ref().ok_or_else(|| {
+        let groups = self.groups().ok_or_else(|| {
             ArgosError::PermissionDenied("cannot authenticate supplementary groups".into())
         })?;
         let decision = |node: &NamespaceInode, mask| {
@@ -329,19 +358,11 @@ mod tests {
             )
             .unwrap();
         let node = pool.fs.stat("live", 1).unwrap();
-        let member = Identity {
-            uid: 1001,
-            gid: 1001,
-            groups: Some(vec![42, 1001]),
-        };
+        let member = Identity::fixed(1001, 1001, Some(vec![42, 1001]));
         assert!(member.check(&node, READ_DATA | EXECUTE).is_ok());
         assert!(member.check(&node, WRITE_DATA).is_err());
         assert!(member.check(&node, APPEND_DATA).is_ok());
-        let unknown = Identity {
-            uid: 1001,
-            gid: 1001,
-            groups: None,
-        };
+        let unknown = Identity::fixed(1001, 1001, None);
         assert!(unknown.check(&node, READ_DATA).is_err());
     }
 
@@ -357,11 +378,7 @@ mod tests {
             }],
         };
         let n = node(0, Some(allow_read));
-        let who = Identity {
-            uid: 1001,
-            gid: 1001,
-            groups: Some(vec![1001]),
-        };
+        let who = Identity::fixed(1001, 1001, Some(vec![1001]));
         assert!(who.check(&n, READ_DATA).is_ok());
         assert!(who.check(&n, WRITE_DATA).is_err());
 
@@ -390,31 +407,15 @@ mod tests {
     #[test]
     fn nodes_without_acl_use_posix_dac_and_root_override() {
         let n = node(0o640, None);
-        let owner = Identity {
-            uid: 1000,
-            gid: 5,
-            groups: Some(vec![5]),
-        };
+        let owner = Identity::fixed(1000, 5, Some(vec![5]));
         assert!(owner.check(&n, READ_DATA | WRITE_DATA).is_ok());
         assert!(owner.check(&n, EXECUTE).is_err());
-        let group = Identity {
-            uid: 2000,
-            gid: 1000,
-            groups: Some(vec![1000]),
-        };
+        let group = Identity::fixed(2000, 1000, Some(vec![1000]));
         assert!(group.check(&n, READ_DATA).is_ok());
         assert!(group.check(&n, WRITE_DATA).is_err());
-        let other = Identity {
-            uid: 2000,
-            gid: 2000,
-            groups: Some(vec![2000]),
-        };
+        let other = Identity::fixed(2000, 2000, Some(vec![2000]));
         assert!(other.check(&n, READ_DATA).is_err());
-        let root = Identity {
-            uid: 0,
-            gid: 0,
-            groups: Some(vec![0]),
-        };
+        let root = Identity::fixed(0, 0, Some(vec![0]));
         assert!(root.check(&n, READ_DATA | WRITE_DATA).is_ok());
         assert!(root.check(&n, EXECUTE).is_err());
         let executable = node(0o641, None);
@@ -422,21 +423,13 @@ mod tests {
             .check(&executable, READ_DATA | WRITE_DATA | EXECUTE)
             .is_ok());
         // An unauthenticated group list must not silently grant group access.
-        let opaque = Identity {
-            uid: 2000,
-            gid: 1000,
-            groups: None,
-        };
+        let opaque = Identity::fixed(2000, 1000, None);
         assert!(opaque.check(&n, READ_DATA).is_err());
     }
 
     #[test]
     fn posix_metadata_access_and_named_acl_are_distinct_from_read_data() {
-        let other = Identity {
-            uid: 2000,
-            gid: 2000,
-            groups: Some(vec![2000]),
-        };
+        let other = Identity::fixed(2000, 2000, Some(vec![2000]));
         let mut n = node(0o222, None);
         assert!(other.check(&n, READ_ATTRIBUTES).is_ok());
         assert!(other.check(&n, WRITE_DATA).is_ok());
@@ -448,11 +441,7 @@ mod tests {
             Some(crate::acl::parse_posix_acl("u::rw-,u:2000:r--,g::---,m::r--,o::---").unwrap());
         assert!(other.check(&n, READ_DATA).is_ok());
         assert!(other.check(&n, WRITE_DATA).is_err());
-        let unrelated = Identity {
-            uid: 3000,
-            gid: 1000,
-            groups: Some(vec![1000]),
-        };
+        let unrelated = Identity::fixed(3000, 1000, Some(vec![1000]));
         assert!(unrelated.check(&n, READ_DATA).is_err());
     }
 
@@ -469,11 +458,7 @@ mod tests {
             }],
         };
         let dir = node(0, Some(acl.clone()));
-        let who = Identity {
-            uid: 1001,
-            gid: 1001,
-            groups: Some(vec![1001]),
-        };
+        let who = Identity::fixed(1001, 1001, Some(vec![1001]));
         assert!(who.check(&dir, EXECUTE).is_ok());
         assert!(who.check(&dir, READ_DATA).is_err());
         assert!(who.check(&dir, EXECUTE | READ_DATA).is_err());
@@ -500,17 +485,9 @@ mod tests {
         dir.uid = 1000;
         let mut victim = node(0o644, None);
         victim.uid = 1001;
-        let owner = Identity {
-            uid: 1001,
-            gid: 1001,
-            groups: Some(vec![1001]),
-        };
+        let owner = Identity::fixed(1001, 1001, Some(vec![1001]));
         assert!(owner.delete(&dir, &victim).is_ok());
-        let other = Identity {
-            uid: 2000,
-            gid: 2000,
-            groups: Some(vec![2000]),
-        };
+        let other = Identity::fixed(2000, 2000, Some(vec![2000]));
         assert!(other.delete(&dir, &victim).is_err());
 
         // An explicit DENY on the parent wins even for a world-writable parent.

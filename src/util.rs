@@ -68,7 +68,36 @@ pub fn content_hash_hex(data: &[u8]) -> String {
 }
 
 pub fn content_hash_matches(data: &[u8], expected: &str) -> bool {
-    digest_hex(data) == expected
+    digest_matches(data, expected)
+}
+
+/// Compare a BLAKE3 digest to canonical lowercase hex without allocating
+/// the encoded form. Uppercase hex does not match, same as `digest_hex`.
+pub(crate) fn digest_matches(data: &[u8], expected_hex: &str) -> bool {
+    hex_matches(&digest(data), expected_hex)
+}
+
+pub(crate) fn hex_matches(digest: &[u8], hex_str: &str) -> bool {
+    let bytes = hex_str.as_bytes();
+    if bytes.len() != digest.len() * 2 {
+        return false;
+    }
+    for (index, &value) in digest.iter().enumerate() {
+        let hi = from_hex(bytes[index * 2]);
+        let lo = from_hex(bytes[index * 2 + 1]);
+        if hi != Some(value >> 4) || lo != Some(value & 0x0f) {
+            return false;
+        }
+    }
+    true
+}
+
+fn from_hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
 }
 
 /// Maximum number of extra shard reads after a checksum/size mismatch.

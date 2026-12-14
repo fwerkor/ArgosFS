@@ -862,10 +862,7 @@ impl Filesystem for ManagedWritable {
                             || gid.is_some_and(|g| {
                                 g != n.gid
                                     && g != who.gid
-                                    && !who
-                                        .groups
-                                        .as_ref()
-                                        .is_some_and(|groups| groups.contains(&g))
+                                    && !who.groups().is_some_and(|groups| groups.contains(&g))
                             }))
                     {
                         return Err(ArgosError::PermissionDenied("owner change denied".into()));

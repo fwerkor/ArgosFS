@@ -20,6 +20,47 @@ fn corrupt(message: impl Into<String>) -> ArgosError {
     ArgosError::CorruptedMetadata(message.into())
 }
 
+fn seal_node(kind: u8, level: u8, count: usize, body: Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + body.len());
+    out.extend_from_slice(NODE_MAGIC);
+    out.push(kind);
+    out.push(level);
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+fn push_both(
+    physical: &mut Vec<u8>,
+    logical: &mut Option<&mut Vec<u8>>,
+    write_physical: bool,
+    bytes: &[u8],
+) {
+    if write_physical {
+        physical.extend_from_slice(bytes);
+    }
+    if let Some(logical) = logical.as_mut() {
+        logical.extend_from_slice(bytes);
+    }
+}
+
+fn push_ptr(
+    physical: &mut Vec<u8>,
+    logical: &mut Option<&mut Vec<u8>>,
+    check: bool,
+    ptr: &BlockPtr,
+) -> Result<()> {
+    if let Some(logical) = logical.as_mut() {
+        logical.extend_from_slice(&ptr.logical_digest);
+    }
+    if check {
+        ptr.validate()?;
+        ptr.encode(physical);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BlockValue {
     Inline(Vec<u8>),
@@ -199,15 +240,32 @@ impl BlockNode {
         }
     }
 
-    fn encode_inner(&self, logical_only: bool) -> Result<Vec<u8>> {
-        let mut body = Vec::new();
+    fn encode_body(&self) -> Result<Vec<u8>> {
+        let mut physical = Vec::new();
+        let (kind, level, count) = self.write_body(&mut physical, None, true)?;
+        Ok(seal_node(kind, level, count, physical))
+    }
+
+    /// One walk writes the physical image and, when `logical` is set, the
+    /// address-independent image. Pointer sites are the only bytes that differ.
+    fn write_body(
+        &self,
+        physical: &mut Vec<u8>,
+        mut logical: Option<&mut Vec<u8>>,
+        check_ptrs: bool,
+    ) -> Result<(u8, u8, usize)> {
         let (kind, level, count) = match self {
             Self::Leaf(entries) => {
                 if entries.is_empty() || !entries.windows(2).all(|p| p[0].0 < p[1].0) {
                     return Err(corrupt("invalid block leaf keys"));
                 }
                 for (key, value) in entries {
-                    key.encode_key(&mut body);
+                    if check_ptrs {
+                        key.encode_key(physical);
+                    }
+                    if let Some(logical) = logical.as_mut() {
+                        key.encode_key(logical);
+                    }
                     if (key.domain_id() == Some(super::super::SNAPSHOT_DOMAIN))
                         != matches!(value, BlockValue::Snapshot { .. })
                     {
@@ -218,32 +276,32 @@ impl BlockNode {
                             if bytes.len() > INLINE_MAX {
                                 return Err(corrupt("oversized inline block value"));
                             }
-                            body.push(0);
-                            body.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                            body.extend_from_slice(bytes);
+                            push_both(physical, &mut logical, check_ptrs, &[0]);
+                            push_both(
+                                physical,
+                                &mut logical,
+                                check_ptrs,
+                                &(bytes.len() as u32).to_le_bytes(),
+                            );
+                            push_both(physical, &mut logical, check_ptrs, bytes);
                         }
                         BlockValue::Blob { len, first } => {
                             if *len <= INLINE_MAX || *len > MAX_VALUE {
                                 return Err(corrupt("invalid block blob value length"));
                             }
-                            body.push(1);
-                            body.extend_from_slice(&(*len as u32).to_le_bytes());
-                            if logical_only {
-                                body.extend_from_slice(&first.logical_digest);
-                            } else {
-                                first.validate()?;
-                                first.encode(&mut body);
-                            }
+                            push_both(physical, &mut logical, check_ptrs, &[1]);
+                            push_both(
+                                physical,
+                                &mut logical,
+                                check_ptrs,
+                                &(*len as u32).to_le_bytes(),
+                            );
+                            push_ptr(physical, &mut logical, check_ptrs, first)?;
                         }
                         BlockValue::Snapshot { txid, root } => {
-                            body.push(2);
-                            body.extend_from_slice(&txid.to_le_bytes());
-                            if logical_only {
-                                body.extend_from_slice(&root.logical_digest);
-                            } else {
-                                root.validate()?;
-                                root.encode(&mut body);
-                            }
+                            push_both(physical, &mut logical, check_ptrs, &[2]);
+                            push_both(physical, &mut logical, check_ptrs, &txid.to_le_bytes());
+                            push_ptr(physical, &mut logical, check_ptrs, root)?;
                         }
                     }
                 }
@@ -258,13 +316,13 @@ impl BlockNode {
                     return Err(corrupt("invalid block branch node"));
                 }
                 for (key, ptr) in children {
-                    key.encode_key(&mut body);
-                    if logical_only {
-                        body.extend_from_slice(&ptr.logical_digest);
-                    } else {
-                        ptr.validate()?;
-                        ptr.encode(&mut body);
+                    if check_ptrs {
+                        key.encode_key(physical);
                     }
+                    if let Some(logical) = logical.as_mut() {
+                        key.encode_key(logical);
+                    }
+                    push_ptr(physical, &mut logical, check_ptrs, ptr)?;
                 }
                 (2u8, *level, children.len())
             }
@@ -273,13 +331,8 @@ impl BlockNode {
                     return Err(corrupt("invalid block catalog node"));
                 }
                 for (domain, ptr) in roots {
-                    body.extend_from_slice(&domain.to_be_bytes());
-                    if logical_only {
-                        body.extend_from_slice(&ptr.logical_digest);
-                    } else {
-                        ptr.validate()?;
-                        ptr.encode(&mut body);
-                    }
+                    push_both(physical, &mut logical, check_ptrs, &domain.to_be_bytes());
+                    push_ptr(physical, &mut logical, check_ptrs, ptr)?;
                 }
                 (4u8, 0u8, roots.len())
             }
@@ -288,30 +341,23 @@ impl BlockNode {
                     return Err(corrupt("invalid block overflow blob"));
                 }
                 match next {
-                    None => body.push(0),
+                    None => push_both(physical, &mut logical, check_ptrs, &[0]),
                     Some(ptr) => {
-                        body.push(1);
-                        if logical_only {
-                            body.extend_from_slice(&ptr.logical_digest);
-                        } else {
-                            ptr.validate()?;
-                            ptr.encode(&mut body);
-                        }
+                        push_both(physical, &mut logical, check_ptrs, &[1]);
+                        push_ptr(physical, &mut logical, check_ptrs, ptr)?;
                     }
                 }
-                body.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                body.extend_from_slice(data);
+                push_both(
+                    physical,
+                    &mut logical,
+                    check_ptrs,
+                    &(data.len() as u32).to_le_bytes(),
+                );
+                push_both(physical, &mut logical, check_ptrs, data);
                 (3u8, 0u8, 0usize)
             }
         };
-        let mut out = Vec::with_capacity(HEADER_LEN + body.len());
-        out.extend_from_slice(NODE_MAGIC);
-        out.push(kind);
-        out.push(level);
-        out.extend_from_slice(&(count as u16).to_le_bytes());
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&body);
-        Ok(out)
+        Ok((kind, level, count))
     }
 
     fn address_independent(&self) -> bool {
@@ -324,16 +370,19 @@ impl BlockNode {
         }
     }
 
-    /// Encode this node into physical logical bytes + its address-independent
-    /// Merkle `logical_digest`.
+    /// Encode this node into physical bytes plus its address-independent
+    /// Merkle `logical_digest`. Address-dependent nodes are walked once.
     pub fn encode(&self, digest_alg: BlockDigestAlg) -> Result<(Vec<u8>, [u8; 32])> {
-        let physical = self.encode_inner(false)?;
-        let logical = if self.address_independent() {
-            digest_alg.digest(&physical)
-        } else {
-            digest_alg.digest(&self.encode_inner(true)?)
-        };
-        Ok((physical, logical))
+        if self.address_independent() {
+            let physical = self.encode_body()?;
+            let logical = digest_alg.digest(&physical);
+            return Ok((physical, logical));
+        }
+        let mut physical = Vec::new();
+        let mut logical_body = Vec::new();
+        let (kind, level, count) = self.write_body(&mut physical, Some(&mut logical_body), true)?;
+        let logical = digest_alg.digest(&seal_node(kind, level, count, logical_body));
+        Ok((seal_node(kind, level, count, physical), logical))
     }
 
     pub fn decode(
@@ -423,14 +472,18 @@ impl BlockNode {
             return Err(corrupt("trailing bytes in metadata block node"));
         }
         let logical = if node.address_independent() {
-            // Re-run validation via encode_inner(false) to ensure key ordering & bounds.
-            let canonical = node.encode_inner(false)?;
+            // Re-encode to reject unsorted keys and out-of-range values.
+            let canonical = node.encode_body()?;
             if canonical != bytes {
                 return Err(corrupt("non-canonical address-independent block node"));
             }
             digest_alg.digest(&canonical)
         } else {
-            digest_alg.digest(&node.encode_inner(true)?)
+            let mut scratch = Vec::new();
+            let mut logical_body = Vec::new();
+            let (kind, level, count) =
+                node.write_body(&mut scratch, Some(&mut logical_body), false)?;
+            digest_alg.digest(&seal_node(kind, level, count, logical_body))
         };
         if logical != expected_logical {
             return Err(ArgosError::Checksum(

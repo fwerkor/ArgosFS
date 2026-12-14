@@ -42,12 +42,14 @@ impl ContentDigest {
     }
     pub(super) fn matches(bytes: &[u8], encoded: &str) -> bool {
         // Exact comparison with the canonical output also checks length,
-        // lowercase hex and the algorithm tag, without a second hex scan.
+        // lowercase hex and the algorithm tag, without allocating the hex
+        // form of the digest we just computed.
         #[cfg(feature = "sha256-checksums")]
-        if encoded.starts_with("sha256:") {
-            return Self::Sha256.encode(bytes) == encoded;
+        if let Some(hex_str) = encoded.strip_prefix("sha256:") {
+            use sha2::Digest;
+            return crate::util::hex_matches(sha2::Sha256::digest(bytes).as_slice(), hex_str);
         }
-        Self::Blake3.encode(bytes) == encoded
+        crate::util::digest_matches(bytes, encoded)
     }
     pub(super) fn preferred(tree: &TypedMetadata) -> Result<Self> {
         let _ = tree;
