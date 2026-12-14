@@ -296,7 +296,7 @@ impl ManagedObjectGraph {
         if registry.registered_txid.is_none() {
             // The transaction that publishes this write is the boundary: any
             // placement older than it may still be plaintext.
-            registry.registered_txid = Some(self.graph.tree.txid().saturating_add(1));
+            registry.registered_txid = Some(self.graph.tree.staging_txid().saturating_add(1));
         }
         registry.validate()?;
         // Publishing the key registry makes the plaintext tier unreachable.

@@ -226,6 +226,117 @@ struct PendingUndo {
     payload_bytes: usize,
 }
 
+// Open/syncing TXG pipeline. Foreground writes stage into the open TXG
+// (`pending`); quiescing prepares the planned commit synchronously and hands
+// payload verification + metadata body/root/certificate I/O to a background
+// thread. While the syncing TXG is in flight its planned changes are overlaid
+// on the old durable tree so reads, allocator seeks and a fresh open TXG see
+// the post-sync state without waiting for the commit. The overlay is swapped
+// for the committed tree only after the certified transaction succeeds.
+enum SyncState {
+    Running(std::thread::JoinHandle<SyncOutcome>),
+    Retry(Box<RetrySync>),
+}
+
+struct RetrySync {
+    tree: block_tree::BlockTree,
+    prepared: block_tree::PreparedCommit,
+    payloads: Vec<payload::PendingPayload>,
+}
+
+struct SyncingTxg {
+    overlay: TreeChanges<TypedKey>,
+    planned_txid: u64,
+    total_start: Instant,
+    state: Option<SyncState>,
+}
+
+impl Drop for SyncingTxg {
+    fn drop(&mut self) {
+        if let Some(SyncState::Running(handle)) = self.state.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct SyncCommitted {
+    tree: block_tree::BlockTree,
+    report: CommitReport,
+}
+
+struct SyncRetryable {
+    tree: block_tree::BlockTree,
+    prepared: block_tree::PreparedCommit,
+    payloads: Vec<payload::PendingPayload>,
+    error: ArgosError,
+}
+
+enum SyncOutcome {
+    Committed(Box<SyncCommitted>),
+    Retryable(Box<SyncRetryable>),
+    Failed(ArgosError),
+}
+
+struct PendingBatch {
+    changes: TreeChanges<TypedKey>,
+    payloads: Vec<payload::PendingPayload>,
+    payload_bytes: usize,
+    pending_bytes: usize,
+    pending_ops: usize,
+    reclaim: bool,
+}
+
+struct SyncRequest {
+    tree: block_tree::BlockTree,
+    prepared: block_tree::PreparedCommit,
+    payloads: Vec<payload::PendingPayload>,
+    backend: Arc<dyn StorageBackend>,
+    metrics: Arc<PerformanceMetrics>,
+    verify_every: usize,
+    replay: bool,
+    total_start: Instant,
+}
+
+fn spawn_sync_thread(
+    request: SyncRequest,
+) -> std::io::Result<std::thread::JoinHandle<SyncOutcome>> {
+    let SyncRequest {
+        mut tree,
+        prepared,
+        payloads,
+        backend,
+        metrics,
+        verify_every,
+        replay,
+        total_start,
+    } = request;
+    std::thread::Builder::new()
+        .name("argosfs-txg-sync".into())
+        .spawn(move || {
+            let verify_start = Instant::now();
+            let verified = payload::verify_pending(&*backend, &payloads, verify_every, replay);
+            metrics.observe(CommitPhase::PayloadVerify, verify_start.elapsed());
+            match verified {
+                Ok(()) => match tree.finish_prepared(prepared, Some(&metrics)) {
+                    Ok(report) => {
+                        metrics.observe(CommitPhase::Total, total_start.elapsed());
+                        SyncOutcome::Committed(Box::new(SyncCommitted { tree, report }))
+                    }
+                    Err(error) => SyncOutcome::Failed(error),
+                },
+                Err(error) if payload::member_unavailable(&error) => {
+                    SyncOutcome::Retryable(Box::new(SyncRetryable {
+                        tree,
+                        prepared,
+                        payloads,
+                        error,
+                    }))
+                }
+                Err(error) => SyncOutcome::Failed(error),
+            }
+        })
+}
+
 pub struct MetadataTree {
     backend: Arc<dyn StorageBackend>,
     pool: [u8; 16],
@@ -246,8 +357,7 @@ pub struct MetadataTree {
     materialize_inodes: Option<InodeMaterializer>,
     pending_payloads: Vec<payload::PendingPayload>,
     pending_payload_bytes: usize,
-    // A pre-publication device outage requires replay, not just another flush.
-    pending_payload_replay: bool,
+    syncing: Option<SyncingTxg>,
     deferred: bool,
     /// Readback stride for a drained deferred payload group. Set by the
     /// caller that owns the write-verification policy.
@@ -334,7 +444,7 @@ impl MetadataTree {
             materialize_inodes: None,
             pending_payloads: Vec::new(),
             pending_payload_bytes: 0,
-            pending_payload_replay: false,
+            syncing: None,
             deferred: false,
             drain_verify_every: 1,
             runtime_cache: false,
@@ -409,12 +519,20 @@ impl MetadataTree {
     pub(crate) fn set_metrics(&mut self, metrics: Arc<PerformanceMetrics>) {
         self.metrics = metrics;
     }
-    pub(crate) fn has_pending(&self) -> bool {
+    pub(crate) fn has_open_pending(&self) -> bool {
         !self.pending.is_empty()
             || !self.pending_payloads.is_empty()
             || !self.pending_inodes.is_empty()
             || !self.pending_entries.is_empty()
             || !self.pending_mappings.is_empty()
+    }
+    pub(crate) fn has_pending(&self) -> bool {
+        self.has_open_pending() || self.syncing.is_some()
+    }
+    pub(crate) fn staging_txid(&self) -> u64 {
+        self.syncing
+            .as_ref()
+            .map_or(self.current.0, |sync| sync.planned_txid)
     }
     pub(crate) fn set_drain_verify_every(&mut self, every: usize) {
         self.drain_verify_every = every;
@@ -539,13 +657,13 @@ impl MetadataTree {
         }
         let undo = self.pending_undo(&edit);
         self.stage_foreground(edit, payloads)?;
-        let result = self.flush_pending();
+        let result = self.flush_pending_async();
         if !self.fenced
             && (matches!(
                 result,
                 Err(ArgosError::DiskFull { .. } | ArgosError::ReadonlyRequired(_))
             ) || result.as_ref().is_err_and(|error| {
-                self.pending_payload_replay && payload::member_unavailable(error)
+                !self.fenced && self.syncing.is_some() && payload::member_unavailable(error)
             }))
         {
             self.restore_pending(undo);
@@ -784,16 +902,96 @@ impl MetadataTree {
         Ok(())
     }
 
-    pub(crate) fn flush_pending(&mut self) -> Result<()> {
+    fn restore_pending_batch(
+        &mut self,
+        batch: PendingBatch,
+        materialized_undo: Option<PendingUndo>,
+    ) {
+        self.pending = batch.changes;
+        self.pending_payloads = batch.payloads;
+        self.pending_payload_bytes = batch.payload_bytes;
+        self.pending_bytes = batch.pending_bytes;
+        self.pending_ops = batch.pending_ops;
+        self.pending_reclaim_only = batch.reclaim;
+        if let Some(undo) = materialized_undo {
+            self.restore_pending(undo);
+        }
+        self.point_cache.get_mut().clear();
+        self.decoded_cache.get_mut().clear();
+    }
+
+    fn discard_open_pending(&mut self) {
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.pending_ops = 0;
+        self.pending_reclaim_only = false;
+        self.pending_inodes.clear();
+        self.pending_inode_bytes = 0;
+        self.pending_entries.clear();
+        self.pending_entry_bytes = 0;
+        self.pending_mappings.clear();
+        self.pending_payloads.clear();
+        self.pending_payload_bytes = 0;
+        self.materialize_inodes = None;
+    }
+
+    fn apply_sync_outcome(&mut self, mut sync: SyncingTxg, outcome: SyncOutcome) -> Result<()> {
+        match outcome {
+            SyncOutcome::Committed(payload) => {
+                let SyncCommitted { tree, report } = *payload;
+                self.block_tree = tree;
+                self.current = (report.txid, report.root_hash);
+                self.fenced = self.block_tree.fenced();
+                if self.point_budget > 0 {
+                    self.point_cache.get_mut().clear();
+                }
+                self.visible_revision = self.visible_revision.wrapping_add(1);
+                let _ = sync;
+                Ok(())
+            }
+            SyncOutcome::Retryable(payload) => {
+                let SyncRetryable {
+                    tree,
+                    prepared,
+                    payloads,
+                    error,
+                } = *payload;
+                sync.state = Some(SyncState::Retry(Box::new(RetrySync {
+                    tree,
+                    prepared,
+                    payloads,
+                })));
+                self.syncing = Some(sync);
+                Err(error)
+            }
+            SyncOutcome::Failed(error) => {
+                self.fenced = true;
+                self.block_tree.set_fenced(true);
+                self.point_cache.get_mut().clear();
+                self.decoded_cache.get_mut().clear();
+                self.visible_revision = self.visible_revision.wrapping_add(1);
+                self.discard_open_pending();
+                let _ = sync;
+                Err(error)
+            }
+        }
+    }
+
+    fn start_sync_internal(&mut self) -> Result<()> {
         if self.fenced {
             return Err(ArgosError::IndeterminateCommit(
                 "metadata writer must reopen".into(),
             ));
         }
-        if !self.has_pending() {
+        self.check_writable()?;
+        if self.syncing.is_some() {
+            return Err(ArgosError::Conflict(
+                "metadata transaction sync already active".into(),
+            ));
+        }
+        if !self.has_open_pending() {
             return Ok(());
         }
-        self.check_writable()?;
         let mut materialized_undo = None;
         if !self.pending_inodes.is_empty()
             || !self.pending_entries.is_empty()
@@ -825,65 +1023,217 @@ impl MetadataTree {
                 return Err(wire::corrupt("inode workset was not drained"));
             }
         }
-        let changes = std::mem::take(&mut self.pending);
-        let payloads = std::mem::take(&mut self.pending_payloads);
-        let payload_bytes = std::mem::take(&mut self.pending_payload_bytes);
-        let pending_bytes = std::mem::take(&mut self.pending_bytes);
-        let pending_ops = std::mem::take(&mut self.pending_ops);
-        let reclaim = std::mem::take(&mut self.pending_reclaim_only);
-        let visible_cache = std::mem::take(self.decoded_cache.get_mut());
-        let verify_start = Instant::now();
-        let verified = payload::verify_pending(
-            &*self.backend,
-            &payloads,
-            self.drain_verify_every,
-            self.pending_payload_replay,
+        let batch = PendingBatch {
+            changes: std::mem::take(&mut self.pending),
+            payloads: std::mem::take(&mut self.pending_payloads),
+            payload_bytes: std::mem::take(&mut self.pending_payload_bytes),
+            pending_bytes: std::mem::take(&mut self.pending_bytes),
+            pending_ops: std::mem::take(&mut self.pending_ops),
+            reclaim: std::mem::take(&mut self.pending_reclaim_only),
+        };
+        let reclaim_budget = if batch.changes.is_empty() {
+            0
+        } else {
+            block_tree::AUTO_RECLAIM_BATCH
+        };
+        let allow_meta_reserve = batch.reclaim
+            || self.current.0 == 0
+            || batch.changes.values().any(Option::is_none)
+            || batch.changes.keys().any(|k| k.domain_id() == Some(21));
+        let total_start = Instant::now();
+        let prepared = self.block_tree.prepare_commit(
+            &batch.changes,
+            None,
+            reclaim_budget,
+            allow_meta_reserve,
+            &self.metrics,
         );
-        self.metrics
-            .observe(CommitPhase::PayloadVerify, verify_start.elapsed());
-        if verified.as_ref().is_err_and(payload::member_unavailable) {
-            self.pending = changes;
-            self.pending_payloads = payloads;
-            self.pending_payload_bytes = payload_bytes;
-            self.pending_bytes = pending_bytes;
-            self.pending_ops = pending_ops;
-            self.pending_reclaim_only = reclaim;
-            *self.decoded_cache.get_mut() = visible_cache;
-            if let Some(undo) = materialized_undo {
-                self.restore_pending(undo);
-            }
-            self.pending_payload_replay = true;
-            return verified;
-        }
-        self.pending_payload_replay = false;
-        let result = match verified {
-            Ok(()) => match self.commit_with_snapshot_mode(&changes, None, reclaim) {
-                Err(error @ (ArgosError::DiskFull { .. } | ArgosError::ReadonlyRequired(_)))
-                    if !self.fenced =>
+        self.fenced = self.block_tree.fenced();
+        let (prepared, overlay) = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                if !self.fenced
+                    && matches!(
+                        error,
+                        ArgosError::DiskFull { .. } | ArgosError::ReadonlyRequired(_)
+                    )
                 {
-                    self.pending = changes;
-                    self.pending_payloads = payloads;
-                    self.pending_payload_bytes = payload_bytes;
-                    self.pending_bytes = pending_bytes;
-                    self.pending_ops = pending_ops;
-                    self.pending_reclaim_only = reclaim;
-                    *self.decoded_cache.get_mut() = visible_cache;
-                    if let Some(undo) = materialized_undo {
-                        self.restore_pending(undo);
-                    }
+                    self.restore_pending_batch(batch, materialized_undo);
                     return Err(error);
                 }
-                other => other.map(|_| ()),
-            },
-            Err(error) => Err(error),
+                self.fenced = true;
+                self.point_cache.get_mut().clear();
+                self.decoded_cache.get_mut().clear();
+                return Err(error);
+            }
         };
-        if let Err(error) = result {
-            self.fenced = true;
-            self.point_cache.get_mut().clear();
-            self.decoded_cache.get_mut().clear();
-            return Err(error);
+        let planned_txid = prepared.txid();
+        {
+            let cache = self.decoded_cache.get_mut();
+            for key in overlay.keys() {
+                if !batch.changes.contains_key(key) {
+                    cache.remove(key);
+                }
+            }
         }
-        *self.decoded_cache.get_mut() = visible_cache;
+        let sync_tree = self.block_tree.clone();
+        let handle = spawn_sync_thread(SyncRequest {
+            tree: sync_tree,
+            prepared,
+            payloads: batch.payloads,
+            backend: self.backend.clone(),
+            metrics: self.metrics.clone(),
+            verify_every: self.drain_verify_every,
+            replay: false,
+            total_start,
+        });
+        let handle = match handle {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.fenced = true;
+                self.point_cache.get_mut().clear();
+                self.decoded_cache.get_mut().clear();
+                return Err(error.into());
+            }
+        };
+        self.visible_revision = self.visible_revision.wrapping_add(1);
+        self.syncing = Some(SyncingTxg {
+            overlay,
+            planned_txid,
+            total_start,
+            state: Some(SyncState::Running(handle)),
+        });
+        Ok(())
+    }
+
+    fn complete_sync_blocking(&mut self) -> Result<()> {
+        loop {
+            let Some(mut sync) = self.syncing.take() else {
+                return Ok(());
+            };
+            let outcome = match sync.state.take().unwrap() {
+                SyncState::Running(handle) => match handle.join() {
+                    Ok(outcome) => outcome,
+                    Err(_) => SyncOutcome::Failed(ArgosError::Message(
+                        "metadata sync worker panicked".into(),
+                    )),
+                },
+                SyncState::Retry(retry) => {
+                    let RetrySync {
+                        tree,
+                        prepared,
+                        payloads,
+                    } = *retry;
+                    let handle = spawn_sync_thread(SyncRequest {
+                        tree,
+                        prepared,
+                        payloads,
+                        backend: self.backend.clone(),
+                        metrics: self.metrics.clone(),
+                        verify_every: self.drain_verify_every,
+                        replay: true,
+                        total_start: sync.total_start,
+                    });
+                    match handle {
+                        Ok(handle) => {
+                            sync.state = Some(SyncState::Running(handle));
+                            self.syncing = Some(sync);
+                            continue;
+                        }
+                        Err(error) => SyncOutcome::Failed(error.into()),
+                    }
+                }
+            };
+            return self.apply_sync_outcome(sync, outcome);
+        }
+    }
+
+    pub(crate) fn flush_pending_async(&mut self) -> Result<()> {
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "metadata writer must reopen".into(),
+            ));
+        }
+        self.complete_sync_blocking()?;
+        if !self.has_open_pending() {
+            return Ok(());
+        }
+        self.check_writable()?;
+        self.start_sync_internal()?;
+        Ok(())
+    }
+
+    pub(crate) fn background_sync(&mut self) -> Result<()> {
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "metadata writer must reopen".into(),
+            ));
+        }
+        if let Some(mut sync) = self.syncing.take() {
+            match sync.state.take().unwrap() {
+                SyncState::Running(handle) => {
+                    if !handle.is_finished() {
+                        sync.state = Some(SyncState::Running(handle));
+                        self.syncing = Some(sync);
+                        return Ok(());
+                    }
+                    let outcome = match handle.join() {
+                        Ok(outcome) => outcome,
+                        Err(_) => SyncOutcome::Failed(ArgosError::Message(
+                            "metadata sync worker panicked".into(),
+                        )),
+                    };
+                    self.apply_sync_outcome(sync, outcome)?;
+                }
+                SyncState::Retry(retry) => {
+                    let RetrySync {
+                        tree,
+                        prepared,
+                        payloads,
+                    } = *retry;
+                    let handle = spawn_sync_thread(SyncRequest {
+                        tree,
+                        prepared,
+                        payloads,
+                        backend: self.backend.clone(),
+                        metrics: self.metrics.clone(),
+                        verify_every: self.drain_verify_every,
+                        replay: true,
+                        total_start: sync.total_start,
+                    });
+                    match handle {
+                        Ok(handle) => {
+                            sync.state = Some(SyncState::Running(handle));
+                            self.syncing = Some(sync);
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            self.apply_sync_outcome(sync, SyncOutcome::Failed(error.into()))?;
+                        }
+                    }
+                }
+            }
+        }
+        if self.has_open_pending() {
+            self.check_writable()?;
+            self.start_sync_internal()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_pending(&mut self) -> Result<()> {
+        if self.fenced {
+            return Err(ArgosError::IndeterminateCommit(
+                "metadata writer must reopen".into(),
+            ));
+        }
+        self.complete_sync_blocking()?;
+        if !self.has_open_pending() {
+            return Ok(());
+        }
+        self.check_writable()?;
+        self.start_sync_internal()?;
+        self.complete_sync_blocking()?;
         Ok(())
     }
 
@@ -904,6 +1254,9 @@ impl MetadataTree {
             return Err(ArgosError::Invalid(
                 "snapshot domain requires the snapshot transaction API".into(),
             ));
+        }
+        if self.syncing.is_some() {
+            self.complete_sync_blocking()?;
         }
         if self.has_pending() {
             return Err(ArgosError::Conflict(
@@ -957,7 +1310,20 @@ impl MetadataTree {
     }
 
     pub(super) fn confirm_all(&mut self, count: usize) -> Result<()> {
+        if self.syncing.is_some() {
+            return self.check_writable();
+        }
         self.block_tree.confirm_all(count)
+    }
+
+    pub(super) fn ensure_certified_base(&mut self) -> Result<()> {
+        if self.syncing.is_some() {
+            return self.check_writable();
+        }
+        self.block_tree.ensure_certified_base()
+    }
+    pub(crate) fn finish_background_sync(&mut self) -> Result<()> {
+        self.complete_sync_blocking()
     }
 
     pub fn repair_stale(
@@ -1022,7 +1388,15 @@ impl MetadataTree {
     }
 
     pub(super) fn get_durable(&self, key: TypedKey) -> Result<Option<Vec<u8>>> {
-        if self.point_budget == 0 || self.fenced {
+        if self.fenced {
+            return self.get_uncached(key);
+        }
+        if let Some(sync) = &self.syncing {
+            if let Some(value) = sync.overlay.get(&key) {
+                return Ok(value.clone());
+            }
+        }
+        if self.point_budget == 0 {
             return self.get_uncached(key);
         }
         if let Some(value) = self.point_cache.lock().lookup(&key) {
@@ -1050,7 +1424,109 @@ impl MetadataTree {
                 "paged metadata reader must reopen".into(),
             ));
         }
-        self.block_tree.scan(window)
+        let Some(sync) = &self.syncing else {
+            return self.block_tree.scan(window);
+        };
+        let overlay = &sync.overlay;
+        let descending = window.order == ScanOrder::Descending;
+        let overlay_range = overlay.range((window.start.clone(), window.end.clone()));
+        let overlay_iter: Box<dyn Iterator<Item = (&TypedKey, &Option<Vec<u8>>)> + '_> =
+            if descending {
+                Box::new(overlay_range.rev())
+            } else {
+                Box::new(overlay_range)
+            };
+        let mut overlay_iter = overlay_iter.peekable();
+        let mut base_window = window.clone();
+        base_window.max_records = window.max_records.min(128);
+        base_window.max_bytes = wire::MAX_VALUE + 4096;
+        let mut base = std::collections::VecDeque::new();
+        let mut base_more = true;
+        let mut result = ScanPage {
+            records: Vec::new(),
+            more: false,
+        };
+        let mut bytes = 0usize;
+        loop {
+            if base.is_empty() && base_more {
+                let page = self.block_tree.scan(&base_window)?;
+                base_more = page.more;
+                if let Some((last, _)) = page.records.last() {
+                    if window.order == ScanOrder::Descending {
+                        base_window.end = Bound::Excluded(last.clone());
+                    } else {
+                        base_window.start = Bound::Excluded(last.clone());
+                    }
+                } else {
+                    base_more = false;
+                }
+                base = page.records.into();
+            }
+            let descending = window.order == ScanOrder::Descending;
+            let overlay_front = overlay_iter.peek().copied();
+            let base_front = base.front();
+            let next_key = match (overlay_front, base_front) {
+                (Some((okey, _)), Some((bkey, _))) => {
+                    if descending {
+                        if okey >= bkey {
+                            Some(okey.clone())
+                        } else {
+                            Some(bkey.clone())
+                        }
+                    } else if okey <= bkey {
+                        Some(okey.clone())
+                    } else {
+                        Some(bkey.clone())
+                    }
+                }
+                (Some((okey, _)), None) => Some(okey.clone()),
+                (None, Some((bkey, _))) => Some(bkey.clone()),
+                (None, None) => None,
+            };
+            let Some(next_key) = next_key else {
+                break;
+            };
+            let use_overlay = match (overlay_front, base_front) {
+                (Some((okey, _)), Some((bkey, _))) => {
+                    if descending {
+                        okey >= bkey
+                    } else {
+                        okey <= bkey
+                    }
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let (value, from_overlay) = if use_overlay {
+                let (_, value) = overlay_iter.next().unwrap();
+                if base.front().is_some_and(|(bkey, _)| *bkey == next_key) {
+                    base.pop_front();
+                }
+                (value.clone(), true)
+            } else {
+                let (_, value) = base.pop_front().unwrap();
+                (Some(value), false)
+            };
+            if from_overlay && value.is_none() {
+                continue;
+            }
+            let value = value.unwrap();
+            let cost = next_key.encoded_len().saturating_add(value.len());
+            if result.records.len() >= window.max_records
+                || cost > window.max_bytes.saturating_sub(bytes)
+            {
+                if result.records.is_empty() {
+                    return Err(ArgosError::Invalid(
+                        "metadata scan byte budget smaller than next record".into(),
+                    ));
+                }
+                result.more = true;
+                break;
+            }
+            bytes = bytes.saturating_add(cost);
+            result.records.push((next_key, value));
+        }
+        Ok(result)
     }
 
     pub(super) fn seek_with_overlay(

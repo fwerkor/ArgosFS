@@ -603,7 +603,7 @@ impl ManagedObjectGraph {
         // Deliberately conservative: every configured member must certify
         // the current generation before allocating or reusing data space.
         if self.degraded {
-            tree.block_tree_mut().ensure_certified_base()
+            tree.ensure_certified_base()
         } else {
             tree.confirm_all(tree.configured_members)
         }
@@ -1017,7 +1017,7 @@ impl ManagedObjectGraph {
         id: u64,
         encoding: FileBlock,
     ) -> Result<DataBlock> {
-        let db = DataBlock::from_file_block(id, 1, tx.tree.txid() + 1, id, &encoding)?;
+        let db = DataBlock::from_file_block(id, 1, tx.tree.staging_txid() + 1, id, &encoding)?;
         tx.register_new_data_block(db.ptr.block_id);
         Ok(db)
     }
@@ -1070,7 +1070,7 @@ impl ManagedObjectGraph {
         let next = DataBlock::from_file_block(
             id,
             revision,
-            self.graph.tree.txid() + 1,
+            self.graph.tree.staging_txid() + 1,
             new_block_id,
             &encoding,
         )?;
@@ -1120,7 +1120,7 @@ impl ManagedObjectGraph {
             let next = DataBlock::from_file_block(
                 current.object,
                 revision,
-                self.graph.tree.txid() + 1,
+                self.graph.tree.staging_txid() + 1,
                 new_block_id,
                 &encoding,
             )?;
@@ -1383,6 +1383,7 @@ impl ManagedObjectGraph {
     /// Update the active write layout used for new COW metadata blocks
     /// (for example when writing with an explicit degraded or evacuation layout).
     pub(super) fn set_metadata_write_layout(&mut self, layout: &ObjectLayout) -> Result<()> {
+        self.graph.tree.finish_background_sync()?;
         let prefer_sha256 = {
             #[cfg(feature = "sha256-checksums")]
             {
