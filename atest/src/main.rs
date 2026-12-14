@@ -197,6 +197,9 @@ struct MixedArgs {
     seed: u64,
     #[arg(long, default_value_t = 2)]
     rounds: usize,
+    /// Optional large-directory lifecycle fixture (0 disables it).
+    #[arg(long, default_value_t = 0)]
+    namespace_entries: usize,
     /// Seed-derived heterogeneous geometry for the concurrent pool.
     #[arg(long, value_enum)]
     geometry: Option<GeometryMode>,
@@ -208,7 +211,7 @@ struct SweepArgs {
     work_dir: PathBuf,
     #[arg(long, default_value_t = 512)]
     max_boundaries: u64,
-    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr,exchange,punch,snapshotdelete,rollback,collect,convert.
+    /// Optional comma-separated subset: rename,delete,overwrite,range,truncate,link,quota,xattr,exchange,punch,snapshotcreate,snapshotdelete,rollback,collect,convert,layout,addmember,removemember,growmember,evacuate,scrub,replacepresent,replacemissing,recoverrepair,recoverepoch,recoverepochmid.
     #[arg(long, value_delimiter = ',')]
     operations: Vec<String>,
 }
@@ -236,7 +239,13 @@ fn dispatch() -> Result<()> {
         Command::Mixed(args) => {
             let seed = resolve_seed(args.seed);
             eprintln!("atest mixed: seed {seed}");
-            argosfs_atest::mixed::run(&args.work_dir, seed, args.rounds, args.geometry)
+            argosfs_atest::mixed::run(
+                &args.work_dir,
+                seed,
+                args.rounds,
+                args.geometry,
+                args.namespace_entries,
+            )
         }
         Command::Sweep(args) => {
             use argosfs_atest::atomic::Mutation;

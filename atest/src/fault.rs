@@ -252,6 +252,11 @@ pub struct FaultBackend {
     failed_members: Mutex<BTreeSet<DeviceId>>,
     hung_members: Mutex<BTreeSet<DeviceId>>,
     failed_member_ios: AtomicU64,
+    // Opt-in observation of physical metadata shard reads; never infer their
+    // role from the address or the data allocator.
+    metadata_reads: Option<Mutex<BTreeSet<(DeviceId, u64, usize)>>>,
+    metadata_unavailable: Mutex<BTreeSet<DeviceId>>,
+    metadata_fault_ios: AtomicU64,
 }
 
 impl FaultBackend {
@@ -269,7 +274,35 @@ impl FaultBackend {
             failed_members: Mutex::new(BTreeSet::new()),
             hung_members: Mutex::new(BTreeSet::new()),
             failed_member_ios: AtomicU64::new(0),
+            metadata_reads: None,
+            metadata_unavailable: Mutex::new(BTreeSet::new()),
+            metadata_fault_ios: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_metadata_capture(mut self) -> Self {
+        self.metadata_reads = Some(Mutex::new(BTreeSet::new()));
+        self
+    }
+
+    pub fn metadata_reads(&self) -> BTreeSet<(DeviceId, u64, usize)> {
+        self.metadata_reads
+            .as_ref()
+            .expect("metadata capture enabled")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn set_metadata_unavailable(&self, members: BTreeSet<DeviceId>) {
+        *self
+            .metadata_unavailable
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = members;
+    }
+
+    pub fn metadata_fault_ios(&self) -> u64 {
+        self.metadata_fault_ios.load(Ordering::SeqCst)
     }
 
     pub fn with_recovery_fault(mut self, fault: RecoveryFault) -> Self {
@@ -799,6 +832,22 @@ impl StorageBackend for FaultBackend {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<()> {
+        if let Some(reads) = &self.metadata_reads {
+            reads.lock().unwrap_or_else(|p| p.into_inner()).insert((
+                device_id.clone(),
+                offset,
+                buf.len(),
+            ));
+        }
+        if self
+            .metadata_unavailable
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(device_id)
+        {
+            self.metadata_fault_ios.fetch_add(1, Ordering::SeqCst);
+            return Err(IoError::from_raw_os_error(libc::EIO).into());
+        }
         // Metadata shards live in the metadata redundancy domain even when
         // their physical extents share the payload address range.  Keeping
         // `shard_read` false applies the metadata write/bit-rot policy.

@@ -59,9 +59,9 @@ whole pool.
   unrecoverable stripe in that case is a hard failure;
 - every remaining file in the host-side oracle must exist and match its BLAKE3
   digest;
-- after the random cycles, a deterministic parity drill damages one committed
-  data shard in a backing image and requires scrub to report a repaired file
-  (`damaged_files >= 1`, `repaired_files >= 1`) without losing the file.
+- after the random cycles, a deterministic parity drill damages exactly the
+  parity budget of a committed stripe, choosing one data slot and the remaining
+  parity slots, and requires persisted repair without losing oracle data.
 
 ### Expected loss
 
@@ -304,14 +304,62 @@ Autopilot. Each shared-inode round checks its reads against legal intermediate
 states and its final bytes against all six serial orders of the three
 conflicting content mutations. The anchor hard link keeps that inode alive
 while another name is unlinked. Other files have exact independent oracles.
-It also injects simultaneous outages up to the parity budget, returns members
+It also injects simultaneous outages up to the recoverable budget across
+all reachable data and metadata layouts (including retained snapshots), returns members
 individually, and checks hard-link quota accounting, encryption conversion of the
 already reshaped pool, key rejection, L2 overwrite coherence, hot-tier
 migration on the host backend, and actual ENOSPC followed by extent reuse.
+A changing file and its three most recent read-only snapshots remain in the
+same pool across rounds; their independently generated contents and deleted
+snapshot names are verified after topology transitions and recovery.
+The high-intensity mixed campaigns use 16 compact or 12 wide rounds per pool.
+
+A separate disposable 3+2 fixture discovers actual metadata shard extents
+through the backend's metadata read hook. It corrupts observed extents on one
+data and one parity member, requires exact current and historical contents
+after cold reopen, scrubs and verifies persistent repair, and then tests
+metadata-only read errors beyond the parity budget. No allocator offset
+heuristics or whole-member outages are used for this drill. After repair,
+the same pool loses both a data and a parity member; a single joint epoch
+replaces them together, reconstructs their data and metadata, rejects stale
+physical identities, and preserves the live and snapshot oracles.
+
+Clean-pool verification also checks data extent bounds, distinct shard slots
+and members, object enumeration progress and overlaps of physical data
+placements independently of the production audit. This is a cross-check of
+the exposed placement graph, not a second implementation of the allocator.
 
 `sweep` exercises rename replacement, unlink, overwrite, cross-block range
-write, truncate, hard link, quota, xattr, exchange, punch, snapshot deletion,
-rollback, metadata growth, GC and resumable plaintext conversion. Conversion
+write, truncate, hard link, quota, xattr, exchange, punch, snapshot creation
+and deletion, rollback, GC, layout changes and resumable plaintext conversion.
+Topology sweeps additionally cover member addition, removal after
+evacuation, and physical member growth. They compare the exact old/new
+certified epoch, stripe geometry, member order, per-member usable capacity
+and historical data. The recovery candidate set includes an added member
+once its bootstrap is complete; there is no fallback that arbitrarily
+chooses an older epoch. After sync only the new state is legal. The sweep also covers the
+entire evacuation state machine and a scrub that repairs actual media damage,
+including resumable cursors, independent live and snapshot-only payloads,
+and the evacuated member's free capacity. Present and missing physical slot
+replacement are scanned through their destination writes and joint epoch
+publication. A missing-member predecessor must be readable with only the
+survivors before the test restores the original disk for final full-pool
+checks. A certified replacement must select the new physical path and reject
+a full-pool open using the old identity.
+
+Recovery-only sweeps activate the boundary counter before opening the pool.
+`recoverrepair` starts with damaged data and metadata shards on a single
+member; `recoverepoch` and `recoverepochmid` start from exact image bytes
+left by an interrupted configuration transaction at the last or middle
+observed mutation boundary. The second crash cannot change the epoch chosen
+by a clean control recovery or lose the pre-crash durable oracle. This
+enumerates the second crash at these representative starting states, not
+the Cartesian product of every first-crash and second-crash boundary.
+The replacement decorator measures destination/publication mutations while
+reading from the original claimed source; the final undecorated reopen is
+checked by the oracle rather than included in that mutation count.
+
+Conversion
 is a multi-transaction sweep: acknowledged conversions must have no plaintext
 live placements, while interrupted conversions must preserve bytes and resume. For each transaction, complete
 baseline runs measure mutating I/O calls through sync. Each trial restores the
@@ -325,10 +373,24 @@ Every recovery must match the whole old or new state, and a completed sync
 requires the new state. This enumerates observed I/O ordinals, not every
 possible internal thread schedule or physical power-loss state.
 
+The optional mixed fixture `--namespace-entries N` (128–1,000,000)
+creates a single directory in shuffled batches, validates key-based and
+ordinal pagination with exact names and inode IDs, retains a populated
+snapshot through live renames/deletions and cold reopen, and rolls back
+to an empty generation. It deletes the retained views, reclaims the
+physical space and repeats the workload in the same pool, bounding
+post-cleanup allocation relative to its empty baseline. The high-intensity
+compact/wide campaigns run 8192/4096 entries respectively in their first
+iteration. The upper argument limit is not a claim of completed
+million-entry qualification.
+
 ```sh
-cargo run --release -- mixed --work-dir /tmp/mixed --seed 356 --rounds 4
+cargo run --release -- mixed --work-dir /tmp/mixed --seed 356 --rounds 4 --namespace-entries 8192
 cargo run --release -- sweep --work-dir /tmp/sweep
 cargo run --release -- sweep --work-dir /tmp/sweep-other --operations delete,overwrite
+cargo run --release -- sweep --work-dir /tmp/sweep-topology --operations addmember,removemember,growmember
+cargo run --release -- sweep --work-dir /tmp/sweep-maintenance --operations evacuate,scrub,replacepresent,replacemissing
+cargo run --release -- sweep --work-dir /tmp/sweep-recovery --operations recoverrepair,recoverepoch,recoverepochmid
 ```
 
 The PR smoke and weekly gate use the default format. The weekly gate runs
