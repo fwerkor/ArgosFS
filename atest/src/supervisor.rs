@@ -357,6 +357,19 @@ pub fn run(config: RunConfig) -> Result<RunOutcome> {
     Ok(outcome)
 }
 
+/// Whole-file commits go through the atomic-replacement API, which is capped
+/// at 4 MiB.  Reject a larger workload up front instead of failing the first
+/// worker after it has already created its pool.
+fn validate_max_file_bytes(max_file_bytes: usize) -> Result<()> {
+    const ATOMIC_REPLACE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+    if max_file_bytes > ATOMIC_REPLACE_LIMIT_BYTES {
+        bail!(
+            "--max-file-bytes {max_file_bytes} exceeds the {ATOMIC_REPLACE_LIMIT_BYTES}-byte atomic replacement limit"
+        );
+    }
+    Ok(())
+}
+
 fn validate(config: &RunConfig) -> Result<()> {
     if config.recovery_cuts > 64 || config.recovery_eios > 64 {
         bail!("at most 64 recovery cuts and 64 recovery EIO attempts per cycle");
@@ -377,6 +390,7 @@ fn validate(config: &RunConfig) -> Result<()> {
     if config.files_per_epoch == 0 || config.max_file_bytes == 0 || config.keep_epochs == 0 {
         bail!("file count, maximum file size and retained epochs must be positive");
     }
+    validate_max_file_bytes(config.max_file_bytes)?;
     if config.parity_drill && config.m == 0 {
         bail!("parity drill requires m > 0; use --no-parity-drill for a parity-free layout");
     }
@@ -1024,6 +1038,13 @@ mod tests {
     fn zero_seed_resolves_to_a_random_seed() {
         assert_eq!(resolve_seed(42), 42);
         assert_ne!(resolve_seed(0), 0);
+    }
+
+    /// A whole-file commit cannot exceed the atomic replacement limit.
+    #[test]
+    fn max_file_bytes_stops_at_the_atomic_replacement_limit() {
+        assert!(validate_max_file_bytes(4 * 1024 * 1024).is_ok());
+        assert!(validate_max_file_bytes(4 * 1024 * 1024 + 1).is_err());
     }
 
     /// A damaged scratch file must not be reported as durable data loss. Only
