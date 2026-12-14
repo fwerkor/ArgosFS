@@ -120,6 +120,9 @@ one. The seed and artifact directory are printed at startup, and the JSON summar
 per-cycle worker and fault event logs, oracle) are retained on failure and when
 `--keep-work-dir` is set.
 
+`--max-file-bytes` is capped at 4 MiB: the workload commits whole files
+through the atomic-replacement API, which rejects a larger replacement.
+
 Useful fault-rate options are percentages: `--read-error-pct`,
 `--read-flip-pct`, `--bit-rot-pct`, `--write-error-pct`,
 `--write-eio-after-pct`, `--write-bit-rot-pct`, `--torn-write-pct`,

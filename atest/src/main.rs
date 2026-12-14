@@ -72,6 +72,8 @@ struct RunArgs {
     chunk_size: usize,
     #[arg(long, default_value_t = 4)]
     threads: usize,
+    /// Maximum committed file size. Whole-file commits use the atomic
+    /// replacement API, so this is limited to 4 MiB.
     #[arg(long, default_value_t = 64 * 1024)]
     max_file_bytes: usize,
     #[arg(long, default_value_t = 4)]
