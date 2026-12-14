@@ -11,7 +11,7 @@ or nonempty device is not permission to erase it.
 - `src/storage/raw/managed_pool.rs`: physical member identity, topology,
   health observations and pool operations.
 - `src/storage/raw/paged_metadata/`: authenticated copy-on-write tree,
-  namespace and object ownership, segmented allocator, certification,
+  namespace and object ownership, shared extent allocator, certification,
   snapshots, recovery and maintenance.
 - `src/storage/backend.rs`: storage backend and physical device I/O.
 - `src/data/`: payload compression, authenticated encryption and erasure
@@ -25,12 +25,12 @@ or nonempty device is not permission to erase it.
 Namespace and file mapping lookups traverse authenticated disk-resident
 trees; the entire inode set is not loaded when opening a pool. A transaction
 allocates and writes new pages and publishes a certified generation only
-after the required durability barriers. Recovery verifies replica evidence
+after the required durability barriers. Recovery verifies quorum evidence
 and the authenticated root before admitting subsequent mutations. Ambiguous
 publication fences writes rather than treating the previous root as proof
 that publication failed.
 
-Metadata grows through certified, append-only segment configuration.
+Metadata blocks allocate from the same per-member free extents as file data; no separate metadata expansion is required.
 Reclamation must respect reachable historical roots, ownership records and
 publication state. Snapshots share immutable mappings and payload objects;
 logical object ownership and physical placement are separate, so relocating
@@ -133,6 +133,6 @@ state, including physical member identity and failure diagnostics.
 See [Certified metadata engine](metadata-engine.md) for
 implementation details and remaining release gates.
 Production qualification includes real mounted namespace workloads,
-snapshot recovery, replica faults, degraded topology, kernel writeback,
+snapshot recovery, metadata shard faults, degraded topology, kernel writeback,
 ACLs and CapOS boot. Small local regressions do not establish the results of
 the million-inode, issue 390, long randomized or full QEMU workloads.

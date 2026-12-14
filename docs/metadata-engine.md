@@ -1,6 +1,6 @@
 # Certified metadata engine
 
-ArgosFS uses one authenticated, disk-resident segmented metadata format.
+ArgosFS uses one authenticated, disk-resident BlockTree storage format.
 Host volumes use sparse backing files; raw and loop volumes use the same
 engine directly. Older formats are rejected, not migrated. See
 [architecture](architecture.md), [raw and loop backend](raw-backend.md)
@@ -9,44 +9,39 @@ and [CLI](cli.md) for deployment and configuration.
 ## Runtime model
 
 Each view owns a namespace root and a block-mapping root. Immutable
-authenticated nodes and independent incoming-reference ledgers form the
-logical graph. Stable payload objects separate file mappings from
-physical shard placement. Snapshots and clones share immutable roots;
-writes replace affected paths. Relocation changes placement without
-changing historical object identity.
+authenticated nodes and incoming-reference ledgers form the logical graph.
+File data is represented by inline DataBlock records containing BlockPtr
+descriptors. Shared blocks use sparse reference counts; snapshots and clones
+share immutable roots and writes replace affected paths. Logical digests
+remain stable across physical relocation, evacuation and rekeying.
 
-The physical page catalog and allocation map use authenticated COW.
-Publication orders payload flush/readback, metadata body verification,
-root and quorum certificate barriers. Recovery validates certified
-evidence, and ambiguous publication fences writers. Neither current nor
-alternate recovery roots may be overwritten by a prepared transaction.
-Retirement waits for the relevant recovery and reader boundaries.
-Exhaustive audit reconstructs ownership and allocator indexes from disk.
+Data and metadata allocate from the same per-member physical DataRegion.
+BlockTree metadata nodes are copy-on-write and erasure-coded; each pointer
+records the encoding, shard locations and digests. Publication orders
+payload durability, metadata body verification, root and quorum certificate
+barriers. Recovery verifies the certified root and its authenticated tree.
+Ambiguous publication fences writers. Neither current nor alternate recovery
+roots may be overwritten by a prepared transaction. Retirement waits for the
+relevant recovery and reader boundaries. Exhaustive audit checks ownership,
+references and the exact allocator partition.
 
-Certified root election is separate from writable quorum recovery. A valid
-root certificate proves the logical generation, not that every metadata
-replica body or physical allocator is readable. Before a mutation, replicas
-that cannot prepare are rebuilt from a verified writable peer through the
-normal COW body, root and certificate barriers. Recovery validates the full
-allocator map as well as the logical graph before choosing a writable source.
-If the preserved quorum cannot be restored, the handle remains readable but
-rejects new mutations with EROFS. Previously acknowledged deferred changes
-remain visible and pending; sync returns an error rather than claiming those
-changes are durable. A fresh open retries recovery once a healthy peer is
-available, starting from the certified on-disk state.
+Certified root election and writable quorum recovery are separate. A root
+certificate proves the selected generation, not that every member is healthy.
+An ambiguous member remains a repair target; subsequent barriers reconcile
+its root and certificate or report a device-specific failure. Degraded opens
+and writes are subject to the certified layout and quorum requirements.
+Previously acknowledged deferred changes remain pending on failure; sync
+must not report them durable when certification fails.
 
-Hot records use bounded canonical binary Postcard envelopes; cold
-management records retain bounded JSON with optional compression.
-Node descriptors bind the canonical content, identity and aggregate
-bounds. Runtime caches do not replace independent device readback,
-recovery or exhaustive audit. Unpublished exclusive logical nodes can
-reuse their identifiers and unchanged outgoing references; certified or
-shared nodes cannot.
+Hot records use bounded canonical binary Postcard envelopes; cold management
+records retain bounded JSON with optional compression. Node descriptors bind
+canonical content, identity and aggregate bounds. Runtime caches do not
+replace device readback, recovery or exhaustive audit.
 
 ## Persistent format evolution
 
 The immutable member superblock and genesis catalog describe the bootstrap
-geometry; their required bits identify the one supported segmented format.
+geometry; their required bits identify the one supported BlockTree format.
 Do not add optional filesystem features to this equality check. The
 certified root instead contains independent compatible, read-only-compatible
 and incompatible bitmaps, all bound to the quorum identity. Unknown COMPAT
@@ -67,29 +62,16 @@ use a new revision rather than changing existing positional fields. Authenticate
 logical node descriptors must continue to verify against the exact original
 canonical schema bytes. A future incompatible record revision must also be
 fenced by a certified feature before writing it. This is an evolution contract,
-not a migration from the removed pre-segmented engine.
+not support for obsolete storage formats.
 
-The raw format version 2 establishes BLAKE3 as the bootstrap and default
-content algorithm. Version 1 (SHA-256 bootstrap) is deliberately not supported.
-The fixed bootstrap envelopes, radix allocator, and logical DAG descriptor
-versions retain BLAKE3; their format/domain identifiers define the algorithms.
-The COW page magic `ARGPG003` denotes BLAKE3, and an unprefixed canonical
-64-digit object or shard digest denotes BLAKE3. Future algorithms get disjoint
-page magics and digest tags. The default build contains only BLAKE3.
-
-For exercising genuine algorithm evolution, the optional build capability
-`sha256-checksums` supports the `SRGPG003` page magic and `sha256:` digest tag.
-`argosfs managed set-digest-algorithm --algorithm sha256` (with the normal
-storage selector) drains and certifies an algorithm preference under an
-exclusive lease. All current metadata members must be available. Switching
-back to `blake3` changes only the preference; capability bits remain set so
-binaries lacking the alternate decoder fail closed. Existing pages and object
-identities remain valid, including snapshot and retained-root references.
-Relocation/compaction preserves each page's algorithm and logical hash; payload
-relocation and rekey preserve each object's digest and encryption AAD. No hash
-fallback is permitted. Deduplication may miss identical objects hashed with
-different algorithms. Changing a fixed bootstrap algorithm would require a
-separate future protocol revision; selecting a new content algorithm does not.
+The raw bootstrap uses BLAKE3. BlockTree nodes use the ARGBN004
+encoding; BlockPtr records carry the checksum algorithm and raw digests.
+The optional `sha256-checksums` build capability permits SHA-256 alongside
+the default BLAKE3. The certified feature and algorithm preference fence
+binaries without the necessary decoder. The command
+`argosfs managed set-digest-algorithm --algorithm sha256` changes the
+preference under an exclusive lease, not the identity of existing blocks.
+No hash fallback is permitted.
 
 ## Deferred transactions
 
@@ -216,10 +198,10 @@ mount owner instead of attempting a conflicting exclusive open.
 The boot sequence is `scan` (which already reads the authenticated
 superblock), optional `replay-journal` and `fsck` when the scan reports the
 pool unclean, `preflight-root`, then `mount-root` with the control socket.
-On the segmented engine a clean scan makes replay a no-op that reports
+On BlockTree a clean scan makes replay a no-op that reports
 `metadata_source: "certified-root"` and fsck a certified-graph audit. The
 `--deferred-commit-*` tuning options no longer exist. Writable FUSE mounts
-use automatic durability negotiation (see below). `reshape` is gone; membership changes use `managed reconfigure`
+use automatic durability negotiation (see below). Membership changes use `managed reconfigure`
 after `drain-device`.
 
 The whole sequence is exercised by an integration test that formats a loop
@@ -231,8 +213,8 @@ complete QEMU boot and power-loss qualification remains a release gate.
 ## Production Prometheus monitoring
 
 Both root and ordinary certified FUSE mounts accept `--metrics-listen` and
-serve authenticated transaction, encryption, data capacity and backed metadata
-free-page counters from the mounted engine. `/metrics` and `/commit-metrics`
+serve authenticated transaction, encryption, data capacity and shared allocation
+counters from the mounted engine. `/metrics` and `/commit-metrics`
 are bounded and require no namespace scan or competing device lease. The
 explicit `/metrics/full` endpoint adds the exhaustive tier accounting; it can
 block writers while it runs and should not be a routine scrape target. The
@@ -299,7 +281,7 @@ behaves identically to a pool selector JSON file for these commands.
 
 `fsck`, `scrub`, `rebalance`, and `reshape` accept the pool selector as
 a positional operand. Scrub resumes the persistent object cursor, covers
-historical objects, reserves metadata headroom and reports uncorrected
+historical objects and reports uncorrected
 objects as failure. Rebalance uses bounded object pages and preserves
 snapshot references. The certified rebalance member selector skips objects
 already present on that member; legacy path/inode/shard filters are rejected.
@@ -364,38 +346,21 @@ File capabilities are validated before storing, only root may set them through
 FUSE, and write/truncate/hole punching/ownership changes clear them in the
 same transaction as the change.
 
-## Reclaiming unused metadata segments
+## Shared allocation and reclamation
 
-`argosfs managed reclaim-metadata` and mounted control reclaim remove whole
-unreferenced logical suffixes, even when physically interleaved with live
-metadata. The data allocator tracks sorted, disjoint intervals and coalesces
-adjacent spans; the certified epoch independently verifies exact physical
-partition coverage across data, both metadata banks and allocator maps. The
-authenticated radix allocator locates the highest referenced page in both
-retained roots without a full scan. A durable intent precedes an epoch
-publication. The allocator's data free index is enlarged only after the new
-mapping is certified. A full-pool reopen completes a certified pending intent
-before returning a writer. A degraded reopen never releases that space.
-The operation retains at least 512 pages of metadata headroom. It can trim
-all appended spare-bank segments, or release the entire secondary spare bank
-when the genesis bank is active. The new free index receives only the set
-difference between old and new data spans, so merging a reclaimed island into
-the primary span cannot free previously allocated data again. Foreground
-metadata growth still reserves from the primary contiguous free tail.
+All pools use the unified BlockTree engine
+(`REQUIRED_FEATURE_MANAGED_BLOCK_TREE`). Data and bulk metadata share
+the per-member DataRegion (REGION and FREE records), with a fixed 256 KiB
+replicated root ring outside it (two 64 KiB root slots and two 4 KiB quorum
+certificate slots). No separate metadata extension or compaction is needed.
 
-## Unified BlockTree shared-allocator metadata
-
-All freshly formatted managed pools use the unified ZFS-style `BlockTree`
-storage engine (identified by `REQUIRED_FEATURE_MANAGED_BLOCK_TREE`). Both
-bulk metadata blocks and file data blocks share the same per-member physical
-`DataRegion` (`REGION` domain 8 and `FREE` domain 9), checksums, compression,
-encryption, scrub, rebuild, snapshot, and deferred-reclamation paths.
-
-Only a fixed 256 KiB replicated root ring per member (two 64 KiB root slots
-and two 4 KiB quorum certificate slots) is reserved outside the shared
-`DataRegion`. There is no separate fixed metadata arena, no radix allocation
-map, no virtual metadata bank translation, and no manual metadata extension
-or compaction required.
+The allocator coalesces adjacent free extents. Retired data and metadata
+remain protected until the retained-root and reader barriers permit reuse.
+Normal commits reclaim eligible extents; background maintenance drains
+retirement work after deletes. `managed collect` drains the backlog.
+`managed reclaim-metadata` and its mounted equivalent require a complete
+pool, advance the recovery-root barrier and collect eligible retired blocks
+from the shared allocator. Audit checks exact physical extent coverage.
 
 ## Managed joint-quorum topology changes
 
@@ -424,33 +389,20 @@ placements, then waits for retirement GC. Removing a still-owned device
 is rejected. The CLI supports single or combined changes, but requires all
 old members accessible. Recovery when both a vote and its certificate are
 damaged without matching evidence, retrying a partially initialized
-blank-device addition, and dynamic metadata segment allocation remain
+blank-device addition remain
 release gates. Obsolete format feature sets are rejected.
 
 ### Slot-preserving replacement
 
-A single card of the same usable geometry can be replaced without a
-topology change. `managed replace-device` keeps `k`, `m`, the logical disk
-ID, every metadata arena offset and length, and the object graph unchanged.
-It assigns a new device UUID, rebuilds that slot's data shards and complete
-metadata replica on the blank device, and publishes one joint epoch. The
-old UUID remains fenced by the predecessor record. Surviving members are
-not re-staged, evacuated or moved into a `k+1` layout.
-
-A present source shard is copied and verified; an unreadable or checksum-
-failing shard is reconstructed from parity instead. Metadata is rebuilt
-from the old replica when it is current, or from a verified peer if the old
-device cannot supply a complete logical tree. The new member's allocator map
-is rebuilt from the logical DAG rather than copied from another member,
-whose pages are bound to a different disk ID. A replacement that requires
-different capacities, `k`/`m`, or a new metadata bank is an explicit reshape,
-not this fast path.
-
-`managed replace-missing` uses the same slot-preserving primitive when the
-replacement device matches the missing slot. The old configuration must
-still have a metadata majority and every referenced shard must be
-reconstructable; surviving members keep their existing banks. Mounted
-administration continues to use the staged protocol for compatibility.
+A single member of the same usable geometry can be replaced without
+changing the active stripe width. `managed replace-device` preserves
+the logical disk ID, rebuilds that slot's data and metadata shards on
+the blank member, assigns a new physical UUID and publishes a joint epoch.
+A readable shard is copied and verified; damaged or absent shards are
+reconstructed from surviving redundancy. Existing layouts and logical
+view digests are preserved, and surviving members are not evacuated.
+`managed replace-missing` uses the same slot-preserving principle with a
+surviving metadata majority and reconstructable referenced blocks.
 
 A damaged configuration vote is excluded from election. With an
 independently selected quorum and all current devices present, a full
@@ -471,7 +423,7 @@ a missing member before scanning and point at `replace-missing`. A plain
 --replacement PATH` replaces exactly one missing member with a blank
 device of the same aligned capacity while all surviving members are
 exclusively leased. The old configuration must still have a majority.
-The physical ownership index finds each current placement, including
+Top-down BlockPtr traversal finds current placements, including
 historical-only objects. Native RS reconstructs exact encoded shard bytes,
 checks every recovered shard against its authenticated checksum, writes
 the missing slot and reads it back after flush. Encrypted objects do
@@ -481,9 +433,8 @@ they are released only after the ordinary retained-root GC barrier.
 
 A new device UUID replaces the missing physical identity while retaining
 the logical disk ID and geometry. When the replacement fits the missing
-slot, the offline command preserves every existing arena and rebuilds only
-that slot's metadata replica from a verified peer; surviving members are
-not re-staged. The joint epoch is then certified by the surviving old
+slot, the offline command rebuilds only that slot's data and metadata shards from verified surviving
+shards; surviving members are not re-staged. The joint epoch is then certified by the surviving old
 voters and all new voters. The failed identity does not count as a vote.
 A returned old disk is not a current member; supplying both physical
 devices for the same logical ID is rejected explicitly. The predecessor
@@ -493,8 +444,7 @@ advanced before finishing publication. No current data is overwritten on
 surviving devices.
 
 The operation needs enough redundancy to reconstruct every live or
-historical current placement, and sufficient contiguous free metadata
-reserve (or an existing alternate arena). A failed reconstruction
+historical current placement, and sufficient free space for the certified update. A failed reconstruction
 never publishes the new configuration. A partially written replacement
 device is not automatically reused after failure; the operator must
 provide fresh blank devices. `replace-members --member ID=PATH --member ID=PATH` replaces all missing slots in a single joint epoch, using only the surviving original devices as data sources. Every missing slot must have a new blank same-capacity device, the survivors must retain an old metadata majority, and every referenced object must be reconstructable. The rebuild count counts recovered shard placements (a multi-member object can be counted more than once).
@@ -527,8 +477,7 @@ Control sockets require an owner-only directory, a 0600 socket, bounded
 frames and Linux same-UID peer credentials. They are opt-in and never
 listen on a network. Use device/image paths outside the managed mount.
 
-This is mounted, quiesced reconfiguration, not nonblocking incremental
-metadata segmentation. Large pool transfers can stall foreground I/O.
+Mounted topology operations quiesce foreground requests during certification.
 A real FUSE test holds an open handle across growth, member addition,
 evacuation and removal, then writes and audits a reopened pool.
 
@@ -619,18 +568,18 @@ against a malicious disk writer.
 
 The managed engine has an explicit degraded open mode. The replicated
 region catalog retains geometry and usage counters for absent members,
-while present members are validated against their physical arenas.
+while present members are validated against their physical geometry.
 Metadata commits still require the configured majority. Native RS reads
 can reconstruct missing shards, and a write or relocation must explicitly
 select available current-root members (no implicit redundancy downgrade).
 Physical retirement GC continues to require every configured member and
 the retained-root barrier; logical GC can proceed without freeing those
 extents. The local exclusive-loop open accepts a subset of images but
-requires the complete configured arena set. It is not a raw-device or
+requires the certified member geometry. It is not a raw-device or
 cross-host fencing protocol.
 
-Scrub traverses the ordered stable object table, including historical-only
-objects, rather than the live namespace. Each bounded page checks the
+Scrub traverses data and metadata block trees, including historical-only
+objects, rather than only the live namespace. Each bounded page checks the
 encoding and shard/content digests and optionally re-encodes recoverable
 damage into an explicit layout. Persistent scrub state records a finite
 allocation high-water mark, cursor, counters and last error. Reopen
@@ -640,7 +589,7 @@ be checked again; counters describe completed cursor pages, not attempts.
 Budgets bound object records, not elapsed time or bytes per second.
 
 Directed evacuation persists an allocation exclusion before scanning the
-target member's reverse placement index. Current placements are migrated
+block trees for placements on the target member. Current placements are migrated
 by object ID, retired revisions are skipped, and the cursor survives
 reopen. Completion requires the target to have no remaining current or
 retired data owners. Allocation exclusion remains until explicitly

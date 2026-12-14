@@ -108,7 +108,7 @@ fn managed_cli_rejects_legacy_flags_and_formats_block_tree() {
         .map(|path| path.to_str().unwrap())
         .collect::<Vec<_>>()
         .join(",");
-    for flag in ["--ec-metadata", "--arena-size=64MiB"] {
+    for flag in ["--ec-metadata", "--arena-size=64MiB", "--block-tree"] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_argosfs"))
             .args([
                 "managed",
@@ -519,7 +519,7 @@ fn managed_large_actual_namespace_cold_open_and_snapshot() {
 }
 
 #[test]
-fn production_cli_formats_imports_exports_and_preflights_segmented_pool() {
+fn production_cli_formats_imports_exports_and_preflights_managed_pool() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("pool.img");
@@ -1099,7 +1099,7 @@ fn host_volume_formats_and_round_trips_through_the_certified_engine() {
         out.stdout
     };
     let root_arg = root.to_str().unwrap();
-    // A host volume is formatted by the same segmented engine as a block pool.
+    // A host volume is formatted by the same BlockTree engine as a block pool.
     let formatted = run(&["mkfs", root_arg, "--disks", "2", "--k", "2", "--m", "0"]);
     let parsed: serde_json::Value = serde_json::from_slice(&formatted).unwrap();
     assert_eq!(parsed["backend"], "host");

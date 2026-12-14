@@ -24,7 +24,7 @@ fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn segmented_cat(binary: &str, volume: &std::path::Path, path: &str) -> Vec<u8> {
+fn managed_cat(binary: &str, volume: &std::path::Path, path: &str) -> Vec<u8> {
     let out = Command::new(binary)
         .arg("cat")
         .arg(volume)
@@ -39,7 +39,7 @@ fn segmented_cat(binary: &str, volume: &std::path::Path, path: &str) -> Vec<u8> 
     out.stdout
 }
 
-fn segmented_host_volume(volume: &std::path::Path, binary: &str) {
+fn managed_host_volume(volume: &std::path::Path, binary: &str) {
     let status = Command::new(binary)
         .arg("mkfs")
         .arg(volume)
@@ -236,7 +236,7 @@ fn export_tree_replaces_existing_leaf_symlink_without_following_it() {
     let outside = tmp.path().join("outside.txt");
     let binary = argosfs_binary();
 
-    segmented_host_volume(&volume, &binary);
+    managed_host_volume(&volume, &binary);
     let local = tmp.path().join("file.txt");
     fs::write(&local, b"inside export").unwrap();
     assert!(Command::new(&binary)
@@ -296,7 +296,7 @@ fn import_tree_creates_nested_destination_directories() {
     let source = tmp.path().join("source");
     let binary = argosfs_binary();
 
-    segmented_host_volume(&volume, &binary);
+    managed_host_volume(&volume, &binary);
     fs::create_dir_all(&source).unwrap();
     fs::write(source.join("file.txt"), b"nested import").unwrap();
 
@@ -309,7 +309,7 @@ fn import_tree_creates_nested_destination_directories() {
         .unwrap();
     assert!(status.success());
     assert_eq!(
-        segmented_cat(&binary, &volume, "/nested/dest/file.txt"),
+        managed_cat(&binary, &volume, "/nested/dest/file.txt"),
         b"nested import"
     );
 }
@@ -321,7 +321,7 @@ fn import_tree_rejects_dotdot_destination_without_side_effects() {
     let source = tmp.path().join("source");
     let binary = argosfs_binary();
 
-    segmented_host_volume(&volume, &binary);
+    managed_host_volume(&volume, &binary);
     fs::create_dir_all(&source).unwrap();
     fs::write(source.join("file.txt"), b"clean import").unwrap();
 
@@ -356,7 +356,7 @@ fn import_tree_rejects_dotdot_destination_without_side_effects() {
         .unwrap()
         .success());
     assert_eq!(
-        segmented_cat(&binary, &volume, "/clean/dest/file.txt"),
+        managed_cat(&binary, &volume, "/clean/dest/file.txt"),
         b"clean import"
     );
 }
@@ -368,7 +368,7 @@ fn host_metadata_is_private_and_reopen_hardens_permissions() {
     let volume = dir.path().join("volume");
     fs::create_dir(&volume).unwrap();
     let binary = argosfs_binary();
-    segmented_host_volume(&volume, &binary);
+    managed_host_volume(&volume, &binary);
     let system = volume.join(".argosfs");
     let members = system.join("host");
     let image = members.join("disk-0000.img");
@@ -390,10 +390,7 @@ fn host_metadata_is_private_and_reopen_hardens_permissions() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
     fs::set_permissions(&image, fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(
-        segmented_cat(&binary, &volume, "/file"),
-        b"private contents"
-    );
+    assert_eq!(managed_cat(&binary, &volume, "/file"), b"private contents");
     assert_eq!(mode(&system), 0o700);
     assert_eq!(mode(&members), 0o700);
     assert_eq!(mode(&image), 0o600);

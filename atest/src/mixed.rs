@@ -1,7 +1,7 @@
 //! Concurrent foreground transactions and storage-management operations.
 //! Each round has a finite legal-state oracle, even when the order of
 //! conflicting writes is nondeterministic.
-use crate::certified::{self, verify_clean, MetadataFormat};
+use crate::certified::{self, verify_clean};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats};
 use crate::geometry::{Geometry, GeometryMode};
 use anyhow::{ensure, Result};
@@ -299,7 +299,7 @@ fn mixed_pool(
     dir: &Path,
     seed: u64,
     rounds: usize,
-    format: MetadataFormat,
+
     geometry: &Geometry,
     heterogeneous: bool,
 ) -> Result<()> {
@@ -309,8 +309,7 @@ fn mixed_pool(
         .collect();
     let cfg = config(geometry.k, geometry.m);
     let runtime = certified::Runtime::from_config(&cfg);
-    let mut fs =
-        certified::create_sized(&images, cfg, &geometry.image_sizes, "atest-mixed", format)?;
+    let mut fs = certified::create_sized(&images, cfg, &geometry.image_sizes, "atest-mixed")?;
     runtime.apply(&fs, dir)?;
     let sentinel = bytes(seed, 96 * 1024);
     fs.write_file("/sentinel", &sentinel, 0o644)?;
@@ -472,10 +471,10 @@ fn mixed_pool(
     Ok(())
 }
 
-fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
+fn tiering(dir: &Path, seed: u64) -> Result<()> {
     let paths =
         argosfs::storage::raw::managed_pool::host_member_paths(dir, 3, 2 * 1024 * 1024 * 1024)?;
-    let fs = format.format(BackendKind::Host, &paths, 2, 1, "atest-tiering", 65536)?;
+    let fs = certified::format_pool(BackendKind::Host, &paths, 2, 1, "atest-tiering", 65536)?;
     let runtime = certified::Runtime {
         cache_bytes: 2 * 1024 * 1024,
         deferred_metadata: false,
@@ -539,7 +538,7 @@ fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     Ok(())
 }
 
-fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> Result<()> {
+fn full(dir: &Path, seed: u64, heterogeneous: bool) -> Result<()> {
     fs::create_dir(dir)?;
     let images: Vec<_> = (0..2).map(|i| dir.join(format!("disk{i}.img"))).collect();
     let mut cfg = config(1, 1);
@@ -551,7 +550,7 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> R
     } else {
         [32 * 1024 * 1024; 2]
     };
-    let fs = certified::create_sized(&images, cfg, &sizes, "atest-mixed", format)?;
+    let fs = certified::create_sized(&images, cfg, &sizes, "atest-mixed")?;
     runtime.apply(&fs, dir)?;
     let payload = bytes(seed, 1024 * 1024);
     let mut count = 0;
@@ -628,13 +627,7 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> R
     Ok(())
 }
 
-pub fn run(
-    dir: &Path,
-    seed: u64,
-    rounds: usize,
-    format: MetadataFormat,
-    mode: Option<GeometryMode>,
-) -> Result<()> {
+pub fn run(dir: &Path, seed: u64, rounds: usize, mode: Option<GeometryMode>) -> Result<()> {
     ensure!(rounds > 0 && rounds <= 32, "rounds must be in 1..=32");
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -646,16 +639,9 @@ pub fn run(
         dir.join("geometry.json"),
         serde_json::to_vec_pretty(&geometry)?,
     )?;
-    mixed_pool(
-        &dir.join("mixed"),
-        seed,
-        rounds,
-        format,
-        &geometry,
-        mode.is_some(),
-    )?;
-    tiering(&dir.join("tiers"), seed, format)?;
-    full(&dir.join("full"), seed, format, mode.is_some())?;
+    mixed_pool(&dir.join("mixed"), seed, rounds, &geometry, mode.is_some())?;
+    tiering(&dir.join("tiers"), seed)?;
+    full(&dir.join("full"), seed, mode.is_some())?;
     println!("atest mixed: {rounds} rounds, seed={seed}");
     Ok(())
 }

@@ -610,7 +610,6 @@ fn block_tree_cli_mkfs_snapshot_scrub_audit() {
         "2",
         "--parity-shards",
         "1",
-        "--block-tree",
     ]);
     assert!(out.contains(r#""format":"block-tree""#));
     run(&["managed", "snapshot", "--images", &joined, "s1"]);

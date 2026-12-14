@@ -1,6 +1,6 @@
 # Raw and loop block backend
 
-ArgosFS uses the same certified segmented engine for raw devices, loop
+ArgosFS uses the same certified BlockTree engine for raw devices, loop
 images and host-directory volumes. Raw pools store data directly on
 devices; loop pools provide the same semantics over image files. Host
 pools use sparse member files under `ROOT/.argosfs/host/`. No underlying
@@ -9,19 +9,16 @@ filesystem is created inside the raw/loop member.
 ## Format and capacity
 
 Member identity, required features, block size and topology are bound
-to the certified configuration. Metadata uses independently allocated
-authenticated COW pages in segmented storage; the allocator accounts
-for metadata, retained recovery roots and payload extents. Segment
-growth and reclamation are certified transactions, not changes to a
-fixed checkpoint region. Unknown or obsolete formats are rejected.
-Initial metadata backing on members of at least 128 MiB is capacity / 64,
-bounded to 8 MiB–1 GiB, with additional space for the full-address allocation
-map when needed. This leaves small members room for a disjoint staging bank;
-metadata can grow later through certified segments.
+to the certified configuration. Data and bulk metadata share the same
+per-member physical DataRegion and extent allocator. Each authenticated
+copy-on-write tree block carries a self-describing BlockPtr with its
+shard layout and checksums. A fixed 256 KiB root ring per member stores
+replicated root and quorum certificate records. Retired extents return
+to the shared allocator after the recovery-root barrier; metadata grows
+as needed without reserved banks or a separate extension operation.
 Formatting must never implicitly overwrite a recognized or nonempty
-device. Raw format version 2 uses BLAKE3 and cannot open SHA-256 version 1
-pools. Back up files using the old software and restore into a newly formatted
-pool if data from the old format must be retained.
+device. Obsolete formats are rejected; back up files using the software
+that created the pool before reformatting.
 
 The logical block size is selected at format time (default 64 KiB).
 Physical member growth is supported through the certified topology
