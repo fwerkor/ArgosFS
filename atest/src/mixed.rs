@@ -1,7 +1,7 @@
 //! Concurrent foreground transactions and storage-management operations.
 //! Each round has a finite legal-state oracle, even when the order of
 //! conflicting writes is nondeterministic.
-use crate::certified::{self, verify_clean, MetadataFormat};
+use crate::certified::{self, verify_clean};
 use crate::fault::{FaultBackend, FaultConfig, FaultStats};
 use crate::geometry::{Geometry, GeometryMode};
 use anyhow::{ensure, Context, Result};
@@ -301,7 +301,6 @@ fn mixed_pool(
     dir: &Path,
     seed: u64,
     rounds: usize,
-    format: MetadataFormat,
     geometry: &Geometry,
     heterogeneous: bool,
 ) -> Result<()> {
@@ -311,8 +310,7 @@ fn mixed_pool(
         .collect();
     let cfg = config(geometry.k, geometry.m);
     let runtime = certified::Runtime::from_config(&cfg);
-    let mut fs =
-        certified::create_sized(&images, cfg, &geometry.image_sizes, "atest-mixed", format)?;
+    let mut fs = certified::create_sized(&images, cfg, &geometry.image_sizes, "atest-mixed")?;
     runtime.apply(&fs, dir)?;
     let sentinel = bytes(seed, 96 * 1024);
     fs.write_file("/sentinel", &sentinel, 0o644)?;
@@ -540,13 +538,7 @@ fn metadata_budget(dir: &Path, seed: u64) -> Result<()> {
         .collect();
     let mut cfg = config(K, M);
     cfg.l2_cache_bytes = 0;
-    let fs = certified::create(
-        &images,
-        cfg,
-        64 * 1024 * 1024,
-        "atest-meta-budget",
-        MetadataFormat::BlockTree,
-    )?;
+    let fs = certified::create(&images, cfg, 64 * 1024 * 1024, "atest-meta-budget")?;
     let expected: Vec<_> = (0..20)
         .map(|i| bytes(seed.wrapping_add(i), 33000 + i as usize * 137))
         .collect();
@@ -749,10 +741,10 @@ fn metadata_budget(dir: &Path, seed: u64) -> Result<()> {
     Ok(())
 }
 
-fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
+fn tiering(dir: &Path, seed: u64) -> Result<()> {
     let paths =
         argosfs::storage::raw::managed_pool::host_member_paths(dir, 3, 2 * 1024 * 1024 * 1024)?;
-    let fs = format.format(BackendKind::Host, &paths, 2, 1, "atest-tiering", 65536)?;
+    let fs = certified::format_pool(BackendKind::Host, &paths, 2, 1, "atest-tiering", 65536)?;
     let runtime = certified::Runtime {
         cache_bytes: 2 * 1024 * 1024,
         deferred_metadata: false,
@@ -816,7 +808,7 @@ fn tiering(dir: &Path, seed: u64, format: MetadataFormat) -> Result<()> {
     Ok(())
 }
 
-fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> Result<()> {
+fn full(dir: &Path, seed: u64, heterogeneous: bool) -> Result<()> {
     fs::create_dir(dir)?;
     let images: Vec<_> = (0..2).map(|i| dir.join(format!("disk{i}.img"))).collect();
     let mut cfg = config(1, 1);
@@ -828,7 +820,7 @@ fn full(dir: &Path, seed: u64, format: MetadataFormat, heterogeneous: bool) -> R
     } else {
         [32 * 1024 * 1024; 2]
     };
-    let fs = certified::create_sized(&images, cfg, &sizes, "atest-mixed", format)?;
+    let fs = certified::create_sized(&images, cfg, &sizes, "atest-mixed")?;
     runtime.apply(&fs, dir)?;
     let payload = bytes(seed, 1024 * 1024);
     let mut count = 0;
@@ -961,13 +953,7 @@ fn large_namespace(dir: &Path, seed: u64, count: usize) -> Result<()> {
     let mut cfg = config(2, 1);
     cfg.l2_cache_bytes = 0;
     let size = (count as u64 * 16384).max(128 * 1024 * 1024);
-    let mut fs = certified::create(
-        &images,
-        cfg,
-        size,
-        "atest-large-namespace",
-        MetadataFormat::BlockTree,
-    )?;
+    let mut fs = certified::create(&images, cfg, size, "atest-large-namespace")?;
     let allocated = |fs: &Volume| -> Result<BTreeMap<String, u64>> {
         Ok(fs.inspect(|p| {
             Ok(p.fs
@@ -1089,7 +1075,6 @@ pub fn run(
     dir: &Path,
     seed: u64,
     rounds: usize,
-    format: MetadataFormat,
     mode: Option<GeometryMode>,
     namespace_entries: usize,
 ) -> Result<()> {
@@ -1108,17 +1093,10 @@ pub fn run(
         dir.join("geometry.json"),
         serde_json::to_vec_pretty(&geometry)?,
     )?;
-    mixed_pool(
-        &dir.join("mixed"),
-        seed,
-        rounds,
-        format,
-        &geometry,
-        mode.is_some(),
-    )?;
+    mixed_pool(&dir.join("mixed"), seed, rounds, &geometry, mode.is_some())?;
     metadata_budget(&dir.join("metadata-budget"), seed)?;
-    tiering(&dir.join("tiers"), seed, format)?;
-    full(&dir.join("full"), seed, format, mode.is_some())?;
+    tiering(&dir.join("tiers"), seed)?;
+    full(&dir.join("full"), seed, mode.is_some())?;
     if namespace_entries > 0 {
         large_namespace(&dir.join("namespace"), seed, namespace_entries)?;
     }

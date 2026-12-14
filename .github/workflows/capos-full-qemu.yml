@@ -384,6 +384,17 @@ jobs:
           ARGOSFS_QEMU_STRESS_SECONDS: ${{ matrix.stress_seconds }}
         run: ${{ matrix.script }}
 
+      - name: Remove QEMU runtime endpoints from artifacts
+        if: always()
+        env:
+          ARGOSFS_TEST_ARTIFACTS: ${{ runner.temp }}/qemu-test-${{ matrix.arch }}-${{ matrix.suite }}
+        run: |
+          # A hard-killed QEMU can leave its monitor socket behind. ZIP artifacts
+          # cannot contain sockets or named pipes; keep all diagnostic files.
+          if [ -d "$ARGOSFS_TEST_ARTIFACTS" ]; then
+            find "$ARGOSFS_TEST_ARTIFACTS" \( -type s -o -type p \) -print -delete
+          fi
+
       - name: Upload QEMU test artifacts
         if: always()
         uses: actions/upload-artifact@v7

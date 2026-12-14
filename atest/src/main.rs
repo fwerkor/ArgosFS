@@ -1,5 +1,4 @@
 use anyhow::{bail, Context, Result};
-use argosfs_atest::certified::MetadataFormat;
 use argosfs_atest::fault::FaultConfig;
 use argosfs_atest::geometry::{Geometry, GeometryMode};
 use argosfs_atest::supervisor::{resolve_seed, run, RunConfig};
@@ -41,9 +40,6 @@ enum Command {
 
 #[derive(Parser)]
 struct RunArgs {
-    /// Metadata format of the test pool.
-    #[arg(long, value_enum, default_value = "block-tree")]
-    metadata_format: MetadataFormat,
     /// New directory for images, logs, and the oracle (must not exist). Removed on success unless --keep-work-dir.
     #[arg(long)]
     work_dir: Option<PathBuf>,
@@ -160,14 +156,6 @@ struct RunArgs {
 
 #[derive(Parser)]
 struct ModelArgs {
-    /// Stored in the trace; replay uses the recorded format.
-    #[arg(
-        long,
-        value_enum,
-        default_value = "block-tree",
-        conflicts_with = "replay"
-    )]
-    metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
     /// 64-bit seed. Zero chooses a random seed.
@@ -202,8 +190,6 @@ struct ModelArgs {
 
 #[derive(Parser)]
 struct MixedArgs {
-    #[arg(long, value_enum, default_value = "block-tree")]
-    metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
     /// 64-bit seed. Zero chooses a random seed.
@@ -221,8 +207,6 @@ struct MixedArgs {
 
 #[derive(Parser)]
 struct SweepArgs {
-    #[arg(long, value_enum, default_value = "block-tree")]
-    metadata_format: MetadataFormat,
     #[arg(long)]
     work_dir: PathBuf,
     #[arg(long, default_value_t = 512)]
@@ -259,7 +243,6 @@ fn dispatch() -> Result<()> {
                 &args.work_dir,
                 seed,
                 args.rounds,
-                args.metadata_format,
                 args.geometry,
                 args.namespace_entries,
             )
@@ -279,12 +262,7 @@ fn dispatch() -> Result<()> {
                     })
                     .collect::<Result<Vec<_>>>()?
             };
-            argosfs_atest::atomic::sweep(
-                &args.work_dir,
-                args.max_boundaries,
-                &ops,
-                args.metadata_format,
-            )
+            argosfs_atest::atomic::sweep(&args.work_dir, args.max_boundaries, &ops)
         }
         Command::Model(args) => {
             let trace = if let Some(path) = args.replay {
@@ -295,7 +273,7 @@ fn dispatch() -> Result<()> {
                 let mut trace =
                     argosfs_atest::model::Trace::generate(seed, args.operations, args.topology);
                 trace.topology_faults = args.topology_faults;
-                trace.metadata_format = args.metadata_format;
+
                 trace.geometry = args.geometry.map(|mode| Geometry::generate(seed, mode));
                 if let Some(profile) = args.profile {
                     let mut trace = trace.with_profile(profile, args.topology);
@@ -398,7 +376,6 @@ fn run_config(args: RunArgs) -> Result<RunConfig> {
         profile.configure(&mut geometry);
     }
     Ok(RunConfig {
-        metadata_format: args.metadata_format,
         work_dir: args.work_dir,
         keep_work_dir: args.keep_work_dir,
         cycles: args.cycles,

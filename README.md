@@ -11,7 +11,7 @@ frontend. It now has three storage backends:
 - `LoopBlockBackend` for unprivileged raw-layout testing over fixed-size image
   files.
 - `RawBlockBackend` for real block devices and partitions using ArgosFS
-  certified configuration, segmented metadata, allocator state and payload
+  certified configuration, BlockTree metadata, allocator state and payload
   extents directly on the device.
 
 HostFsBackend is not the recommended CapOS rootfs backend. CapOS rootfs support
@@ -94,7 +94,7 @@ reuse. The data plane uses mature crates rather than hand-rolled primitives:
 - Transparent per-stripe compression with `zstd`, `lz4`, or `none`.
 - Built-in Prometheus exporter at `/metrics`.
 - Disk-resident authenticated metadata with certified copy-on-write roots,
-  segmented allocation, stable object ownership and shared snapshots.
+  shared block allocation, stable object ownership and shared snapshots.
 - Bounded deferred metadata worksets, grouped writes and creates,
   data-before-certificate ordering, explicit durability barriers and
   crash-safe extent reclamation.

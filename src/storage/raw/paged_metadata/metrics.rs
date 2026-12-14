@@ -1,4 +1,4 @@
-//! Lock-free mounted-volume counters for the certified v3 engine.
+//! Lock-free mounted-volume counters for the certified BlockTree engine.
 //!
 //! These counters are intentionally process-local and reset when a handle is
 //! opened. They do not persist samples, take metadata locks, or change write

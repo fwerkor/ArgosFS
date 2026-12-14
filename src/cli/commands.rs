@@ -468,7 +468,7 @@ pub(super) enum Command {
     },
     #[command(about = "Replay and synchronize a loop/raw pool journal")]
     ReplayJournal {
-        /// Pool selector JSON file or a segmented host volume directory.
+        /// Pool selector JSON file or a managed host volume directory.
         root: Option<PathBuf>,
         #[command(flatten)]
         storage: PoolArgs,

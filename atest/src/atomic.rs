@@ -1280,12 +1280,7 @@ fn restore_images(active: &Path, images: &[PathBuf], originals: &[PathBuf]) -> R
 
 /// Each trial restores the same synchronized image fixture, avoiding state
 /// left by earlier cuts and irrelevant changes in serialized metadata layout.
-pub fn sweep(
-    dir: &Path,
-    max_boundaries: u64,
-    operations: &[Mutation],
-    format: certified::MetadataFormat,
-) -> Result<()> {
+pub fn sweep(dir: &Path, max_boundaries: u64, operations: &[Mutation]) -> Result<()> {
     use argosfs::types::{Compression, VolumeConfig};
     fs::create_dir(dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -1313,7 +1308,7 @@ pub fn sweep(
             l2_cache_bytes: 0,
             ..VolumeConfig::default()
         };
-        let fs = certified::create(&images, config, 128 * 1024 * 1024, "atest-sweep", format)?;
+        let fs = certified::create(&images, config, 128 * 1024 * 1024, "atest-sweep")?;
         let mut prepared = prepare(fs, operation)?;
         if matches!(operation, Mutation::GrowMember) {
             let file = fs::OpenOptions::new().write(true).open(&images[0])?;

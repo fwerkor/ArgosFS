@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -104,41 +105,57 @@ def free_tcp_port() -> int:
 def capture_prometheus(binary: Path, volume: Path, metrics: Path, env: dict[str, str]) -> dict:
     port = free_tcp_port()
     listen = f"127.0.0.1:{port}"
-    proc = subprocess.Popen(
-        [str(binary), "prometheus", str(volume), "--listen", listen],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env={**os.environ, **env},
-    )
+    cmd = [str(binary), "prometheus", str(volume), "--listen", listen]
+    log_path = metrics / "prometheus-exporter.log"
     started = time.perf_counter()
-    try:
-        body = ""
-        for _ in range(30):
-            try:
-                with urllib.request.urlopen(f"http://{listen}/metrics", timeout=1) as response:
-                    body = response.read().decode("utf-8")
-                break
-            except Exception:
-                if proc.poll() is not None:
-                    raise RuntimeError("Prometheus exporter exited before serving metrics")
-                time.sleep(0.1)
-        if not body:
-            raise RuntimeError("Prometheus exporter did not answer before timeout")
-        path = metrics / "prometheus.txt"
-        path.write_text(body, encoding="utf-8")
-        return {
-            "cmd": [str(binary), "prometheus", str(volume), "--listen", listen],
-            "elapsed_sec": time.perf_counter() - started,
-            "output": str(path),
-            "bytes": len(body.encode("utf-8")),
-        }
-    finally:
-        proc.terminate()
+    deadline = started + 30
+    with log_path.open("w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env={**os.environ, **env},
+        )
         try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            # Opening an encrypted pool may take several seconds on CI.
+            # Retry only while the listener is not ready. Once connected, give
+            # the scrape the remaining budget rather than abandoning it after
+            # one second and queuing competing requests on the volume lock.
+            while True:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Prometheus exporter exited ({proc.returncode}); see {log_path}")
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise RuntimeError(f"Prometheus exporter did not start before timeout; see {log_path}")
+                try:
+                    with urllib.request.urlopen(f"http://{listen}/metrics", timeout=remaining) as response:
+                        body = response.read().decode("utf-8")
+                    break
+                except urllib.error.URLError as exc:
+                    if not isinstance(exc.reason, ConnectionRefusedError):
+                        raise RuntimeError(f"Prometheus scrape failed: {exc}; see {log_path}") from exc
+                    time.sleep(min(0.1, remaining))
+                except TimeoutError as exc:
+                    raise RuntimeError(f"Prometheus scrape timed out; see {log_path}") from exc
+            if not body or not any(line.startswith("argosfs_txid ") for line in body.splitlines()):
+                raise RuntimeError(f"Prometheus exporter returned no ArgosFS transaction metric; see {log_path}")
+            path = metrics / "prometheus.txt"
+            path.write_text(body, encoding="utf-8")
+            return {
+                "cmd": cmd,
+                "elapsed_sec": time.perf_counter() - started,
+                "output": str(path),
+                "bytes": len(body.encode("utf-8")),
+                "log": str(log_path),
+            }
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def main() -> int:

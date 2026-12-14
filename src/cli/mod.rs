@@ -367,7 +367,7 @@ pub fn run() -> Result<()> {
                 );
             }
             bail!(
-                "{} is not a segmented pool; use a freshly formatted pool",
+                "{} is not a managed pool; use a freshly formatted pool",
                 root.display()
             );
         }
@@ -409,7 +409,7 @@ pub fn run() -> Result<()> {
             let storage = storage.resolve_location(&mut root)?;
             let mut pool = match root.as_deref() {
                 Some(location) => {
-                    production::open_location(location, false)?.context("not a segmented pool")?
+                    production::open_location(location, false)?.context("not a managed pool")?
                 }
                 None => production::open(storage, false)?,
             };
@@ -439,7 +439,7 @@ pub fn run() -> Result<()> {
             if let Some(mut pool) = production::open_location(&root, false)? {
                 return production::put(&mut pool, &local, &path);
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Get { root, path, local } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -461,19 +461,19 @@ pub fn run() -> Result<()> {
                 production::copy_out(&pool, &path, &mut out)?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Cat { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
                 return production::copy_out(&pool, &path, &mut io::stdout().lock());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Ls { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
                 return production::list(&pool, &path, json);
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Stat { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -484,7 +484,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Rm { root, path } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -493,7 +493,7 @@ pub fn run() -> Result<()> {
                 pool.fs.maintenance_step()?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Mkdir { root, path, mode } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -509,7 +509,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Mknod {
             root,
@@ -531,7 +531,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Symlink { root, target, link } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -546,7 +546,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Rename { root, old, new } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -555,7 +555,7 @@ pub fn run() -> Result<()> {
                 pool.fs.rename("live", a, old, b, new)?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Chmod { root, path, mode } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -563,7 +563,7 @@ pub fn run() -> Result<()> {
                 pool.fs.set_attributes("live", id, Some(mode), None, None)?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Truncate { root, path, size } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -571,7 +571,7 @@ pub fn run() -> Result<()> {
                 pool.fs.truncate("live", id, size, &pool.layout)?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Quota { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -583,7 +583,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::SetQuota { root, path, size } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -596,7 +596,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::ClearQuota { root, path } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -604,7 +604,7 @@ pub fn run() -> Result<()> {
                 pool.fs.set_directory_quota("live", id, None)?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::ImportTree { storage, args } => {
             let storage = storage.resolve(BackendKind::Host)?;
@@ -615,7 +615,7 @@ pub fn run() -> Result<()> {
                 let mut pool = production::open(storage, false)?;
                 production::import_tree(&mut pool, &source, &dest)?;
             } else {
-                // ROOT may be a segmented host directory or a selector JSON
+                // ROOT may be a managed host directory or a selector JSON
                 // that names one and supplies key material.
                 let root = root.context("host import-tree requires ROOT")?;
                 let mut pool = match production::open_location(&root, false)? {
@@ -692,7 +692,7 @@ pub fn run() -> Result<()> {
         }
         Command::ProbeDisks { root, disk_id } => {
             let mut pool =
-                production::open_location(&root, false)?.context("not a segmented pool")?;
+                production::open_location(&root, false)?.context("not a managed pool")?;
             let mut probes = BTreeMap::new();
             for device in pool.member_devices()? {
                 if disk_id.as_ref().is_none_or(|id| id == &device.device_id) {
@@ -710,7 +710,7 @@ pub fn run() -> Result<()> {
         }
         Command::RefreshSmart { root, disk_id } => {
             let mut pool =
-                production::open_location(&root, false)?.context("not a segmented pool")?;
+                production::open_location(&root, false)?.context("not a managed pool")?;
             let mut updates = BTreeMap::new();
             for device in pool.member_devices()? {
                 if disk_id.as_ref().is_none_or(|id| id == &device.device_id) {
@@ -738,7 +738,7 @@ pub fn run() -> Result<()> {
             status,
         } => {
             let mut pool =
-                production::open_location(&root, false)?.context("not a segmented pool")?;
+                production::open_location(&root, false)?.context("not a managed pool")?;
             pool.mark_member_risk(&disk_id, status)?;
         }
         Command::SetHealth {
@@ -754,7 +754,7 @@ pub fn run() -> Result<()> {
             smart_status_failed,
         } => {
             let mut pool =
-                production::open_location(&root, false)?.context("not a segmented pool")?;
+                production::open_location(&root, false)?.context("not a managed pool")?;
             pool.set_member_health(&disk_id, |health| {
                 if let Some(value) = reallocated_sectors {
                     health.reallocated_sectors = value;
@@ -792,7 +792,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::Fsck {
             mut root,
@@ -804,7 +804,7 @@ pub fn run() -> Result<()> {
             validate_root_backend(root.as_deref(), storage.backend)?;
             let mut pool = match root.as_deref() {
                 Some(location) => {
-                    production::open_location(location, true)?.context("not a segmented pool")?
+                    production::open_location(location, true)?.context("not a managed pool")?
                 }
                 None => production::open(storage, true)?,
             };
@@ -850,7 +850,7 @@ pub fn run() -> Result<()> {
             validate_root_backend(root.as_deref(), storage.backend)?;
             let mut pool = match root.as_deref() {
                 Some(location) => {
-                    production::open_location(location, true)?.context("not a segmented pool")?
+                    production::open_location(location, true)?.context("not a managed pool")?
                 }
                 None => production::open(storage, true)?,
             };
@@ -883,7 +883,7 @@ pub fn run() -> Result<()> {
             }
             let mut pool = match root.as_deref() {
                 Some(location) => {
-                    production::open_location(location, false)?.context("not a segmented pool")?
+                    production::open_location(location, false)?.context("not a managed pool")?
                 }
                 None => production::open(storage, false)?,
             };
@@ -909,11 +909,11 @@ pub fn run() -> Result<()> {
             let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
             if max_files.is_some() {
-                bail!("segmented reshape does not support a file-count budget");
+                bail!("managed reshape does not support a file-count budget");
             }
             let mut pool = match root.as_deref() {
                 Some(location) => {
-                    production::open_location(location, false)?.context("not a segmented pool")?
+                    production::open_location(location, false)?.context("not a managed pool")?
                 }
                 None => production::open(storage, false)?,
             };
@@ -949,7 +949,7 @@ pub fn run() -> Result<()> {
                 thread::sleep(Duration::from_secs(interval));
                 continue;
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         },
         Command::Snapshot { root, name } => {
             if let Some(mut pool) = production::open_location(&root, false)? {
@@ -957,7 +957,7 @@ pub fn run() -> Result<()> {
                 println!("{name}");
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::EnableEncryption {
             root,
@@ -993,7 +993,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::EncryptionStatus { root } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -1006,7 +1006,7 @@ pub fn run() -> Result<()> {
                 );
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::SetIoMode {
             root,
@@ -1016,7 +1016,7 @@ pub fn run() -> Result<()> {
             no_zero_copy: _,
             no_numa: _,
         } => {
-            // ROOT is a pool selector file, a segmented host directory, or
+            // ROOT is a pool selector file, a managed host directory, or
             // absent with --images/--devices.
             let storage = storage.resolve(BackendKind::LoopBlock)?;
             // The certified engine has one data path: direct, read-back-verified
@@ -1024,7 +1024,7 @@ pub fn run() -> Result<()> {
             // that instead of pretending a knob was stored.
             let mut pool = match root.as_deref() {
                 Some(location) => {
-                    production::open_location(location, false)?.context("not a segmented pool")?
+                    production::open_location(location, false)?.context("not a managed pool")?
                 }
                 None => production::open(storage, false)?,
             };
@@ -1041,7 +1041,7 @@ pub fn run() -> Result<()> {
                     "data_path": "certified direct I/O with readback verification",
                     "zero_copy": false,
                     "numa_placement": false,
-                    "note": "the segmented engine has no configurable I/O transport"
+                    "note": "the BlockTree engine has no configurable I/O transport"
                 })
             );
         }
@@ -1050,7 +1050,7 @@ pub fn run() -> Result<()> {
                 metrics::serve(crate::Volume::from_pool(pool), &listen)?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::SetPosixAcl {
             root,
@@ -1073,7 +1073,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::GetPosixAcl {
             root,
@@ -1095,7 +1095,7 @@ pub fn run() -> Result<()> {
                 println!("{}", acl::format_posix_acl(&acl));
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::SetNfs4Acl {
             root,
@@ -1114,7 +1114,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::GetNfs4Acl { root, path } => {
             if let Some(pool) = production::open_location(&root, true)? {
@@ -1127,14 +1127,14 @@ pub fn run() -> Result<()> {
                 println!("{}", acl::nfs4_to_json(&acl)?);
                 return Ok(());
             }
-            return Err(not_segmented_pool(&root));
+            return Err(not_managed_pool(&root));
         }
         Command::VerifyJournal { mut root, storage } => {
             let storage = storage.resolve_location(&mut root)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
             let pool = match root.as_deref() {
                 Some(location) => {
-                    production::open_location(location, true)?.context("not a segmented pool")?
+                    production::open_location(location, true)?.context("not a managed pool")?
                 }
                 None => production::open(storage, true)?,
             };
@@ -1154,7 +1154,7 @@ pub fn run() -> Result<()> {
                 return Ok(());
             }
             bail!(
-                "{} is not a segmented pool; legacy journals are not supported",
+                "{} is not a managed pool; legacy journals are not supported",
                 root.display()
             );
         }
@@ -1411,9 +1411,9 @@ fn cache_storage(storage: &BackendArgs) -> Result<(BackendKind, Vec<PathBuf>)> {
 /// still reached this fallback had already tried the certified handle, so the
 /// only honest outcome is a clear error instead of a misleading format error
 /// from a reader that can never succeed.
-fn not_segmented_pool(root: &Path) -> anyhow::Error {
+fn not_managed_pool(root: &Path) -> anyhow::Error {
     anyhow::anyhow!(
-        "{} is not a segmented pool; run `argosfs mkfs` or pass a pool selector JSON",
+        "{} is not a managed pool; run `argosfs mkfs` or pass a pool selector JSON",
         root.display()
     )
 }
