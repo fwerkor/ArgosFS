@@ -713,7 +713,7 @@ impl BlockCache {
             if !inner.l2_index.contains_key(&path) {
                 let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
                 if inner.l2_freeze_stream
-                    && inner.l2_bytes.saturating_add(data.len() as u64) > self.l2_limit
+                    && inner.l2_bytes.saturating_add(data.len() as u64) > target
                 {
                     inner.l2_admission_frozen += 1;
                     return Ok(());
@@ -932,13 +932,13 @@ impl BlockCache {
                     inner.l2_admission_oversize += 1;
                     return Ok(());
                 }
+                let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
                 if inner.l2_freeze_stream
-                    && inner.l2_bytes.saturating_add(data.len() as u64) > self.l2_limit
+                    && inner.l2_bytes.saturating_add(data.len() as u64) > target
                 {
                     inner.l2_admission_frozen += 1;
                     return Ok(());
                 }
-                let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
                 if inner.l2_evict_floor > 0
                     && inner.l2_bytes.saturating_add(data.len() as u64) > target
                     && eviction_score(&path, inner.l2_evict_seed) <= inner.l2_evict_floor

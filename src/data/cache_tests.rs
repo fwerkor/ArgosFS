@@ -914,6 +914,25 @@ fn l2_evict_floor_skips_below_sample_cold_writes_and_preserves_reusable_sample()
 }
 
 #[test]
+fn freeze_stream_stops_cold_admission_at_prune_target() {
+    let dir = tempdir().unwrap();
+    let block_size = 1024usize;
+    let limit = 64 * block_size as u64;
+    let cache = BlockCache::new(dir.path(), 0, limit);
+    cache.inner.lock().l2_freeze_stream = true;
+    let payload = vec![0x55u8; block_size];
+    for i in 0..128usize {
+        cache.put(&format!("cold:{i}"), &payload).unwrap();
+    }
+    let stats = cache.stats();
+    // Fill to the limit, prune once to the 15/16 target, then freeze new
+    // admissions instead of churning the remaining half of the scan.
+    assert!(stats["l2_writes"].as_u64().unwrap() <= 66);
+    assert!(stats["l2_admission_frozen"].as_u64().unwrap() >= 60);
+    assert_eq!(stats["l2_bytes"].as_u64().unwrap(), 60 * block_size as u64);
+}
+
+#[test]
 fn async_l2_miss_short_circuits_via_loaded_index() {
     let dir = tempdir().unwrap();
     let mut cache = BlockCache::new_async(dir.path(), 0, 1024 * 1024);

@@ -1039,9 +1039,14 @@ pub(super) fn check_scrub_result(
 /// Complete or resume a persistent object sweep; historical objects are
 /// covered once regardless of their namespace or snapshot references.
 /// One offline scrub step scans this many objects. Every step commits the
-/// durable progress cursor, so a 64-object step on a large pool spent most of
-/// its time rewriting the certified metadata body every few seconds.
-const SCRUB_OBJECTS_PER_STEP: usize = 1024;
+/// durable progress cursor, and a single-key progress commit on an aged,
+/// fragmented pool can rewrite several thousand metadata body pages (and
+/// reclaim retired blocks), so a 1024-object checkpoint spent most of a full
+/// scrub rewriting metadata. The step is processed in 1024-object traversal
+/// pages internally (`scrub_step_with_limit`) but publishes one checkpoint
+/// per 65,536 objects, which still bounds crash-replay work while cutting the
+/// number of certified progress commits by 64x.
+const SCRUB_OBJECTS_PER_STEP: usize = 65_536;
 
 pub(super) fn scrub(
     pool: &mut ManagedPool,

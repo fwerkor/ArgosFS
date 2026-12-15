@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
 
-const CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const CHUNK_BYTES: usize = 32 * 1024 * 1024;
 const MERGE_FANIN: usize = 32;
 
 pub(crate) use crate::storage::raw::paged_metadata::spill::anonymous_temp_file;
@@ -273,8 +273,8 @@ impl<'a> RecordCursor<'a> {
             let window = ScanWindow {
                 start: self.start.clone(),
                 end: self.end.clone(),
-                max_records: 128,
-                max_bytes: 4 * 1024 * 1024,
+                max_records: 1024,
+                max_bytes: 16 * 1024 * 1024,
                 order: ScanOrder::Ascending,
             };
             let page = self.tree.scan(&window)?;
