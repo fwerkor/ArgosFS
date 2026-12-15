@@ -66,6 +66,19 @@ pub struct ScrubProgress {
     #[serde(default)]
     pub meta_complete: bool,
 }
+// At the default eight objects per second, five minutes groups about 2,400
+// checks. Bound replay by object count too, independently of the I/O policy.
+const ONLINE_SCRUB_CHECKPOINT_OBJECTS: u64 = 4096;
+const ONLINE_SCRUB_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Only clean, uncheckpointed progress is retained between scheduler ticks.
+/// The durable cursor remains the authority after reopen or explicit steps.
+pub(super) struct OnlineScrubCheckpoint {
+    progress: ScrubProgress,
+    durable_scanned: u64,
+    since: Instant,
+}
+
 pub(in crate::storage::raw::paged_metadata::objects) fn scrub_key() -> TypedKey {
     key(LIFECYCLE, b"managed-scrub/v1")
 }
@@ -279,6 +292,7 @@ impl ManagedObjectGraph {
             }
             self.ensure_layout_available(&encoding)?;
         }
+        self.online_scrub = None;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
         let state: Lifecycle = tx.require(lifecycle_key())?;
         let progress = ScrubProgress {
@@ -345,9 +359,86 @@ impl ManagedObjectGraph {
         page_limit: usize,
         checkpoint_interval: Option<std::time::Duration>,
     ) -> Result<(ScrubProgress, ScrubPage)> {
-        let mut progress = self
+        // Explicit steps resume the durable cursor, never a speculative
+        // online cursor. Clean pages may safely be checked again.
+        self.online_scrub = None;
+        let progress = self
             .scrub_progress()?
             .ok_or_else(|| ArgosError::NotFound("active scrub".into()))?;
+        if progress.complete {
+            return Ok((progress, ScrubPage::default()));
+        }
+        let (progress, page) = self.advance_scrub(
+            progress,
+            budget,
+            max_damaged,
+            page_limit,
+            checkpoint_interval,
+        )?;
+        self.publish_scrub(&progress)?;
+        Ok((progress, page))
+    }
+
+    /// Execute one scheduler-sized page. Do not certify clean progress on
+    /// every tick; anomalies and completion are always published immediately.
+    pub(super) fn online_scrub_step(
+        &mut self,
+        budget: usize,
+        max_damaged: Option<u64>,
+        now: Instant,
+    ) -> Result<(ScrubProgress, ScrubPage)> {
+        // Taking the pending cursor makes error paths replay from the last
+        // certified checkpoint instead of accidentally publishing stale work.
+        let mut pending = match self.online_scrub.take() {
+            Some(pending) => pending,
+            None => {
+                let progress = self
+                    .scrub_progress()?
+                    .ok_or_else(|| ArgosError::NotFound("active scrub".into()))?;
+                OnlineScrubCheckpoint {
+                    durable_scanned: progress.scanned,
+                    progress,
+                    since: now,
+                }
+            }
+        };
+        if pending.progress.complete || pending.progress.halted {
+            return Ok((pending.progress, ScrubPage::default()));
+        }
+        if !(1..=1024).contains(&budget) {
+            return Err(invalid("online scrub budget must be 1..1024"));
+        }
+        let remaining = ONLINE_SCRUB_CHECKPOINT_OBJECTS
+            .saturating_sub(pending.progress.scanned - pending.durable_scanned);
+        let budget = budget.min(remaining as usize);
+        let previous_meta_damage = (pending.progress.meta_damaged, pending.progress.meta_failed);
+        let (progress, page) =
+            self.advance_scrub(pending.progress, budget, max_damaged, 1024, None)?;
+        let checkpoint = progress.complete
+            || progress.halted
+            || progress.rekey_epoch.is_some()
+            || page.damaged != 0
+            || !page.failures.is_empty()
+            || previous_meta_damage != (progress.meta_damaged, progress.meta_failed)
+            || progress.scanned - pending.durable_scanned >= ONLINE_SCRUB_CHECKPOINT_OBJECTS
+            || now.saturating_duration_since(pending.since) >= ONLINE_SCRUB_CHECKPOINT_INTERVAL;
+        if checkpoint {
+            self.publish_scrub(&progress)?;
+        } else {
+            pending.progress = progress.clone();
+            self.online_scrub = Some(pending);
+        }
+        Ok((progress, page))
+    }
+
+    fn advance_scrub(
+        &mut self,
+        mut progress: ScrubProgress,
+        budget: usize,
+        max_damaged: Option<u64>,
+        page_limit: usize,
+        checkpoint_interval: Option<std::time::Duration>,
+    ) -> Result<(ScrubProgress, ScrubPage)> {
         if progress.complete {
             return Ok((progress, ScrubPage::default()));
         }
@@ -480,11 +571,15 @@ impl ManagedObjectGraph {
             let error = failure.error.chars().take(1024).collect();
             progress.last_error = Some((failure.object, error));
         }
+        Ok((progress, combined))
+    }
+
+    fn publish_scrub(&mut self, progress: &ScrubProgress) -> Result<()> {
         let mut tx = edit::Edit::new(&self.graph.tree)?;
-        tx.put(scrub_key(), &progress)?;
+        tx.put(scrub_key(), progress)?;
         let changes = tx.finish()?;
         self.graph.tree.commit(&changes)?;
-        Ok((progress, combined))
+        Ok(())
     }
 }
 
@@ -619,6 +714,7 @@ impl ManagedObjectGraph {
                 "cannot cancel an active rekey or plaintext-conversion sweep".into(),
             ));
         }
+        self.online_scrub = None;
         let mut tx = edit::Edit::new(&self.graph.tree)?;
         tx.remove(scrub_key());
         let changes = tx.finish()?;

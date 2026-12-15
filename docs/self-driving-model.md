@@ -90,7 +90,12 @@ are persisted in the existing progress record. If a completed page exceeds
 including after remount. After investigating the damage, explicitly run
 `argosfs managed scrub-step` on the unmounted pool to resume an incomplete
 sweep, or start a new scrub if the halted sweep completed. Explicit repair
-or rekey requests keep their configured policy.
+or rekey requests keep their configured policy. The mounted Autopilot keeps clean
+scrub progress in memory across bounded scheduler steps and checkpoints after
+4,096 objects or five minutes at the next eligible scrub step, and immediately
+after a damaged/failed page, a halt or completion. A restart or an explicit
+step resumes the last certified cursor; only uncheckpointed clean work is
+repeated. Rekey progress is still certified on every step.
 
 Set `ARGOSFS_AUTOPILOT_POLICY` to an external JSON policy path, or use
 `/etc/argosfs/autopilot-policy.json`. An explicit policy keeps its existing
