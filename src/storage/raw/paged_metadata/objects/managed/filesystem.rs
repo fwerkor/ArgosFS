@@ -571,6 +571,15 @@ impl ManagedFilesystem {
         self.inner
             .scrub_checkpointed(page_budget, max_pages, max_elapsed)
     }
+    pub(crate) fn online_scrub_step(
+        &mut self,
+        budget: usize,
+        max_damaged: Option<u64>,
+        now: Instant,
+    ) -> Result<(ScrubProgress, ScrubPage)> {
+        self.flush_pending_metadata()?;
+        self.inner.online_scrub_step(budget, max_damaged, now)
+    }
     pub(crate) fn scrub_step_with_limit(
         &mut self,
         budget: usize,

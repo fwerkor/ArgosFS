@@ -239,6 +239,7 @@ pub struct ManagedObjectGraph {
     /// Verified decoded plaintext. Only attached for plaintext pools; encrypted
     /// object reads and pool encryption transitions bypass or purge it.
     block_cache: Option<Arc<crate::cache::BlockCache>>,
+    online_scrub: Option<maintenance::OnlineScrubCheckpoint>,
 }
 
 impl ManagedObjectGraph {
@@ -294,6 +295,7 @@ impl ManagedObjectGraph {
                 .collect(),
             metrics,
             block_cache: None,
+            online_scrub: None,
         })
     }
 
@@ -371,6 +373,7 @@ impl ManagedObjectGraph {
                 .collect(),
             metrics,
             block_cache: None,
+            online_scrub: None,
         })
     }
 

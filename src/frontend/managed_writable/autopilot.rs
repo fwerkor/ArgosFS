@@ -662,9 +662,11 @@ impl Scheduler {
             let budget = if repairs { write_budget } else { read_budget };
             if budget != 0 {
                 self.io.charge(budget, cost, repairs);
-                let (progress, page) = pool
-                    .fs
-                    .scrub_step_with_limit(budget, self.policy.scrub.max_damaged_per_page)?;
+                let (progress, page) = pool.fs.online_scrub_step(
+                    budget,
+                    self.policy.scrub.max_damaged_per_page,
+                    now,
+                )?;
                 self.scrub_active = !progress.complete && !progress.halted;
                 if progress.complete && !progress.halted {
                     if let Some(verify) = &mut self.recent_verify {
@@ -1104,6 +1106,63 @@ mod tests {
             .unwrap();
         assert_eq!(state.fs.txid(), txid);
     }
+    #[test]
+    fn mounted_autopilot_scrub_batches_clean_ticks_without_writing_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member.img");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(96 * 1024 * 1024)
+            .unwrap();
+        let mut pool =
+            ManagedPool::format(BackendKind::LoopBlock, &[path], 1, 0, "batched-scrub").unwrap();
+        let layout = pool.layout.clone();
+        let ino = pool
+            .fs
+            .create(
+                "live",
+                1,
+                b"data",
+                crate::storage::raw::paged_metadata::objects::NamespaceKind::File,
+                0o600,
+                0,
+                0,
+            )
+            .unwrap();
+        for i in 0..20 {
+            pool.fs
+                .write_at("live", ino, i * 65536, &[i as u8; 32], &layout)
+                .unwrap();
+        }
+        pool.fs.sync().unwrap();
+        let initial = pool.fs.start_scrub_original().unwrap();
+        let mount = ManagedWritable::new_inner(
+            MountedFilesystem::Pool(Box::new(pool)),
+            "live".into(),
+            layout,
+        )
+        .unwrap();
+        let mut state = mount.state.write();
+        state.fs.set_deferred_metadata(true).unwrap();
+        state.fs.sync().unwrap();
+        let mut scheduler = Scheduler::new(AutopilotPolicy::default());
+        let now = Instant::now() + OBSERVE_INTERVAL;
+        let txid = state.fs.txid();
+        scheduler.tick(&mut state, now).unwrap();
+        scheduler
+            .tick(&mut state, now + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(state.fs.txid(), txid);
+        assert_eq!(state.fs.scrub_progress().unwrap(), Some(initial));
+        scheduler
+            .tick(&mut state, now + Duration::from_secs(2))
+            .unwrap();
+        let done = state.fs.scrub_progress().unwrap().unwrap();
+        assert!(done.complete);
+        assert_eq!(done.scanned, 20);
+        assert_eq!(state.fs.txid(), txid + 1);
+    }
+
     #[test]
     fn online_tier_requires_real_placement_and_is_not_repeated() {
         use crate::control::autopilot::PlacementPolicy;

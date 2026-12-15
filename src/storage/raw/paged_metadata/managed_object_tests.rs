@@ -2073,6 +2073,182 @@ fn managed_scrub_checkpoint_failure_replays_unpublished_pages() {
 }
 
 #[test]
+fn managed_online_scrub_batches_ticks_and_publishes_damage() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind};
+    use std::time::{Duration, Instant};
+
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
+    let mut fs = ManagedFilesystem::initialize(
+        format_tree(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = layout_for(&["disk-0000", "disk-0001", "disk-0002"], 2, 1);
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    for i in 0..8 {
+        fs.write_at("live", ino, i * 65536, &[i as u8; 32], &layout)
+            .unwrap();
+    }
+    let (objects, _) = fs.objects_page(None, 16).unwrap();
+    assert_eq!(objects.len(), 8);
+    let Some(ShardLocation::RawExtent(bad)) = &objects[4].placement.encoding.shards[0].location
+    else {
+        panic!("missing extent");
+    };
+    flip_stored_bit(backend.as_ref(), &bad.disk_id, bad.offset);
+    backend.flush_device(&bad.disk_id).unwrap();
+    let initial = fs.start_scrub_original().unwrap();
+    let txid = fs.txid();
+    let now = Instant::now();
+    for n in 1..=2 {
+        let (progress, page) = fs
+            .online_scrub_step(1, Some(0), now + Duration::from_secs(n))
+            .unwrap();
+        assert_eq!(page.scanned, 1);
+        assert_eq!(progress.scanned, n);
+        assert_eq!(progress.after, Some(objects[n as usize - 1].id));
+        assert!(progress.meta_complete);
+        assert_eq!(fs.txid(), txid);
+        assert_eq!(fs.scrub_progress().unwrap(), Some(initial.clone()));
+    }
+    let (durable, _) = fs
+        .online_scrub_step(1, Some(0), now + Duration::from_secs(301))
+        .unwrap();
+    assert_eq!(durable.scanned, 3);
+    assert_eq!(fs.txid(), txid + 1);
+    assert_eq!(fs.scrub_progress().unwrap(), Some(durable.clone()));
+    let (pending, _) = fs
+        .online_scrub_step(1, Some(0), now + Duration::from_secs(302))
+        .unwrap();
+    assert_eq!(pending.scanned, 4);
+    assert_eq!(fs.scrub_progress().unwrap(), Some(durable.clone()));
+    // Losing volatile progress must replay object four from the certified cursor.
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open(open_tree(backend.clone(), POOL, arenas.clone()).unwrap()).unwrap();
+    assert_eq!(fs.scrub_progress().unwrap(), Some(durable));
+    let (replayed, _) = fs
+        .online_scrub_step(1, Some(0), now + Duration::from_secs(303))
+        .unwrap();
+    assert_eq!(replayed.scanned, 4);
+    let (halted, page) = fs
+        .online_scrub_step(1, Some(0), now + Duration::from_secs(304))
+        .unwrap();
+    assert_eq!(page.damaged, 1);
+    assert_eq!(page.repaired, 1);
+    assert!(halted.halted);
+    assert_eq!(halted.scanned, 5);
+    assert_eq!(fs.scrub_progress().unwrap(), Some(halted.clone()));
+    assert_eq!(fs.online_scrub_step(1, Some(0), now).unwrap().0, halted);
+    // Manual resumption remains durable, including the stop state.
+    let (done, _) = fs.scrub_step(8).unwrap();
+    assert!(done.complete && !done.halted);
+    assert_eq!(done.scanned, 8);
+    assert_eq!(done.damaged, 1);
+    assert_eq!(done.repaired, 1);
+    assert_eq!(fs.scrub_progress().unwrap(), Some(done));
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_online_scrub_invalidates_pending_and_replays_failed_checkpoint() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind};
+    use std::time::{Duration, Instant};
+
+    let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut fs = ManagedFilesystem::initialize(
+        format_tree(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = layout_for(&["disk-0000", "disk-0001", "disk-0002"], 2, 1);
+    let ino = fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    for i in 0..6 {
+        fs.write_at("live", ino, i * 65536, &[i as u8; 32], &layout)
+            .unwrap();
+    }
+    let initial = fs.start_scrub(None).unwrap();
+    let now = Instant::now();
+    assert_eq!(fs.online_scrub_step(2, None, now).unwrap().0.scanned, 2);
+    fs.cancel_scrub().unwrap();
+    assert!(fs.scrub_progress().unwrap().is_none());
+    // Restart with the same high-water mark and same settings (ABA).
+    assert_eq!(fs.start_scrub(None).unwrap(), initial);
+    assert_eq!(fs.online_scrub_step(1, None, now).unwrap().0.scanned, 1);
+    assert_eq!(fs.scrub_step(1).unwrap().0.scanned, 1);
+    assert_eq!(fs.online_scrub_step(1, None, now).unwrap().0.scanned, 2);
+    let durable = fs.scrub_progress().unwrap().unwrap();
+    assert_eq!(durable.scanned, 1);
+    let txid = fs.txid();
+    *faults.failures.lock() = arenas
+        .iter()
+        .map(|a| (a.disk_id.clone(), Phase::Body))
+        .collect();
+    assert!(fs
+        .online_scrub_step(1, None, now + Duration::from_secs(300))
+        .is_err());
+    drop(fs);
+    faults.failures.lock().clear();
+    let mut fs = ManagedFilesystem::open(open_tree(faults, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.txid(), txid);
+    assert_eq!(fs.scrub_progress().unwrap(), Some(durable));
+    let (done, _) = fs.online_scrub_step(8, None, now).unwrap();
+    assert!(done.complete);
+    assert_eq!(done.scanned, 6);
+    assert_eq!(fs.scrub_progress().unwrap(), Some(done));
+    fs.audit().unwrap();
+}
+
+#[test]
+fn managed_online_scrub_checkpoint_object_cap() {
+    use super::super::objects::ManagedFilesystem;
+    use std::time::Instant;
+
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 32768);
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
+    let layout = layout_for(&["disk-0000"], 1, 0);
+    let names = (0..4097)
+        .map(|i| format!("bulk-{i:04}").into_bytes())
+        .collect::<Vec<_>>();
+    for batch in names.chunks(128) {
+        let inodes = fs
+            .create_empty_files("live", 1, batch, 0o600, 0, 0)
+            .unwrap();
+        let writes = inodes
+            .iter()
+            .zip(batch)
+            .map(|(&ino, bytes)| (ino, 0, bytes.as_slice()))
+            .collect::<Vec<_>>();
+        fs.write_many("live", &writes, &layout).unwrap();
+    }
+    fs.sync().unwrap();
+    fs.start_scrub(None).unwrap();
+    let txid = fs.txid();
+    let now = Instant::now();
+    for n in 1..=4 {
+        let (progress, page) = fs.online_scrub_step(1024, None, now).unwrap();
+        assert_eq!(page.scanned, 1024);
+        assert_eq!(progress.scanned, n * 1024);
+        assert!(!progress.complete);
+        assert_eq!(fs.txid(), txid + u64::from(n == 4));
+    }
+    assert_eq!(fs.scrub_progress().unwrap().unwrap().scanned, 4096);
+    let (done, page) = fs.online_scrub_step(1024, None, now).unwrap();
+    assert_eq!(page.scanned, 1);
+    assert!(done.complete);
+    assert_eq!(done.scanned, 4097);
+    assert_eq!(fs.txid(), txid + 2);
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_scrub_damage_limit_persists_and_manual_step_resumes() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(3, 128);
