@@ -56,7 +56,7 @@ fn multi_vdev_format_write_reopen_degraded_and_audit() {
         .filter(|(k, m, devices)| *k == 2 && *m == 1 && devices.len() == 3)
         .map(|(_, _, devices)| devices.clone())
         .collect::<std::collections::BTreeSet<_>>();
-    assert!(vdevs_used.len() >= 1);
+    assert!(!vdevs_used.is_empty());
     // Data blocks should have used both vdevs (weighted placement).
     let mut used_vdevs = std::collections::BTreeSet::new();
     for (ino, _) in &expected {

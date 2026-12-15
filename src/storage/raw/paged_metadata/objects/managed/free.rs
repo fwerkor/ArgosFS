@@ -107,7 +107,7 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free_indexes(
         } else if tag == Some(0xfe) {
             let geom: MetaslabGeometry = decode_record(&value)?;
             let disk = std::str::from_utf8(
-                &bytes[5..]
+                bytes[5..]
                     .split_at_checked(u16::from_be_bytes(bytes[3..5].try_into().unwrap()) as usize)
                     .ok_or_else(|| corrupt("truncated metaslab geometry key"))?
                     .0,

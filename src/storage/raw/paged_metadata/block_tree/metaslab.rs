@@ -734,7 +734,7 @@ pub(crate) fn allocate_extent<S: SpaceStore + ?Sized>(
                 let key = (region.disk_id.clone(), start_idx as u16);
                 cache.ensure_loaded(store, &region.disk_id, start_idx as u16, bounds, block)?;
                 let meta = cache.metas.get(&key).expect("loaded metaslab");
-                let Some((&off, &len)) = meta.state.iter().rev().next() else {
+                let Some((&off, &len)) = meta.state.iter().next_back() else {
                     continue;
                 };
                 off + len
@@ -840,7 +840,9 @@ pub(crate) fn allocate_extent<S: SpaceStore + ?Sized>(
     })
 }
 
-fn start_offset_from_plan(plan: &[((String, u16), u64, u64, u64, u64)]) -> u64 {
+type PlannedSpan = ((String, u16), u64, u64, u64, u64);
+
+fn start_offset_from_plan(plan: &[PlannedSpan]) -> u64 {
     plan.first().map_or(0, |entry| entry.1)
 }
 
@@ -959,11 +961,7 @@ pub(crate) fn allocate_fixed_chunks<S: SpaceStore + ?Sized>(
             }
             let chosen = {
                 let meta = cache.metas.get(&key).expect("loaded metaslab");
-                meta.state
-                    .iter()
-                    .rev()
-                    .next()
-                    .map(|(&off, &len)| (off, len))
+                meta.state.iter().next_back().map(|(&off, &len)| (off, len))
             };
             let Some((range_off, range_len)) = chosen else {
                 break;
@@ -1075,15 +1073,11 @@ pub(crate) fn remove_region<S: SpaceStore + ?Sized>(
     let end = prefix
         .prefix_end()
         .map_or(Bound::Unbounded, Bound::Excluded);
-    loop {
-        let Some((key, _)) = store.seek_raw(
-            Bound::Included(prefix.clone()),
-            end.clone(),
-            ScanOrder::Ascending,
-        )?
-        else {
-            break;
-        };
+    while let Some((key, _)) = store.seek_raw(
+        Bound::Included(prefix.clone()),
+        end.clone(),
+        ScanOrder::Ascending,
+    )? {
         store.remove_raw(key);
     }
     store.remove_raw(geometry_key(&region.disk_id)?);
