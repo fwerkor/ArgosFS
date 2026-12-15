@@ -317,12 +317,45 @@ impl ManagedObjectGraph {
         budget: usize,
         max_damaged: Option<u64>,
     ) -> Result<(ScrubProgress, ScrubPage)> {
+        self.scrub_step_impl(budget, max_damaged, 1024, None)
+    }
+
+    /// Offline scrub uses the same batched traversal and certified commit as
+    /// explicit steps, with an additional elapsed-time and damage checkpoint.
+    pub(super) fn scrub_checkpointed(
+        &mut self,
+        page_budget: usize,
+        max_pages: usize,
+        max_elapsed: std::time::Duration,
+    ) -> Result<ScrubProgress> {
+        if max_pages == 0 || !(1..=1024).contains(&page_budget) {
+            return Err(invalid("invalid scrub checkpoint budget"));
+        }
+        let budget = page_budget
+            .checked_mul(max_pages)
+            .ok_or_else(|| invalid("scrub checkpoint budget overflow"))?;
+        let (progress, _) = self.scrub_step_impl(budget, None, page_budget, Some(max_elapsed))?;
+        Ok(progress)
+    }
+
+    fn scrub_step_impl(
+        &mut self,
+        budget: usize,
+        max_damaged: Option<u64>,
+        page_limit: usize,
+        checkpoint_interval: Option<std::time::Duration>,
+    ) -> Result<(ScrubProgress, ScrubPage)> {
         let mut progress = self
             .scrub_progress()?
             .ok_or_else(|| ArgosError::NotFound("active scrub".into()))?;
         if progress.complete {
             return Ok((progress, ScrubPage::default()));
         }
+        if budget == 0 {
+            return Err(invalid("scrub budget must be nonzero"));
+        }
+        let started = std::time::Instant::now();
+        let previous_meta_damage = (progress.meta_damaged, progress.meta_failed);
         if let Some(epoch) = progress.rekey_epoch {
             self.require_rekey_keys(epoch)?;
         }
@@ -354,14 +387,11 @@ impl ManagedObjectGraph {
         // reclaim retired blocks, so committing per 1024 objects dominated
         // full-scrub wall time and grew its physical write volume to tens of
         // gigabytes.
-        if budget == 0 {
-            return Err(invalid("object maintenance budget must be 1..1024"));
-        }
         let mut combined = ScrubPage::default();
         let mut remaining = budget;
         let mut halted = false;
         loop {
-            let page_budget = remaining.min(1024);
+            let page_budget = remaining.min(page_limit);
             let page = self.scrub_page_until(
                 progress.after,
                 page_budget,
@@ -386,6 +416,13 @@ impl ManagedObjectGraph {
                 .rekeyed
                 .checked_add(page.rekeyed)
                 .ok_or_else(|| corrupt("scrub rekey counter overflow"))?;
+            let checkpoint_due = checkpoint_interval.is_some_and(|interval| {
+                progress.rekey_epoch.is_some()
+                    || page.damaged != 0
+                    || !page.failures.is_empty()
+                    || previous_meta_damage != (progress.meta_damaged, progress.meta_failed)
+                    || started.elapsed() >= interval
+            });
             combined.failures.extend(page.failures);
             if page.next.is_some() {
                 combined.next = page.next;
@@ -396,7 +433,7 @@ impl ManagedObjectGraph {
                 halted = true;
                 break;
             }
-            if !page.more {
+            if !page.more || checkpoint_due {
                 break;
             }
             let scanned = page.scanned;

@@ -1036,18 +1036,15 @@ pub(super) fn check_scrub_result(
     Ok(())
 }
 
+// Keep the existing 65,536-object checkpoint cap from #500, with a
+// time limit checked between bounded traversal pages and earlier checkpoints
+// for damage, repair failures and resumed rekey sweeps.
+const SCRUB_OBJECTS_PER_PAGE: usize = 1024;
+const SCRUB_PAGES_PER_CHECKPOINT: usize = 64;
+const SCRUB_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Complete or resume a persistent object sweep; historical objects are
 /// covered once regardless of their namespace or snapshot references.
-/// One offline scrub step scans this many objects. Every step commits the
-/// durable progress cursor, and a single-key progress commit on an aged,
-/// fragmented pool can rewrite several thousand metadata body pages (and
-/// reclaim retired blocks), so a 1024-object checkpoint spent most of a full
-/// scrub rewriting metadata. The step is processed in 1024-object traversal
-/// pages internally (`scrub_step_with_limit`) but publishes one checkpoint
-/// per 65,536 objects, which still bounds crash-replay work while cutting the
-/// number of certified progress commits by 64x.
-const SCRUB_OBJECTS_PER_STEP: usize = 65_536;
-
 pub(super) fn scrub(
     pool: &mut ManagedPool,
 ) -> Result<crate::storage::raw::paged_metadata::objects::ScrubProgress> {
@@ -1059,7 +1056,11 @@ pub(super) fn scrub(
         pool.fs.start_scrub(Some(pool.layout.clone()))?;
     }
     loop {
-        let (progress, _) = pool.fs.scrub_step(SCRUB_OBJECTS_PER_STEP)?;
+        let progress = pool.fs.scrub_checkpointed(
+            SCRUB_OBJECTS_PER_PAGE,
+            SCRUB_PAGES_PER_CHECKPOINT,
+            SCRUB_CHECKPOINT_INTERVAL,
+        )?;
         if progress.complete {
             pool.fs.sync()?;
             return Ok(progress);
