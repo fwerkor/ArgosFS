@@ -2126,6 +2126,57 @@ fn managed_scrub_damage_limit_persists_and_manual_step_resumes() {
 }
 
 #[test]
+fn managed_scrub_batches_large_object_budget_into_one_commit() {
+    use super::super::objects::{ManagedFilesystem, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+    let mut fs = ManagedFilesystem::initialize(
+        format_tree(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let names = (0..1100)
+        .map(|i| format!("bulk-{i:04}").into_bytes())
+        .collect::<Vec<_>>();
+    let mut inodes = Vec::with_capacity(names.len());
+    for batch in names.chunks(128) {
+        inodes.extend(
+            fs.create_empty_files("live", 1, batch, 0o600, 0, 0)
+                .unwrap(),
+        );
+    }
+    let payloads = (0..inodes.len())
+        .map(|i| format!("payload-{i:04}").into_bytes())
+        .collect::<Vec<_>>();
+    let writes = inodes
+        .iter()
+        .zip(&payloads)
+        .map(|(&ino, payload)| (ino, 0, payload.as_slice()))
+        .collect::<Vec<_>>();
+    for batch in writes.chunks(128) {
+        fs.write_many("live", batch, &layout).unwrap();
+    }
+    fs.sync().unwrap();
+    fs.start_scrub(None).unwrap();
+    let txid = fs.txid();
+    let (progress, page) = fs.scrub_step_with_limit(2000, None).unwrap();
+    assert_eq!(fs.txid(), txid + 1);
+    assert!(progress.complete);
+    assert_eq!(progress.scanned, 1100);
+    assert_eq!(page.scanned, 1100);
+    assert_eq!(progress.damaged, 0);
+    assert_eq!(progress.failed, 0);
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_member_evacuation_persists_exclusion_and_moves_historical_data() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(3, 128);

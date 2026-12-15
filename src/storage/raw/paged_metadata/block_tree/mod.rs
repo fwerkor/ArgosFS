@@ -39,7 +39,14 @@ use std::sync::Arc;
 
 pub(crate) const ROOT_RING_SIZE: u64 = ROOT_RING_BYTES;
 const NODE_CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
-pub(crate) const AUTO_RECLAIM_BATCH: usize = 512;
+/// Foreground commits reclaim only a small metadata/data batch.  On an aged,
+/// fragmented tree, reclaiming hundreds of retired metadata blocks per commit
+/// rewrites thousands of FREE/RETIRE/FREE-index pages for even a tiny edit
+/// (and read-side lock-file commits paid that amplification too).
+pub(crate) const AUTO_RECLAIM_BATCH: usize = 64;
+/// Explicit/background maintenance drains retirement in larger batches so
+/// space reclamation stays prompt without charging every foreground commit.
+pub(crate) const MAINTENANCE_RECLAIM_BATCH: usize = 2048;
 
 fn corrupt(message: impl Into<String>) -> ArgosError {
     ArgosError::CorruptedMetadata(message.into())

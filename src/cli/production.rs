@@ -1036,9 +1036,9 @@ pub(super) fn check_scrub_result(
     Ok(())
 }
 
-// Keep scan pages bounded independently of durable progress publication.
-// A clean sweep checkpoints at most every 64 pages or approximately one
-// minute (checked between pages). A crash replays the uncheckpointed pages.
+// Keep the existing 65,536-object checkpoint cap from #500, with a
+// time limit checked between bounded traversal pages and earlier checkpoints
+// for damage, repair failures and resumed rekey sweeps.
 const SCRUB_OBJECTS_PER_PAGE: usize = 1024;
 const SCRUB_PAGES_PER_CHECKPOINT: usize = 64;
 const SCRUB_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);

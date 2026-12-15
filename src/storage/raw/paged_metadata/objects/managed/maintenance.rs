@@ -317,20 +317,11 @@ impl ManagedObjectGraph {
         budget: usize,
         max_damaged: Option<u64>,
     ) -> Result<(ScrubProgress, ScrubPage)> {
-        let mut progress = self
-            .scrub_progress()?
-            .ok_or_else(|| ArgosError::NotFound("active scrub".into()))?;
-        if progress.complete {
-            return Ok((progress, ScrubPage::default()));
-        }
-        let page = self.advance_scrub_page(&mut progress, budget, max_damaged)?;
-        self.checkpoint_scrub(&progress)?;
-        Ok((progress, page))
+        self.scrub_step_impl(budget, max_damaged, 1024, None)
     }
 
-    /// Scan bounded pages, but publish one durable cursor for a group of
-    /// clean pages. Only the offline scrub driver uses this: online steps
-    /// retain their per-page durability and damage-limit semantics.
+    /// Offline scrub uses the same batched traversal and certified commit as
+    /// explicit steps, with an additional elapsed-time and damage checkpoint.
     pub(super) fn scrub_checkpointed(
         &mut self,
         page_budget: usize,
@@ -340,38 +331,31 @@ impl ManagedObjectGraph {
         if max_pages == 0 || !(1..=1024).contains(&page_budget) {
             return Err(invalid("invalid scrub checkpoint budget"));
         }
+        let budget = page_budget
+            .checked_mul(max_pages)
+            .ok_or_else(|| invalid("scrub checkpoint budget overflow"))?;
+        let (progress, _) = self.scrub_step_impl(budget, None, page_budget, Some(max_elapsed))?;
+        Ok(progress)
+    }
+
+    fn scrub_step_impl(
+        &mut self,
+        budget: usize,
+        max_damaged: Option<u64>,
+        page_limit: usize,
+        checkpoint_interval: Option<std::time::Duration>,
+    ) -> Result<(ScrubProgress, ScrubPage)> {
         let mut progress = self
             .scrub_progress()?
             .ok_or_else(|| ArgosError::NotFound("active scrub".into()))?;
         if progress.complete {
-            return Ok(progress);
+            return Ok((progress, ScrubPage::default()));
+        }
+        if budget == 0 {
+            return Err(invalid("scrub budget must be nonzero"));
         }
         let started = std::time::Instant::now();
-        for _ in 0..max_pages {
-            let previous_meta_damage = (progress.meta_damaged, progress.meta_failed);
-            let page = self.advance_scrub_page(&mut progress, page_budget, None)?;
-            // Do not defer reports of damage or repairs, and preserve the
-            // existing per-page checkpoint behavior for a resumed rekey.
-            if progress.complete
-                || progress.rekey_epoch.is_some()
-                || page.damaged != 0
-                || !page.failures.is_empty()
-                || previous_meta_damage != (progress.meta_damaged, progress.meta_failed)
-                || started.elapsed() >= max_elapsed
-            {
-                break;
-            }
-        }
-        self.checkpoint_scrub(&progress)?;
-        Ok(progress)
-    }
-
-    fn advance_scrub_page(
-        &mut self,
-        progress: &mut ScrubProgress,
-        budget: usize,
-        max_damaged: Option<u64>,
-    ) -> Result<ScrubPage> {
+        let previous_meta_damage = (progress.meta_damaged, progress.meta_failed);
         if let Some(epoch) = progress.rekey_epoch {
             self.require_rekey_keys(epoch)?;
         }
@@ -396,37 +380,93 @@ impl ManagedObjectGraph {
                 .ok_or_else(|| corrupt("metadata scrub counter overflow"))?;
             progress.meta_complete = true;
         }
-        let page = self.scrub_page_until(
-            progress.after,
-            budget,
-            progress.repair_layout.as_ref(),
-            Some(progress.end_id),
-            progress.rekey_epoch,
-            progress.repair_original,
-        )?;
-        progress.after = page.next.or(progress.after);
+        // `data_blocks_page` bounds each object page to 1024 objects.  A
+        // larger scrub budget is processed as consecutive pages but publishes
+        // only one certified progress checkpoint for the whole call.  Each
+        // checkpoint rewrites metadata-tree nodes and (on aged pools) can
+        // reclaim retired blocks, so committing per 1024 objects dominated
+        // full-scrub wall time and grew its physical write volume to tens of
+        // gigabytes.
+        let mut combined = ScrubPage::default();
+        let mut remaining = budget;
+        let mut halted = false;
+        loop {
+            let page_budget = remaining.min(page_limit);
+            let page = self.scrub_page_until(
+                progress.after,
+                page_budget,
+                progress.repair_layout.as_ref(),
+                Some(progress.end_id),
+                progress.rekey_epoch,
+                progress.repair_original,
+            )?;
+            combined.scanned = combined
+                .scanned
+                .checked_add(page.scanned)
+                .ok_or_else(|| corrupt("scrub scanned counter overflow"))?;
+            combined.damaged = combined
+                .damaged
+                .checked_add(page.damaged)
+                .ok_or_else(|| corrupt("scrub damage counter overflow"))?;
+            combined.repaired = combined
+                .repaired
+                .checked_add(page.repaired)
+                .ok_or_else(|| corrupt("scrub repair counter overflow"))?;
+            combined.rekeyed = combined
+                .rekeyed
+                .checked_add(page.rekeyed)
+                .ok_or_else(|| corrupt("scrub rekey counter overflow"))?;
+            let checkpoint_due = checkpoint_interval.is_some_and(|interval| {
+                progress.rekey_epoch.is_some()
+                    || page.damaged != 0
+                    || !page.failures.is_empty()
+                    || previous_meta_damage != (progress.meta_damaged, progress.meta_failed)
+                    || started.elapsed() >= interval
+            });
+            combined.failures.extend(page.failures);
+            if page.next.is_some() {
+                combined.next = page.next;
+            }
+            combined.more = page.more;
+            progress.after = combined.next.or(progress.after);
+            if max_damaged.is_some_and(|max| page.damaged as u64 > max) {
+                halted = true;
+                break;
+            }
+            if !page.more || checkpoint_due {
+                break;
+            }
+            let scanned = page.scanned;
+            if scanned == 0 {
+                break;
+            }
+            remaining = remaining.saturating_sub(scanned);
+            if remaining == 0 {
+                break;
+            }
+        }
         progress.scanned = progress
             .scanned
-            .checked_add(page.scanned as u64)
+            .checked_add(combined.scanned as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
         progress.damaged = progress
             .damaged
-            .checked_add(page.damaged as u64)
+            .checked_add(combined.damaged as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
         progress.repaired = progress
             .repaired
-            .checked_add(page.repaired as u64)
+            .checked_add(combined.repaired as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
         progress.rekeyed = progress
             .rekeyed
-            .checked_add(page.rekeyed as u64)
+            .checked_add(combined.rekeyed as u64)
             .ok_or_else(|| corrupt("rekey counter overflow"))?;
         progress.failed = progress
             .failed
-            .checked_add(page.failures.len() as u64)
+            .checked_add(combined.failures.len() as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
-        progress.complete = !page.more;
-        progress.halted = max_damaged.is_some_and(|max| page.damaged as u64 > max);
+        progress.complete = !combined.more;
+        progress.halted = halted;
         if progress.complete && progress.completed_at_ns.is_none() {
             progress.completed_at_ns = Some(
                 std::time::SystemTime::now()
@@ -436,19 +476,15 @@ impl ManagedObjectGraph {
                     .min(u64::MAX as u128) as u64,
             );
         }
-        if let Some(failure) = page.failures.last() {
+        if let Some(failure) = combined.failures.last() {
             let error = failure.error.chars().take(1024).collect();
             progress.last_error = Some((failure.object, error));
         }
-        Ok(page)
-    }
-
-    fn checkpoint_scrub(&mut self, progress: &ScrubProgress) -> Result<()> {
         let mut tx = edit::Edit::new(&self.graph.tree)?;
-        tx.put(scrub_key(), progress)?;
+        tx.put(scrub_key(), &progress)?;
         let changes = tx.finish()?;
         self.graph.tree.commit(&changes)?;
-        Ok(())
+        Ok((progress, combined))
     }
 }
 

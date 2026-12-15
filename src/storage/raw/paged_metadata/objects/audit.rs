@@ -169,9 +169,13 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
 
     let domains = tree.block_tree().catalog_domains()?;
     for domain in domains {
-        if matches!(domain, 14 | 15 | 0xff00) {
+        if matches!(domain, 14 | 15 | 0xff00) || (context.state.managed && matches!(domain, 8 | 9))
+        {
             // Internal snapshot, deadlist/retired-metadata domains are not part
-            // of the logical object graph audit.
+            // of the logical object graph audit. Managed allocator domains are
+            // fully validated by the streaming free-index and partition audit
+            // below; skipping them here avoids reading hundreds of thousands of
+            // `REGION`/`FREE` records just to ignore them.
             continue;
         }
         let mut cursor = RecordCursor::domain(tree, domain)?;
@@ -620,31 +624,12 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
     }
 
     // 5. Verify all metadata blocks are readable and report device errors with
-    // the same distinction as the old records-map audit.
+    // the same distinction as the old records-map audit. For managed pools,
+    // combine this with the metadata-extent collection needed by the partition
+    // audit below so the full metadata tree is walked once, not twice.
     let mut unavailable = None;
-    for (disk, result) in tree.audit_allocators() {
-        match result {
-            Ok(()) => {}
-            Err(err @ (ArgosError::CorruptedMetadata(_) | ArgosError::Checksum(_))) => {
-                return Err(corrupt(&format!(
-                    "member-local physical allocator audit failed on {disk}: {err}"
-                )));
-            }
-            Err(err) => {
-                unavailable.get_or_insert(err);
-            }
-        }
-    }
-    if let Some(err) = unavailable {
-        return Err(err);
-    }
-
-    // 6. Allocator free indexes and exact physical partition audit.
-    let (free_extents, free_bytes) = if context.state.managed {
-        let allocator = managed::audit_free_indexes(tree, |disk, offset, length| {
-            push_extent(&mut extent_sort, disk, offset, length, true)
-        })?;
-        tree.block_tree().visit_owned_blocks(|ptr| {
+    if context.state.managed {
+        let result = tree.block_tree().visit_owned_blocks(|ptr| {
             for shard in &ptr.shards {
                 push_extent(
                     &mut extent_sort,
@@ -655,6 +640,42 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                 )?;
             }
             Ok(())
+        });
+        match result {
+            Ok(()) => {}
+            Err(err @ (ArgosError::CorruptedMetadata(_) | ArgosError::Checksum(_))) => {
+                return Err(corrupt(&format!(
+                    "member-local physical allocator audit failed on shared-block-tree: {err}"
+                )));
+            }
+            Err(err) => {
+                unavailable.get_or_insert(err);
+            }
+        }
+    } else {
+        for (disk, result) in tree.audit_allocators() {
+            match result {
+                Ok(()) => {}
+                Err(err @ (ArgosError::CorruptedMetadata(_) | ArgosError::Checksum(_))) => {
+                    return Err(corrupt(&format!(
+                        "member-local physical allocator audit failed on {disk}: {err}"
+                    )));
+                }
+                Err(err) => {
+                    unavailable.get_or_insert(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = unavailable {
+        return Err(err);
+    }
+
+    // 6. Allocator free indexes and exact physical partition audit. Managed
+    // metadata extents were already pushed during the single tree walk above.
+    let (free_extents, free_bytes) = if context.state.managed {
+        let allocator = managed::audit_free_indexes(tree, |disk, offset, length| {
+            push_extent(&mut extent_sort, disk, offset, length, true)
         })?;
         let mut extents = SortedCursor::new(extent_sort.finish()?)?;
         managed::audit_free_partition(allocator, || {
