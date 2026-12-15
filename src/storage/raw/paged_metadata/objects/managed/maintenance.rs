@@ -347,37 +347,89 @@ impl ManagedObjectGraph {
                 .ok_or_else(|| corrupt("metadata scrub counter overflow"))?;
             progress.meta_complete = true;
         }
-        let page = self.scrub_page_until(
-            progress.after,
-            budget,
-            progress.repair_layout.as_ref(),
-            Some(progress.end_id),
-            progress.rekey_epoch,
-            progress.repair_original,
-        )?;
-        progress.after = page.next.or(progress.after);
+        // `data_blocks_page` bounds each object page to 1024 objects.  A
+        // larger scrub budget is processed as consecutive pages but publishes
+        // only one certified progress checkpoint for the whole call.  Each
+        // checkpoint rewrites metadata-tree nodes and (on aged pools) can
+        // reclaim retired blocks, so committing per 1024 objects dominated
+        // full-scrub wall time and grew its physical write volume to tens of
+        // gigabytes.
+        if budget == 0 {
+            return Err(invalid("object maintenance budget must be 1..1024"));
+        }
+        let mut combined = ScrubPage::default();
+        let mut remaining = budget;
+        let mut halted = false;
+        loop {
+            let page_budget = remaining.min(1024);
+            let page = self.scrub_page_until(
+                progress.after,
+                page_budget,
+                progress.repair_layout.as_ref(),
+                Some(progress.end_id),
+                progress.rekey_epoch,
+                progress.repair_original,
+            )?;
+            combined.scanned = combined
+                .scanned
+                .checked_add(page.scanned)
+                .ok_or_else(|| corrupt("scrub scanned counter overflow"))?;
+            combined.damaged = combined
+                .damaged
+                .checked_add(page.damaged)
+                .ok_or_else(|| corrupt("scrub damage counter overflow"))?;
+            combined.repaired = combined
+                .repaired
+                .checked_add(page.repaired)
+                .ok_or_else(|| corrupt("scrub repair counter overflow"))?;
+            combined.rekeyed = combined
+                .rekeyed
+                .checked_add(page.rekeyed)
+                .ok_or_else(|| corrupt("scrub rekey counter overflow"))?;
+            combined.failures.extend(page.failures);
+            if page.next.is_some() {
+                combined.next = page.next;
+            }
+            combined.more = page.more;
+            progress.after = combined.next.or(progress.after);
+            if max_damaged.is_some_and(|max| page.damaged as u64 > max) {
+                halted = true;
+                break;
+            }
+            if !page.more {
+                break;
+            }
+            let scanned = page.scanned;
+            if scanned == 0 {
+                break;
+            }
+            remaining = remaining.saturating_sub(scanned);
+            if remaining == 0 {
+                break;
+            }
+        }
         progress.scanned = progress
             .scanned
-            .checked_add(page.scanned as u64)
+            .checked_add(combined.scanned as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
         progress.damaged = progress
             .damaged
-            .checked_add(page.damaged as u64)
+            .checked_add(combined.damaged as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
         progress.repaired = progress
             .repaired
-            .checked_add(page.repaired as u64)
+            .checked_add(combined.repaired as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
         progress.rekeyed = progress
             .rekeyed
-            .checked_add(page.rekeyed as u64)
+            .checked_add(combined.rekeyed as u64)
             .ok_or_else(|| corrupt("rekey counter overflow"))?;
         progress.failed = progress
             .failed
-            .checked_add(page.failures.len() as u64)
+            .checked_add(combined.failures.len() as u64)
             .ok_or_else(|| corrupt("scrub counter overflow"))?;
-        progress.complete = !page.more;
-        progress.halted = max_damaged.is_some_and(|max| page.damaged as u64 > max);
+        progress.complete = !combined.more;
+        progress.halted = halted;
         if progress.complete && progress.completed_at_ns.is_none() {
             progress.completed_at_ns = Some(
                 std::time::SystemTime::now()
@@ -387,7 +439,7 @@ impl ManagedObjectGraph {
                     .min(u64::MAX as u128) as u64,
             );
         }
-        if let Some(failure) = page.failures.last() {
+        if let Some(failure) = combined.failures.last() {
             let error = failure.error.chars().take(1024).collect();
             progress.last_error = Some((failure.object, error));
         }
@@ -395,7 +447,7 @@ impl ManagedObjectGraph {
         tx.put(scrub_key(), &progress)?;
         let changes = tx.finish()?;
         self.graph.tree.commit(&changes)?;
-        Ok((progress, page))
+        Ok((progress, combined))
     }
 }
 

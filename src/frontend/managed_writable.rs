@@ -293,6 +293,30 @@ struct DeferredWorker {
     stop: Option<mpsc::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
+
+/// Decide how many bounded maintenance steps the deferred worker may run on
+/// this tick.  Read activity gates maintenance for `MAINTENANCE_QUIET_TICKS`
+/// (10 s) so a streaming reader does not get its brief think-gaps turned into
+/// multi-second certified metadata commits.  Once readers are quiet, deletions
+/// and writes still drain promptly after 1 s of inactivity (8 steps per tick),
+/// and sustained write/delete load chips away at one step every 16 s.
+fn background_maintenance_steps(
+    quiet_ticks: u64,
+    read_quiet_ticks: u64,
+    maintenance_tick: u64,
+    has_retired: bool,
+) -> usize {
+    if !has_retired || read_quiet_ticks < MAINTENANCE_QUIET_TICKS {
+        return 0;
+    }
+    if quiet_ticks >= 2 {
+        8
+    } else if maintenance_tick.is_multiple_of(32) {
+        1
+    } else {
+        0
+    }
+}
 impl DeferredWorker {
     fn start(state: Arc<RwLock<State>>) -> std::io::Result<Self> {
         let (stop, receiver) = mpsc::channel();
@@ -301,6 +325,7 @@ impl DeferredWorker {
             .spawn(move || {
                 let mut maintenance_tick = 0u64;
                 let mut quiet_ticks = 0u64;
+                let mut read_quiet_ticks = 0u64;
                 let mut last_activity = 0u64;
                 let mut last_read_activity = 0u64;
                 while matches!(
@@ -313,15 +338,20 @@ impl DeferredWorker {
                     }
                     let activity = s.activity;
                     let read_activity = s.read_activity.load(Ordering::Relaxed);
-                    let busy = activity != last_activity
-                        || read_activity != last_read_activity
-                        || s.fs.has_pending_metadata();
+                    let write_busy = activity != last_activity;
+                    let read_busy = read_activity != last_read_activity;
+                    let busy = write_busy || read_busy || s.fs.has_pending_metadata();
                     last_activity = activity;
                     last_read_activity = read_activity;
                     if busy {
                         quiet_ticks = 0;
                     } else {
                         quiet_ticks = quiet_ticks.saturating_add(1);
+                    }
+                    if read_busy {
+                        read_quiet_ticks = 0;
+                    } else {
+                        read_quiet_ticks = read_quiet_ticks.saturating_add(1);
                     }
                     let dirty = s.fs.has_pending_metadata();
                     if dirty {
@@ -344,30 +374,19 @@ impl DeferredWorker {
                     }
                     let has_retired = s.fs.has_retired_work().unwrap_or(false);
                     let mut drained = false;
-                    if has_retired {
-                        // Drain retired nodes and coalesced data extents promptly
-                        // after deletes finish (1s quiet) so `df` returns freed
-                        // space in seconds, and also chip away periodically under
-                        // sustained load so retired work never builds a huge backlog.
-                        let steps = if quiet_ticks >= 2 {
-                            8
-                        } else if quiet_ticks >= MAINTENANCE_QUIET_TICKS
-                            && maintenance_tick.is_multiple_of(4)
-                        {
-                            4
-                        } else if maintenance_tick.is_multiple_of(8) {
-                            1
-                        } else {
-                            0
-                        };
-                        for _ in 0..steps {
-                            match s.fs.maintenance_step() {
-                                Ok(0) => break,
-                                Ok(_) => drained = true,
-                                Err(e) => {
-                                    eprintln!("background metadata maintenance: {e}");
-                                    break;
-                                }
+                    let steps = background_maintenance_steps(
+                        quiet_ticks,
+                        read_quiet_ticks,
+                        maintenance_tick,
+                        has_retired,
+                    );
+                    for _ in 0..steps {
+                        match s.fs.maintenance_step() {
+                            Ok(0) => break,
+                            Ok(_) => drained = true,
+                            Err(e) => {
+                                eprintln!("background metadata maintenance: {e}");
+                                break;
                             }
                         }
                     }
@@ -2048,4 +2067,35 @@ pub(crate) fn mount_pool_with_config(
         })
         .transpose()?;
     crate::frontend::fuse::mount(filesystem, mountpoint, &config).map_err(ArgosError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{background_maintenance_steps, MAINTENANCE_QUIET_TICKS};
+
+    #[test]
+    fn deferred_maintenance_waits_for_quiet_readers() {
+        assert_eq!(background_maintenance_steps(100, 19, 32, true), 0);
+        assert_eq!(
+            background_maintenance_steps(
+                MAINTENANCE_QUIET_TICKS,
+                MAINTENANCE_QUIET_TICKS,
+                32,
+                false
+            ),
+            0
+        );
+        assert_eq!(
+            background_maintenance_steps(2, MAINTENANCE_QUIET_TICKS, 1, true),
+            8
+        );
+        assert_eq!(
+            background_maintenance_steps(0, MAINTENANCE_QUIET_TICKS, 31, true),
+            0
+        );
+        assert_eq!(
+            background_maintenance_steps(0, MAINTENANCE_QUIET_TICKS, 32, true),
+            1
+        );
+    }
 }
