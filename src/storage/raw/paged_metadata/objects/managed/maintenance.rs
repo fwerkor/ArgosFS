@@ -323,6 +323,55 @@ impl ManagedObjectGraph {
         if progress.complete {
             return Ok((progress, ScrubPage::default()));
         }
+        let page = self.advance_scrub_page(&mut progress, budget, max_damaged)?;
+        self.checkpoint_scrub(&progress)?;
+        Ok((progress, page))
+    }
+
+    /// Scan bounded pages, but publish one durable cursor for a group of
+    /// clean pages. Only the offline scrub driver uses this: online steps
+    /// retain their per-page durability and damage-limit semantics.
+    pub(super) fn scrub_checkpointed(
+        &mut self,
+        page_budget: usize,
+        max_pages: usize,
+        max_elapsed: std::time::Duration,
+    ) -> Result<ScrubProgress> {
+        if max_pages == 0 || !(1..=1024).contains(&page_budget) {
+            return Err(invalid("invalid scrub checkpoint budget"));
+        }
+        let mut progress = self
+            .scrub_progress()?
+            .ok_or_else(|| ArgosError::NotFound("active scrub".into()))?;
+        if progress.complete {
+            return Ok(progress);
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..max_pages {
+            let previous_meta_damage = (progress.meta_damaged, progress.meta_failed);
+            let page = self.advance_scrub_page(&mut progress, page_budget, None)?;
+            // Do not defer reports of damage or repairs, and preserve the
+            // existing per-page checkpoint behavior for a resumed rekey.
+            if progress.complete
+                || progress.rekey_epoch.is_some()
+                || page.damaged != 0
+                || !page.failures.is_empty()
+                || previous_meta_damage != (progress.meta_damaged, progress.meta_failed)
+                || started.elapsed() >= max_elapsed
+            {
+                break;
+            }
+        }
+        self.checkpoint_scrub(&progress)?;
+        Ok(progress)
+    }
+
+    fn advance_scrub_page(
+        &mut self,
+        progress: &mut ScrubProgress,
+        budget: usize,
+        max_damaged: Option<u64>,
+    ) -> Result<ScrubPage> {
         if let Some(epoch) = progress.rekey_epoch {
             self.require_rekey_keys(epoch)?;
         }
@@ -391,11 +440,15 @@ impl ManagedObjectGraph {
             let error = failure.error.chars().take(1024).collect();
             progress.last_error = Some((failure.object, error));
         }
+        Ok(page)
+    }
+
+    fn checkpoint_scrub(&mut self, progress: &ScrubProgress) -> Result<()> {
         let mut tx = edit::Edit::new(&self.graph.tree)?;
-        tx.put(scrub_key(), &progress)?;
+        tx.put(scrub_key(), progress)?;
         let changes = tx.finish()?;
         self.graph.tree.commit(&changes)?;
-        Ok((progress, page))
+        Ok(())
     }
 }
 

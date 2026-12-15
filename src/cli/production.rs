@@ -1036,13 +1036,15 @@ pub(super) fn check_scrub_result(
     Ok(())
 }
 
+// Keep scan pages bounded independently of durable progress publication.
+// A clean sweep checkpoints at most every 64 pages or approximately one
+// minute (checked between pages). A crash replays the uncheckpointed pages.
+const SCRUB_OBJECTS_PER_PAGE: usize = 1024;
+const SCRUB_PAGES_PER_CHECKPOINT: usize = 64;
+const SCRUB_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Complete or resume a persistent object sweep; historical objects are
 /// covered once regardless of their namespace or snapshot references.
-/// One offline scrub step scans this many objects. Every step commits the
-/// durable progress cursor, so a 64-object step on a large pool spent most of
-/// its time rewriting the certified metadata body every few seconds.
-const SCRUB_OBJECTS_PER_STEP: usize = 1024;
-
 pub(super) fn scrub(
     pool: &mut ManagedPool,
 ) -> Result<crate::storage::raw::paged_metadata::objects::ScrubProgress> {
@@ -1054,7 +1056,11 @@ pub(super) fn scrub(
         pool.fs.start_scrub(Some(pool.layout.clone()))?;
     }
     loop {
-        let (progress, _) = pool.fs.scrub_step(SCRUB_OBJECTS_PER_STEP)?;
+        let progress = pool.fs.scrub_checkpointed(
+            SCRUB_OBJECTS_PER_PAGE,
+            SCRUB_PAGES_PER_CHECKPOINT,
+            SCRUB_CHECKPOINT_INTERVAL,
+        )?;
         if progress.complete {
             pool.fs.sync()?;
             return Ok(progress);

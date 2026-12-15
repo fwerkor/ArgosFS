@@ -560,6 +560,17 @@ impl ManagedFilesystem {
         self.flush_pending_metadata()?;
         self.inner.scrub_step(budget)
     }
+    /// Offline-only grouped scrub checkpoint; each scan page remains bounded.
+    pub(crate) fn scrub_checkpointed(
+        &mut self,
+        page_budget: usize,
+        max_pages: usize,
+        max_elapsed: std::time::Duration,
+    ) -> Result<ScrubProgress> {
+        self.flush_pending_metadata()?;
+        self.inner
+            .scrub_checkpointed(page_budget, max_pages, max_elapsed)
+    }
     pub(crate) fn scrub_step_with_limit(
         &mut self,
         budget: usize,
