@@ -145,6 +145,13 @@ pub(crate) struct FaultBackend {
     read_calls: std::sync::atomic::AtomicUsize,
     flush_calls: std::sync::atomic::AtomicUsize,
     write_bytes: std::sync::atomic::AtomicUsize,
+    root_gate: Mutex<Option<PhaseGate>>,
+}
+
+struct PhaseGate {
+    disk: String,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 impl FaultBackend {
@@ -160,7 +167,21 @@ impl FaultBackend {
             read_calls: std::sync::atomic::AtomicUsize::new(0),
             flush_calls: std::sync::atomic::AtomicUsize::new(0),
             write_bytes: std::sync::atomic::AtomicUsize::new(0),
+            root_gate: Mutex::new(None),
         }
+    }
+    pub(crate) fn gate_root_write(
+        &self,
+        disk: &str,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self.root_gate.lock() = Some(PhaseGate {
+            disk: disk.into(),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
     }
     pub(crate) fn write_bytes(&self) -> usize {
         self.write_bytes.load(std::sync::atomic::Ordering::Relaxed)
@@ -236,6 +257,21 @@ impl StorageBackend for FaultBackend {
             Some(rel) if rel < ROOT_RING_SIZE => Phase::Certificate,
             _ => Phase::Body,
         };
+        let gate = {
+            let mut gate = self.root_gate.lock();
+            if gate
+                .as_ref()
+                .is_some_and(|gate| phase == Phase::Root && gate.disk == *id)
+            {
+                gate.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
         if self.failures.lock().get(id) == Some(&phase) {
             self.inner.write_at(id, offset, &data[..data.len() / 2])?;
             self.inner.flush_device(id)?;

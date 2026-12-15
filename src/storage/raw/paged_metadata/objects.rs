@@ -1596,7 +1596,7 @@ impl ObjectGraph {
         encoding.raw_offset = 0;
         let mut tx = edit::Edit::new(&self.tree)?;
         let id = tx.id()?;
-        let db = DataBlock::from_file_block(id, 1, self.tree.txid() + 1, id, &encoding)?;
+        let db = DataBlock::from_file_block(id, 1, self.tree.staging_txid() + 1, id, &encoding)?;
         tx.register_new_data_block(db.ptr.block_id);
         tx.replace_mapping(view, key, Some(db))?;
         let changes = tx.finish()?;
@@ -1654,7 +1654,7 @@ impl ObjectGraph {
         let next = DataBlock::from_file_block(
             id,
             revision,
-            self.tree.txid() + 1,
+            self.tree.staging_txid() + 1,
             new_block_id,
             &encoding,
         )?;
@@ -1683,7 +1683,7 @@ impl ObjectGraph {
         }
         let mut done = 0;
         let mut total_block_descendants = GC_BLOCK_MAX_DESCENDANTS_PER_COMMIT;
-        let tags: [u8; 2] = if tx.tree.txid().is_multiple_of(2) {
+        let tags: [u8; 2] = if tx.tree.staging_txid().is_multiple_of(2) {
             *b"NS"
         } else {
             *b"SN"

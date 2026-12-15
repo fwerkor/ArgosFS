@@ -241,7 +241,7 @@ impl<'a> Edit<'a> {
         }
         let retired_at = self
             .tree
-            .txid()
+            .staging_txid()
             .checked_add(1)
             .ok_or_else(|| corrupt("extent retirement epoch exhausted"))?;
         let merged = coalesce_extents(acc.extents)?;
@@ -1205,7 +1205,7 @@ impl<'a> Edit<'a> {
         let id = self.id()?;
         let eligible_after = self
             .tree
-            .txid()
+            .staging_txid()
             .checked_add(delay)
             .ok_or_else(|| corrupt("retirement epoch exhausted"))?;
         self.put(

@@ -597,7 +597,7 @@ impl Edit<'_> {
         let id = self.id()?;
         let eligible_after = self
             .tree
-            .txid()
+            .staging_txid()
             .checked_add(2)
             .ok_or_else(|| corrupt("namespace retirement epoch overflow"))?;
         self.put(

@@ -114,6 +114,7 @@ impl NodeCache {
     }
 }
 
+#[derive(Clone)]
 pub struct BlockTree {
     backend: Arc<dyn StorageBackend>,
     pool: [u8; 16],
@@ -126,7 +127,7 @@ pub struct BlockTree {
     current: BlockRoot,
     write_layout: BlockWriteLayout,
     keys: BTreeMap<u64, [u8; 32]>,
-    cache: Mutex<NodeCache>,
+    cache: Arc<Mutex<NodeCache>>,
     reclaim_data_extents: bool,
     fenced: bool,
     readonly: Option<String>,
@@ -167,7 +168,7 @@ impl BlockTree {
             current: initial,
             write_layout,
             keys: BTreeMap::new(),
-            cache: Mutex::new(NodeCache::default()),
+            cache: Arc::new(Mutex::new(NodeCache::default())),
             reclaim_data_extents: true,
             fenced: false,
             readonly: None,
@@ -241,7 +242,7 @@ impl BlockTree {
             current,
             write_layout,
             keys: BTreeMap::new(),
-            cache: Mutex::new(NodeCache::default()),
+            cache: Arc::new(Mutex::new(NodeCache::default())),
             reclaim_data_extents: true,
             fenced: false,
             readonly,
@@ -870,6 +871,22 @@ impl BlockTree {
         allow_reserve: bool,
         metrics: &crate::storage::raw::paged_metadata::PerformanceMetrics,
     ) -> Result<CommitReport> {
+        let (prepared, _overlay) =
+            self.prepare_commit(changes, snapshot, reclaim_budget, allow_reserve, metrics)?;
+        self.finish_prepared(prepared, Some(metrics))
+    }
+
+    /// Prepare all metadata block encoding and allocator decisions for a
+    /// commit without writing body/root/certificate pages. `finish_prepared`
+    /// can then run the I/O on a cloned `BlockTree` in the background.
+    pub(super) fn prepare_commit(
+        &mut self,
+        changes: &TreeChanges<TypedKey>,
+        snapshot: Option<&SnapshotEdit<TypedKey>>,
+        reclaim_budget: usize,
+        allow_reserve: bool,
+        metrics: &crate::storage::raw::paged_metadata::PerformanceMetrics,
+    ) -> Result<(PreparedCommit, TreeChanges<TypedKey>)> {
         self.check_writable()?;
         if changes.keys().any(|k| {
             matches!(
@@ -896,7 +913,7 @@ impl BlockTree {
         };
         let layout = self.write_layout.clone();
         let prepare_start = std::time::Instant::now();
-        let plan = self.plan_commit(
+        let (plan, overlay) = self.plan_commit(
             changes,
             snapshot,
             can_reclaim,
@@ -911,7 +928,15 @@ impl BlockTree {
             crate::storage::raw::paged_metadata::CommitPhase::Prepare,
             prepare_start.elapsed(),
         );
-        self.execute_plan_with_metrics(plan, Some(metrics))
+        Ok((PreparedCommit { plan }, overlay))
+    }
+
+    pub(super) fn finish_prepared(
+        &mut self,
+        prepared: PreparedCommit,
+        metrics: Option<&crate::storage::raw::paged_metadata::PerformanceMetrics>,
+    ) -> Result<CommitReport> {
+        self.execute_plan_with_metrics(prepared.plan, metrics)
     }
 
     /// Reclaim up to `budget` eligible retired metadata blocks back into `FREE`.
@@ -972,7 +997,7 @@ impl BlockTree {
                 self.write_layout.digest_alg = BlockDigestAlg::Blake3;
             }
             let layout = self.write_layout.clone();
-            let plan = self.plan_commit(
+            let (plan, _overlay) = self.plan_commit(
                 &TreeChanges::new(),
                 None,
                 false,
@@ -1199,7 +1224,7 @@ impl BlockTree {
         target_epoch: u64,
         new_features: MetadataFeatures,
         allow_reserve: bool,
-    ) -> Result<PlannedCommit> {
+    ) -> Result<(PlannedCommit, TreeChanges<TypedKey>)> {
         write_layout.validate()?;
         let new_txid = self
             .current
@@ -1236,11 +1261,14 @@ impl BlockTree {
                 tree: self.current.tree.clone(),
                 logical_hash,
             };
-            return Ok(PlannedCommit {
-                root,
-                staged: Vec::new(),
-                new_nodes: Vec::new(),
-            });
+            return Ok((
+                PlannedCommit {
+                    root,
+                    staged: Vec::new(),
+                    new_nodes: Vec::new(),
+                },
+                TreeChanges::new(),
+            ));
         }
 
         let mut base_changes = incoming_changes.clone();
@@ -1513,11 +1541,14 @@ impl BlockTree {
                                 tree: new_tree_root,
                                 logical_hash,
                             };
-                            return Ok(PlannedCommit {
-                                root,
-                                staged: builder.staged,
-                                new_nodes: builder.new_nodes,
-                            });
+                            return Ok((
+                                PlannedCommit {
+                                    root,
+                                    staged: builder.staged,
+                                    new_nodes: builder.new_nodes,
+                                },
+                                full_changes,
+                            ));
                         }
                     }
                 }
@@ -1548,11 +1579,14 @@ impl BlockTree {
                     tree: new_tree_root,
                     logical_hash,
                 };
-                return Ok(PlannedCommit {
-                    root,
-                    staged: builder.staged,
-                    new_nodes: builder.new_nodes,
-                });
+                return Ok((
+                    PlannedCommit {
+                        root,
+                        staged: builder.staged,
+                        new_nodes: builder.new_nodes,
+                    },
+                    full_changes,
+                ));
             }
 
             if pass >= 3 {
@@ -1928,7 +1962,7 @@ impl BlockTree {
             stage_layout.m = m;
             stage_layout.devices = survivors;
         }
-        let plan = self.plan_commit(
+        let (plan, _overlay) = self.plan_commit(
             &region_changes,
             None,
             false,
@@ -2563,6 +2597,16 @@ struct PlannedCommit {
     root: BlockRoot,
     staged: Vec<(BlockPtr, Vec<Vec<u8>>)>,
     new_nodes: Vec<BlockNode>,
+}
+
+pub(super) struct PreparedCommit {
+    plan: PlannedCommit,
+}
+
+impl PreparedCommit {
+    pub(super) fn txid(&self) -> u64 {
+        self.plan.root.txid
+    }
 }
 
 struct DiskSlabCursor {

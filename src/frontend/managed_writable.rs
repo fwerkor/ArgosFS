@@ -325,12 +325,23 @@ impl DeferredWorker {
                     }
                     let dirty = s.fs.has_pending_metadata();
                     if dirty {
-                        if let Err(e) = s.fs.flush_pending_metadata() {
+                        if let Err(e) = s.fs.background_metadata_sync() {
                             eprintln!("deferred metadata publication failed: {e}");
                             continue;
                         }
                     }
                     maintenance_tick = maintenance_tick.wrapping_add(1);
+                    if s.fs.has_pending_metadata() {
+                        // A syncing TXG is running in the background or a
+                        // fresh open TXG is accumulating. Never block this
+                        // worker (or the mount lock) on the sync I/O.
+                        if maintenance_tick.is_multiple_of(4) {
+                            if let Err(e) = s.refresh_statfs() {
+                                eprintln!("refresh committed capacity: {e}");
+                            }
+                        }
+                        continue;
+                    }
                     let has_retired = s.fs.has_retired_work().unwrap_or(false);
                     let mut drained = false;
                     if has_retired {

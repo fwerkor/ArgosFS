@@ -851,6 +851,14 @@ impl ManagedFilesystem {
             .observe(CommitPhase::DeferredDrain, start.elapsed());
         result
     }
+    pub(crate) fn background_metadata_sync(&mut self) -> Result<()> {
+        let start = Instant::now();
+        let result = self.inner.graph.tree.background_sync();
+        self.inner
+            .metrics
+            .observe(CommitPhase::DeferredDrain, start.elapsed());
+        result
+    }
     pub(crate) fn visible_revision(&self) -> u64 {
         self.inner.graph.tree.visible_revision()
     }

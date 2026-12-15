@@ -4323,3 +4323,72 @@ fn managed_background_drain_rejects_failed_payload_flush() {
     assert!(fs.flush_pending_metadata().is_err());
     assert_eq!(fs.txid(), before);
 }
+
+#[test]
+fn deferred_background_sync_accepts_open_txg_writes_while_committing() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use std::time::Duration;
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+    let faults = Arc::new(FaultBackend::new(backend.clone()));
+    let mut fs = ManagedFilesystem::initialize(
+        format_tree(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let first = fs
+        .create("live", 1, b"first", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let second = fs
+        .create("live", 1, b"second", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", first, 0, b"before sync", &layout)
+        .unwrap();
+    fs.sync().unwrap();
+    let before = fs.txid();
+    fs.set_deferred_metadata(true).unwrap();
+    fs.set_write_verification(super::super::objects::WriteVerification::Background);
+    fs.write_at("live", first, 0, b"txg one", &layout).unwrap();
+    let (entered, release) = faults.gate_root_write("disk-0000");
+    fs.background_metadata_sync().unwrap();
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("background sync did not reach its root write");
+
+    // The syncing TXG is now blocked in root I/O. Both its overlay and the
+    // open TXG must be able to accept work without waiting for that commit.
+    let syncing_read = fs.read_at("live", first, 0, 7);
+    let open_write = fs.write_at("live", second, 0, b"txg two", &layout);
+    let open_read = fs.read_at("live", second, 0, 7);
+    let open_create = fs.create("live", 1, b"third", NamespaceKind::File, 0o600, 0, 0);
+    let txid_during = fs.txid();
+    let fenced_during = fs.configuration_fenced();
+    release.send(()).unwrap();
+
+    assert_eq!(syncing_read.unwrap(), b"txg one");
+    assert!(open_write.is_ok(), "{open_write:?}");
+    assert_eq!(open_read.unwrap(), b"txg two");
+    assert!(open_create.is_ok(), "{open_create:?}");
+    assert_eq!(txid_during, before);
+    assert!(!fenced_during);
+
+    fs.sync().unwrap();
+    assert_eq!(fs.txid(), before + 2);
+    assert_eq!(fs.read_at("live", first, 0, 7).unwrap(), b"txg one");
+    assert_eq!(fs.read_at("live", second, 0, 7).unwrap(), b"txg two");
+    assert!(fs.lookup("live", 1, b"third").unwrap().is_some());
+    fs.audit().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(open_tree(faults, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.read_at("live", first, 0, 7).unwrap(), b"txg one");
+    assert_eq!(fs.read_at("live", second, 0, 7).unwrap(), b"txg two");
+    assert!(fs.lookup("live", 1, b"third").unwrap().is_some());
+    fs.audit().unwrap();
+}
