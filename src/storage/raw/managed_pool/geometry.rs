@@ -198,13 +198,14 @@ impl ManagedPool {
         self.fs.activate_block_tree_topology(
             union_io,
             next.number,
-            next.active.clone(),
+            next.root_arenas(),
             next.regions.clone(),
             staged_root,
             &self.layout,
         )?;
         self.backend = backend;
         self.epoch = next;
+        self.refresh_vdev_layouts()?;
         Ok(added)
     }
 }

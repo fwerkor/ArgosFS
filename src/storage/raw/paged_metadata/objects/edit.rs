@@ -1,4 +1,46 @@
 use super::*;
+use crate::storage::raw::paged_metadata::block_tree::metaslab::{
+    self, MetaslabCache, SpaceStore as MetaslabStore,
+};
+use crate::types::PhysicalExtent;
+
+struct EditSpaceStore<'a> {
+    tree: &'a TypedMetadata,
+    changes: &'a mut TypedChanges,
+}
+
+impl MetaslabStore for EditSpaceStore<'_> {
+    fn get_raw(&self, key: &TypedKey) -> Result<Option<Vec<u8>>> {
+        match self.changes.get(key) {
+            Some(value) => Ok(value.clone()),
+            None => self.tree.get(key.clone()),
+        }
+    }
+    fn put_raw(&mut self, key: TypedKey, value: Vec<u8>) -> Result<()> {
+        self.changes.insert(key, Some(value));
+        Ok(())
+    }
+    fn remove_raw(&mut self, key: TypedKey) {
+        self.changes.insert(key, None);
+    }
+    fn seek_raw(
+        &self,
+        start: Bound<TypedKey>,
+        end: Bound<TypedKey>,
+        order: ScanOrder,
+    ) -> Result<Option<(TypedKey, Vec<u8>)>> {
+        self.tree.seek_with_overlay(
+            &ScanWindow {
+                start,
+                end,
+                max_records: 1,
+                max_bytes: SCAN_BYTES,
+                order,
+            },
+            self.changes,
+        )
+    }
+}
 
 /// Accumulate refcount changes as typed values. A COW rewrite often adds
 /// an edge to a retained child and releases the old edge in the same edit.
@@ -62,6 +104,7 @@ pub(super) struct Edit<'a> {
     retired_data: RetiredDataAcc,
     block_ledgers: BTreeMap<TypedKey, LedgerEdit<NodeRef>>,
     pub(super) namespace_ledgers: BTreeMap<TypedKey, LedgerEdit<namespace::NsRef>>,
+    space_metaslabs: MetaslabCache,
 }
 
 impl<'a> Edit<'a> {
@@ -93,6 +136,7 @@ impl<'a> Edit<'a> {
             retired_data: RetiredDataAcc::default(),
             block_ledgers: BTreeMap::new(),
             namespace_ledgers: BTreeMap::new(),
+            space_metaslabs: MetaslabCache::default(),
             state,
         })
     }
@@ -125,6 +169,7 @@ impl<'a> Edit<'a> {
     /// Merge a bounded point/range seek with the dirty overlay. Deleted
     /// underlying keys are skipped; at most the overlay's changed keys
     /// can force additional seeks. This avoids whole free-tree scans.
+    #[allow(dead_code)]
     pub(super) fn seek(
         &self,
         start: Bound<TypedKey>,
@@ -342,6 +387,42 @@ impl<'a> Edit<'a> {
         Ok(())
     }
 
+    pub(super) fn space_allocate(
+        &mut self,
+        region: &DataRegion,
+        requested: u64,
+        generation: u64,
+    ) -> Result<PhysicalExtent> {
+        let tree = self.tree;
+        let changes = &mut self.changes;
+        let cache = &mut self.space_metaslabs;
+        let mut store = EditSpaceStore { tree, changes };
+        metaslab::allocate_extent(
+            &mut store, cache, region, requested, generation, false, true,
+        )
+    }
+
+    pub(super) fn space_release_span(
+        &mut self,
+        region: &DataRegion,
+        offset: u64,
+        length: u64,
+    ) -> Result<()> {
+        let tree = self.tree;
+        let changes = &mut self.changes;
+        let cache = &mut self.space_metaslabs;
+        let mut store = EditSpaceStore { tree, changes };
+        metaslab::release_span(&mut store, cache, region, offset, length)
+    }
+
+    fn flush_space_metaslabs(&mut self) -> Result<()> {
+        let tree = self.tree;
+        let changes = &mut self.changes;
+        let cache = &mut self.space_metaslabs;
+        let mut store = EditSpaceStore { tree, changes };
+        cache.flush(&mut store)
+    }
+
     pub(super) fn finish(mut self) -> Result<TypedChanges> {
         if !self.inode_changes.is_empty()
             || !self.tree.pending_inodes.is_empty()
@@ -352,6 +433,7 @@ impl<'a> Edit<'a> {
         {
             return Err(corrupt("direct commit with unmaterialized inode workset"));
         }
+        self.flush_space_metaslabs()?;
         self.materialize_ledgers()?;
         let state = self.state;
         if state != self.original_state {
@@ -360,6 +442,7 @@ impl<'a> Edit<'a> {
         Ok(self.changes)
     }
     pub(super) fn finish_foreground(mut self) -> Result<super::super::ForegroundChanges<TypedKey>> {
+        self.flush_space_metaslabs()?;
         self.materialize_ledgers()?;
         let state = self.state;
         if state != self.original_state {

@@ -230,6 +230,7 @@ pub struct ManagedFilesystem {
     inner: ManagedObjectGraph,
     leased: bool,
     block_size: u64,
+    vdev_layouts: Vec<ObjectLayout>,
 }
 
 impl ManagedFilesystem {
@@ -247,6 +248,97 @@ impl ManagedFilesystem {
     pub fn block_size(&self) -> u64 {
         self.block_size
     }
+
+    /// Choose a concrete vdev layout for one new data block. If the caller's
+    /// layout matches a configured vdev, selection is weighted across all
+    /// available vdevs by free space, health and tier preference. Explicit
+    /// non-vdev layouts (degraded/evacuation/custom) pass through unchanged.
+    fn select_vdev_layout(
+        &self,
+        base: &ObjectLayout,
+        tier: crate::types::StorageTier,
+        seed: u64,
+    ) -> Result<ObjectLayout> {
+        if self.vdev_layouts.len() <= 1 {
+            return Ok(base.clone());
+        }
+        let base_is_vdev = self.vdev_layouts.iter().any(|l| {
+            l.devices == base.devices
+                && l.data_shards == base.data_shards
+                && l.parity_shards == base.parity_shards
+        });
+        if !base_is_vdev {
+            return Ok(base.clone());
+        }
+        let usage = self
+            .inner
+            .capacity_usage()?
+            .into_iter()
+            .map(|u| (u.disk_id, (u.free, u.capacity)))
+            .collect::<BTreeMap<_, _>>();
+        let observations = self.member_observations().unwrap_or_default();
+        let mut candidates: Vec<(ObjectLayout, u128)> = Vec::new();
+        for layout in &self.vdev_layouts {
+            if !layout
+                .devices
+                .iter()
+                .all(|d| self.inner.available_members.contains(d))
+            {
+                continue;
+            }
+            let mut weight = 0u128;
+            let mut healthy = true;
+            for disk in &layout.devices {
+                let Some(&(free, _cap)) = usage.get(disk) else {
+                    healthy = false;
+                    break;
+                };
+                let obs = observations.get(disk);
+                let status = obs.map_or(crate::types::DiskStatus::Online, |o| o.status);
+                let health_factor: u128 = match status {
+                    crate::types::DiskStatus::Online => 100,
+                    crate::types::DiskStatus::Degraded => 50,
+                    crate::types::DiskStatus::Draining => 10,
+                    _ => {
+                        healthy = false;
+                        break;
+                    }
+                };
+                let tier_factor: u128 = match obs.and_then(|o| o.tier) {
+                    Some(t) if t == tier => 200,
+                    Some(_) => 50,
+                    None => 100,
+                };
+                let user_weight = obs.and_then(|o| o.weight).unwrap_or(1.0).max(0.01);
+                let base_weight = u128::from(free) * health_factor * tier_factor / 100;
+                weight = weight.saturating_add((base_weight as f64 * user_weight).max(0.0) as u128);
+            }
+            if healthy && weight > 0 {
+                let mut chosen = base.clone();
+                chosen.data_shards = layout.data_shards;
+                chosen.parity_shards = layout.parity_shards;
+                chosen.devices = layout.devices.clone();
+                candidates.push((chosen, weight));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(base.clone());
+        }
+        let total: u128 = candidates.iter().map(|(_, w)| *w).sum();
+        if total == 0 {
+            return Ok(candidates[0].0.clone());
+        }
+        let hash =
+            crate::util::digest_parts(&[&seed.to_le_bytes(), b"ArgosFS/data-vdev-select/v1"]);
+        let mut pick = u128::from(u64::from_le_bytes(hash[..8].try_into().unwrap())) % total;
+        for (layout, weight) in candidates {
+            if pick < weight {
+                return Ok(layout);
+            }
+            pick -= weight;
+        }
+        Ok(base.clone())
+    }
     pub fn initialize_with_block_size(
         tree: TypedMetadata,
         regions: Vec<DataRegion>,
@@ -261,6 +353,7 @@ impl ManagedFilesystem {
             inner: ManagedObjectGraph::initialize_inner(tree, regions, Some(block_size))?,
             leased: false,
             block_size,
+            vdev_layouts: Vec::new(),
         })
     }
     pub fn open(tree: TypedMetadata) -> Result<Self> {
@@ -289,6 +382,7 @@ impl ManagedFilesystem {
             inner,
             leased: false,
             block_size,
+            vdev_layouts: Vec::new(),
         })
     }
     /// Acquire all local image locks before reading or formatting any root.
@@ -629,7 +723,42 @@ impl ManagedFilesystem {
         self.inner.copy_member_shards(disk, destination)
     }
     pub fn set_metadata_write_layout(&mut self, layout: &ObjectLayout) -> Result<()> {
+        if self.vdev_layouts.len() > 1 {
+            let mut layouts = self.vdev_layouts.clone();
+            if let Some(pos) = layouts.iter().position(|l| {
+                l.devices == layout.devices
+                    && l.data_shards == layout.data_shards
+                    && l.parity_shards == layout.parity_shards
+            }) {
+                layouts[pos] = layout.clone();
+            } else {
+                layouts[0] = layout.clone();
+            }
+            self.vdev_layouts = layouts.clone();
+            return self.inner.set_metadata_write_layouts(&layouts);
+        }
+        if !self.vdev_layouts.is_empty() {
+            self.vdev_layouts[0] = layout.clone();
+        }
         self.inner.set_metadata_write_layout(layout)
+    }
+
+    /// Install the pool's independent vdev layouts for multi-vdev placement
+    /// and block-tree metadata selection.
+    pub(in crate::storage::raw) fn configure_vdevs(
+        &mut self,
+        layouts: Vec<ObjectLayout>,
+    ) -> Result<()> {
+        if layouts.is_empty() {
+            return Ok(());
+        }
+        self.inner.set_metadata_write_layouts(&layouts)?;
+        self.vdev_layouts = layouts;
+        Ok(())
+    }
+
+    pub fn vdev_layouts(&self) -> &[ObjectLayout] {
+        &self.vdev_layouts
     }
     pub fn scrub_metadata(
         &mut self,
@@ -2169,12 +2298,6 @@ impl ManagedFilesystem {
                 continue;
             }
             accepted_bytes = accepted_bytes.saturating_add(data.len());
-            let placement = std::sync::Arc::new(preferred_layout(
-                layout,
-                &observations,
-                node.storage_class,
-                ino,
-            ));
             let logical_end = offset
                 .checked_add(data.len() as u64)
                 .ok_or_else(|| invalid("file offset overflow"))?;
@@ -2212,7 +2335,18 @@ impl ManagedFilesystem {
                     partial[within..within + amount].copy_from_slice(input);
                     std::borrow::Cow::Owned(partial)
                 };
-                plan.push((key, bytes, std::sync::Arc::clone(&placement)));
+                let selected = self.select_vdev_layout(
+                    layout,
+                    node.storage_class,
+                    ino.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ start.rotate_left(17),
+                )?;
+                let placement = std::sync::Arc::new(preferred_layout(
+                    &selected,
+                    &observations,
+                    node.storage_class,
+                    ino,
+                ));
+                plan.push((key, bytes, placement));
                 done += amount;
             }
             node.size = node.size.max(logical_end);
@@ -2510,8 +2644,13 @@ impl ManagedFilesystem {
             if let Some(mut bytes) = self.inner.read_plain(view, key)? {
                 if bytes.len() > within {
                     bytes.truncate(within);
-                    let placement = preferred_layout(
+                    let selected = self.select_vdev_layout(
                         layout,
+                        inode.storage_class,
+                        ino.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ start.rotate_left(17),
+                    )?;
+                    let placement = preferred_layout(
+                        &selected,
                         &self.member_observations()?,
                         inode.storage_class,
                         ino,

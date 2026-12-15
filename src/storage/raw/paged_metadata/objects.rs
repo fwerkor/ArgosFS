@@ -758,9 +758,9 @@ impl ObjectGraph {
         for arena in tree.block_tree().arenas() {
             let cap = tree.backend.capacity(&arena.disk_id)?;
             let start = arena.offset + arena.length;
-            let capacity = cap
-                .checked_sub(start)
-                .ok_or_else(|| invalid("member too small for block-tree region"))?;
+            if cap.checked_sub(start).is_none() {
+                return Err(invalid("member too small for block-tree region"));
+            }
             let region = DataRegion {
                 disk_id: arena.disk_id.clone(),
                 start,
@@ -768,31 +768,9 @@ impl ObjectGraph {
                 block_size: 4096,
                 additional: Vec::new(),
             };
-            seed.insert(
-                super::block_tree::alloc::region_key(&arena.disk_id)?,
-                Some(encode_binary_record(&region)?),
-            );
-            seed.insert(
-                super::block_tree::alloc::usage_key(&arena.disk_id)?,
-                Some(encode_binary_record(&DataUsage {
-                    disk_id: arena.disk_id.clone(),
-                    capacity,
-                    free: capacity,
-                })?),
-            );
-            let range = super::block_tree::alloc::FreeRange {
-                offset: start,
-                length: capacity,
-            };
-            let encoded = encode_binary_record(&range)?;
-            seed.insert(
-                super::block_tree::alloc::free_offset_key(&arena.disk_id, start)?,
-                Some(encoded.clone()),
-            );
-            seed.insert(
-                super::block_tree::alloc::free_size_key(&arena.disk_id, capacity, start)?,
-                Some(encoded),
-            );
+            for (key, value) in super::block_tree::metaslab::region_seed(&region)? {
+                seed.insert(key, Some(value));
+            }
         }
         Self::initialize_with(tree, false, seed, None)
     }

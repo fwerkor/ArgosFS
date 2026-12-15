@@ -350,9 +350,20 @@ same transaction as the change.
 
 All pools use the unified BlockTree engine
 (`REQUIRED_FEATURE_MANAGED_BLOCK_TREE`). Data and bulk metadata share
-the per-member DataRegion (REGION and FREE records), with a fixed 256 KiB
-replicated root ring outside it (two 64 KiB root slots and two 4 KiB quorum
-certificate slots). No separate metadata extension or compaction is needed.
+the per-member DataRegion, with a fixed 256 KiB replicated root ring outside
+it (two 64 KiB root slots and two 4 KiB quorum certificate slots). No
+separate metadata extension or compaction is needed.
+
+Each member's DataRegion is partitioned into fixed-size metaslabs (about
+128-256 on a mature member, recorded with the REGION geometry). A metaslab
+with no persisted records is completely free. Allocation and release history
+is appended to compact per-metaslab `ALLOC`/`FREE (offset, len)` log records
+in domain 9; a metaslab is compacted to a range snapshot when its log exceeds
+a small multiple of its live free ranges. Large logs and snapshots are
+ordinary BlockTree metadata values, so they become ordinary `BlockPtr` `Blob`
+blocks. Allocation loads only the active/touched metaslabs into a range map,
+carving data from the low end and metadata from the high end. This bounds
+space-map memory and per-commit churn independently of total pool capacity.
 
 The allocator coalesces adjacent free extents. Retired data and metadata
 remain protected until the retained-root and reader barriers permit reuse.
@@ -360,7 +371,29 @@ Normal commits reclaim eligible extents; background maintenance drains
 retirement work after deletes. `managed collect` drains the backlog.
 `managed reclaim-metadata` and its mounted equivalent require a complete
 pool, advance the recovery-root barrier and collect eligible retired blocks
-from the shared allocator. Audit checks exact physical extent coverage.
+from the shared allocator. Audit streams every metaslab log, verifies headers
+and sequences, reconstructs each free range and checks exact physical extent
+coverage.
+
+## Multiple independent vdevs
+
+A pool can contain multiple independent `k + m` redundancy groups (vdevs),
+formatted with repeatable `managed mkfs --vdev K+M` groups or extended with
+`managed add-vdev --add PATHS --data-shards K --parity-shards M`. Each member
+and `BlockPtr` remains self-describing: a block is encoded onto exactly one
+vdev and subsequent blocks may choose any healthy vdev, so existing blocks
+keep working across topology changes.
+
+New data blocks are selected per block across available vdevs weighted by
+free space, member health/observations and storage tier. New metadata blocks
+choose a vdev per commit weighted by free bytes and device status; the chosen
+vdev's `BlockPtr` layout is embedded in the resulting tree. A small designated
+root-voter set (the first vdev for multi-vdev pools; every member for a
+single-vdev pool) carries the certified root-ring consensus and epoch votes,
+so adding independent vdevs does not require every card to vote on each
+commit. Epoch descriptors, member catalogs and the genesis superblock record
+the vdev grouping and root membership; degraded opens and replacement keep
+each vdev's parity bounded to that vdev.
 
 ## Managed joint-quorum topology changes
 

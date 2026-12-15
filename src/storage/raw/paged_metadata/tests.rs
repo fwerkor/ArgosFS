@@ -1,12 +1,9 @@
 use super::*;
 use crate::backend::{BackendCapabilities, BackendDeviceInfo, DeviceId, FileBlockBackend};
-use crate::storage::raw::paged_metadata::block_tree::alloc::{
-    free_offset_key, free_size_key, region_key, usage_key, FreeRange,
-};
+
 use crate::storage::raw::paged_metadata::block_tree::ptr::{BlockDigestAlg, BlockWriteLayout};
 use crate::storage::raw::paged_metadata::block_tree::ROOT_RING_SIZE;
-use crate::storage::raw::paged_metadata::objects::{DataRegion, DataUsage};
-use crate::storage::raw::paged_metadata::typed::encode_binary_record;
+use crate::storage::raw::paged_metadata::objects::DataRegion;
 use crate::types::{BackendKind, Compression, DiskStatus};
 use parking_lot::Mutex;
 use std::fs::File;
@@ -40,35 +37,11 @@ pub(super) fn seed_region_changes(backend: &dyn StorageBackend, arenas: &[Arena]
             block_size: 4096,
             additional: Vec::new(),
         };
-        let capacity = cap - start;
-        changes.insert(
-            region_key(&arena.disk_id).unwrap(),
-            Some(encode_binary_record(&region).unwrap()),
-        );
-        changes.insert(
-            usage_key(&arena.disk_id).unwrap(),
-            Some(
-                encode_binary_record(&DataUsage {
-                    disk_id: arena.disk_id.clone(),
-                    capacity,
-                    free: capacity,
-                })
-                .unwrap(),
-            ),
-        );
-        let range = FreeRange {
-            offset: start,
-            length: capacity,
-        };
-        let encoded = encode_binary_record(&range).unwrap();
-        changes.insert(
-            free_offset_key(&arena.disk_id, start).unwrap(),
-            Some(encoded.clone()),
-        );
-        changes.insert(
-            free_size_key(&arena.disk_id, capacity, start).unwrap(),
-            Some(encoded),
-        );
+        for (key, value) in
+            crate::storage::raw::paged_metadata::block_tree::metaslab::region_seed(&region).unwrap()
+        {
+            changes.insert(key, Some(value));
+        }
     }
     changes
 }
