@@ -31,6 +31,10 @@ pub(super) struct Epoch {
     pub next_disk_index: u64,
     pub k: u32,
     pub m: u32,
+    /// Independent redundancy groups. Fresh formats derive these from the
+    /// member `vdev_index` fields; single-vdev pools have exactly one entry.
+    #[serde(default)]
+    pub vdevs: Vec<Vdev>,
     /// Physical capacity admitted by a certified resize. Genesis headers
     /// remain immutable; their original backup area is never allocated.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -38,8 +42,85 @@ pub(super) struct Epoch {
     pub active: Vec<Arena>,
     pub regions: Vec<DataRegion>,
 }
+fn derive_vdevs(headers: &[RawSuperblock]) -> Result<Vec<Vdev>> {
+    if headers.is_empty() {
+        return Err(bad("empty managed member set"));
+    }
+    let mut groups: BTreeMap<u32, Vec<&RawSuperblock>> = BTreeMap::new();
+    for sb in headers {
+        groups.entry(sb.vdev_index).or_default().push(sb);
+    }
+    let mut vdevs = Vec::with_capacity(groups.len());
+    for (id, group) in groups {
+        let first = group[0];
+        if first.k == 0
+            || first.k.checked_add(first.m).map(|n| n as usize) != Some(group.len())
+            || group.iter().any(|sb| sb.k != first.k || sb.m != first.m)
+        {
+            return Err(bad("invalid vdev member grouping"));
+        }
+        let mut devices: Vec<String> = group.iter().map(|sb| sb.disk_id.clone()).collect();
+        devices.sort();
+        vdevs.push(Vdev {
+            id,
+            data_shards: first.k,
+            parity_shards: first.m,
+            devices,
+        });
+    }
+    Ok(vdevs)
+}
+
+fn validate_vdevs(epoch: &Epoch, headers: &[RawSuperblock]) -> Result<()> {
+    if epoch.vdevs.is_empty() || epoch.vdevs.len() > LIMIT {
+        return Err(bad("invalid managed vdev set"));
+    }
+    let member_ids = headers
+        .iter()
+        .map(|sb| sb.disk_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut seen = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
+    for vdev in &epoch.vdevs {
+        if !seen_ids.insert(vdev.id)
+            || vdev.data_shards == 0
+            || vdev.devices.is_empty()
+            || vdev.devices.len() > LIMIT
+            || vdev
+                .data_shards
+                .checked_add(vdev.parity_shards)
+                .map(|n| n as usize)
+                != Some(vdev.devices.len())
+        {
+            return Err(bad("invalid managed vdev geometry"));
+        }
+        for device in &vdev.devices {
+            if !member_ids.contains(device.as_str()) || !seen.insert(device.as_str()) {
+                return Err(bad("managed vdev device membership mismatch"));
+            }
+            let sb = headers
+                .iter()
+                .find(|sb| &sb.disk_id == device)
+                .ok_or_else(|| bad("managed vdev unknown member"))?;
+            if sb.vdev_index != vdev.id {
+                return Err(bad("managed vdev member geometry mismatch"));
+            }
+        }
+    }
+    let first = &epoch.vdevs[0];
+    if seen.len() != headers.len() || epoch.k != first.data_shards || epoch.m != first.parity_shards
+    {
+        return Err(bad("managed vdev set does not cover every member"));
+    }
+    Ok(())
+}
+
 impl Epoch {
     pub fn initial(headers: &[RawSuperblock]) -> Result<Self> {
+        let vdevs = derive_vdevs(headers)?;
+        let first = vdevs
+            .first()
+            .ok_or_else(|| bad("managed pool requires at least one vdev"))?;
         let regions = geometry(headers);
         let active = headers
             .iter()
@@ -56,12 +137,36 @@ impl Epoch {
             replacements: BTreeSet::new(),
             source: None,
             next_disk_index: headers.len() as u64,
-            k: headers[0].k,
-            m: headers[0].m,
+            k: first.data_shards,
+            m: first.parity_shards,
+            vdevs,
             grown_ends: BTreeMap::new(),
             active,
             regions,
         })
+    }
+
+    pub(super) fn root_members(&self) -> Vec<String> {
+        if self.vdevs.len() <= 1 {
+            self.members.iter().map(|sb| sb.disk_id.clone()).collect()
+        } else {
+            self.vdevs[0].devices.clone()
+        }
+    }
+
+    pub(super) fn root_arenas(&self) -> Vec<Arena> {
+        let roots = self.root_members().into_iter().collect::<BTreeSet<_>>();
+        self.active
+            .iter()
+            .filter(|arena| roots.contains(&arena.disk_id))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn vdev_for_disk(&self, disk: &str) -> Option<&Vdev> {
+        self.vdevs
+            .iter()
+            .find(|v| v.devices.iter().any(|d| d == disk))
     }
     pub(super) fn validate(&self, headers: &[RawSuperblock]) -> Result<()> {
         if self.number == 0 {
@@ -77,11 +182,11 @@ impl Epoch {
             || self.source.is_none()
             || self.previous.len() > LIMIT
             || self.k == 0
-            || self.k.checked_add(self.m).map(|n| n as usize) != Some(self.members.len())
             || self.next_disk_index > u64::from(u32::MAX) + 1
         {
             return Err(bad("invalid managed membership/layout"));
         }
+        validate_vdevs(self, &self.members)?;
         for members in [&self.members, &self.previous] {
             let mut ids = BTreeSet::new();
             let mut uuids = BTreeSet::new();
@@ -327,6 +432,23 @@ pub(super) fn certify(
 fn contains(members: &[RawSuperblock], sb: &RawSuperblock) -> bool {
     members.iter().any(|m| m == sb)
 }
+fn root_ids(members: &[RawSuperblock]) -> BTreeSet<String> {
+    if let Some(first) = members.first() {
+        let has_multiple = members.iter().any(|sb| sb.vdev_index != first.vdev_index);
+        if !has_multiple {
+            return members.iter().map(|sb| sb.disk_id.clone()).collect();
+        }
+        let min_vdev = members.iter().map(|sb| sb.vdev_index).min().unwrap();
+        members
+            .iter()
+            .filter(|sb| sb.vdev_index == min_vdev)
+            .map(|sb| sb.disk_id.clone())
+            .collect()
+    } else {
+        BTreeSet::new()
+    }
+}
+
 fn member_union(epoch: &Epoch) -> Vec<RawSuperblock> {
     let mut result = epoch.previous.clone();
     for sb in &epoch.members {
@@ -349,11 +471,14 @@ fn required_voters(epoch: &Epoch) -> Vec<RawSuperblock> {
 }
 type Vote = (RawSuperblock, Option<Epoch>);
 fn quorum(epoch: &Epoch, members: &[RawSuperblock], votes: &[Vote]) -> bool {
-    votes
+    let roots = root_ids(members);
+    let count = votes
         .iter()
-        .filter(|(sb, v)| contains(members, sb) && v.as_ref() == Some(epoch))
-        .count()
-        > members.len() / 2
+        .filter(|(sb, v)| {
+            roots.contains(&sb.disk_id) && contains(members, sb) && v.as_ref() == Some(epoch)
+        })
+        .count();
+    !roots.is_empty() && count > roots.len() / 2
 }
 fn identity(epoch: &Epoch, genesis: &[RawSuperblock]) -> Result<[u8; 32]> {
     Ok(crate::util::digest(&encode(epoch, genesis)?))
@@ -520,13 +645,21 @@ pub(super) fn select(
         .iter()
         .filter(|sb| contains(supplied, sb))
         .count();
-    if present <= chosen.members.len() / 2 {
+    let roots = root_ids(&chosen.members);
+    let present_roots = chosen
+        .members
+        .iter()
+        .filter(|sb| roots.contains(&sb.disk_id) && contains(supplied, sb))
+        .count();
+    if present_roots <= roots.len() / 2 {
         return Err(bad("insufficient selected configuration members"));
     }
     if present != chosen.members.len()
-        && votes
-            .iter()
-            .any(|(sb, v)| contains(&chosen.members, sb) && v.as_ref() != Some(&chosen))
+        && votes.iter().any(|(sb, v)| {
+            roots.contains(&sb.disk_id)
+                && contains(&chosen.members, sb)
+                && v.as_ref() != Some(&chosen)
+        })
     {
         return Err(bad("mixed active votes require complete pool recovery"));
     }
@@ -656,12 +789,20 @@ pub(super) fn publish(
 ) -> Result<()> {
     let bytes = encode(epoch, genesis)?;
     let union = required_voters(epoch);
-    if union
+    let old_roots = root_ids(&epoch.previous);
+    let new_roots = root_ids(&epoch.members);
+    let old_votes = union
         .iter()
-        .filter(|s| contains(&epoch.previous, s))
-        .count()
-        <= epoch.previous.len() / 2
-        || union.iter().filter(|s| contains(&epoch.members, s)).count() <= epoch.members.len() / 2
+        .filter(|s| old_roots.contains(&s.disk_id) && contains(&epoch.previous, s))
+        .count();
+    let new_votes = union
+        .iter()
+        .filter(|s| new_roots.contains(&s.disk_id) && contains(&epoch.members, s))
+        .count();
+    if old_roots.is_empty()
+        || new_roots.is_empty()
+        || old_votes <= old_roots.len() / 2
+        || new_votes <= new_roots.len() / 2
     {
         return Err(bad("replacement lacks joint quorum"));
     }

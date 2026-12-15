@@ -134,37 +134,10 @@ fn usage_key(disk: &str) -> Result<TypedKey> {
     bytes.extend_from_slice(&disk_key_suffix(disk)?);
     TypedKey::new(REGION, &bytes)
 }
-fn change_free(
-    tx: &mut edit::Edit<'_>,
-    region: &DataRegion,
-    amount: u64,
-    release: bool,
-) -> Result<()> {
-    let key = usage_key(&region.disk_id)?;
-    let mut usage: DataUsage = tx.require(key.clone())?;
-    if usage.disk_id != region.disk_id
-        || usage.capacity != region.capacity()?
-        || usage.free > usage.capacity
-    {
-        return Err(corrupt("invalid managed capacity counter"));
-    }
-    usage.free = if release {
-        usage.free.checked_add(amount)
-    } else {
-        usage.free.checked_sub(amount)
-    }
-    .filter(|n| *n <= usage.capacity)
-    .ok_or_else(|| corrupt("managed free counter overflow"))?;
-    tx.put(key, &usage)
-}
-
 fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool) -> Result<()> {
-    let present_members = tree.block_tree().present_members();
-    if (!degraded && present_members != tree.configured_members)
-        || regions.len() != tree.configured_members
-    {
+    if regions.is_empty() {
         return Err(invalid(
-            "managed object graph requires all configured metadata members",
+            "managed object graph requires at least one data region",
         ));
     }
     let devices = tree
@@ -257,27 +230,8 @@ impl ManagedObjectGraph {
         validate_regions(&tree, &regions, false)?;
         let mut records = TypedChanges::new();
         for region in &regions {
-            records.insert(
-                region_key(&region.disk_id)?,
-                Some(encode_binary_record(region)?),
-            );
-            let capacity = region.capacity()?;
-            records.insert(
-                usage_key(&region.disk_id)?,
-                Some(encode_binary_record(&DataUsage {
-                    disk_id: region.disk_id.clone(),
-                    capacity,
-                    free: capacity,
-                })?),
-            );
-            for (start, end) in region.spans() {
-                let extent = free::Range {
-                    offset: start,
-                    length: end - start,
-                };
-                for key in free::range_keys(&region.disk_id, extent)? {
-                    records.insert(key, Some(encode_binary_record(&extent)?));
-                }
+            for (key, value) in super::super::block_tree::metaslab::region_seed(region)? {
+                records.insert(key, Some(value));
             }
         }
         let available_members = regions.iter().map(|r| r.disk_id.clone()).collect();
@@ -326,28 +280,37 @@ impl ManagedObjectGraph {
         if let Some(registry) = read::<KeyRegistry>(&graph.tree, registry_key())? {
             registry.validate()?;
         }
-        // Geometry is replicated, including absent members. Bound startup
-        // by the configured member count; no data extent or inode scan.
-        let limit = graph
-            .tree
-            .configured_members
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| corrupt("member count overflow"))?;
-        let page = graph.tree.scan(&prefix_window(key(REGION, b""), limit))?;
-        if page.more || page.records.len() != graph.tree.configured_members * 2 {
-            return Err(corrupt("managed member catalog count mismatch"));
-        }
+        // Geometry is replicated, including absent members. Page through the
+        // REGION domain (skipping usage and metaslab geometry records) so the
+        // count is independent of the designated root-voter subset.
         let mut regions = Vec::new();
-        for (key, value) in page.records {
-            if key.as_bytes().get(2) == Some(&0xff) {
-                continue;
+        let mut after: Option<TypedKey> = None;
+        loop {
+            let mut window = prefix_window(key(REGION, b""), 256);
+            if let Some(after) = after {
+                window.start = Bound::Excluded(after);
             }
-            let region: DataRegion = decode_record(&value)?;
-            if region_key(&region.disk_id)? != key {
-                return Err(corrupt("data region key mismatch"));
+            let page = graph.tree.scan(&window)?;
+            for (key, value) in &page.records {
+                if matches!(key.as_bytes().get(2), Some(0xfe | 0xff)) {
+                    continue;
+                }
+                let region: DataRegion = decode_record(value)?;
+                if region_key(&region.disk_id)? != *key {
+                    return Err(corrupt("data region key mismatch"));
+                }
+                regions.push(region);
             }
-            regions.push(region);
+            let Some(last) = page.records.last().map(|(k, _)| k.clone()) else {
+                break;
+            };
+            after = Some(last);
+            if !page.more {
+                break;
+            }
+        }
+        if regions.is_empty() {
+            return Err(corrupt("managed member catalog count mismatch"));
         }
         validate_regions(&graph.tree, &regions, degraded)?;
         for region in &regions {
@@ -359,7 +322,19 @@ impl ManagedObjectGraph {
                 return Err(corrupt("invalid managed capacity counter"));
             }
         }
-        let available_members = regions.iter().map(|r| r.disk_id.clone()).collect();
+        let online = graph
+            .tree
+            .backend
+            .list_devices()?
+            .into_iter()
+            .filter(|d| d.status == DiskStatus::Online)
+            .map(|d| d.device_id)
+            .collect::<BTreeSet<_>>();
+        let available_members = regions
+            .iter()
+            .map(|r| r.disk_id.clone())
+            .filter(|id| online.contains(id))
+            .collect();
         Ok(Self {
             graph,
             degraded,
@@ -1386,6 +1361,10 @@ impl ManagedObjectGraph {
     /// Update the active write layout used for new COW metadata blocks
     /// (for example when writing with an explicit degraded or evacuation layout).
     pub(super) fn set_metadata_write_layout(&mut self, layout: &ObjectLayout) -> Result<()> {
+        self.set_metadata_write_layouts(std::slice::from_ref(layout))
+    }
+
+    pub(super) fn set_metadata_write_layouts(&mut self, layouts: &[ObjectLayout]) -> Result<()> {
         self.graph.tree.finish_background_sync()?;
         let prefer_sha256 = {
             #[cfg(feature = "sha256-checksums")]
@@ -1411,12 +1390,16 @@ impl ManagedObjectGraph {
                 super::super::block_tree::ptr::BlockDigestAlg::Blake3
             }
         };
-        let bt_layout =
-            super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(layout, alg);
+        let bt_layouts = layouts
+            .iter()
+            .map(|layout| {
+                super::super::block_tree::ptr::BlockWriteLayout::from_object_layout(layout, alg)
+            })
+            .collect::<Vec<_>>();
         self.graph
             .tree
             .block_tree_mut()
-            .set_write_layout(bt_layout)?;
+            .set_write_layouts(bt_layouts)?;
         Ok(())
     }
 

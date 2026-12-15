@@ -6,13 +6,14 @@
 //! compression, encryption, scrub, rebuild, and deferred-reclamation paths.
 //! Only a tiny 256 KiB certified root ring is replicated on every member.
 pub mod alloc;
+pub mod metaslab;
 pub mod node;
 pub mod ptr;
 pub mod root;
 
 use self::alloc::{
-    deadlist_key, deadlist_prefix, meta_prefix, retire_meta_key, snap_index_key, RetiredMetaBlock,
-    SpaceOverlay, META_RETIRE_DOMAIN,
+    deadlist_key, deadlist_prefix, meta_prefix, retire_meta_key, snap_index_key, usage_key,
+    RetiredMetaBlock, SpaceOverlay, META_RETIRE_DOMAIN,
 };
 use self::node::{BlockNode, BlockValue, BLOB_MAX, INLINE_MAX};
 #[cfg(feature = "sha256-checksums")]
@@ -24,7 +25,7 @@ use self::root::{
 };
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
-use crate::storage::raw::paged_metadata::objects::{DataRegion, ReplacementReport};
+use crate::storage::raw::paged_metadata::objects::{DataRegion, DataUsage, ReplacementReport};
 use crate::storage::raw::paged_metadata::typed::{decode_record, encode_binary_record};
 use crate::storage::raw::paged_metadata::wire::{Hash, MetadataFeatures, TreeKey, TypedKey};
 use crate::storage::raw::paged_metadata::{
@@ -133,6 +134,9 @@ pub struct BlockTree {
     available: BTreeSet<String>,
     current: BlockRoot,
     write_layout: BlockWriteLayout,
+    /// All active vdev layouts eligible for new metadata blocks. Single-vdev
+    /// pools have one entry; multi-vdev pools choose weighted by free space.
+    write_layouts: Vec<BlockWriteLayout>,
     keys: BTreeMap<u64, [u8; 32]>,
     cache: Arc<Mutex<NodeCache>>,
     reclaim_data_extents: bool,
@@ -158,11 +162,17 @@ impl BlockTree {
         let namespace = pool_namespace(pool);
         let initial = BlockRoot::empty(0);
         let mut members = Vec::with_capacity(arenas.len());
-        let mut available = BTreeSet::new();
+        let mut available = backend
+            .list_devices()?
+            .into_iter()
+            .filter(|d| d.status == crate::types::DiskStatus::Online)
+            .map(|d| d.device_id)
+            .collect::<BTreeSet<_>>();
         for arena in arenas {
             available.insert(arena.disk_id.clone());
             members.push(RootMember::format(&*backend, arena, namespace, &initial)?);
         }
+        let write_layouts = vec![write_layout.clone()];
         Ok(Self {
             backend,
             pool,
@@ -174,6 +184,7 @@ impl BlockTree {
             available,
             current: initial,
             write_layout,
+            write_layouts,
             keys: BTreeMap::new(),
             cache: Arc::new(Mutex::new(NodeCache::default())),
             reclaim_data_extents: true,
@@ -237,6 +248,23 @@ impl BlockTree {
             Err(ArgosError::ReadonlyRequired(msg)) => Some(msg),
             Err(err) => return Err(err),
         };
+        let volunteer_devices = backend
+            .list_devices()
+            .ok()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.status == crate::types::DiskStatus::Online)
+            .map(|d| d.device_id)
+            .collect::<BTreeSet<_>>();
+        let mut available = if volunteer_devices.is_empty() {
+            available
+        } else {
+            volunteer_devices
+        };
+        for member in &members {
+            available.insert(member.arena.disk_id.clone());
+        }
+        let write_layouts = vec![write_layout.clone()];
         let tree = Self {
             backend,
             pool,
@@ -248,6 +276,7 @@ impl BlockTree {
             available,
             current,
             write_layout,
+            write_layouts,
             keys: BTreeMap::new(),
             cache: Arc::new(Mutex::new(NodeCache::default())),
             reclaim_data_extents: true,
@@ -322,8 +351,94 @@ impl BlockTree {
 
     pub fn set_write_layout(&mut self, layout: BlockWriteLayout) -> Result<()> {
         layout.validate()?;
-        self.write_layout = layout;
+        self.write_layout = layout.clone();
+        self.write_layouts = vec![layout];
         Ok(())
+    }
+
+    /// Register all independent vdev layouts eligible for new metadata blocks.
+    pub fn set_write_layouts(&mut self, layouts: Vec<BlockWriteLayout>) -> Result<()> {
+        if layouts.is_empty() {
+            return Err(ArgosError::Invalid(
+                "block tree requires at least one write layout".into(),
+            ));
+        }
+        for layout in &layouts {
+            layout.validate()?;
+        }
+        self.write_layout = layouts[0].clone();
+        self.write_layouts = layouts;
+        Ok(())
+    }
+
+    pub fn write_layouts(&self) -> &[BlockWriteLayout] {
+        &self.write_layouts
+    }
+
+    /// Pick a vdev for the next metadata commit weighted by free bytes and
+    /// device health. Single-vdev pools take the fast path.
+    fn choose_write_layout(&self) -> Result<BlockWriteLayout> {
+        if self.write_layouts.len() <= 1 {
+            return Ok(self.write_layout.clone());
+        }
+        let devices = self.backend.list_devices()?;
+        let present = devices
+            .iter()
+            .filter(|d| {
+                d.status != crate::types::DiskStatus::Offline
+                    && d.status != crate::types::DiskStatus::Failed
+                    && d.status != crate::types::DiskStatus::Removed
+            })
+            .map(|d| (d.device_id.clone(), d.status))
+            .collect::<BTreeMap<_, _>>();
+        let mut candidates: Vec<(usize, u128)> = Vec::new();
+        for (index, layout) in self.write_layouts.iter().enumerate() {
+            if !layout.devices.iter().all(|d| present.contains_key(d)) {
+                continue;
+            }
+            let mut weight = 0u128;
+            let mut all_ok = true;
+            for disk in &layout.devices {
+                let Some(&status) = present.get(disk) else {
+                    all_ok = false;
+                    break;
+                };
+                let ukey = usage_key(disk)?;
+                let usage: DataUsage = match self.get(&ukey)? {
+                    Some(bytes) => decode_record(&bytes)?,
+                    None => {
+                        all_ok = false;
+                        break;
+                    }
+                };
+                let mut bytes = u128::from(usage.free);
+                if status == crate::types::DiskStatus::Degraded {
+                    bytes /= 2;
+                } else if status == crate::types::DiskStatus::Draining {
+                    bytes /= 4;
+                }
+                weight = weight.saturating_add(bytes);
+            }
+            if all_ok && weight > 0 {
+                candidates.push((index, weight));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(self.write_layout.clone());
+        }
+        let total: u128 = candidates.iter().map(|(_, w)| *w).sum();
+        let hash = crate::util::digest_parts(&[
+            &self.current.txid.to_le_bytes(),
+            b"ArgosFS/vdev-select/v1",
+        ]);
+        let mut pick = u128::from(u64::from_le_bytes(hash[..8].try_into().unwrap())) % total;
+        for (index, weight) in candidates {
+            if pick < weight {
+                return Ok(self.write_layouts[index].clone());
+            }
+            pick -= weight;
+        }
+        Ok(self.write_layout.clone())
     }
 
     pub fn set_metadata_key(&mut self, epoch: u64, key: [u8; 32]) {
@@ -918,7 +1033,7 @@ impl BlockTree {
         } else {
             0
         };
-        let layout = self.write_layout.clone();
+        let layout = self.choose_write_layout()?;
         let prepare_start = std::time::Instant::now();
         let (plan, overlay) = self.plan_commit(
             changes,
@@ -1465,7 +1580,7 @@ impl BlockTree {
                     }
                 }
             }
-            let space_changes = space.into_changes();
+            let space_changes = space.into_changes()?;
 
             let mut full_changes = pass_base;
             for (k, v) in space_changes {
@@ -1870,13 +1985,14 @@ impl BlockTree {
             // again. Dropping it here shrinks `members` below the configured
             // count and leaves a live volume whose next write fails with
             // `need N, have N-1` even after the outage has cleared.
-            self.available = self
+            let ambiguous_ids = self
                 .members
                 .iter()
                 .enumerate()
-                .filter(|(idx, _)| !ambiguous.contains(idx))
+                .filter(|(idx, _)| ambiguous.contains(idx))
                 .map(|(_, m)| m.arena.disk_id.clone())
-                .collect();
+                .collect::<BTreeSet<_>>();
+            self.available.retain(|id| !ambiguous_ids.contains(id));
         }
         if certified < self.quorum {
             self.fenced = true;
@@ -1934,7 +2050,7 @@ impl BlockTree {
         for (old, new) in grow_regions {
             space.grow_region(old, new)?;
         }
-        let mut region_changes = space.into_changes();
+        let mut region_changes = space.into_changes()?;
         for (k, v) in extra_changes {
             region_changes.insert(k.clone(), v.clone());
         }
@@ -2443,7 +2559,7 @@ impl BlockTree {
                     .collect();
                 (Some(by_block), None)
             };
-            let mut full_changes = space.into_changes();
+            let mut full_changes = space.into_changes()?;
             for ptr in known_killed.values() {
                 // Every rewritten block is replaced in BOTH the live tree and
                 // every snapshot subtree, so the old block can be retired

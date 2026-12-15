@@ -118,6 +118,8 @@ pub struct RawSuperblock {
     pub device_uuid: Uuid,
     pub disk_id: String,
     pub disk_index: u32,
+    /// Independent redundancy-group (vdev) index. Fresh single-vdev pools use 0.
+    pub vdev_index: u32,
     pub k: u32,
     pub m: u32,
     pub chunk_size: u64,
@@ -194,6 +196,7 @@ impl RawSuperblock {
             device_uuid,
             disk_id,
             disk_index,
+            vdev_index: 0,
             k,
             m,
             chunk_size,
@@ -260,6 +263,7 @@ impl RawSuperblock {
         put_u64(&mut out, 208, self.last_clean_unmount_time);
         put_fixed_str(&mut out, 256, 64, &self.disk_id);
         put_fixed_str(&mut out, 320, 128, &self.label);
+        put_u32(&mut out, 448, self.vdev_index);
         let checksum = checksum_with_zeroed_field(&out, 224, 32);
         out[224..256].copy_from_slice(&checksum);
         out
@@ -348,6 +352,7 @@ impl RawSuperblock {
             device_uuid: uuid_from(bytes, 80)?,
             disk_id: get_fixed_str(bytes, 256, 64)?,
             disk_index: get_u32(bytes, 96)?,
+            vdev_index: get_u32(bytes, 448)?,
             k,
             m,
             chunk_size,

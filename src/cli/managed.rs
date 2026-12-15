@@ -88,9 +88,12 @@ pub(super) enum ManagedCommand {
         #[command(flatten)]
         storage: Selector,
         #[arg(long)]
-        data_shards: u32,
+        data_shards: Option<u32>,
         #[arg(long)]
-        parity_shards: u32,
+        parity_shards: Option<u32>,
+        /// Repeatable independent redundancy group as K+M (paths are consumed in order).
+        #[arg(long = "vdev", value_name = "K+M")]
+        vdevs: Vec<String>,
         #[arg(long, default_value = "argosfs")]
         label: String,
         #[arg(long, default_value = "64KiB", value_parser = parse_byte_size_u64)]
@@ -142,6 +145,19 @@ pub(super) enum ManagedCommand {
     ReclaimMetadata {
         #[command(flatten)]
         storage: Selector,
+    },
+    /// Add a new independent k+m vdev to a complete pool.
+    AddVdev {
+        #[command(flatten)]
+        storage: Selector,
+        #[arg(long, value_delimiter = ',')]
+        add: Vec<PathBuf>,
+        #[arg(long)]
+        data_shards: u32,
+        #[arg(long)]
+        parity_shards: u32,
+        #[arg(long)]
+        offline_confirmed: bool,
     },
     /// Offline joint-quorum add/remove. Removed members must be evacuated.
     Reconfigure {
@@ -326,6 +342,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             storage,
             data_shards,
             parity_shards,
+            vdevs,
             label,
             chunk_size,
             encrypt_key_file,
@@ -344,14 +361,34 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 bail!("empty encryption passphrase");
             }
             let (kind, paths) = storage.paths();
-            let mut pool = ManagedPool::format_with_block_size(
-                kind,
-                paths,
-                data_shards,
-                parity_shards,
-                &label,
-                chunk_size,
-            )?;
+            let mut pool = if vdevs.is_empty() {
+                let k =
+                    data_shards.context("mkfs requires --data-shards/--parity-shards or --vdev")?;
+                let m = parity_shards
+                    .context("mkfs requires --data-shards/--parity-shards or --vdev")?;
+                ManagedPool::format_with_block_size(kind, paths, k, m, &label, chunk_size)?
+            } else {
+                if data_shards.is_some() || parity_shards.is_some() {
+                    bail!("use either --vdev groups or --data-shards/--parity-shards");
+                }
+                let mut groups = Vec::new();
+                let mut offset = 0usize;
+                for spec in &vdevs {
+                    let (k_s, m_s) = spec.split_once('+').context("--vdev must be K+M")?;
+                    let k: u32 = k_s.parse().context("invalid vdev data shard count")?;
+                    let m: u32 = m_s.parse().context("invalid vdev parity shard count")?;
+                    let count = k as usize + m as usize;
+                    if count == 0 || offset + count > paths.len() {
+                        bail!("vdev group sizes do not match supplied images");
+                    }
+                    groups.push((paths[offset..offset + count].to_vec(), k, m));
+                    offset += count;
+                }
+                if offset != paths.len() {
+                    bail!("vdev groups must consume every supplied image");
+                }
+                ManagedPool::format_vdevs_with_block_size(kind, &groups, &label, chunk_size)?
+            };
             if let Some(pass) = passphrase {
                 pool.fs.add_key_epoch(pass.trim_end_matches(['\r', '\n']))?;
             }
@@ -420,6 +457,22 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 json!({"epoch":pool.metadata_epoch(),"capacity":pool.fs.capacity_usage()?})
             );
         }
+        ManagedCommand::AddVdev {
+            storage,
+            add,
+            data_shards,
+            parity_shards,
+            offline_confirmed,
+        } => {
+            if !offline_confirmed {
+                bail!("adding a vdev requires --offline-confirmed and exclusive access");
+            }
+            let pool = storage.open()?.add_vdev(&add, data_shards, parity_shards)?;
+            println!(
+                "{}",
+                json!({"epoch":pool.metadata_epoch(),"available":pool.available,"layout":pool.layout,"vdevs":pool.vdevs()})
+            );
+        }
         ManagedCommand::Reconfigure {
             storage,
             add,
@@ -480,7 +533,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &json!({"pool_uuid":pool.pool_uuid,"available":pool.available,"layout":pool.layout,"txid":pool.fs.txid(),"metadata_epoch":pool.metadata_epoch(),"metadata_arenas":pool.metadata_arenas(),"active_key_epoch":pool.fs.active_key_epoch()?,"capacity":pool.fs.capacity_usage()?})
+                    &json!({"pool_uuid":pool.pool_uuid,"available":pool.available,"layout":pool.layout,"vdevs":pool.vdevs(),"vdev_layouts":pool.vdev_layouts(),"txid":pool.fs.txid(),"metadata_epoch":pool.metadata_epoch(),"metadata_arenas":pool.metadata_arenas(),"active_key_epoch":pool.fs.active_key_epoch()?,"capacity":pool.fs.capacity_usage()?})
                 )?
             );
         }

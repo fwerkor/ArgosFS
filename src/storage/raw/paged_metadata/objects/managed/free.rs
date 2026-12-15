@@ -1,41 +1,17 @@
-//! Ordered, authenticated offset and best-fit indexes. Both entries for
-//! each free range are changed in the same canonical transaction.
+//! Metaslab-backed shared allocator helpers used by the managed object graph.
+//! Data allocation walks metaslabs from the low end while metadata uses the
+//! high end; the actual space-map log and validation live in
+//! `block_tree::metaslab`.
 use super::*;
+use crate::storage::raw::paged_metadata::block_tree::metaslab::{
+    self, FreeRange, MetaslabGeometry,
+};
 use crate::types::PhysicalExtent;
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct Range {
-    pub offset: u64,
-    pub length: u64,
-}
+pub(super) type Range = FreeRange;
 
-fn prefix(disk: &str, tag: u8) -> Result<TypedKey> {
-    let mut bytes = vec![tag];
-    bytes.extend_from_slice(&disk_key_suffix(disk)?);
-    TypedKey::new(FREE, &bytes)
-}
-
-fn offset_key(disk: &str, offset: u64) -> Result<TypedKey> {
-    let mut bytes = prefix(disk, b'O')?.as_bytes().to_vec();
-    bytes.extend_from_slice(&offset.to_be_bytes());
-    TypedKey::from_bytes(bytes)
-}
-
-fn size_key(disk: &str, length: u64, offset: u64) -> Result<TypedKey> {
-    let mut bytes = prefix(disk, b'S')?.as_bytes().to_vec();
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(&offset.to_be_bytes());
-    TypedKey::from_bytes(bytes)
-}
-
-pub(super) fn range_keys(disk: &str, range: Range) -> Result<[TypedKey; 2]> {
-    Ok([
-        offset_key(disk, range.offset)?,
-        size_key(disk, range.length, range.offset)?,
-    ])
-}
-
-pub(super) fn validate_range(region: &DataRegion, range: Range) -> Result<()> {
+pub(super) fn validate_range(region: &DataRegion, range: FreeRange) -> Result<()> {
     if region.block_size == 0
         || range.length == 0
         || !range.offset.is_multiple_of(region.block_size)
@@ -46,47 +22,6 @@ pub(super) fn validate_range(region: &DataRegion, range: Range) -> Result<()> {
             .is_none_or(|end| !region.contains(range.offset, end))
     {
         return Err(corrupt("managed extent outside aligned data region"));
-    }
-    Ok(())
-}
-
-fn checked_range(
-    tx: &edit::Edit<'_>,
-    region: &DataRegion,
-    key: &TypedKey,
-    bytes: &[u8],
-) -> Result<Range> {
-    let range: Range = decode_record(bytes)?;
-    validate_range(region, range)?;
-    let keys = range_keys(&region.disk_id, range)?;
-    if !keys.contains(key) {
-        return Err(corrupt("free index key/value mismatch"));
-    }
-    for key in keys {
-        if tx.require::<Range>(key)? != range {
-            return Err(corrupt("free indexes disagree"));
-        }
-    }
-    Ok(range)
-}
-
-fn remove(tx: &mut edit::Edit<'_>, disk: &str, range: Range) -> Result<()> {
-    for key in range_keys(disk, range)? {
-        if tx.require::<Range>(key.clone())? != range {
-            return Err(corrupt("free index removal mismatch"));
-        }
-        tx.remove(key);
-    }
-    Ok(())
-}
-
-fn insert(tx: &mut edit::Edit<'_>, region: &DataRegion, range: Range) -> Result<()> {
-    validate_range(region, range)?;
-    for key in range_keys(&region.disk_id, range)? {
-        if tx.get::<Range>(key.clone())?.is_some() {
-            return Err(corrupt("duplicate free interval"));
-        }
-        tx.put(key, &range)?;
     }
     Ok(())
 }
@@ -105,62 +40,7 @@ pub(super) fn allocate(
     requested: u64,
     generation: u64,
 ) -> Result<PhysicalExtent> {
-    let block = region.block_size;
-    let length = requested
-        .checked_add(block - 1)
-        .map(|n| n / block * block)
-        .filter(|n| *n != 0)
-        .ok_or_else(|| invalid("managed allocation size overflow"))?;
-    {
-        let usage: DataUsage = tx.require(usage_key(&region.disk_id)?)?;
-        let reserve = block_tree_reclaim_reserve(usage.capacity);
-        let available = usage.free.saturating_sub(reserve);
-        if length > available {
-            return Err(ArgosError::DiskFull {
-                disk_id: region.disk_id.clone(),
-                required: length,
-                available,
-            });
-        }
-    }
-    let prefix = prefix(&region.disk_id, b'S')?;
-    let start = Bound::Included(size_key(&region.disk_id, length, 0)?);
-    let end = prefix
-        .prefix_end()
-        .map_or(Bound::Unbounded, Bound::Excluded);
-    // Carve data from the START of the largest free extent so sequential data
-    // writes stay contiguous at the low end of each disk and never jump into
-    // small reclaimed metadata holes at the high end.
-    let Some((key, bytes)) = tx.seek(start, end, ScanOrder::Descending)? else {
-        return Err(ArgosError::DiskFull {
-            disk_id: region.disk_id.clone(),
-            required: length,
-            available: 0,
-        });
-    };
-    let range = checked_range(tx, region, &key, &bytes)?;
-    if range.length < length {
-        return Err(corrupt("best-fit index returned undersized range"));
-    }
-    remove(tx, &region.disk_id, range)?;
-    if range.length > length {
-        insert(
-            tx,
-            region,
-            Range {
-                offset: range.offset + length,
-                length: range.length - length,
-            },
-        )?;
-    }
-    change_free(tx, region, length, false)?;
-    Ok(PhysicalExtent {
-        disk_id: region.disk_id.clone(),
-        offset: range.offset,
-        length,
-        generation,
-        flags: 0,
-    })
+    tx.space_allocate(region, requested, generation)
 }
 
 pub(super) fn release_span(
@@ -169,52 +49,7 @@ pub(super) fn release_span(
     offset: u64,
     length: u64,
 ) -> Result<()> {
-    let mut range = Range { offset, length };
-    validate_range(region, range)?;
-    let prefix = prefix(&region.disk_id, b'O')?;
-    let target = offset_key(&region.disk_id, range.offset)?;
-    let lower = Bound::Included(prefix.clone());
-    let upper = prefix
-        .prefix_end()
-        .map_or(Bound::Unbounded, Bound::Excluded);
-    if let Some((key, bytes)) = tx.seek(
-        lower,
-        Bound::Included(target.clone()),
-        ScanOrder::Descending,
-    )? {
-        let left = checked_range(tx, region, &key, &bytes)?;
-        let end = left.offset + left.length;
-        if end > range.offset {
-            return Err(corrupt("reclaim overlaps free predecessor"));
-        }
-        if end == range.offset {
-            remove(tx, &region.disk_id, left)?;
-            range.offset = left.offset;
-            range.length = range
-                .length
-                .checked_add(left.length)
-                .ok_or_else(|| corrupt("free merge overflow"))?;
-        }
-    }
-    if let Some((key, bytes)) = tx.seek(Bound::Excluded(target), upper, ScanOrder::Ascending)? {
-        let right = checked_range(tx, region, &key, &bytes)?;
-        let end = range
-            .offset
-            .checked_add(range.length)
-            .ok_or_else(|| corrupt("free range overflow"))?;
-        if right.offset < end {
-            return Err(corrupt("reclaim overlaps free successor"));
-        }
-        if right.offset == end {
-            remove(tx, &region.disk_id, right)?;
-            range.length = range
-                .length
-                .checked_add(right.length)
-                .ok_or_else(|| corrupt("free merge overflow"))?;
-        }
-    }
-    insert(tx, region, range)?;
-    change_free(tx, region, length, true)
+    tx.space_release_span(region, offset, length)
 }
 
 /// Decoded allocator metadata returned by the streaming free-space audit.
@@ -224,34 +59,63 @@ pub(in crate::storage::raw::paged_metadata::objects) struct FreeAudit {
     pub free_bytes: u128,
 }
 
-fn free_key_part(disk: &str, length: u64, offset: u64) -> Result<Vec<u8>> {
-    let mut out = disk_key_suffix(disk)?;
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(&offset.to_be_bytes());
-    Ok(out)
+struct CurrentMetaslab {
+    disk: String,
+    index: u16,
+    bounds: FreeRange,
+    block_size: u64,
+    state: BTreeMap<u64, u64>,
+    snapshot_seq: u64,
+    last_seq: u64,
+    delta_count: u32,
+    log_entries: u32,
+    header_seen: bool,
+    finalized: bool,
 }
 
-/// Stream `REGION` and `FREE` records through a bounded external sort, verify
-/// both free indexes agree, and hand each free extent to the shared partition
-/// audit. No allocator record map is retained in memory.
+/// Stream `REGION` and metaslab space-map records, reconstruct every metaslab
+/// free range, verify headers and log sequences, and hand each free extent to
+/// the shared partition audit. Only one metaslab is live in memory at once.
 pub(in crate::storage::raw::paged_metadata::objects) fn audit_free_indexes(
     tree: &TypedMetadata,
     mut push_free_extent: impl FnMut(&str, u64, u64) -> Result<()>,
 ) -> Result<FreeAudit> {
-    use crate::storage::raw::paged_metadata::objects::audit::spool::{
-        ExternalSorter, RecordCursor, SortedCursor,
+    use crate::storage::raw::paged_metadata::block_tree::alloc::{
+        region_key, usage_key, METASLAB_DOMAIN, REGION_DOMAIN,
     };
+    use crate::storage::raw::paged_metadata::block_tree::metaslab::{
+        audit_apply_entries, audit_apply_snapshot, audit_initial_free, decode_delta_for_audit,
+        decode_header_for_audit, decode_snapshot_for_audit, parse_log_key, tag_delta, tag_header,
+        tag_snapshot, validate_geometry_for_audit,
+    };
+    use crate::storage::raw::paged_metadata::objects::audit::spool::RecordCursor;
 
     let mut regions = BTreeMap::<String, DataRegion>::new();
     let mut usage = BTreeMap::<String, DataUsage>::new();
-    let mut region_cursor = RecordCursor::domain(tree, REGION)?;
+    let mut geometries = BTreeMap::<String, MetaslabGeometry>::new();
+    let mut region_cursor = RecordCursor::domain(tree, REGION_DOMAIN)?;
     while let Some((key, value)) = region_cursor.next()? {
-        if key.as_bytes().get(2) == Some(&0xff) {
+        let bytes = key.as_bytes();
+        let tag = bytes.get(2).copied();
+        if tag == Some(0xff) {
             let count: DataUsage = decode_record(&value)?;
             if usage_key(&count.disk_id)? != key
                 || usage.insert(count.disk_id.clone(), count).is_some()
             {
                 return Err(corrupt("managed usage index mismatch"));
+            }
+        } else if tag == Some(0xfe) {
+            let geom: MetaslabGeometry = decode_record(&value)?;
+            let disk = std::str::from_utf8(
+                bytes[5..]
+                    .split_at_checked(u16::from_be_bytes(bytes[3..5].try_into().unwrap()) as usize)
+                    .ok_or_else(|| corrupt("truncated metaslab geometry key"))?
+                    .0,
+            )
+            .map_err(|_| corrupt("invalid metaslab geometry member ID"))?
+            .to_owned();
+            if metaslab::geometry_key(&disk)? != key || geometries.insert(disk, geom).is_some() {
+                return Err(corrupt("managed metaslab geometry index mismatch"));
             }
         } else {
             let region: DataRegion = decode_record(&value)?;
@@ -264,108 +128,184 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free_indexes(
     }
     let region_list = regions.values().cloned().collect::<Vec<_>>();
     validate_regions(tree, &region_list, true)?;
-    if usage.len() != regions.len() {
-        return Err(corrupt("missing managed capacity counters"));
+    if usage.len() != regions.len() || geometries.len() != regions.len() {
+        return Err(corrupt(
+            "missing managed capacity counters or metaslab geometry",
+        ));
+    }
+    for (id, region) in &regions {
+        let geom = geometries
+            .get(id)
+            .ok_or_else(|| corrupt("missing managed metaslab geometry"))?;
+        validate_geometry_for_audit(region, geom)?;
     }
 
-    let mut free_sort = ExternalSorter::new();
     let mut free_totals = BTreeMap::<String, u64>::new();
     let mut free_extents = 0usize;
     let mut free_bytes = 0u128;
-    let mut cursor = RecordCursor::domain(tree, FREE)?;
-    while let Some((key, value)) = cursor.next()? {
-        let suffix = &key.as_bytes()[2..];
-        if suffix.len() < 3 {
-            return Err(corrupt("truncated free range key"));
+    let mut seen = BTreeSet::<(String, u16)>::new();
+
+    fn emit_state(
+        current: &CurrentMetaslab,
+        push_free_extent: &mut impl FnMut(&str, u64, u64) -> Result<()>,
+        free_totals: &mut BTreeMap<String, u64>,
+        free_extents: &mut usize,
+        free_bytes: &mut u128,
+    ) -> Result<()> {
+        for (&offset, &length) in &current.state {
+            let range = FreeRange { offset, length };
+            validate_range_for_bounds(current.bounds, current.block_size, range)?;
+            let total = free_totals.entry(current.disk.clone()).or_default();
+            *total = total
+                .checked_add(length)
+                .ok_or_else(|| corrupt("free byte overflow"))?;
+            *free_extents = free_extents
+                .checked_add(1)
+                .ok_or_else(|| corrupt("free extent count overflow"))?;
+            *free_bytes = free_bytes
+                .checked_add(u128::from(length))
+                .ok_or_else(|| corrupt("free byte overflow"))?;
+            push_free_extent(&current.disk, offset, length)?;
         }
-        let tag = suffix[0];
-        let len = u16::from_be_bytes(suffix[1..3].try_into().unwrap()) as usize;
-        let id = std::str::from_utf8(
-            suffix
-                .get(3..3 + len)
-                .ok_or_else(|| corrupt("truncated free member key"))?,
-        )
-        .map_err(|_| corrupt("invalid free member ID"))?;
-        let range: Range = decode_record(&value)?;
-        match tag {
-            b'O' => {
-                if offset_key(id, range.offset)? != key {
-                    return Err(corrupt("free offset key mismatch"));
+        Ok(())
+    }
+
+    fn validate_range_for_bounds(bounds: FreeRange, block: u64, range: FreeRange) -> Result<()> {
+        if range.length == 0
+            || !range.offset.is_multiple_of(block)
+            || !range.length.is_multiple_of(block)
+            || range.offset < bounds.offset
+            || range
+                .offset
+                .checked_add(range.length)
+                .is_none_or(|end| end > bounds.offset + bounds.length)
+        {
+            return Err(corrupt("metaslab free range outside bounds"));
+        }
+        Ok(())
+    }
+
+    let mut current: Option<CurrentMetaslab> = None;
+    let mut cursor = RecordCursor::domain(tree, METASLAB_DOMAIN)?;
+    while let Some((key, value)) = cursor.next()? {
+        if key.domain() != METASLAB_DOMAIN {
+            return Err(corrupt("unexpected managed allocator domain"));
+        }
+        let (disk, index, tag, seq) = parse_log_key(&key)?;
+        let region = regions
+            .get(&disk)
+            .ok_or_else(|| corrupt("metaslab log has no region"))?;
+        let geom = geometries
+            .get(&disk)
+            .ok_or_else(|| corrupt("metaslab log has no geometry"))?;
+        if usize::from(index) >= geom.metaslabs.len() {
+            return Err(corrupt("metaslab log index outside geometry"));
+        }
+        let bounds = geom.metaslabs[usize::from(index)];
+        let block = region.block_size;
+        let switches = current
+            .as_ref()
+            .is_none_or(|c| c.disk != disk || c.index != index);
+        if switches {
+            if let Some(prev) = current.take() {
+                if prev.finalized {
+                    // ok
+                } else {
+                    return Err(corrupt("metaslab log is missing its header"));
                 }
-                let region = regions
-                    .get(id)
-                    .ok_or_else(|| corrupt("free interval has no region"))?;
-                validate_range(region, range)?;
-                let total = free_totals.entry(id.to_owned()).or_default();
-                *total = total
-                    .checked_add(range.length)
-                    .ok_or_else(|| corrupt("free byte overflow"))?;
-                free_extents = free_extents
-                    .checked_add(1)
-                    .ok_or_else(|| corrupt("free extent count overflow"))?;
-                free_bytes = free_bytes
-                    .checked_add(u128::from(range.length))
-                    .ok_or_else(|| corrupt("free byte overflow"))?;
-                push_free_extent(id, range.offset, range.length)?;
-                let mut row = free_key_part(id, range.length, range.offset)?;
-                row.push(0);
-                row.extend_from_slice(&range.offset.to_le_bytes());
-                row.extend_from_slice(&range.length.to_le_bytes());
-                free_sort.push(row)?;
             }
-            b'S' => {
-                if suffix.len() != 3 + len + 16 {
-                    return Err(corrupt("truncated free range key"));
-                }
-                let rest = &suffix[3 + len..];
-                let length = u64::from_be_bytes(rest[0..8].try_into().unwrap());
-                let offset = u64::from_be_bytes(rest[8..16].try_into().unwrap());
-                if size_key(id, length, offset)? != key {
-                    return Err(corrupt("free size key mismatch"));
-                }
-                let mut row = suffix[1..].to_vec();
-                row.push(1);
-                row.extend_from_slice(&range.offset.to_le_bytes());
-                row.extend_from_slice(&range.length.to_le_bytes());
-                free_sort.push(row)?;
+            seen.insert((disk.clone(), index));
+            current = Some(CurrentMetaslab {
+                disk: disk.clone(),
+                index,
+                bounds,
+                block_size: block,
+                state: audit_initial_free(bounds),
+                snapshot_seq: 0,
+                last_seq: 0,
+                delta_count: 0,
+                log_entries: 0,
+                header_seen: false,
+                finalized: false,
+            });
+        }
+        let cur = current.as_mut().expect("current metaslab");
+        if cur.finalized {
+            return Err(corrupt("metaslab records after header"));
+        }
+        if tag == tag_snapshot() {
+            if seq == 0 || cur.snapshot_seq != 0 {
+                return Err(corrupt("invalid metaslab snapshot sequence"));
             }
-            _ => return Err(corrupt("unexpected managed allocator domain")),
+            let ranges = decode_snapshot_for_audit(&value)?;
+            audit_apply_snapshot(&mut cur.state, bounds, ranges)?;
+            cur.snapshot_seq = seq;
+            cur.last_seq = seq;
+        } else if tag == tag_delta() {
+            if seq != cur.last_seq + 1 || seq == 0 {
+                return Err(corrupt("metaslab delta log sequence gap"));
+            }
+            let entries = decode_delta_for_audit(&value)?;
+            audit_apply_entries(&mut cur.state, bounds, block, entries.clone())?;
+            cur.last_seq = seq;
+            cur.delta_count = cur
+                .delta_count
+                .checked_add(1)
+                .ok_or_else(|| corrupt("metaslab delta count overflow"))?;
+            cur.log_entries = cur
+                .log_entries
+                .checked_add(entries.len() as u32)
+                .ok_or_else(|| corrupt("metaslab log entry overflow"))?;
+        } else if tag == tag_header() {
+            let (snapshot_seq, latest_seq, delta_count, log_entries, live_ranges, core_free) =
+                decode_header_for_audit(&value)?;
+            let actual_free: u64 = cur.state.values().copied().sum();
+            if cur.header_seen
+                || snapshot_seq != cur.snapshot_seq
+                || latest_seq != cur.last_seq
+                || delta_count != cur.delta_count
+                || log_entries != cur.log_entries
+                || live_ranges as usize != cur.state.len()
+                || core_free != actual_free
+                || core_free > bounds.length
+            {
+                return Err(corrupt("metaslab header does not match its log"));
+            }
+            cur.header_seen = true;
+            cur.finalized = true;
+            emit_state(
+                cur,
+                &mut push_free_extent,
+                &mut free_totals,
+                &mut free_extents,
+                &mut free_bytes,
+            )?;
+        } else {
+            return Err(corrupt("unknown metaslab log record tag"));
         }
     }
-    let mut sorted = SortedCursor::new(free_sort.finish()?)?;
-    while let Some(first) = sorted.peek().map(<[u8]>::to_vec) {
-        if first.len() < 2 {
-            return Err(corrupt("truncated free index audit row"));
+    if let Some(prev) = current {
+        if !prev.finalized {
+            return Err(corrupt("metaslab log is missing its header"));
         }
-        let disk_len = u16::from_be_bytes(first[0..2].try_into().unwrap()) as usize;
-        let key_len = 2 + disk_len + 16;
-        if first.len() != key_len + 1 + 16 {
-            return Err(corrupt("truncated free index audit row"));
-        }
-        let key = first[..key_len].to_vec();
-        let mut expected = None;
-        let mut actual = None;
-        while let Some(entry) = sorted.peek() {
-            if entry.len() != key_len + 1 + 16 || entry[..key_len] != key {
-                break;
+    }
+    // Metaslabs with no persisted log records are entirely free.
+    for (id, geom) in &geometries {
+        for (index, bounds) in geom.metaslabs.iter().enumerate() {
+            if seen.contains(&(id.clone(), index as u16)) {
+                continue;
             }
-            let entry = sorted.take()?.unwrap();
-            let source = entry[key_len];
-            let range = Range {
-                offset: u64::from_le_bytes(entry[key_len + 1..key_len + 9].try_into().unwrap()),
-                length: u64::from_le_bytes(entry[key_len + 9..key_len + 17].try_into().unwrap()),
-            };
-            let slot = match source {
-                0 => &mut expected,
-                1 => &mut actual,
-                _ => return Err(corrupt("invalid free index audit source")),
-            };
-            if slot.replace(range).is_some() {
-                return Err(corrupt("duplicate free interval index"));
-            }
-        }
-        if expected.is_none() || actual.is_none() || expected != actual {
-            return Err(corrupt("free extent dual-index mismatch"));
+            let total = free_totals.entry(id.clone()).or_default();
+            *total = total
+                .checked_add(bounds.length)
+                .ok_or_else(|| corrupt("free byte overflow"))?;
+            free_extents = free_extents
+                .checked_add(1)
+                .ok_or_else(|| corrupt("free extent count overflow"))?;
+            free_bytes = free_bytes
+                .checked_add(u128::from(bounds.length))
+                .ok_or_else(|| corrupt("free byte overflow"))?;
+            push_free_extent(id, bounds.offset, bounds.length)?;
         }
     }
 
@@ -391,8 +331,6 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free_indexes(
 
 /// Independent exhaustive partition audit. Check every byte of each region
 /// belongs to exactly one free interval or current/retired physical owner.
-/// Extents arrive in sorted `(disk_key_suffix, offset, length, kind)` order
-/// from the external sorter, so only one member's extents are live at once.
 pub(in crate::storage::raw::paged_metadata::objects) fn audit_free_partition(
     allocator: FreeAudit,
     mut next_extent: impl FnMut() -> Result<Option<(String, u64, u64, bool)>>,
@@ -413,22 +351,17 @@ pub(in crate::storage::raw::paged_metadata::objects) fn audit_free_partition(
             .ok_or_else(|| corrupt("owned extent has no region"))?;
         for (start, end) in region.spans() {
             let mut cursor = start;
-            let mut last_free = false;
-            while let Some((row_disk, offset, length, is_free)) = row.clone() {
+            while let Some((row_disk, offset, length, _is_free)) = row.clone() {
                 if row_disk != disk || offset >= end {
                     break;
                 }
-                validate_range(region, Range { offset, length })?;
-                if offset != cursor
-                    || last_free && is_free
-                    || offset.checked_add(length).is_none_or(|next| next > end)
-                {
+                validate_range(region, FreeRange { offset, length })?;
+                if offset != cursor || offset.checked_add(length).is_none_or(|next| next > end) {
                     return Err(corrupt(
                         "managed region gap, overlap or unmerged free interval",
                     ));
                 }
                 cursor = offset + length;
-                last_free = is_free;
                 row = next_extent()?;
             }
             if cursor != end {

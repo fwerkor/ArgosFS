@@ -90,18 +90,13 @@ fn validate_catalog(headers: &[RawSuperblock]) -> Result<()> {
         .first()
         .ok_or_else(|| bad("empty managed catalog"))?;
     let count = headers.len();
-    if count > LIMIT
-        || first.k == 0
-        || first.k as usize + first.m as usize != count
-        || !ManagedFilesystem::supports_block_size(first.chunk_size)
-    {
+    if count > LIMIT || !ManagedFilesystem::supports_block_size(first.chunk_size) {
         return Err(bad("invalid managed layout"));
     }
     let mut uuids = BTreeSet::new();
+    let mut groups: BTreeMap<u32, (u32, u32, usize)> = BTreeMap::new();
     for (index, sb) in headers.iter().enumerate() {
         if sb.pool_uuid != first.pool_uuid
-            || sb.k != first.k
-            || sb.m != first.m
             || sb.chunk_size != first.chunk_size
             || sb.required_feature_flags != first.required_feature_flags
             || !valid_flags(sb.required_feature_flags)
@@ -109,9 +104,21 @@ fn validate_catalog(headers: &[RawSuperblock]) -> Result<()> {
             || sb.disk_index as usize != index
             || sb.disk_id != format!("disk-{index:04}")
             || !uuids.insert(sb.device_uuid)
+            || sb.k == 0
+            || sb.k.checked_add(sb.m).is_none_or(|n| n as usize > LIMIT)
             || sb.allocator.length < CATALOG_BYTES as u64
         {
             return Err(bad("inconsistent managed metadata catalog"));
+        }
+        let entry = groups.entry(sb.vdev_index).or_insert((sb.k, sb.m, 0));
+        if entry.0 != sb.k || entry.1 != sb.m {
+            return Err(bad("inconsistent managed vdev geometry in catalog"));
+        }
+        entry.2 += 1;
+    }
+    for (_id, (k, m, members)) in groups {
+        if k as usize + m as usize != members {
+            return Err(bad("managed catalog vdev member count mismatch"));
         }
     }
     Ok(())
@@ -164,6 +171,41 @@ fn geometry(headers: &[RawSuperblock]) -> Vec<DataRegion> {
         .collect()
 }
 
+fn open_initial_layout(
+    epoch: &epochs::Epoch,
+    present: &BTreeSet<String>,
+) -> Result<crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout> {
+    let first = epoch
+        .vdevs
+        .first()
+        .ok_or_else(|| bad("managed pool has no vdev"))?;
+    let mut devices: Vec<String> = first
+        .devices
+        .iter()
+        .filter(|d| present.contains(*d))
+        .cloned()
+        .collect();
+    if devices.is_empty() {
+        devices = present.iter().cloned().collect();
+    }
+    let len = devices.len().max(1);
+    let k = (first.data_shards as usize).min(len).max(1);
+    let m = len - k;
+    Ok(
+        crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
+            k,
+            m,
+            devices,
+            compression: crate::types::Compression::Lz4,
+            compression_level: 0,
+            digest_alg:
+                crate::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
+            key_epoch: 0,
+            key: None,
+        },
+    )
+}
+
 /// Set a fresh member's metadata region and slide the allocator and data
 /// regions to follow it. Only valid before any metadata is written.
 fn set_metadata_length(sb: &mut RawSuperblock, target: u64) -> Result<()> {
@@ -190,6 +232,26 @@ fn set_metadata_length(sb: &mut RawSuperblock, target: u64) -> Result<()> {
     sb.data.offset = data_offset;
     sb.data.length = sb.backup_superblock_offset - data_offset;
     Ok(())
+}
+
+/// One independent `k + m` erasure-coded redundancy group (vdev). A pool has
+/// one or more vdevs; every block `BlockPtr` records the vdev layout that
+/// produced it, so existing blocks keep working across vdev topology changes.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Vdev {
+    pub id: u32,
+    pub data_shards: u32,
+    pub parity_shards: u32,
+    pub devices: Vec<String>,
+}
+
+impl Vdev {
+    pub fn k(&self) -> usize {
+        self.data_shards as usize
+    }
+    pub fn m(&self) -> usize {
+        self.parity_shards as usize
+    }
 }
 
 pub struct ManagedPool {
@@ -238,21 +300,63 @@ impl ManagedPool {
         label: &str,
         block_size: u64,
     ) -> Result<Self> {
+        Self::format_vdevs_with_block_size(kind, &[(paths.to_vec(), k, m)], label, block_size)
+    }
+
+    /// Format a fresh pool with multiple independent `k + m` vdevs. Each entry
+    /// is `(paths, k, m)` and pools all entries into one pool-wide namespace
+    /// and certified epoch while each vdev keeps its own redundancy group.
+    pub fn format_vdevs(
+        kind: BackendKind,
+        vdevs: &[(Vec<PathBuf>, u32, u32)],
+        label: &str,
+    ) -> Result<Self> {
+        Self::format_vdevs_with_block_size(kind, vdevs, label, 65536)
+    }
+
+    pub fn format_vdevs_with_block_size(
+        kind: BackendKind,
+        vdevs: &[(Vec<PathBuf>, u32, u32)],
+        label: &str,
+        block_size: u64,
+    ) -> Result<Self> {
         if !ManagedFilesystem::supports_block_size(block_size) {
             return Err(bad(
                 "block size must be a power of two between 4 KiB and 1 MiB",
             ));
         }
-        if paths.len() > LIMIT
-            || k == 0
-            || k.checked_add(m).map(|n| n as usize) != Some(paths.len())
-        {
+        if vdevs.is_empty() {
+            return Err(bad("pool requires at least one vdev"));
+        }
+        let mut flat = Vec::<(PathBuf, u32, u32, u32)>::new();
+        for (group_idx, (paths, k, m)) in vdevs.iter().enumerate() {
+            if paths.is_empty()
+                || *k == 0
+                || k.checked_add(*m).map(|n| n as usize) != Some(paths.len())
+            {
+                return Err(bad("each vdev layout must use every member of its group"));
+            }
+            for path in paths {
+                flat.push((path.clone(), *k, *m, group_idx as u32));
+            }
+        }
+        if flat.len() > LIMIT {
             return Err(bad("layout must use every member"));
         }
-        let backend = lease(kind, paths)?;
+        let all_paths: Vec<PathBuf> = flat.iter().map(|(p, _, _, _)| p.clone()).collect();
+        let backend = lease(kind, &all_paths)?;
         let pool = Uuid::new_v4();
         let mut headers = Vec::new();
-        for (index, d) in backend.list_devices()?.into_iter().enumerate() {
+        for d in backend.list_devices()? {
+            let index = d
+                .device_id
+                .strip_prefix("disk-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .ok_or_else(|| bad("invalid managed member ID"))?;
+            let (_, k, m, vdev_index) = flat
+                .get(index)
+                .cloned()
+                .ok_or_else(|| bad("managed member index out of range"))?;
             let mut sb = RawSuperblock::new(
                 pool,
                 Uuid::new_v4(),
@@ -264,9 +368,8 @@ impl ManagedPool {
                 d.capacity,
                 label.into(),
             )?;
+            sb.vdev_index = vdev_index;
             sb.required_feature_flags = BLOCK_TREE_FLAGS;
-            // Only a tiny fixed 256 KiB replicated Root Ring is reserved;
-            // all bulk metadata shares the unified DataRegion with data.
             set_metadata_length(
                 &mut sb,
                 crate::storage::raw::paged_metadata::block_tree::ROOT_RING_SIZE,
@@ -276,18 +379,17 @@ impl ManagedPool {
         let epoch = epochs::Epoch::initial(&headers)?;
         let catalog = encode_catalog(&headers)?;
         member_header::preflight_empty(&backend, &headers, false)?;
-        // Fence legacy open before touching any object arena. Partial
-        // initialization cannot open because the new root is absent.
         member_header::initialize_member_headers(&backend, &headers)?;
         for sb in &headers {
             epochs::initialize(&backend, sb)?;
             backend.write_at(&sb.disk_id, sb.allocator.offset, &catalog)?;
             backend.flush_device(&sb.disk_id)?;
         }
+        let first = &epoch.vdevs[0];
         let write_layout = crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
-            k: k as usize,
-            m: m as usize,
-            devices: headers.iter().map(|sb| sb.disk_id.clone()).collect(),
+            k: first.data_shards as usize,
+            m: first.parity_shards as usize,
+            devices: first.devices.clone(),
             compression: crate::types::Compression::Lz4,
             compression_level: 0,
             digest_alg:
@@ -298,7 +400,7 @@ impl ManagedPool {
         let tree = TypedMetadata::format(
             Arc::new(backend.clone()),
             *pool.as_bytes(),
-            epoch.active.clone(),
+            epoch.root_arenas(),
             write_layout,
         )?;
         let mut fs = ManagedFilesystem::initialize_leased(tree, epoch.regions.clone(), block_size)?;
@@ -408,24 +510,11 @@ impl ManagedPool {
                 .map(|s| s.disk_id.clone())
                 .collect::<BTreeSet<_>>();
             let prior_backend = union.subset_claimed(&ids)?;
-            let devices: Vec<String> = ids.iter().cloned().collect();
-            let k = (prior.k as usize).min(devices.len()).max(1);
-            let m = devices.len().saturating_sub(k);
-            let layout = crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
-                k,
-                m,
-                devices,
-                compression: crate::types::Compression::Lz4,
-                compression_level: 0,
-                digest_alg:
-                    crate::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
-                key_epoch: 0,
-                key: None,
-            };
+            let layout = open_initial_layout(&prior, &ids)?;
             let old = TypedMetadata::open(
                 io.select(&prior_backend),
                 *pool.as_bytes(),
-                prior.active,
+                prior.root_arenas(),
                 prior.number,
                 layout,
             )?;
@@ -444,31 +533,25 @@ impl ManagedPool {
             .iter()
             .map(|s| s.disk_id.clone())
             .collect::<BTreeSet<_>>();
-        if present.len() <= epoch.members.len() / 2
+        let root_members = epoch.root_members();
+        let present_roots = root_members
+            .iter()
+            .filter(|id| present.contains(*id))
+            .count();
+        if present.is_empty()
+            || (epoch.vdevs.len() <= 1 && present.len() <= epoch.members.len() / 2)
+            || present_roots <= root_members.len() / 2
             || !degraded && present.len() != epoch.members.len()
         {
             return Err(bad("insufficient current managed members"));
         }
         let backend = union.subset_claimed(&present)?;
         geometry::validate_physical_capacity(&epoch, &backend)?;
-        let devices: Vec<String> = present.iter().cloned().collect();
-        let k = (epoch.k as usize).min(devices.len()).max(1);
-        let m = devices.len().saturating_sub(k);
-        let layout = crate::storage::raw::paged_metadata::block_tree::ptr::BlockWriteLayout {
-            k,
-            m,
-            devices,
-            compression: crate::types::Compression::Lz4,
-            compression_level: 0,
-            digest_alg:
-                crate::storage::raw::paged_metadata::block_tree::ptr::BlockDigestAlg::Blake3,
-            key_epoch: 0,
-            key: None,
-        };
+        let layout = open_initial_layout(&epoch, &present)?;
         let tree = TypedMetadata::open(
             io.select(&backend),
             *pool.as_bytes(),
-            epoch.active.clone(),
+            epoch.root_arenas(),
             epoch.number,
             layout,
         )?;
@@ -479,9 +562,10 @@ impl ManagedPool {
         // degraded mode. Otherwise every later write reaches the all-member
         // barrier with `need N, have N-1` and the pool is open but unwritable.
         let block_members = tree.block_tree().present_members();
+        let root_count = tree.block_tree().configured_members();
         let mut fs = ManagedFilesystem::open_leased(
             tree,
-            present.len() != epoch.members.len() || block_members != epoch.members.len(),
+            present.len() != epoch.members.len() || block_members != root_count,
         )?;
         fs.set_available_members(present.iter().cloned().collect());
         if fs.data_regions() != epoch.regions {
@@ -838,17 +922,39 @@ impl ManagedPool {
             || report.risk_score >= threshold)
     }
     pub fn evacuation_layout(&self, disk: &str) -> Result<ObjectLayout> {
-        let mut layout = self.layout.clone();
-        if !layout.devices.iter().any(|id| id == disk) {
-            return Err(bad("unknown member"));
-        }
+        let (compression, compression_level) = self.fs.compression_policy()?;
+        let vdev = self
+            .epoch
+            .vdev_for_disk(disk)
+            .ok_or_else(|| bad("unknown member"))?;
+        let mut layout = ObjectLayout {
+            data_shards: vdev.k(),
+            parity_shards: vdev.m(),
+            devices: vdev.devices.clone(),
+            compression,
+            compression_level,
+            tier: StorageTier::Warm,
+        };
         layout.devices.retain(|id| id != disk);
         if layout.devices.is_empty() {
-            return Err(bad("cannot remove the last member"));
+            let other = self
+                .epoch
+                .vdevs
+                .iter()
+                .find(|v| v.id != vdev.id)
+                .ok_or_else(|| bad("cannot remove the last member"))?;
+            return Ok(ObjectLayout {
+                data_shards: other.k(),
+                parity_shards: other.m(),
+                devices: other.devices.clone(),
+                compression,
+                compression_level,
+                tier: StorageTier::Warm,
+            });
         }
         if layout.data_shards > 1 {
             layout.data_shards -= 1;
-        } else {
+        } else if layout.parity_shards > 0 {
             layout.parity_shards -= 1;
         }
         Ok(layout)
@@ -857,8 +963,53 @@ impl ManagedPool {
         &self.headers[0].label
     }
 
+    pub fn vdevs(&self) -> &[Vdev] {
+        &self.epoch.vdevs
+    }
+
+    pub fn vdev_layouts(&self) -> Vec<ObjectLayout> {
+        let (compression, compression_level) = self
+            .fs
+            .compression_policy()
+            .unwrap_or((crate::types::Compression::Lz4, 0));
+        self.epoch
+            .vdevs
+            .iter()
+            .map(|vdev| ObjectLayout {
+                data_shards: vdev.k(),
+                parity_shards: vdev.m(),
+                devices: vdev.devices.clone(),
+                compression,
+                compression_level,
+                tier: StorageTier::Warm,
+            })
+            .collect()
+    }
+
+    pub(super) fn refresh_vdev_layouts(&mut self) -> Result<()> {
+        let (compression, compression_level) = self.fs.compression_policy()?;
+        let layouts = self
+            .epoch
+            .vdevs
+            .iter()
+            .map(|vdev| ObjectLayout {
+                data_shards: vdev.k(),
+                parity_shards: vdev.m(),
+                devices: vdev.devices.clone(),
+                compression,
+                compression_level,
+                tier: StorageTier::Warm,
+            })
+            .collect::<Vec<_>>();
+        self.fs.configure_vdevs(layouts.clone())?;
+        if let Some(first) = layouts.first() {
+            self.layout = first.clone();
+        }
+        Ok(())
+    }
+
     fn finish(
-        fs: ManagedFilesystem,
+        mut fs: ManagedFilesystem,
         headers: &[RawSuperblock],
         available: Vec<String>,
         epoch: epochs::Epoch,
@@ -876,17 +1027,69 @@ impl ManagedPool {
             return Err(bad("namespace block size disagrees with member geometry"));
         }
         let (compression, compression_level) = fs.compression_policy()?;
-        Ok(Self {
-            fs,
-            pool_uuid: first.pool_uuid,
-            layout: ObjectLayout {
-                data_shards: epoch.k as usize,
-                parity_shards: epoch.m as usize,
-                devices: epoch.members.iter().map(|s| s.disk_id.clone()).collect(),
+        let configured_layouts = epoch
+            .vdevs
+            .iter()
+            .map(|vdev| ObjectLayout {
+                data_shards: vdev.k(),
+                parity_shards: vdev.m(),
+                devices: vdev.devices.clone(),
                 compression,
                 compression_level,
                 tier: StorageTier::Warm,
-            },
+            })
+            .collect::<Vec<_>>();
+        let available_set: BTreeSet<&String> = available.iter().collect();
+        let mut write_layouts = Vec::new();
+        if epoch.vdevs.len() <= 1 {
+            if let Some(vdev) = epoch.vdevs.first() {
+                let devices: Vec<String> = vdev
+                    .devices
+                    .iter()
+                    .filter(|d| available_set.contains(d))
+                    .cloned()
+                    .collect();
+                if !devices.is_empty() {
+                    let len = devices.len();
+                    let k = vdev.k().min(len).max(1);
+                    let m = len - k;
+                    write_layouts.push(ObjectLayout {
+                        data_shards: k,
+                        parity_shards: m,
+                        devices,
+                        compression,
+                        compression_level,
+                        tier: StorageTier::Warm,
+                    });
+                }
+            }
+        } else {
+            for vdev in &epoch.vdevs {
+                if !vdev.devices.iter().all(|d| available_set.contains(d)) {
+                    continue;
+                }
+                write_layouts.push(ObjectLayout {
+                    data_shards: vdev.k(),
+                    parity_shards: vdev.m(),
+                    devices: vdev.devices.clone(),
+                    compression,
+                    compression_level,
+                    tier: StorageTier::Warm,
+                });
+            }
+        }
+        if write_layouts.is_empty() {
+            return Err(bad("no complete vdev available for metadata writes"));
+        }
+        fs.configure_vdevs(write_layouts)?;
+        let layout = configured_layouts
+            .first()
+            .cloned()
+            .ok_or_else(|| bad("managed pool has no vdev"))?;
+        Ok(Self {
+            fs,
+            pool_uuid: first.pool_uuid,
+            layout,
             available,
             headers: headers.to_vec(),
             epoch,
