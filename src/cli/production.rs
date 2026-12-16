@@ -2,6 +2,7 @@
 use super::*;
 use crate::frontend::fuse::{Config, MountOption, SessionACL};
 use crate::storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::NamespaceKind};
+use crate::types::DeferredCommitPolicy;
 
 pub(super) fn open(storage: commands::ResolvedBackendArgs, degraded: bool) -> Result<ManagedPool> {
     // A host selector names the volume root; its members are derived, so a
@@ -109,6 +110,8 @@ pub(super) fn mount_root(
     use crate::frontend::managed_writable::CacheMode;
     let mut cache_mode = CacheMode::Auto;
     let mut verify_write = VerifyWriteOption::Default;
+    let mut deferred_commit_interval_ms: Option<u64> = None;
+    let mut deferred_commit_max_transactions: Option<u64> = None;
     let kernel_posix_acl = !options
         .iter()
         .flat_map(|s| s.split(','))
@@ -166,11 +169,38 @@ pub(super) fn mount_root(
             // the metadata that references it is published.
             "verify_write" => verify_write = VerifyWriteOption::Sampled,
             "verify_write=full" => verify_write = VerifyWriteOption::Full,
+            _ if option.starts_with("deferred_commit_interval_ms=") => {
+                let value = option
+                    .split_once('=')
+                    .and_then(|(_, v)| v.parse::<u64>().ok())
+                    .context("invalid deferred_commit_interval_ms mount option")?;
+                deferred_commit_interval_ms = Some(value);
+            }
+            _ if option.starts_with("deferred_commit_max_transactions=") => {
+                let value = option
+                    .split_once('=')
+                    .and_then(|(_, v)| v.parse::<u64>().ok())
+                    .context("invalid deferred_commit_max_transactions mount option")?;
+                if value == 0 {
+                    bail!("deferred_commit_max_transactions must be at least 1");
+                }
+                deferred_commit_max_transactions = Some(value);
+            }
             "sync" => config.mount_options.push(MountOption::Sync),
             "async" => config.mount_options.push(MountOption::Async),
             "dirsync" => config.mount_options.push(MountOption::DirSync),
             _ => bail!("unsupported or conflicting root mount option: {option}"),
         }
+    }
+    if deferred_commit_interval_ms.is_some() || deferred_commit_max_transactions.is_some() {
+        let mut policy = DeferredCommitPolicy::default();
+        if let Some(value) = deferred_commit_interval_ms {
+            policy.interval_ms = value;
+        }
+        if let Some(value) = deferred_commit_max_transactions {
+            policy.max_transactions = value;
+        }
+        policy.validate().map_err(|e| anyhow::anyhow!(e))?;
     }
     if cache_mode == CacheMode::Auto
         && (readonly
@@ -206,6 +236,8 @@ pub(super) fn mount_root(
                 metrics,
                 cache_mode,
                 kernel_posix_acl,
+                deferred_commit_interval_ms,
+                deferred_commit_max_transactions,
                 verify_write: verify_write.resolve(),
             },
         )?;
@@ -224,7 +256,11 @@ pub(super) fn mkfs(
     compression_level: i32,
     block_size: u64,
     strict_durability: bool,
+    deferred_commit_policy: DeferredCommitPolicy,
 ) -> Result<()> {
+    deferred_commit_policy
+        .validate()
+        .map_err(|e| anyhow::anyhow!(e))?;
     let kind = storage.backend;
     if !storage.key_files.is_empty() {
         bail!("existing key epochs cannot be supplied to mkfs; use enable-encryption after formatting");
@@ -265,6 +301,9 @@ pub(super) fn mkfs(
     pool.fs
         .set_compression_policy(compression, compression_level)?;
     pool.fs.set_strict_durability(strict_durability)?;
+    if deferred_commit_policy != DeferredCommitPolicy::default() {
+        pool.fs.set_deferred_commit_policy(deferred_commit_policy)?;
+    }
     pool.fs.sync()?;
     println!(
         "{}",
@@ -288,7 +327,11 @@ pub(super) fn mkfs_host(
     force: bool,
     block_size: u64,
     strict_durability: bool,
+    deferred_commit_policy: DeferredCommitPolicy,
 ) -> Result<()> {
+    deferred_commit_policy
+        .validate()
+        .map_err(|e| anyhow::anyhow!(e))?;
     if !(-7..=22).contains(&compression_level) {
         bail!("compression level out of range");
     }
@@ -313,6 +356,9 @@ pub(super) fn mkfs_host(
     pool.fs
         .set_compression_policy(compression, compression_level)?;
     pool.fs.set_strict_durability(strict_durability)?;
+    if deferred_commit_policy != DeferredCommitPolicy::default() {
+        pool.fs.set_deferred_commit_policy(deferred_commit_policy)?;
+    }
     pool.fs.sync()?;
     println!(
         "{}",

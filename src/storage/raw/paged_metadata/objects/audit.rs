@@ -364,6 +364,13 @@ pub(super) fn run(tree: &TypedMetadata) -> Result<AuditReport> {
                     }
                 }
                 LIFECYCLE if context.state.managed && key == managed::registry_key() => {}
+                LIFECYCLE
+                    if context.state.managed && key == managed::deferred_commit_policy_key() =>
+                {
+                    decode_record::<crate::types::DeferredCommitPolicy>(&value)?
+                        .validate()
+                        .map_err(|e| corrupt(&format!("invalid deferred commit policy: {e}")))?;
+                }
                 LIFECYCLE if context.state.managed && key == managed::evacuation_key() => {
                     decode_record::<managed::EvacuationProgress>(&value)?.validate()?;
                 }

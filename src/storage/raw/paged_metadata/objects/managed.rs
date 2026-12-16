@@ -134,6 +134,10 @@ fn usage_key(disk: &str) -> Result<TypedKey> {
     bytes.extend_from_slice(&disk_key_suffix(disk)?);
     TypedKey::new(REGION, &bytes)
 }
+pub(super) fn deferred_commit_policy_key() -> TypedKey {
+    key(LIFECYCLE, b"deferred-commit-policy")
+}
+
 fn validate_regions(tree: &TypedMetadata, regions: &[DataRegion], degraded: bool) -> Result<()> {
     if regions.is_empty() {
         return Err(invalid(

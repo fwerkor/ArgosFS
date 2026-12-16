@@ -19,4 +19,6 @@ pub use model::types;
 pub use security::acl;
 pub use storage::raw::format as raw_format;
 pub use storage::{backend, scan};
-pub use types::{BackendKind, Compression, DiskStatus, StorageTier, VolumeConfig};
+pub use types::{
+    BackendKind, Compression, DeferredCommitPolicy, DiskStatus, StorageTier, VolumeConfig,
+};

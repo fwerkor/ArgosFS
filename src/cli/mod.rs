@@ -4,8 +4,8 @@ use crate::metrics;
 use crate::rootfs::{self, RootMountMode};
 use crate::scan;
 use crate::types::{
-    BackendKind, Compression, DiskStatus, IoMode, StorageTier, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
-    DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
+    BackendKind, Compression, DeferredCommitPolicy, DiskStatus, IoMode, StorageTier,
+    DEFAULT_DEFERRED_COMMIT_INTERVAL_MS, DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
 };
 use crate::{ArgosError, AutopilotPolicy};
 use anyhow::{bail, Context, Result};
@@ -49,6 +49,25 @@ struct Cli {
 
     #[command(subcommand)]
     command: Command,
+}
+
+fn append_deferred_commit_options(
+    options: &mut Vec<String>,
+    interval_ms: Option<u64>,
+    max_transactions: Option<u64>,
+) -> Result<()> {
+    let policy = DeferredCommitPolicy {
+        interval_ms: interval_ms.unwrap_or(DEFAULT_DEFERRED_COMMIT_INTERVAL_MS),
+        max_transactions: max_transactions.unwrap_or(DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS),
+    };
+    policy.validate().map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(value) = interval_ms {
+        options.push(format!("deferred_commit_interval_ms={value}"));
+    }
+    if let Some(value) = max_transactions {
+        options.push(format!("deferred_commit_max_transactions={value}"));
+    }
+    Ok(())
 }
 
 fn mkfs_commit_policy(
@@ -95,6 +114,10 @@ pub fn run() -> Result<()> {
         } => {
             let storage = storage.resolve(BackendKind::Host)?;
             validate_root_backend(root.as_deref(), storage.backend)?;
+            let deferred_commit_policy = DeferredCommitPolicy {
+                interval_ms: deferred_commit_interval_ms,
+                max_transactions: deferred_commit_max_transactions,
+            };
             if storage.backend != BackendKind::Host {
                 if disks.is_some()
                     || defer_journal_flush
@@ -120,6 +143,7 @@ pub fn run() -> Result<()> {
                     compression_level,
                     chunk_size as u64,
                     strict_durability,
+                    deferred_commit_policy,
                 )?;
                 return Ok(());
             }
@@ -137,11 +161,6 @@ pub fn run() -> Result<()> {
                 "--pool-name/pool config identity",
                 BackendKind::Host,
             )?;
-            if deferred_commit_interval_ms != DEFAULT_DEFERRED_COMMIT_INTERVAL_MS
-                || deferred_commit_max_transactions != DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS
-            {
-                bail!("the certified engine commits transactions synchronously");
-            }
             let root = root.context("host mkfs requires ROOT")?;
             let requested = disks.unwrap_or(6);
             // `--disks` may exceed `--k + --m`, as it always has; the extra
@@ -162,6 +181,7 @@ pub fn run() -> Result<()> {
                 force,
                 chunk_size as u64,
                 strict_durability,
+                deferred_commit_policy,
             )?;
         }
         Command::Scan { storage } => {
@@ -331,6 +351,8 @@ pub fn run() -> Result<()> {
             foreground: _,
             option,
             metrics_listen,
+            deferred_commit_interval_ms,
+            deferred_commit_max_transactions,
         } => {
             if let Some(pool) = production::open_location(&root, true)? {
                 let mode = if option.iter().flat_map(|s| s.split(',')).any(|s| s == "ro") {
@@ -343,6 +365,11 @@ pub fn run() -> Result<()> {
                     bail!("mount preflight failed: {}", report.errors.join("; "));
                 }
                 let mut options = option;
+                append_deferred_commit_options(
+                    &mut options,
+                    deferred_commit_interval_ms,
+                    deferred_commit_max_transactions,
+                )?;
                 if !options
                     .iter()
                     .flat_map(|s| s.split(','))
@@ -379,6 +406,8 @@ pub fn run() -> Result<()> {
             option,
             metrics_listen,
             control_socket,
+            deferred_commit_interval_ms,
+            deferred_commit_max_transactions,
         } => {
             let _ = foreground;
             let storage = storage.resolve(BackendKind::LoopBlock)?;
@@ -387,11 +416,17 @@ pub fn run() -> Result<()> {
             if !report.ok {
                 bail!("root preflight failed: {}", report.errors.join("; "));
             }
+            let mut options = option;
+            append_deferred_commit_options(
+                &mut options,
+                deferred_commit_interval_ms,
+                deferred_commit_max_transactions,
+            )?;
             production::mount_root(
                 pool,
                 mode,
                 &target,
-                &root_mount_options(option),
+                &root_mount_options(options),
                 control_socket.as_deref(),
                 metrics_listen.as_deref(),
             )?;

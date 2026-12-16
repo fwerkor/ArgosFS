@@ -5,6 +5,7 @@ use super::managed_readonly::{attr, errno, kind};
 use crate::acl::nfs4::*;
 use crate::error::{ArgosError, Result};
 use crate::storage::raw::managed_pool::ManagedPool;
+use crate::types::DeferredCommitPolicy;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -279,6 +280,7 @@ pub struct ManagedWritable {
     autopilot_worker: Option<autopilot::Worker>,
     autopilot_policy: Option<crate::AutopilotPolicy>,
     strict_durability: bool,
+    deferred_commit_policy: DeferredCommitPolicy,
     verify_write: Option<crate::storage::raw::paged_metadata::objects::WriteVerification>,
     creates: create_group::Queue,
     /// State-locking requests run on workers; the receiver returns immediately
@@ -286,6 +288,38 @@ pub struct ManagedWritable {
     workers: WorkerPool,
     cache_mode: CacheMode,
     kernel_posix_acl: bool,
+}
+
+fn deferred_commit_env_override(policy: &mut DeferredCommitPolicy) -> Result<()> {
+    if let Some(value) = std::env::var("ARGOSFS_DEFERRED_COMMIT_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        policy.interval_ms = value;
+    }
+    if let Some(value) = std::env::var("ARGOSFS_DEFERRED_COMMIT_MAX_TRANSACTIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        policy.max_transactions = value;
+    }
+    policy.validate().map_err(ArgosError::Invalid)?;
+    Ok(())
+}
+
+fn apply_deferred_commit_override(
+    policy: &mut DeferredCommitPolicy,
+    interval_ms: Option<u64>,
+    max_transactions: Option<u64>,
+) -> Result<()> {
+    if let Some(value) = interval_ms {
+        policy.interval_ms = value;
+    }
+    if let Some(value) = max_transactions {
+        policy.max_transactions = value;
+    }
+    policy.validate().map_err(ArgosError::Invalid)?;
+    Ok(())
 }
 
 // Own the thread and join it before the final sync/unmount.
@@ -318,18 +352,24 @@ fn background_maintenance_steps(
     }
 }
 impl DeferredWorker {
-    fn start(state: Arc<RwLock<State>>) -> std::io::Result<Self> {
+    fn start(state: Arc<RwLock<State>>, commit_interval_ms: u64) -> std::io::Result<Self> {
         let (stop, receiver) = mpsc::channel();
+        // Poll frequently enough to honor sub-500 ms commit intervals, while
+        // advancing maintenance state on the original 500 ms cadence.
+        let tick_ms = commit_interval_ms.clamp(50, 500);
         let worker = thread::Builder::new()
             .name("argosfs-deferred-commit".into())
             .spawn(move || {
                 let mut maintenance_tick = 0u64;
+                let mut maintenance_elapsed_ms = 0u64;
                 let mut quiet_ticks = 0u64;
                 let mut read_quiet_ticks = 0u64;
                 let mut last_activity = 0u64;
                 let mut last_read_activity = 0u64;
+                let mut period_write_busy = false;
+                let mut period_read_busy = false;
                 while matches!(
-                    receiver.recv_timeout(Duration::from_millis(500)),
+                    receiver.recv_timeout(Duration::from_millis(tick_ms)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
                     let mut s = state.write();
@@ -338,12 +378,31 @@ impl DeferredWorker {
                     }
                     let activity = s.activity;
                     let read_activity = s.read_activity.load(Ordering::Relaxed);
-                    let write_busy = activity != last_activity;
-                    let read_busy = read_activity != last_read_activity;
-                    let busy = write_busy || read_busy || s.fs.has_pending_metadata();
-                    last_activity = activity;
-                    last_read_activity = read_activity;
-                    if busy {
+                    if activity != last_activity {
+                        period_write_busy = true;
+                        last_activity = activity;
+                    }
+                    if read_activity != last_read_activity {
+                        period_read_busy = true;
+                        last_read_activity = read_activity;
+                    }
+                    let dirty = s.fs.has_pending_metadata();
+                    if dirty {
+                        if let Err(e) = s.fs.background_metadata_sync() {
+                            eprintln!("deferred metadata publication failed: {e}");
+                            continue;
+                        }
+                    }
+                    maintenance_elapsed_ms = maintenance_elapsed_ms.saturating_add(tick_ms);
+                    if maintenance_elapsed_ms < 500 {
+                        continue;
+                    }
+                    maintenance_elapsed_ms %= 500;
+                    let write_busy = period_write_busy || s.fs.has_pending_metadata();
+                    let read_busy = period_read_busy;
+                    period_write_busy = false;
+                    period_read_busy = false;
+                    if write_busy {
                         quiet_ticks = 0;
                     } else {
                         quiet_ticks = quiet_ticks.saturating_add(1);
@@ -352,13 +411,6 @@ impl DeferredWorker {
                         read_quiet_ticks = 0;
                     } else {
                         read_quiet_ticks = read_quiet_ticks.saturating_add(1);
-                    }
-                    let dirty = s.fs.has_pending_metadata();
-                    if dirty {
-                        if let Err(e) = s.fs.background_metadata_sync() {
-                            eprintln!("deferred metadata publication failed: {e}");
-                            continue;
-                        }
                     }
                     maintenance_tick = maintenance_tick.wrapping_add(1);
                     if s.fs.has_pending_metadata() {
@@ -533,6 +585,8 @@ impl ManagedWritable {
         // No old mount handles can survive exclusive acquisition.
         while fs.recover_orphans(&view, 128)? != 0 {}
         let strict_durability = fs.strict_durability()?;
+        let mut deferred_commit_policy = fs.deferred_commit_policy()?;
+        deferred_commit_env_override(&mut deferred_commit_policy)?;
         let layout = fs.evacuation_progress()?.map_or(layout, |p| p.layout);
         let state = Arc::new(RwLock::new(State {
             fs,
@@ -574,6 +628,7 @@ impl ManagedWritable {
             autopilot_worker: None,
             autopilot_policy: None,
             strict_durability,
+            deferred_commit_policy,
             verify_write: None,
             cache_mode: CacheMode::Auto,
             kernel_posix_acl: true,
@@ -656,12 +711,19 @@ impl Filesystem for ManagedWritable {
         }
         state
             .fs
+            .configure_deferred_commit_policy(self.deferred_commit_policy)
+            .map_err(std::io::Error::other)?;
+        state
+            .fs
             .set_deferred_metadata(defer)
             .map_err(std::io::Error::other)?;
         state.fs.set_runtime_metadata_cache(true);
         drop(state);
         if defer {
-            self.deferred_worker = Some(DeferredWorker::start(self.state.clone())?);
+            self.deferred_worker = Some(DeferredWorker::start(
+                self.state.clone(),
+                self.deferred_commit_policy.interval_ms,
+            )?);
             if syncfs_supported {
                 eprintln!("argosfs: deferred metadata enabled (filesystem-wide sync negotiated)");
             } else {
@@ -1946,6 +2008,31 @@ pub fn mount_pool(
     kernel_posix_acl: bool,
     metrics: Option<&str>,
 ) -> Result<()> {
+    mount_pool_with_commit_options(
+        pool,
+        view,
+        layout,
+        mountpoint,
+        socket,
+        kernel_posix_acl,
+        metrics,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mount_pool_with_commit_options(
+    pool: ManagedPool,
+    view: String,
+    layout: ObjectLayout,
+    mountpoint: impl AsRef<Path>,
+    socket: Option<&Path>,
+    kernel_posix_acl: bool,
+    metrics: Option<&str>,
+    deferred_commit_interval_ms: Option<u64>,
+    deferred_commit_max_transactions: Option<u64>,
+) -> Result<()> {
     let config = Config {
         n_threads: Some(
             std::env::var("ARGOSFS_FUSE_REQUEST_THREADS")
@@ -1977,6 +2064,8 @@ pub fn mount_pool(
                 CacheMode::Buffered
             },
             kernel_posix_acl,
+            deferred_commit_interval_ms,
+            deferred_commit_max_transactions,
             verify_write: Default::default(),
         },
     )
@@ -1987,6 +2076,10 @@ pub(crate) struct MountServices<'a> {
     pub metrics: Option<&'a str>,
     pub cache_mode: CacheMode,
     pub kernel_posix_acl: bool,
+    /// Mount-time deferred commit overrides. `None` inherits the pool's
+    /// persisted default (or the built-in default on older pools).
+    pub deferred_commit_interval_ms: Option<u64>,
+    pub deferred_commit_max_transactions: Option<u64>,
     /// How much of each fresh payload write is read back before the
     /// referencing metadata is published. Non-strict mounts default to
     /// background verification by Autopilot; `-o verify_write` restores
@@ -2006,6 +2099,11 @@ pub(crate) fn mount_pool_with_config(
 ) -> Result<()> {
     let mut filesystem = ManagedWritable::new_pool(pool, view, layout)?;
     let performance_metrics = filesystem.performance_metrics();
+    apply_deferred_commit_override(
+        &mut filesystem.deferred_commit_policy,
+        services.deferred_commit_interval_ms,
+        services.deferred_commit_max_transactions,
+    )?;
     filesystem.verify_write = services.verify_write;
     filesystem.cache_mode = services.cache_mode;
     filesystem.kernel_posix_acl = services.kernel_posix_acl;

@@ -16,10 +16,14 @@ pub use wire::{MetadataFeatures, TreeKey, TypedKey};
 
 use crate::backend::StorageBackend;
 use crate::error::{ArgosError, Result};
+use crate::types::{
+    DeferredCommitPolicy, DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
+    DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wire::{Hash, PAGE_SIZE};
 
 /// A region exclusively reserved for the replicated root ring on each member.
@@ -224,6 +228,7 @@ struct PendingUndo {
     reclaim: bool,
     payload_len: usize,
     payload_bytes: usize,
+    pending_since: Option<Instant>,
 }
 
 // Open/syncing TXG pipeline. Foreground writes stage into the open TXG
@@ -283,6 +288,7 @@ struct PendingBatch {
     payload_bytes: usize,
     pending_bytes: usize,
     pending_ops: usize,
+    pending_since: Option<Instant>,
     reclaim: bool,
 }
 
@@ -348,6 +354,7 @@ pub struct MetadataTree {
     pending: TreeChanges<TypedKey>,
     pending_bytes: usize,
     pending_ops: usize,
+    pending_since: Option<Instant>,
     pending_reclaim_only: bool,
     pending_inodes: BTreeMap<(String, u64), objects::NamespaceInode>,
     pending_inode_bytes: usize,
@@ -359,6 +366,8 @@ pub struct MetadataTree {
     pending_payload_bytes: usize,
     syncing: Option<SyncingTxg>,
     deferred: bool,
+    deferred_commit_interval: Duration,
+    deferred_commit_max_transactions: usize,
     /// Readback stride for a drained deferred payload group. Set by the
     /// caller that owns the write-verification policy.
     drain_verify_every: usize,
@@ -435,6 +444,7 @@ impl MetadataTree {
             pending: BTreeMap::new(),
             pending_bytes: 0,
             pending_ops: 0,
+            pending_since: None,
             pending_reclaim_only: false,
             pending_inodes: BTreeMap::new(),
             pending_inode_bytes: 0,
@@ -446,6 +456,11 @@ impl MetadataTree {
             pending_payload_bytes: 0,
             syncing: None,
             deferred: false,
+            deferred_commit_interval: Duration::from_millis(DEFAULT_DEFERRED_COMMIT_INTERVAL_MS),
+            deferred_commit_max_transactions: usize::try_from(
+                DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
+            )
+            .unwrap_or(usize::MAX),
             drain_verify_every: 1,
             runtime_cache: false,
             visible_revision: 0,
@@ -554,6 +569,33 @@ impl MetadataTree {
         self.deferred
     }
 
+    /// Configure the runtime deferred-commit policy. This does not persist a
+    /// pool default; callers mounting a pool pass an explicit override here.
+    pub(crate) fn set_deferred_commit_policy(
+        &mut self,
+        policy: DeferredCommitPolicy,
+    ) -> Result<()> {
+        policy.validate().map_err(ArgosError::Invalid)?;
+        let max = usize::try_from(policy.max_transactions).map_err(|_| {
+            ArgosError::Invalid("deferred_commit_max_transactions too large".into())
+        })?;
+        if max == 0 {
+            return Err(ArgosError::Invalid(
+                "deferred_commit_max_transactions must be at least 1".into(),
+            ));
+        }
+        self.deferred_commit_interval = Duration::from_millis(policy.interval_ms);
+        self.deferred_commit_max_transactions = max;
+        Ok(())
+    }
+
+    fn deferred_commit_due(&self) -> bool {
+        self.has_open_pending()
+            && self
+                .pending_since
+                .is_none_or(|since| since.elapsed() >= self.deferred_commit_interval)
+    }
+
     #[cfg(test)]
     pub(crate) fn commit_foreground(&mut self, changes: TreeChanges<TypedKey>) -> Result<()> {
         self.commit_foreground_edit(ForegroundChanges {
@@ -644,6 +686,7 @@ impl MetadataTree {
             .saturating_mul(128 * 1024)
             .clamp(32 * 1024 * 1024u64, 1024 * 1024 * 1024u64) as usize;
         let publish = self.pending_ops >= op_limit
+            || self.pending_ops.saturating_add(1) >= self.deferred_commit_max_transactions
             || bytes >= op_limit.saturating_mul(bytes_per_op)
             || records >= record_limit
             || payload_bytes >= payload_limit
@@ -701,6 +744,7 @@ impl MetadataTree {
             reclaim: self.pending_reclaim_only,
             payload_len: self.pending_payloads.len(),
             payload_bytes: self.pending_payload_bytes,
+            pending_since: self.pending_since,
         }
     }
 
@@ -747,6 +791,7 @@ impl MetadataTree {
         self.pending_reclaim_only = undo.reclaim;
         self.pending_payloads.truncate(undo.payload_len);
         self.pending_payload_bytes = undo.payload_bytes;
+        self.pending_since = undo.pending_since;
         self.visible_revision = self.visible_revision.wrapping_add(1);
         self.point_cache.get_mut().clear();
         self.decoded_cache.get_mut().clear();
@@ -876,6 +921,9 @@ impl MetadataTree {
             self.pending_payloads.push(payload);
         }
         self.pending_reclaim_only = reclaim && (self.pending_ops == 0 || self.pending_reclaim_only);
+        if self.pending_ops == 0 {
+            self.pending_since = Some(Instant::now());
+        }
         self.pending_ops += 1;
         self.visible_revision = self.visible_revision.wrapping_add(1);
         Ok(())
@@ -912,6 +960,7 @@ impl MetadataTree {
         self.pending_payload_bytes = batch.payload_bytes;
         self.pending_bytes = batch.pending_bytes;
         self.pending_ops = batch.pending_ops;
+        self.pending_since = batch.pending_since;
         self.pending_reclaim_only = batch.reclaim;
         if let Some(undo) = materialized_undo {
             self.restore_pending(undo);
@@ -924,6 +973,7 @@ impl MetadataTree {
         self.pending.clear();
         self.pending_bytes = 0;
         self.pending_ops = 0;
+        self.pending_since = None;
         self.pending_reclaim_only = false;
         self.pending_inodes.clear();
         self.pending_inode_bytes = 0;
@@ -1029,6 +1079,7 @@ impl MetadataTree {
             payload_bytes: std::mem::take(&mut self.pending_payload_bytes),
             pending_bytes: std::mem::take(&mut self.pending_bytes),
             pending_ops: std::mem::take(&mut self.pending_ops),
+            pending_since: self.pending_since.take(),
             reclaim: std::mem::take(&mut self.pending_reclaim_only),
         };
         let reclaim_budget = if batch.changes.is_empty() {
@@ -1214,7 +1265,7 @@ impl MetadataTree {
                 }
             }
         }
-        if self.has_open_pending() {
+        if self.deferred_commit_due() {
             self.check_writable()?;
             self.start_sync_internal()?;
         }
