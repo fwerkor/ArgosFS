@@ -126,7 +126,7 @@ while true; do
 
 	if argosfs_qemu_pre_script_should_retry "$attempt" "$console_attempts" "$console_ready_file" "$first_console_status"; then
 		cp "$log" "${log%.log}-console-attempt-$attempt.log"
-		echo "QEMU reboot persistence arm64 console did not become ready; retrying pre-script startup ($attempt/$console_attempts)" >&2
+		echo "QEMU reboot persistence $arch console did not become ready; retrying pre-script startup ($attempt/$console_attempts)" >&2
 		attempt=$((attempt + 1))
 		continue
 	fi

@@ -282,12 +282,9 @@ run_phase2() {
   return "$ARGOSFS_QEMU_STATUS"
 }
 
-# Retry only the pre-script arm64 phase1 console startup. Retrying after the
+# Retry only the pre-script phase1 console startup. Retrying after the
 # guest workload begins could hide a real storage failure or repeat mutations.
-phase1_attempts=1
-if [ "$arch" = "arm64" ]; then
-  phase1_attempts="${ARGOSFS_QEMU_PHASE1_CONSOLE_ATTEMPTS:-2}"
-fi
+phase1_attempts="${ARGOSFS_QEMU_PHASE1_CONSOLE_ATTEMPTS:-2}"
 case "$phase1_attempts" in
   ''|*[!0-9]*|0)
     echo "ARGOSFS_QEMU_PHASE1_CONSOLE_ATTEMPTS must be a positive integer" >&2
@@ -307,14 +304,14 @@ while true; do
 
   feeder_status=""
   [ -s "$feeder_status_file" ] && feeder_status="$(cat "$feeder_status_file")"
-  if [ "$phase1_attempt" -ge "$phase1_attempts" ] || [ -e "$console_ready_file" ] || [ "$feeder_status" != "1" ]; then
+  if [ "$phase1_status" -ne 4 ] || grep -Eiq "$reject" "$log1" || [ "$phase1_attempt" -ge "$phase1_attempts" ] || [ -e "$console_ready_file" ] || [ "$feeder_status" != "1" ]; then
     echo "QEMU mixed chaos phase1 failed before hard kill" >&2
     tail -n 600 "$log1" >&2 || true
     exit 1
   fi
 
   cp "$log1" "${log1%.log}-console-attempt-$phase1_attempt.log"
-  echo "QEMU mixed chaos arm64 console did not become ready; retrying phase1 ($phase1_attempt/$phase1_attempts)" >&2
+  echo "QEMU mixed chaos $arch console did not become ready; retrying phase1 ($phase1_attempt/$phase1_attempts)" >&2
   phase1_attempt=$((phase1_attempt + 1))
 done
 for marker in ARGOSFS_CHAOS_BASELINE_OK ARGOSFS_CHAOS_WORKLOAD_STARTED ARGOSFS_CHAOS_DEVICE_LOSS_OBSERVED ARGOSFS_CHAOS_DEGRADED_READ_OK ARGOSFS_CHAOS_WORKLOAD_STOPPED ARGOSFS_CHAOS_REPLACEMENT_REPAIR_OK ARGOSFS_CHAOS_READY_FOR_HARD_KILL; do

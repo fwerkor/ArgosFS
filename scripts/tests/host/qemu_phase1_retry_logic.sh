@@ -31,15 +31,15 @@ chmod +x "$tmp/qemu-img"
 run_no_console_case() {
   local script="$1"
   local name="${script%.sh}"
-  local artifacts="$tmp/no-console-$name"
-  local output="$tmp/no-console-$name.out"
+  local artifacts="$tmp/no-console-$arch-$name"
+  local output="$tmp/no-console-$arch-$name.out"
   local start status elapsed
 
   mkdir -p "$artifacts"
   start=$SECONDS
   set +e
   PATH="$tmp:$PATH" \
-    ARGOSFS_QEMU_ARCH=arm64 \
+    ARGOSFS_QEMU_ARCH="$arch" \
     ARGOSFS_QEMU_BIN="$tmp/qemu-no-console" \
     ARGOSFS_QEMU_KERNEL="$kernel" \
     ARGOSFS_QEMU_ROOTFS="$rootfs" \
@@ -82,17 +82,18 @@ chmod +x "$tmp/qemu-second-console"
 
 run_retry_boundary_case() {
   local script="$1"
-  local name="${script%.sh}"
-  local artifacts="$tmp/retry-$name"
-  local output="$tmp/retry-$name.out"
-  local count_file="$tmp/retry-$name.count"
+  local attempts="$2"
+  local name="${script%.sh}-$attempts"
+  local artifacts="$tmp/retry-$arch-$name"
+  local output="$tmp/retry-$arch-$name.out"
+  local count_file="$tmp/retry-$arch-$name.count"
   local status retries
 
   mkdir -p "$artifacts"
   set +e
   PATH="$tmp:$PATH" \
     FAKE_QEMU_COUNT="$count_file" \
-    ARGOSFS_QEMU_ARCH=arm64 \
+    ARGOSFS_QEMU_ARCH="$arch" \
     ARGOSFS_QEMU_BIN="$tmp/qemu-second-console" \
     ARGOSFS_QEMU_KERNEL="$kernel" \
     ARGOSFS_QEMU_ROOTFS="$rootfs" \
@@ -101,7 +102,7 @@ run_retry_boundary_case() {
     ARGOSFS_QEMU_CRASH_CONSOLE_TIMEOUT=2 \
     ARGOSFS_QEMU_CHAOS_CONSOLE_TIMEOUT=2 \
     ARGOSFS_QEMU_SHELL_READY_TIMEOUT=3 \
-    ARGOSFS_QEMU_PHASE1_CONSOLE_ATTEMPTS=2 \
+    ARGOSFS_QEMU_PHASE1_CONSOLE_ATTEMPTS="$attempts" \
     "$repo/scripts/qemu/$script" >"$output" 2>&1
   status=$?
   set -e
@@ -115,9 +116,12 @@ run_retry_boundary_case() {
   [ "$(grep -c 'timed out waiting for QEMU guest shell' "$output" || true)" -eq 1 ]
 }
 
-for script in crash_recovery.sh mixed_chaos.sh; do
-  run_no_console_case "$script"
-  run_retry_boundary_case "$script"
+for arch in ${ARGOSFS_TEST_QEMU_ARCHES:-arm64 x86_64}; do
+  for script in crash_recovery.sh mixed_chaos.sh; do
+    run_no_console_case "$script"
+    run_retry_boundary_case "$script" ""
+    run_retry_boundary_case "$script" 3
+  done
 done
 
 printf 'QEMU phase1 fail-fast/retry tests passed\n'

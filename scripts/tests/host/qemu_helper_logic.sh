@@ -169,4 +169,14 @@ if [ -e "$tmp/second-boot-early-wake" ] || [ ! -s "$second_boot_input" ]; then
 	exit 1
 fi
 
+# Both architectures receive two attempts by default and honor overrides.
+for arch in arm64 x86_64; do
+  [ "$(unset ARGOSFS_QEMU_PRE_SCRIPT_CONSOLE_ATTEMPTS; argosfs_qemu_pre_script_attempts)" -eq 2 ]
+  [ "$(ARGOSFS_QEMU_PRE_SCRIPT_CONSOLE_ATTEMPTS=1 argosfs_qemu_pre_script_attempts)" -eq 1 ]
+  if ARGOSFS_QEMU_PRE_SCRIPT_CONSOLE_ATTEMPTS=0 argosfs_qemu_pre_script_attempts; then
+    echo "invalid retry attempt count accepted for $arch" >&2
+    exit 1
+  fi
+done
+
 printf 'QEMU helper marker tests passed\n'

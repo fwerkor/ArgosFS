@@ -70,8 +70,8 @@ run_no_retry_case() {
   local script="$1"
   local name="${script%.sh}"
   local timeout_var
-  local artifacts="$tmp/no-retry-$name"
-  local output="$tmp/no-retry-$name.out"
+  local artifacts="$tmp/no-retry-$arch-$name"
+  local output="$tmp/no-retry-$arch-$name.out"
   local start status elapsed
 
   timeout_var="$(suite_console_timeout_var "$script")"
@@ -80,7 +80,7 @@ run_no_retry_case() {
   set +e
   env \
     PATH="$tmp:$PATH" \
-    ARGOSFS_QEMU_ARCH=arm64 \
+    ARGOSFS_QEMU_ARCH="$arch" \
     ARGOSFS_QEMU_BIN="$tmp/qemu-no-console" \
     ARGOSFS_QEMU_KERNEL="$kernel" \
     ARGOSFS_QEMU_ROOTFS="$rootfs" \
@@ -107,9 +107,9 @@ run_reject_no_retry_case() {
   local script="$1"
   local name="${script%.sh}"
   local timeout_var
-  local artifacts="$tmp/reject-$name"
-  local output="$tmp/reject-$name.out"
-  local count_file="$tmp/reject-$name.count"
+  local artifacts="$tmp/reject-$arch-$name"
+  local output="$tmp/reject-$arch-$name.out"
+  local count_file="$tmp/reject-$arch-$name.count"
   local status
 
   timeout_var="$(suite_console_timeout_var "$script")"
@@ -118,7 +118,7 @@ run_reject_no_retry_case() {
   env \
     PATH="$tmp:$PATH" \
     FAKE_QEMU_COUNT="$count_file" \
-    ARGOSFS_QEMU_ARCH=arm64 \
+    ARGOSFS_QEMU_ARCH="$arch" \
     ARGOSFS_QEMU_BIN="$tmp/qemu-rejected" \
     ARGOSFS_QEMU_KERNEL="$kernel" \
     ARGOSFS_QEMU_ROOTFS="$rootfs" \
@@ -140,9 +140,9 @@ run_retry_boundary_case() {
   local script="$1"
   local name="${script%.sh}"
   local timeout_var
-  local artifacts="$tmp/retry-$name"
-  local output="$tmp/retry-$name.out"
-  local count_file="$tmp/retry-$name.count"
+  local artifacts="$tmp/retry-$arch-$name"
+  local output="$tmp/retry-$arch-$name.out"
+  local count_file="$tmp/retry-$arch-$name.count"
   local status
 
   timeout_var="$(suite_console_timeout_var "$script")"
@@ -151,7 +151,7 @@ run_retry_boundary_case() {
   env \
     PATH="$tmp:$PATH" \
     FAKE_QEMU_COUNT="$count_file" \
-    ARGOSFS_QEMU_ARCH=arm64 \
+    ARGOSFS_QEMU_ARCH="$arch" \
     ARGOSFS_QEMU_BIN="$tmp/qemu-second-console" \
     ARGOSFS_QEMU_KERNEL="$kernel" \
     ARGOSFS_QEMU_ROOTFS="$rootfs" \
@@ -172,10 +172,12 @@ run_retry_boundary_case() {
   [ "$(grep -c 'timed out waiting for QEMU guest shell' "$output" || true)" -eq 1 ]
 }
 
-for script in full_guest.sh block_lifecycle_stress.sh hotplug.sh rootfs_stress.sh degraded_rootfs.sh ops.sh; do
-  run_no_retry_case "$script"
-  run_retry_boundary_case "$script"
-  run_reject_no_retry_case "$script"
+for arch in ${ARGOSFS_TEST_QEMU_ARCHES:-arm64 x86_64}; do
+  for script in full_guest.sh block_lifecycle_stress.sh hotplug.sh rootfs_stress.sh degraded_rootfs.sh ops.sh; do
+    run_no_retry_case "$script"
+    run_retry_boundary_case "$script"
+    run_reject_no_retry_case "$script"
+  done
 done
 
 printf 'QEMU pre-script console retry tests passed\n'

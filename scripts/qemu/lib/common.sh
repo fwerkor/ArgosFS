@@ -157,10 +157,7 @@ argosfs_qemu_run_with_feeder() {
 }
 
 argosfs_qemu_pre_script_attempts() {
-	local attempts=1
-	if [ "${arch:-}" = "arm64" ]; then
-		attempts="${ARGOSFS_QEMU_PRE_SCRIPT_CONSOLE_ATTEMPTS:-2}"
-	fi
+	local attempts="${ARGOSFS_QEMU_PRE_SCRIPT_CONSOLE_ATTEMPTS:-2}"
 	case "$attempts" in
 		''|*[!0-9]*|0)
 			echo "ARGOSFS_QEMU_PRE_SCRIPT_CONSOLE_ATTEMPTS must be a positive integer" >&2
@@ -203,7 +200,7 @@ argosfs_qemu_run_with_pre_script_retry() {
 		fi
 
 		cp "$log" "${log%.log}-console-attempt-$attempt.log"
-		echo "QEMU $label arm64 console did not become ready; retrying pre-script startup ($attempt/$attempts)" >&2
+		echo "QEMU $label $arch console did not become ready; retrying pre-script startup ($attempt/$attempts)" >&2
 		attempt=$((attempt + 1))
 	done
 }
