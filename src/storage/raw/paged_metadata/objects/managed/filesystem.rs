@@ -980,6 +980,42 @@ impl ManagedFilesystem {
         self.inner.graph.tree.commit(&changes)?;
         Ok(())
     }
+    /// Persistent pool default deferred-commit policy. Pools created before
+    /// the policy record existed, or formatted with defaults, use the
+    /// built-in defaults.
+    pub fn deferred_commit_policy(&self) -> Result<crate::types::DeferredCommitPolicy> {
+        let policy = read::<crate::types::DeferredCommitPolicy>(
+            &self.inner.graph.tree,
+            deferred_commit_policy_key(),
+        )?
+        .unwrap_or_default();
+        policy.validate().map_err(|e| invalid(&e))?;
+        Ok(policy)
+    }
+
+    /// Persist the pool default deferred-commit policy. Runtime mount options
+    /// may override it without rewriting the pool.
+    pub fn set_deferred_commit_policy(
+        &mut self,
+        policy: crate::types::DeferredCommitPolicy,
+    ) -> Result<()> {
+        policy.validate().map_err(|e| invalid(&e))?;
+        self.flush_pending_metadata()?;
+        let mut tx = self.edit()?;
+        tx.put(deferred_commit_policy_key(), &policy)?;
+        let changes = tx.finish()?;
+        self.inner.graph.tree.commit(&changes)?;
+        Ok(())
+    }
+
+    /// Apply a runtime deferred-commit policy to this mounted engine.
+    pub(crate) fn configure_deferred_commit_policy(
+        &mut self,
+        policy: crate::types::DeferredCommitPolicy,
+    ) -> Result<()> {
+        self.inner.graph.tree.set_deferred_commit_policy(policy)
+    }
+
     pub(crate) fn set_deferred_metadata(&mut self, enabled: bool) -> Result<()> {
         self.inner.graph.tree.set_deferred(enabled)
     }

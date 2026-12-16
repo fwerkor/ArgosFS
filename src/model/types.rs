@@ -9,6 +9,39 @@ pub const DEFAULT_DEFERRED_COMMIT_INTERVAL_MS: u64 = 5_000;
 pub const DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS: u64 = 128;
 pub type InodeId = u64;
 
+/// Runtime policy for deferred metadata group commits on writable mounts.
+/// `interval_ms` is the maximum age of pending metadata before the background
+/// worker starts a certified commit; `max_transactions` forces an immediate
+/// publication once that many foreground transactions are staged in one open
+/// group. Explicit fsync/sync, control barriers and clean unmount always
+/// bypass both limits and publish immediately.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct DeferredCommitPolicy {
+    pub interval_ms: u64,
+    pub max_transactions: u64,
+}
+
+impl Default for DeferredCommitPolicy {
+    fn default() -> Self {
+        Self {
+            interval_ms: DEFAULT_DEFERRED_COMMIT_INTERVAL_MS,
+            max_transactions: DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS,
+        }
+    }
+}
+
+impl DeferredCommitPolicy {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.max_transactions == 0 {
+            return Err("deferred_commit_max_transactions must be at least 1".into());
+        }
+        if self.interval_ms > 24 * 60 * 60 * 1_000 {
+            return Err("deferred_commit_interval_ms must be at most 24 hours".into());
+        }
+        Ok(())
+    }
+}
+
 fn default_deferred_commit_interval_ms() -> u64 {
     DEFAULT_DEFERRED_COMMIT_INTERVAL_MS
 }

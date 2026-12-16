@@ -336,7 +336,7 @@ pub(super) enum Command {
         /// Batch data flushes until the metadata durability boundary.
         #[arg(long)]
         defer_data_flush: bool,
-        /// Maximum idle time before a deferred metadata group is committed.
+        /// Maximum age of pending deferred metadata before a background commit.
         #[arg(long, default_value_t = DEFAULT_DEFERRED_COMMIT_INTERVAL_MS)]
         deferred_commit_interval_ms: u64,
         /// Maximum metadata transactions in one deferred group.
@@ -434,6 +434,12 @@ pub(super) enum Command {
         /// Expose live mount metrics via HTTP (recommend binding to loopback).
         #[arg(long, value_name = "ADDR")]
         metrics_listen: Option<String>,
+        /// Maximum age of pending deferred metadata before a background commit.
+        #[arg(long)]
+        deferred_commit_interval_ms: Option<u64>,
+        /// Maximum foreground metadata transactions in one deferred group.
+        #[arg(long)]
+        deferred_commit_max_transactions: Option<u64>,
     },
     #[command(about = "Mount a loop/raw pool as a root filesystem")]
     MountRoot {
@@ -457,6 +463,12 @@ pub(super) enum Command {
         /// Owner-only local socket for mounted root status and metadata audit.
         #[arg(long)]
         control_socket: Option<PathBuf>,
+        /// Maximum age of pending deferred metadata before a background commit.
+        #[arg(long)]
+        deferred_commit_interval_ms: Option<u64>,
+        /// Maximum foreground metadata transactions in one deferred group.
+        #[arg(long)]
+        deferred_commit_max_transactions: Option<u64>,
     },
     #[command(about = "Validate whether a loop/raw pool is safe to mount as root")]
     PreflightRoot {

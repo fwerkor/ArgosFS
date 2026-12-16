@@ -98,6 +98,12 @@ pub(super) enum ManagedCommand {
         label: String,
         #[arg(long, default_value = "64KiB", value_parser = parse_byte_size_u64)]
         chunk_size: u64,
+        /// Maximum age of pending deferred metadata before a background commit.
+        #[arg(long, default_value_t = DEFAULT_DEFERRED_COMMIT_INTERVAL_MS)]
+        deferred_commit_interval_ms: u64,
+        /// Maximum foreground metadata transactions in one deferred group.
+        #[arg(long, default_value_t = DEFAULT_DEFERRED_COMMIT_MAX_TRANSACTIONS)]
+        deferred_commit_max_transactions: u64,
         #[arg(long)]
         encrypt_key_file: Option<PathBuf>,
     },
@@ -121,6 +127,12 @@ pub(super) enum ManagedCommand {
         /// Expose live mount metrics via HTTP (recommend binding to loopback).
         #[arg(long, value_name = "ADDR")]
         metrics_listen: Option<String>,
+        /// Override the pool's deferred commit interval for this mount.
+        #[arg(long)]
+        deferred_commit_interval_ms: Option<u64>,
+        /// Override the pool's deferred commit max-transactions limit for this mount.
+        #[arg(long)]
+        deferred_commit_max_transactions: Option<u64>,
     },
     /// Send a command to a mounted managed pool (same local UID).
     Control {
@@ -345,6 +357,8 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             vdevs,
             label,
             chunk_size,
+            deferred_commit_interval_ms,
+            deferred_commit_max_transactions,
             encrypt_key_file,
         } => {
             if storage.degraded || !storage.key_files.is_empty() {
@@ -389,6 +403,14 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                 }
                 ManagedPool::format_vdevs_with_block_size(kind, &groups, &label, chunk_size)?
             };
+            let deferred_policy = DeferredCommitPolicy {
+                interval_ms: deferred_commit_interval_ms,
+                max_transactions: deferred_commit_max_transactions,
+            };
+            deferred_policy.validate().map_err(|e| anyhow::anyhow!(e))?;
+            if deferred_policy != DeferredCommitPolicy::default() {
+                pool.fs.set_deferred_commit_policy(deferred_policy)?;
+            }
             if let Some(pass) = passphrase {
                 pool.fs.add_key_epoch(pass.trim_end_matches(['\r', '\n']))?;
             }
@@ -410,12 +432,14 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             nfs4_acl,
             control_socket,
             metrics_listen,
+            deferred_commit_interval_ms,
+            deferred_commit_max_transactions,
         } => {
             let mut pool = storage.open()?;
             if write {
                 let layout = layout.resolve(&pool)?;
                 pool.fs.set_metadata_write_layout(&layout)?;
-                crate::frontend::managed_writable::mount_pool(
+                crate::frontend::managed_writable::mount_pool_with_commit_options(
                     pool,
                     view,
                     layout,
@@ -423,6 +447,8 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
                     control_socket.as_deref(),
                     !nfs4_acl,
                     metrics_listen.as_deref(),
+                    deferred_commit_interval_ms,
+                    deferred_commit_max_transactions,
                 )?;
             } else {
                 crate::frontend::managed_readonly::mount(
@@ -533,7 +559,7 @@ pub(super) fn run(command: ManagedCommand) -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &json!({"pool_uuid":pool.pool_uuid,"available":pool.available,"layout":pool.layout,"vdevs":pool.vdevs(),"vdev_layouts":pool.vdev_layouts(),"txid":pool.fs.txid(),"metadata_epoch":pool.metadata_epoch(),"metadata_arenas":pool.metadata_arenas(),"active_key_epoch":pool.fs.active_key_epoch()?,"capacity":pool.fs.capacity_usage()?})
+                    &json!({"pool_uuid":pool.pool_uuid,"available":pool.available,"layout":pool.layout,"vdevs":pool.vdevs(),"vdev_layouts":pool.vdev_layouts(),"txid":pool.fs.txid(),"metadata_epoch":pool.metadata_epoch(),"metadata_arenas":pool.metadata_arenas(),"active_key_epoch":pool.fs.active_key_epoch()?,"deferred_commit_policy":pool.fs.deferred_commit_policy()?,"capacity":pool.fs.capacity_usage()?})
                 )?
             );
         }

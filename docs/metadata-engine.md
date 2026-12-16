@@ -83,6 +83,22 @@ and by snapshot, topology/control and clean-unmount barriers. Strict durability
 at format time (`--strict-durability`) or `-o sync`/`-o dirsync` certifies every
 request synchronously instead.
 
+Deferred group commit is bounded by two policy values:
+`deferred_commit_interval_ms` (maximum age of pending metadata before the
+background worker starts a certified commit; default 5000) and
+`deferred_commit_max_transactions` (maximum foreground metadata transactions
+staged in one open group before an immediate asynchronous publish; default
+128). They can be set as pool defaults at format time with
+`mkfs --deferred-commit-interval-ms/--deferred-commit-max-transactions`,
+persisted through the managed filesystem API, or overridden per mount/import
+with `mount-root -o deferred_commit_interval_ms=N,deferred_commit_max_transactions=N`,
+the corresponding `--deferred-commit-*` mount flags, or the
+`ARGOSFS_DEFERRED_COMMIT_INTERVAL_MS` and
+`ARGOSFS_DEFERRED_COMMIT_MAX_TRANSACTIONS` environment variables. Mount-time
+values override the pool default. Explicit `fsync`/`sync`, control/snapshot
+barriers and clean unmount always ignore the interval and publish immediately;
+pending-size pressure limits also force an asynchronous commit.
+
 Deferral does not depend on the kernel offering filesystem-wide sync.
 `FUSE_HAS_SYNCFS` is only reported in telemetry: kernels hand it out solely to
 servers holding `CAP_SYS_ADMIN` in the initial user namespace, so making the
@@ -199,9 +215,11 @@ The boot sequence is `scan` (which already reads the authenticated
 superblock), optional `replay-journal` and `fsck` when the scan reports the
 pool unclean, `preflight-root`, then `mount-root` with the control socket.
 On BlockTree a clean scan makes replay a no-op that reports
-`metadata_source: "certified-root"` and fsck a certified-graph audit. The
-`--deferred-commit-*` tuning options no longer exist. Writable FUSE mounts
-use automatic durability negotiation (see below). Membership changes use `managed reconfigure`
+`metadata_source: "certified-root"` and fsck a certified-graph audit.
+`--deferred-commit-interval-ms` and `--deferred-commit-max-transactions`
+configure the runtime deferred group-commit policy (see Deferred
+transactions). Writable FUSE mounts use automatic durability negotiation
+(see below). Membership changes use `managed reconfigure`
 after `drain-device`.
 
 The whole sequence is exercised by an integration test that formats a loop

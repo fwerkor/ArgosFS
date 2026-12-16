@@ -4679,6 +4679,71 @@ fn managed_background_drain_rejects_failed_payload_flush() {
 }
 
 #[test]
+fn deferred_commit_policy_interval_max_transactions_and_persistence() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use crate::types::DeferredCommitPolicy;
+    use std::time::Duration;
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 1024);
+    let mut fs = ManagedFilesystem::initialize(
+        format_tree(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    fs.set_deferred_metadata(true).unwrap();
+    fs.configure_deferred_commit_policy(DeferredCommitPolicy {
+        interval_ms: 60,
+        max_transactions: 100,
+    })
+    .unwrap();
+    let file = fs
+        .create("live", 1, b"interval", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", file, 0, b"pending", &layout).unwrap();
+    let before = fs.txid();
+    assert!(fs.has_pending_metadata());
+    fs.background_metadata_sync().unwrap();
+    assert_eq!(fs.txid(), before, "interval must hold background commit");
+    assert!(fs.has_pending_metadata());
+    std::thread::sleep(Duration::from_millis(80));
+    fs.background_metadata_sync().unwrap();
+    fs.flush_pending_metadata().unwrap();
+    assert_eq!(fs.txid(), before + 1);
+
+    fs.configure_deferred_commit_policy(DeferredCommitPolicy {
+        interval_ms: 1_000_000,
+        max_transactions: 2,
+    })
+    .unwrap();
+    let before = fs.txid();
+    fs.write_at("live", file, 0, b"one", &layout).unwrap();
+    assert_eq!(fs.txid(), before);
+    assert!(fs.has_pending_metadata());
+    fs.write_at("live", file, 0, b"two", &layout).unwrap();
+    assert!(fs.has_pending_metadata());
+    fs.flush_pending_metadata().unwrap();
+    assert_eq!(fs.txid(), before + 1);
+
+    let policy = DeferredCommitPolicy {
+        interval_ms: 1_234,
+        max_transactions: 7,
+    };
+    fs.set_deferred_commit_policy(policy).unwrap();
+    assert_eq!(fs.deferred_commit_policy().unwrap(), policy);
+    fs.audit().unwrap();
+    drop(fs);
+    let fs = ManagedFilesystem::open(open_tree(backend, POOL, arenas).unwrap()).unwrap();
+    assert_eq!(fs.deferred_commit_policy().unwrap(), policy);
+}
+
+#[test]
 fn deferred_background_sync_accepts_open_txg_writes_while_committing() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     use std::time::Duration;
@@ -4708,6 +4773,11 @@ fn deferred_background_sync_accepts_open_txg_writes_while_committing() {
     fs.sync().unwrap();
     let before = fs.txid();
     fs.set_deferred_metadata(true).unwrap();
+    fs.configure_deferred_commit_policy(crate::types::DeferredCommitPolicy {
+        interval_ms: 0,
+        max_transactions: 128,
+    })
+    .unwrap();
     fs.set_write_verification(super::super::objects::WriteVerification::Background);
     fs.write_at("live", first, 0, b"txg one", &layout).unwrap();
     let (entered, release) = faults.gate_root_write("disk-0000");

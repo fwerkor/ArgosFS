@@ -127,6 +127,42 @@ fn clap_rejects_strict_durability_with_deferred_flags() {
 }
 
 #[test]
+fn mount_commit_policy_flags_and_mount_options_are_available() {
+    let cli = Cli::try_parse_from([
+        "argosfs",
+        "mount-root",
+        "--devices",
+        "/dev/test",
+        "--deferred-commit-interval-ms",
+        "2000",
+        "--deferred-commit-max-transactions",
+        "64",
+    ])
+    .unwrap();
+    match cli.command {
+        Command::MountRoot {
+            deferred_commit_interval_ms,
+            deferred_commit_max_transactions,
+            ..
+        } => {
+            assert_eq!(deferred_commit_interval_ms, Some(2000));
+            assert_eq!(deferred_commit_max_transactions, Some(64));
+        }
+        _ => panic!("unexpected command"),
+    }
+    let mut options = Vec::new();
+    append_deferred_commit_options(&mut options, Some(2000), Some(64)).unwrap();
+    assert_eq!(
+        options,
+        vec![
+            "deferred_commit_interval_ms=2000",
+            "deferred_commit_max_transactions=64"
+        ]
+    );
+    assert!(append_deferred_commit_options(&mut options, Some(1), Some(0)).is_err());
+}
+
+#[test]
 fn version_flag_is_available() {
     let error = match Cli::try_parse_from(["argosfs", "--version"]) {
         Ok(_) => panic!("--version unexpectedly parsed as a normal command"),
