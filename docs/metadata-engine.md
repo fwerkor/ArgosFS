@@ -17,7 +17,18 @@ remain stable across physical relocation, evacuation and rekeying.
 
 Data and metadata allocate from the same per-member physical DataRegion.
 BlockTree metadata nodes are copy-on-write and erasure-coded; each pointer
-records the encoding, shard locations and digests. Publication orders
+records the encoding, shard locations and digests. New data and metadata
+blocks rotate their shard-slot-to-device assignment by a deterministic
+per-block offset (the stable object ID for data blocks and block ID for
+metadata blocks). Slot indices still identify data (`0..k`) and parity
+(`k..k+m`) shards, and every `BlockPtr` records each shard's actual member,
+so the format is unchanged and existing blocks remain readable. Over many
+blocks every device carries data and parity slots; a healthy sequential read
+can therefore draw data from all pool members instead of only the same `k`
+devices, spreading read load and device wear. Rebuild and scrub already read
+one shard per member per block, so their I/O volume is unchanged; degraded
+reads reconstruct only the blocks whose rotated data slot lives on a missing
+member. Publication orders
 payload durability, metadata body verification, root and quorum certificate
 barriers. Recovery verifies the certified root and its authenticated tree.
 Ambiguous publication fences writers. Neither current nor alternate recovery

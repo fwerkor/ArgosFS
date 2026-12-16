@@ -466,6 +466,23 @@ fn block_aad(
     aad
 }
 
+/// Rotate the slot-to-device list by a deterministic per-block offset.
+///
+/// Slots keep their erasure-coding role (data first, parity after); only the
+/// member that stores each slot changes. This spreads healthy metadata reads
+/// and data-vs-parity wear across every configured device while remaining
+/// fully self-describing in `BlockPtr`.
+fn rotated_devices(devices: &[String], block_id: u64) -> Vec<String> {
+    let count = devices.len();
+    if count <= 1 {
+        return devices.to_vec();
+    }
+    let rotation = (block_id % count as u64) as usize;
+    (0..count)
+        .map(|slot| devices[(slot + rotation) % count].clone())
+        .collect()
+}
+
 /// Compress, optionally encrypt, and erasure-code a logical metadata block.
 pub fn encode_block(
     logical_bytes: &[u8],
@@ -563,7 +580,7 @@ pub fn encode_block_mode(
         nonce,
         payload_digest,
         logical_digest,
-        devices: layout.devices.clone(),
+        devices: rotated_devices(&layout.devices, block_id),
         shard_digests,
         shards,
     })
@@ -817,8 +834,9 @@ mod tests {
             key: Some([0x11u8; 32]),
         };
         let encoded = encode_block(&payload, logical_digest, 7, 3, &layout, &pool).unwrap();
+        assert_ne!(encoded.devices, layout.devices);
         let ext_len = encoded.extent_len();
-        let extents = layout
+        let extents = encoded
             .devices
             .iter()
             .enumerate()

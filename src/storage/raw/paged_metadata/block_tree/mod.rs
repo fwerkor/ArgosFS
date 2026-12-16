@@ -1639,13 +1639,8 @@ impl BlockTree {
                             if root_ptr.block_id == last_ptr.block_id
                                 && root_ptr.shards.len() == slacks.len()
                             {
-                                for (s, &slack) in root_ptr.shards.iter_mut().zip(&slacks) {
-                                    s.length += slack;
-                                }
-                                for (s, &slack) in last_ptr.shards.iter_mut().zip(&slacks) {
-                                    s.length += slack;
-                                }
-                                true
+                                absorb_root_slack(root_ptr, write_layout, &slacks)
+                                    && absorb_root_slack(last_ptr, write_layout, &slacks)
                             } else {
                                 false
                             }
@@ -2617,13 +2612,8 @@ impl BlockTree {
                             if root_ptr.block_id == last_ptr.block_id
                                 && root_ptr.shards.len() == slacks.len()
                             {
-                                for (s, &slack) in root_ptr.shards.iter_mut().zip(&slacks) {
-                                    s.length += slack;
-                                }
-                                for (s, &slack) in last_ptr.shards.iter_mut().zip(&slacks) {
-                                    s.length += slack;
-                                }
-                                true
+                                absorb_root_slack(root_ptr, new_layout, &slacks)
+                                    && absorb_root_slack(last_ptr, new_layout, &slacks)
                             } else {
                                 false
                             }
@@ -3139,6 +3129,56 @@ pub(crate) fn parallel_encode_stats() -> (usize, usize) {
     )
 }
 
+/// Put allocated metadata extents into the rotated slot order of a block.
+fn order_extents_for_devices(
+    extents: Vec<(String, u64, u64)>,
+    devices: &[String],
+) -> Result<Vec<(String, u64, u64)>> {
+    if extents.len() != devices.len() {
+        return Err(corrupt("metadata extent count does not match device count"));
+    }
+    let mut by_disk = BTreeMap::new();
+    for (disk, offset, length) in extents {
+        if by_disk.insert(disk.clone(), (offset, length)).is_some() {
+            return Err(corrupt("duplicate metadata extent device"));
+        }
+    }
+    let mut ordered = Vec::with_capacity(devices.len());
+    for disk in devices {
+        let Some((offset, length)) = by_disk.remove(disk) else {
+            return Err(corrupt("metadata extent missing rotated device"));
+        };
+        ordered.push((disk.clone(), offset, length));
+    }
+    if !by_disk.is_empty() {
+        return Err(corrupt("unexpected metadata extent device"));
+    }
+    Ok(ordered)
+}
+
+/// Extend each shard of the final fixed-slab block by its per-disk slack.
+/// `slacks` is in canonical `layout.devices` order while `ptr.shards` is in
+/// rotated slot order, so match by device id rather than position.
+fn absorb_root_slack(ptr: &mut BlockPtr, layout: &BlockWriteLayout, slacks: &[u64]) -> bool {
+    if slacks.len() != layout.devices.len() || ptr.shards.len() != slacks.len() {
+        return false;
+    }
+    if ptr
+        .shards
+        .iter()
+        .any(|shard| !layout.devices.iter().any(|disk| disk == &shard.disk_id))
+    {
+        return false;
+    }
+    for (disk, &slack) in layout.devices.iter().zip(slacks) {
+        let Some(shard) = ptr.shards.iter_mut().find(|shard| &shard.disk_id == disk) else {
+            return false;
+        };
+        shard.length += slack;
+    }
+    true
+}
+
 fn encode_planned_node(
     block_id: u64,
     node: BlockNode,
@@ -3350,6 +3390,7 @@ impl<'a> TreeBuilder<'a> {
                         .map(|d| (d.clone(), EXTENT_ALIGN * (idx as u64 + 1), ext_len))
                         .collect()
                 };
+                let extents = order_extents_for_devices(extents, &encoded.devices)?;
                 let (ptr, shards) = encoded.finalize(extents)?;
                 if let Some(old) = &plan.replaced {
                     self.replaced_by.insert(old.block_id, ptr.clone());
