@@ -198,6 +198,30 @@ fn encode_with(
     Ok((encoding, shards))
 }
 
+/// Rotate which device holds each encoded shard slot for one block.
+///
+/// Shard slots keep their erasure-coding meaning: slots `0..k` are data and
+/// slots `k..k+m` are parity. Only the slot-to-device assignment moves. With
+/// consecutive object IDs this walks the data/parity assignment across every
+/// configured device, so a sequential scan reads all members instead of only
+/// the first `k` data devices. The pointer is self-describing, so existing
+/// blocks keep their original mapping and remain readable unchanged.
+fn rotate_shard_devices(encoding: &mut FileBlock, object: u64) -> Result<()> {
+    let devices = encoding
+        .shards
+        .iter()
+        .map(|shard| shard.disk_id.clone())
+        .collect::<Vec<_>>();
+    if devices.is_empty() || !devices_distinct(&devices) {
+        return Err(corrupt("invalid shard device mapping"));
+    }
+    let rotation = (object % devices.len() as u64) as usize;
+    for (slot, shard) in encoding.shards.iter_mut().enumerate() {
+        shard.disk_id = devices[(slot + rotation) % devices.len()].clone();
+    }
+    Ok(())
+}
+
 fn decode_with(
     encoding: &FileBlock,
     shards: Vec<Option<Vec<u8>>>,
@@ -545,12 +569,13 @@ impl ManagedObjectGraph {
         layout: &ObjectLayout,
     ) -> Result<(FileBlock, Vec<Vec<u8>>)> {
         let cipher = self.write_cipher(db.object)?;
-        let (encoding, shards) = encode_with(
+        let (mut encoding, shards) = encode_with(
             data,
             layout,
             cipher.as_ref(),
             ContentDigest::from_alg(db.ptr.digest_alg),
         )?;
+        rotate_shard_devices(&mut encoding, db.object)?;
         let decoded = self.decode_object(
             db.object,
             &encoding,
@@ -739,6 +764,7 @@ impl ManagedObjectGraph {
     ) -> Result<(DataBlock, Vec<Vec<u8>>)> {
         let id = tx.id()?;
         encoding = self.rebind_id(encoding, id)?;
+        rotate_shard_devices(&mut encoding, id)?;
         self.ensure_layout_available(&encoding)?;
         let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads, Some(data))?;
         self.verify_native_source(id, &encoding, &payloads, data)?;
@@ -753,7 +779,8 @@ impl ManagedObjectGraph {
         layout: &ObjectLayout,
     ) -> Result<(DataBlock, Vec<Vec<u8>>)> {
         let id = tx.id()?;
-        let (encoding, payloads) = self.encode_object(id, data, layout)?;
+        let (mut encoding, payloads) = self.encode_object(id, data, layout)?;
+        rotate_shard_devices(&mut encoding, id)?;
         self.ensure_layout_available(&encoding)?;
         let encoding = Self::prepare_encoding(&self.regions, tx, encoding, &payloads, Some(data))?;
         self.verify_native_source(id, &encoding, &payloads, data)?;
@@ -948,12 +975,13 @@ impl ManagedObjectGraph {
         layout: &ObjectLayout,
     ) -> Result<()> {
         let cipher = self.write_cipher(db.object)?;
-        let (encoding, shards) = encode_with(
+        let (mut encoding, shards) = encode_with(
             data,
             layout,
             cipher.as_ref(),
             ContentDigest::from_alg(db.ptr.digest_alg),
         )?;
+        rotate_shard_devices(&mut encoding, db.object)?;
         let verified = self.decode_object(
             db.object,
             &encoding,

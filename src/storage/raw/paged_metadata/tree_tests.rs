@@ -550,3 +550,47 @@ fn metadata_commit_parallelizes_wide_plan_batches_and_reopens() {
         .collect();
     assert_eq!(reopened, actual);
 }
+
+#[test]
+fn metadata_blocks_rotate_shard_devices_across_the_pool() {
+    let (_dir, backend, arenas) = fixture(5, 4096);
+    let mut tree = format_standalone(backend.clone(), POOL, arenas.clone()).unwrap();
+    let mut changes = TypedChanges::new();
+    for i in 0..256u64 {
+        let key = TypedKey::new(7, &i.to_be_bytes()).unwrap();
+        let value = vec![i as u8; 256];
+        changes.insert(key, Some(value));
+    }
+    tree.commit(&changes).unwrap();
+    let layouts = tree.block_tree().live_block_layouts().unwrap();
+    assert!(
+        layouts.len() > 1,
+        "metadata blocks should use more than one shard rotation"
+    );
+    let mut data_devices = BTreeSet::new();
+    let mut parity_devices = BTreeSet::new();
+    for (k, m, devices) in &layouts {
+        assert_eq!((*k, *m), (3, 2));
+        assert_eq!(devices.len(), 5);
+        for (slot, disk) in devices.iter().enumerate() {
+            if slot < *k as usize {
+                data_devices.insert(disk.clone());
+            } else {
+                parity_devices.insert(disk.clone());
+            }
+        }
+    }
+    assert_eq!(data_devices.len(), 5);
+    assert_eq!(parity_devices.len(), 5);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+    drop(tree);
+    let tree = open_tree(backend, POOL, arenas).unwrap();
+    let actual: BTreeMap<_, _> = tree
+        .records()
+        .unwrap()
+        .into_iter()
+        .filter(|(k, _)| k.domain() == 7)
+        .collect();
+    assert_eq!(actual.len(), 256);
+    assert!(tree.audit_allocators().values().all(Result::is_ok));
+}

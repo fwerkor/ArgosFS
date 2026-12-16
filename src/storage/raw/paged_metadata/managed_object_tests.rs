@@ -3935,6 +3935,104 @@ fn managed_parallel_encode_preserves_every_block_in_order() {
 }
 
 #[test]
+fn managed_native_blocks_rotate_shard_devices_across_the_pool() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let devices = [
+        "disk-0000",
+        "disk-0001",
+        "disk-0002",
+        "disk-0003",
+        "disk-0004",
+    ];
+    let (_dir, backend, arenas, regions) = fixture_managed(devices.len(), 2048);
+    let mut fs = ManagedFilesystem::initialize(
+        format_tree(backend.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let block = fs.block_size() as usize;
+    let layout = ObjectLayout {
+        data_shards: 3,
+        parity_shards: 2,
+        devices: devices.iter().map(|d| (*d).into()).collect(),
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"rotated", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let blocks = 11usize;
+    let payload: Vec<u8> = (0..blocks * block).map(|i| (i % 251) as u8).collect();
+    fs.write_at("live", ino, 0, &payload, &layout).unwrap();
+    assert_eq!(fs.read_at("live", ino, 0, payload.len()).unwrap(), payload);
+    let mut data_hits = std::collections::BTreeMap::<String, usize>::new();
+    let mut parity_hits = std::collections::BTreeMap::<String, usize>::new();
+    for index in 0..blocks {
+        let object = fs
+            .file_object("live", ino, (index * block) as u64)
+            .unwrap()
+            .expect("mapped rotated block");
+        let rotation = (object.id % devices.len() as u64) as usize;
+        assert_eq!(object.placement.encoding.shards.len(), devices.len());
+        for (slot, shard) in object.placement.encoding.shards.iter().enumerate() {
+            assert_eq!(shard.slot, slot);
+            let expected = devices[(slot + rotation) % devices.len()];
+            assert_eq!(shard.disk_id, expected);
+            let Some(ShardLocation::RawExtent(extent)) = shard.location.as_ref() else {
+                panic!("missing rotated shard extent");
+            };
+            assert_eq!(extent.disk_id, expected);
+            let counts = if slot < layout.data_shards {
+                &mut data_hits
+            } else {
+                &mut parity_hits
+            };
+            *counts.entry(expected.to_string()).or_default() += 1;
+        }
+    }
+    // Every device takes both data and parity slots across the written blocks.
+    assert_eq!(data_hits.len(), devices.len());
+    assert_eq!(parity_hits.len(), devices.len());
+    assert_eq!(
+        data_hits.values().sum::<usize>(),
+        blocks * layout.data_shards
+    );
+    assert_eq!(
+        parity_hits.values().sum::<usize>(),
+        blocks * layout.parity_shards
+    );
+    for device in devices {
+        assert!(data_hits.get(device).is_some_and(|n| *n > 0));
+        assert!(parity_hits.get(device).is_some_and(|n| *n > 0));
+    }
+    // Re-encoding preserves the per-object rotation.
+    let original = fs.file_object("live", ino, 0).unwrap().unwrap();
+    let before = original
+        .placement
+        .encoding
+        .shards
+        .iter()
+        .map(|s| s.disk_id.clone())
+        .collect::<Vec<_>>();
+    fs.reencode_object(original.id, &layout).unwrap();
+    let reencoded = fs.file_object("live", ino, 0).unwrap().unwrap();
+    assert_eq!(reencoded.id, original.id);
+    assert_eq!(
+        reencoded
+            .placement
+            .encoding
+            .shards
+            .iter()
+            .map(|s| s.disk_id.clone())
+            .collect::<Vec<_>>(),
+        before
+    );
+    fs.sync().unwrap();
+    fs.audit().unwrap();
+}
+
+#[test]
 fn managed_deferred_overwrites_bridge_canonical_holes_and_preserve_snapshot() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
