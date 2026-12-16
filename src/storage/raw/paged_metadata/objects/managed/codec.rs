@@ -198,14 +198,17 @@ fn encode_with(
     Ok((encoding, shards))
 }
 
-/// Rotate which device holds each encoded shard slot for one block.
+/// Rotate which device holds each encoded shard slot in bounded groups.
 ///
 /// Shard slots keep their erasure-coding meaning: slots `0..k` are data and
-/// slots `k..k+m` are parity. Only the slot-to-device assignment moves. With
-/// consecutive object IDs this walks the data/parity assignment across every
-/// configured device, so a sequential scan reads all members instead of only
-/// the first `k` data devices. The pointer is self-describing, so existing
-/// blocks keep their original mapping and remain readable unchanged.
+/// slots `k..k+m` are parity. Only the slot-to-device assignment moves. A
+/// group of consecutive blocks shares one assignment so each member receives
+/// longer contiguous data runs; the next group rotates the data/parity roles.
+/// Object IDs advance by one plus one allocation ID per shard, so dividing by
+/// `(device_count + 1) * DATA_ROTATION_GROUP_BLOCKS` gives approximately one
+/// rotation every `DATA_ROTATION_GROUP_BLOCKS` native data blocks even across
+/// mixed transactions. The pointer is self-describing, so existing blocks keep
+/// their original mapping and remain readable unchanged.
 fn rotate_shard_devices(encoding: &mut FileBlock, object: u64) -> Result<()> {
     let devices = encoding
         .shards
@@ -215,7 +218,9 @@ fn rotate_shard_devices(encoding: &mut FileBlock, object: u64) -> Result<()> {
     if devices.is_empty() || !devices_distinct(&devices) {
         return Err(corrupt("invalid shard device mapping"));
     }
-    let rotation = (object % devices.len() as u64) as usize;
+    let stride = devices.len() as u64 + 1;
+    let group = object / stride.saturating_mul(super::DATA_ROTATION_GROUP_BLOCKS);
+    let rotation = (group % devices.len() as u64) as usize;
     for (slot, shard) in encoding.shards.iter_mut().enumerate() {
         shard.disk_id = devices[(slot + rotation) % devices.len()].clone();
     }
@@ -909,27 +914,6 @@ impl ManagedObjectGraph {
     }
 
     fn materialize(&self, db: &DataBlock) -> Result<Vec<u8>> {
-        self.materialize_mode(db, false)
-    }
-
-    pub(super) fn prefetch_plain(&self, view: &str, key: BlockKey) -> Result<()> {
-        let Some(cache) = &self.block_cache else {
-            return Ok(());
-        };
-        let Some(db) = self.graph.lookup(view, key)? else {
-            return Ok(());
-        };
-        if db.key_epoch().is_some() || self.active_key_epoch()?.is_some() {
-            return Ok(());
-        }
-        let cache_key = format!("object:{}:{}", db.object, db.digest_string());
-        if cache.should_prefetch(&cache_key, db.ptr.logical_size as usize) {
-            self.materialize_mode(&db, true)?;
-        }
-        Ok(())
-    }
-
-    fn materialize_mode(&self, db: &DataBlock, prefetch: bool) -> Result<Vec<u8>> {
         if db.external_layout.is_some() {
             return Err(ArgosError::IncompatibleFormat(
                 "unknown managed object encoding".into(),
@@ -945,9 +929,7 @@ impl ManagedObjectGraph {
         let cache_key = digest_str
             .as_deref()
             .map(|d| format!("object:{}:{d}", db.object));
-        // Speculative requests must not promote entries or touch L2.
-        if let (false, Some(cache), Some(key)) = (prefetch, &self.block_cache, cache_key.as_deref())
-        {
+        if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
             if epoch.is_some() {
                 cache.remove(key);
             } else if let Some(data) = cache.get(key, digest_str.as_deref()) {
@@ -957,7 +939,20 @@ impl ManagedObjectGraph {
                 cache.remove(key);
             }
         }
-        let mut shards = self.read_shards_ptr(ptr, Some(k))?;
+        let shards = self.read_shards_ptr(ptr, Some(k))?;
+        let data = self.decode_materialized_block(db, shards)?;
+        self.cache_materialized(db, &data, false);
+        Ok(data)
+    }
+
+    fn decode_materialized_block(
+        &self,
+        db: &DataBlock,
+        mut shards: Vec<Option<Vec<u8>>>,
+    ) -> Result<Vec<u8>> {
+        let ptr = &db.ptr;
+        let k = usize::from(ptr.k);
+        let epoch = db.key_epoch();
         let data = if shards[..k].iter().all(Option::is_some) {
             let cipher = epoch.map(|e| self.cipher(db.object, e)).transpose()?;
             if k == 1 && ptr.compression == Compression::None && epoch.is_none() {
@@ -984,16 +979,153 @@ impl ManagedObjectGraph {
         } else {
             self.decode_data_block_data(db, shards)?
         };
-        if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
-            if epoch.is_none() {
-                if prefetch {
-                    cache.put_prefetched(key, &data);
-                } else {
-                    let _ = cache.put(key, &data);
+        Ok(data)
+    }
+
+    fn cache_materialized(&self, db: &DataBlock, data: &[u8], prefetch: bool) {
+        if db.key_epoch().is_some() {
+            return;
+        }
+        if let Some(cache) = &self.block_cache {
+            let digest = db.digest_string();
+            let key = format!("object:{}:{digest}", db.object);
+            if prefetch {
+                cache.put_prefetched(&key, data);
+            } else {
+                let _ = cache.put(&key, data);
+            }
+        }
+    }
+
+    /// Materialize several blocks, coalescing their data-shard reads by
+    /// member. Cached blocks are returned from the cache; in a large mostly
+    /// uncached window their extents may be read through as span spacers so
+    /// cached blocks do not split a contiguous physical run into small I/Os.
+    pub(super) fn materialize_blocks(&self, blocks: &[&DataBlock]) -> Result<Vec<Vec<u8>>> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let active_epoch = self.active_key_epoch()?;
+        let mut results: Vec<Option<Vec<u8>>> = (0..blocks.len()).map(|_| None).collect();
+        let mut pending = Vec::new();
+        for (index, &db) in blocks.iter().enumerate() {
+            if db.external_layout.is_some() {
+                return Err(ArgosError::IncompatibleFormat(
+                    "unknown managed object encoding".into(),
+                ));
+            }
+            let epoch = db.key_epoch();
+            if epoch.is_none() && active_epoch.is_some() {
+                return Err(corrupt("plaintext object in encrypted graph"));
+            }
+            if let Some(cache) = &self.block_cache {
+                let digest = db.digest_string();
+                let key = format!("object:{}:{digest}", db.object);
+                if epoch.is_some() {
+                    cache.remove(&key);
+                } else if let Some(data) = cache.get(&key, Some(&digest)) {
+                    if db.ptr.logical_size as usize == data.len() {
+                        results[index] = Some(data);
+                        continue;
+                    }
+                    cache.remove(&key);
+                }
+            }
+            pending.push(index);
+        }
+        if !pending.is_empty() {
+            let bridge_cached = blocks.len() >= 8 && pending.len() * 2 >= blocks.len();
+            if bridge_cached {
+                let batch = blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &db)| (db, results[index].is_none()))
+                    .collect::<Vec<_>>();
+                let rows = self.read_data_shards_batch(&batch)?;
+                for (index, (row, &(db, needed))) in rows.into_iter().zip(batch.iter()).enumerate()
+                {
+                    if !needed {
+                        continue;
+                    }
+                    let k = usize::from(db.ptr.k);
+                    let data = if row[..k].iter().all(Option::is_some) {
+                        self.decode_materialized_block(db, row)?
+                    } else {
+                        self.materialize(db)?
+                    };
+                    self.cache_materialized(db, &data, false);
+                    results[index] = Some(data);
+                }
+            } else {
+                let pending_blocks = pending
+                    .iter()
+                    .map(|&index| (blocks[index], true))
+                    .collect::<Vec<_>>();
+                let rows = self.read_data_shards_batch(&pending_blocks)?;
+                for (row, &block_index) in rows.into_iter().zip(&pending) {
+                    let db = blocks[block_index];
+                    let k = usize::from(db.ptr.k);
+                    let data = if row[..k].iter().all(Option::is_some) {
+                        self.decode_materialized_block(db, row)?
+                    } else {
+                        self.materialize(db)?
+                    };
+                    self.cache_materialized(db, &data, false);
+                    results[block_index] = Some(data);
                 }
             }
         }
-        Ok(data)
+        Ok(results
+            .into_iter()
+            .map(|value| value.expect("every requested block materialized"))
+            .collect())
+    }
+
+    /// Prefetch several blocks in one per-member pass into the volatile
+    /// prefetched tier. Only healthy data shards are used; missing or damaged
+    /// data is left for the demanded read path and its parity fallback.
+    pub(super) fn prefetch_data_blocks(&self, blocks: &[(&DataBlock, bool)]) -> Result<()> {
+        let needed_count = blocks.iter().filter(|(_, needed)| *needed).count();
+        if needed_count == 0 {
+            return Ok(());
+        }
+        if self.active_key_epoch()?.is_some() {
+            return Ok(());
+        }
+        let bridge_cached = blocks.len() >= 8 && needed_count * 2 >= blocks.len();
+        if bridge_cached {
+            let rows = self.read_data_shards_batch(blocks)?;
+            for (row, &(db, needed)) in rows.into_iter().zip(blocks.iter()) {
+                if needed {
+                    self.prefetch_materialized_row(db, row);
+                }
+            }
+        } else {
+            let wanted = blocks
+                .iter()
+                .copied()
+                .filter(|(_, needed)| *needed)
+                .collect::<Vec<_>>();
+            let rows = self.read_data_shards_batch(&wanted)?;
+            for (row, &(db, needed)) in rows.into_iter().zip(wanted.iter()) {
+                debug_assert!(needed);
+                self.prefetch_materialized_row(db, row);
+            }
+        }
+        Ok(())
+    }
+
+    fn prefetch_materialized_row(&self, db: &DataBlock, row: Vec<Option<Vec<u8>>>) {
+        if db.external_layout.is_some() || db.key_epoch().is_some() {
+            return;
+        }
+        let k = usize::from(db.ptr.k);
+        if k == 0 || row.len() < k || !row[..k].iter().all(Option::is_some) {
+            return;
+        }
+        if let Ok(data) = self.decode_materialized_block(db, row) {
+            self.cache_materialized(db, &data, true);
+        }
     }
     pub(super) fn reencode_data_db(
         &mut self,

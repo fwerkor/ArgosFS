@@ -18,17 +18,36 @@ remain stable across physical relocation, evacuation and rekeying.
 Data and metadata allocate from the same per-member physical DataRegion.
 BlockTree metadata nodes are copy-on-write and erasure-coded; each pointer
 records the encoding, shard locations and digests. New data and metadata
-blocks rotate their shard-slot-to-device assignment by a deterministic
-per-block offset (the stable object ID for data blocks and block ID for
-metadata blocks). Slot indices still identify data (`0..k`) and parity
-(`k..k+m`) shards, and every `BlockPtr` records each shard's actual member,
-so the format is unchanged and existing blocks remain readable. Over many
-blocks every device carries data and parity slots; a healthy sequential read
-can therefore draw data from all pool members instead of only the same `k`
-devices, spreading read load and device wear. Rebuild and scrub already read
-one shard per member per block, so their I/O volume is unchanged; degraded
-reads reconstruct only the blocks whose rotated data slot lives on a missing
-member. Publication orders
+blocks rotate their shard-slot-to-device assignment in deterministic groups
+of 64 consecutive blocks (derived from the stable object ID for data blocks
+and block ID for metadata blocks). Slot indices still identify data (`0..k`)
+and parity (`k..k+m`) shards, and every `BlockPtr` records each shard's
+actual member, so the format is unchanged and existing blocks remain
+readable. Grouping keeps each member's shard extents contiguous across a
+group for readahead and coalescing while over many groups every device still
+carries both data and parity slots, spreading read load and device wear.
+Rebuild and scrub already read one shard per member per block, so their I/O
+volume is unchanged; degraded reads reconstruct only the blocks whose rotated
+data slot lives on a missing member.
+
+Foreground reads disable generic block-device readahead on exclusive raw
+members (`POSIX_FADV_RANDOM`) because layout-directed shard reads would
+otherwise prefetch unrelated bytes across parity gaps; non-exclusive raw opens
+keep their separate random-read shard handle. The object layer materializes
+demand and prefetch windows per member, sorting data-shard extents and
+coalescing adjacent extents into contiguous spans up to 4 MiB while skipping
+parity slots. The FUSE frontend keeps its bounded asynchronous sequential
+readahead into the volatile prefetched tier, while the managed filesystem also
+runs a bounded adaptive sequential window (1 MiB growing to 4 MiB) through the
+same batched materializer and retains decoded blocks in a bounded per-stream
+pending window (64 MiB global, 16 MiB per stream) so scan-resistant L1
+admission cannot drop speculative blocks; frontend jobs skip ranges already
+covered by that window. In a large mostly-uncached prefetch window, cached
+blocks may be read through as extent spacers so a cached block does not split
+a contiguous physical run into tiny I/Os. Requested blocks are released only
+after digest and size verification; encrypted graphs skip plaintext readahead,
+and a missing or failed data shard falls back to the existing per-block retry,
+parity recovery and degraded-read path. Publication orders
 payload durability, metadata body verification, root and quorum certificate
 barriers. Recovery verifies the certified root and its authenticated tree.
 Ambiguous publication fences writers. Neither current nor alternate recovery

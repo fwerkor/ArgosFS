@@ -34,6 +34,10 @@ pub(super) const REGION: u16 = 8;
 pub(super) const FREE: u16 = 9;
 const MAX_SHARDS: usize = 256;
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+/// Consecutive native data blocks share a shard-device rotation so each member
+/// gets longer contiguous data runs while the mapping still cycles across the
+/// pool over sequential writes.
+pub(super) const DATA_ROTATION_GROUP_BLOCKS: u64 = 64;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DataRegion {
@@ -1125,6 +1129,221 @@ impl ManagedObjectGraph {
         result?;
         self.graph.tree.commit(&changes)?;
         Ok(staged.len())
+    }
+
+    /// Read the healthy data shards of several blocks in one per-member pass.
+    ///
+    /// Each block's normal read path reads `k` shards in parallel, but a
+    /// sequential file request covers many blocks and repeats that per-block
+    /// coordination. This collects every data shard in the batch, groups them
+    /// by member, sorts each member's extents and coalesces adjacent extents
+    /// into one read. The boolean marks blocks whose payload is needed; false
+    /// entries are already-cached blocks whose extents act only as spacers so
+    /// a contiguous physical run is not split at cached blocks. Only data slots
+    /// are requested; parity is fetched later by the normal fallback if a block
+    /// is actually damaged or degraded.
+    pub(super) fn read_data_shards_batch(
+        &self,
+        blocks: &[(&DataBlock, bool)],
+    ) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+        let mut payloads = blocks
+            .iter()
+            .map(|(db, _)| vec![None; db.ptr.shards.len()])
+            .collect::<Vec<_>>();
+        if blocks.is_empty() {
+            return Ok(payloads);
+        }
+        struct PendingShard {
+            block: usize,
+            slot: usize,
+            offset: u64,
+            extent_len: u64,
+            payload_size: usize,
+            alg: BlockDigestAlg,
+            digest: [u8; 32],
+            needed: bool,
+        }
+        const MAX_SPAN_BYTES: usize = 4 * 1024 * 1024;
+        let mut by_disk: BTreeMap<String, Vec<PendingShard>> = BTreeMap::new();
+        for (block_idx, &(db, needed)) in blocks.iter().enumerate() {
+            let ptr = &db.ptr;
+            if needed {
+                ptr.validate()?;
+            }
+            let k = usize::from(ptr.k);
+            let m = usize::from(ptr.m);
+            let shard_size = ptr.shard_size as usize;
+            if k == 0 || ptr.shards.len() != k + m || shard_size == 0 || shard_size > MAX_PAYLOAD {
+                if needed {
+                    return Err(corrupt("invalid managed block read geometry"));
+                }
+                continue;
+            }
+            let mut pending = Vec::with_capacity(k);
+            let mut available = true;
+            for (slot, shard) in ptr.shards[..k].iter().enumerate() {
+                let Some(region) = self.regions.get(&shard.disk_id) else {
+                    if needed {
+                        return Err(corrupt("unknown managed data region"));
+                    }
+                    available = false;
+                    break;
+                };
+                if free::validate_range(
+                    region,
+                    free::Range {
+                        offset: shard.offset,
+                        length: shard.length,
+                    },
+                )
+                .is_err()
+                    || shard_size as u64 > shard.length
+                {
+                    if needed {
+                        return Err(corrupt("invalid managed shard size"));
+                    }
+                    available = false;
+                    break;
+                }
+                if self.degraded && !self.available_members.contains(&shard.disk_id) {
+                    if needed {
+                        available = false;
+                        break;
+                    }
+                    continue;
+                }
+                pending.push(PendingShard {
+                    block: block_idx,
+                    slot,
+                    offset: shard.offset,
+                    extent_len: shard.length,
+                    payload_size: shard_size,
+                    alg: ptr.digest_alg,
+                    digest: shard.digest,
+                    needed,
+                });
+            }
+            if available {
+                for shard in pending {
+                    by_disk
+                        .entry(ptr.shards[shard.slot].disk_id.clone())
+                        .or_default()
+                        .push(shard);
+                }
+            }
+        }
+        struct Span {
+            disk: String,
+            offset: u64,
+            extent_end: u64,
+            length: usize,
+            items: Vec<shard_read::BatchItem>,
+        }
+        let mut spans: Vec<Span> = Vec::new();
+        for (disk, mut pending) in by_disk {
+            pending.sort_unstable_by_key(|shard| shard.offset);
+            let mut current: Option<Span> = None;
+            for shard in pending {
+                let extent_len = shard.extent_len;
+                let extent_end = shard
+                    .offset
+                    .checked_add(extent_len)
+                    .ok_or_else(|| corrupt("coalesced shard extent overflow"))?;
+                if !shard.needed {
+                    if let Some(span) = current.as_mut() {
+                        if span.extent_end == shard.offset {
+                            span.extent_end = extent_end;
+                            continue;
+                        }
+                        if !span.items.is_empty() {
+                            spans.push(current.take().expect("checked span"));
+                        }
+                    }
+                    current = Some(Span {
+                        disk: disk.clone(),
+                        offset: shard.offset,
+                        extent_end,
+                        length: 0,
+                        items: Vec::new(),
+                    });
+                    continue;
+                }
+                let item = |offset: usize| shard_read::BatchItem {
+                    block: shard.block,
+                    slot: shard.slot,
+                    offset,
+                    size: shard.payload_size,
+                    alg: shard.alg,
+                    digest: shard.digest,
+                };
+                let extend = current.as_mut().is_some_and(|span| {
+                    span.extent_end == shard.offset
+                        && (span.items.is_empty()
+                            || usize::try_from(shard.offset - span.offset)
+                                .ok()
+                                .and_then(|relative| relative.checked_add(shard.payload_size))
+                                .is_some_and(|length| length <= MAX_SPAN_BYTES))
+                        && span.items.len() < u16::MAX as usize
+                });
+                if extend {
+                    let span = current.as_mut().expect("checked span");
+                    if span.items.is_empty() {
+                        span.offset = shard.offset;
+                        span.length = shard.payload_size;
+                        span.extent_end = extent_end;
+                        span.items.push(item(0));
+                    } else {
+                        let relative = usize::try_from(shard.offset - span.offset)
+                            .map_err(|_| corrupt("coalesced shard offset overflow"))?;
+                        span.length = relative + shard.payload_size;
+                        span.extent_end = extent_end;
+                        span.items.push(item(relative));
+                    }
+                } else {
+                    if let Some(span) = current.take() {
+                        if !span.items.is_empty() {
+                            spans.push(span);
+                        }
+                    }
+                    current = Some(Span {
+                        disk: disk.clone(),
+                        offset: shard.offset,
+                        extent_end,
+                        length: shard.payload_size,
+                        items: vec![item(0)],
+                    });
+                }
+            }
+            if let Some(span) = current {
+                if !span.items.is_empty() {
+                    spans.push(span);
+                }
+            }
+        }
+        if spans.is_empty() {
+            return Ok(payloads);
+        }
+        let backend = self.graph.tree.backend.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pool = shard_read::pool();
+        for span in spans {
+            pool.submit_batch(shard_read::BatchJob {
+                backend: backend.clone(),
+                disk: span.disk,
+                offset: span.offset,
+                length: span.length,
+                retries: self.read_retries,
+                items: span.items,
+                reply: tx.clone(),
+            });
+        }
+        drop(tx);
+        for result in rx {
+            for (block, slot, payload) in result {
+                payloads[block][slot] = payload;
+            }
+        }
+        Ok(payloads)
     }
 
     fn read_shards_ptr(
