@@ -11,7 +11,7 @@ type Completion = (usize, Option<Vec<u8>>);
 
 /// Enough workers to keep a normal 5+5/6+5 stripe fully read-parallel while
 /// still bounding process-wide worker count on small hosts.
-const READ_WORKERS: usize = 16;
+const READ_WORKERS: usize = 32;
 
 pub(super) fn read_payload(
     backend: &dyn StorageBackend,

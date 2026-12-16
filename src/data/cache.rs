@@ -1,6 +1,6 @@
 use crate::error::Result;
 use crate::util::{digest_hex, ensure_dir};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::json;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -171,6 +171,7 @@ struct CacheInner {
     bytes: usize,
     prefetch_bytes: usize,
     prefetch_hits: u64,
+    prefetch_inflight: BTreeMap<String, usize>,
     prefetched: BTreeMap<String, MemoryItem>,
     items: BTreeMap<String, MemoryItem>,
     // Two ordered indices provide O(log N) hits, evictions and invalidation.
@@ -476,6 +477,7 @@ pub struct BlockCache {
     memory_limit: usize,
     l2_limit: u64,
     inner: Arc<Mutex<CacheInner>>,
+    prefetch_done: Arc<Condvar>,
     // These byte counters must not take a second global cache lock on the
     // very hot direct-copy path. They reset on each volume open.
     direct_copy_bytes: Arc<AtomicU64>,
@@ -495,6 +497,7 @@ impl BlockCache {
             memory_limit,
             l2_limit,
             inner: Arc::new(Mutex::new(CacheInner::default())),
+            prefetch_done: Arc::new(Condvar::new()),
             direct_copy_bytes: Arc::new(AtomicU64::new(0)),
             l2_read_bytes: Arc::new(AtomicU64::new(0)),
             writer: None,
@@ -514,6 +517,7 @@ impl BlockCache {
             memory_limit: cache.memory_limit,
             l2_limit: cache.l2_limit,
             inner: Arc::clone(&cache.inner),
+            prefetch_done: Arc::clone(&cache.prefetch_done),
             direct_copy_bytes: Arc::clone(&cache.direct_copy_bytes),
             l2_read_bytes: Arc::clone(&cache.l2_read_bytes),
             writer: None,
@@ -605,6 +609,9 @@ impl BlockCache {
 
     fn get_shared(&self, key: &str, expected_sha: Option<&str>) -> Option<Arc<[u8]>> {
         let mut inner = self.inner.lock();
+        while inner.prefetch_inflight.contains_key(key) {
+            self.prefetch_done.wait(&mut inner);
+        }
         if let Some(item) = inner.items.get_mut(key) {
             if item.matches(expected_sha) {
                 item.reused = true;
@@ -725,21 +732,38 @@ impl BlockCache {
         None
     }
 
-    // A small volatile staging tier, separate from L1's hot population and
-    // L2's persistent admissions. Speculation cannot evict demanded blocks
-    // or write to the host cache device. Its extra RAM is capped at 8 MiB.
+    // A volatile staging tier, separate from L1's hot population and L2's
+    // persistent admissions. Speculation cannot evict demanded blocks or
+    // write to the host cache device. It is bounded independently so deeper
+    // multi-chunk read-ahead stays resident until the demanded read consumes
+    // it, while small caches keep the historical 1/16 share.
     fn prefetch_limit(&self) -> usize {
-        (self.memory_limit / 16).min(8 * 1024 * 1024)
+        (self.memory_limit / 16).min(64 * 1024 * 1024)
     }
 
-    pub(crate) fn should_prefetch(&self, key: &str, size: usize) -> bool {
+    /// Claim a block for asynchronous prefetch. A concurrent demanded read
+    /// waits for an in-flight claim instead of issuing duplicate disk I/O for
+    /// the same block. Returns true when this caller owns the claim.
+    pub(crate) fn claim_prefetch(&self, key: &str, size: usize) -> bool {
         if size == 0 || size > self.prefetch_limit() {
             return false;
         }
-        let inner = self.inner.lock();
-        !inner.items.contains_key(key)
-            && !inner.prefetched.contains_key(key)
-            && (self.l2_limit == 0 || !inner.l2_index.contains_key(&self.l2_path(key)))
+        let mut inner = self.inner.lock();
+        if inner.items.contains_key(key)
+            || inner.prefetched.contains_key(key)
+            || inner.prefetch_inflight.contains_key(key)
+            || (self.l2_limit > 0 && inner.l2_index.contains_key(&self.l2_path(key)))
+        {
+            return false;
+        }
+        inner.prefetch_inflight.insert(key.to_owned(), 1);
+        true
+    }
+
+    pub(crate) fn finish_prefetch(&self, key: &str) {
+        let mut inner = self.inner.lock();
+        inner.prefetch_inflight.remove(key);
+        self.prefetch_done.notify_all();
     }
 
     pub(crate) fn put_prefetched(&self, key: &str, data: &[u8]) {

@@ -3082,6 +3082,7 @@ impl ManagedFilesystem {
             .min(node.size);
         let mut start = offset / self.block_size * self.block_size;
         let mut batch = Vec::new();
+        let mut claimed = Vec::new();
         while start < end {
             if let Some(db) = self.inner.graph.lookup(
                 view,
@@ -3092,7 +3093,10 @@ impl ManagedFilesystem {
             )? {
                 if db.external_layout.is_none() && db.key_epoch().is_none() {
                     let key = format!("object:{}:{}", db.object, db.digest_string());
-                    let needed = cache.should_prefetch(&key, db.ptr.logical_size as usize);
+                    let needed = cache.claim_prefetch(&key, db.ptr.logical_size as usize);
+                    if needed {
+                        claimed.push(key);
+                    }
                     batch.push((db, needed));
                 }
             }
@@ -3107,10 +3111,39 @@ impl ManagedFilesystem {
             .iter()
             .map(|(db, needed)| (db, *needed))
             .collect::<Vec<_>>();
-        self.inner.prefetch_data_blocks(&refs)
+        let result = self.inner.prefetch_data_blocks(&refs);
+        for key in claimed {
+            cache.finish_prefetch(&key);
+        }
+        result
     }
 
     pub fn read_at(&self, view: &str, ino: u64, offset: u64, length: usize) -> Result<Vec<u8>> {
+        self.read_at_internal(view, ino, offset, length, true)
+    }
+
+    /// Demand-only read used by the FUSE frontend, which performs its own
+    /// asynchronous look-ahead. It never blocks the caller on speculative
+    /// blocks; prefetched blocks already in the volatile cache are promoted
+    /// normally by `materialize_blocks`.
+    pub(crate) fn read_at_demand(
+        &self,
+        view: &str,
+        ino: u64,
+        offset: u64,
+        length: usize,
+    ) -> Result<Vec<u8>> {
+        self.read_at_internal(view, ino, offset, length, false)
+    }
+
+    fn read_at_internal(
+        &self,
+        view: &str,
+        ino: u64,
+        offset: u64,
+        length: usize,
+        speculative: bool,
+    ) -> Result<Vec<u8>> {
         let node = ns::inode(&self.edit()?, view, ino)?;
         if node.kind != NamespaceKind::File {
             return Err(ArgosError::IsDirectory(ino.to_string()));
@@ -3124,7 +3157,7 @@ impl ManagedFilesystem {
         }
         let end = offset.saturating_add(count as u64);
         let plaintext = self.inner.active_key_epoch()?.is_none();
-        let cache_read_ahead = plaintext && self.inner.block_cache.is_some();
+        let cache_read_ahead = speculative && plaintext && self.inner.block_cache.is_some();
         let mut output = vec![0; count];
         let mut requested_blocks: Vec<(u64, DataBlock, usize, usize, usize)> = Vec::new();
         let mut block_start = offset / self.block_size * self.block_size;

@@ -293,7 +293,10 @@ impl Filesystem for ManagedReadonly {
             reply.error(Errno::EBADF);
             return;
         }
-        match self.fs.read_at(&self.view, ino.0, offset, size as usize) {
+        match self
+            .fs
+            .read_at_demand(&self.view, ino.0, offset, size as usize)
+        {
             Ok(data) => {
                 let len = data.len();
                 reply.data(&data);
