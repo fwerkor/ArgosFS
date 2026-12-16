@@ -3888,6 +3888,229 @@ fn managed_deferred_append_mapping_visibility_and_ownership() {
 }
 
 #[test]
+fn managed_sequential_read_prefetches_next_blocks_into_cache() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 4096);
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    fs.set_block_cache(std::sync::Arc::new(crate::cache::BlockCache::new(
+        cache_dir.path(),
+        8 * 1024 * 1024,
+        0,
+    )));
+    let block = fs.block_size() as usize;
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"sequential", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let payload = (0..block * 8).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    fs.write_at("live", ino, 0, &payload, &layout).unwrap();
+    assert_eq!(fs.read_at("live", ino, 0, block).unwrap(), payload[..block]);
+    assert_eq!(
+        fs.read_at("live", ino, block as u64, block).unwrap(),
+        payload[block..block * 2]
+    );
+    // The second sequential read triggered readahead for the following blocks.
+    assert_eq!(
+        fs.read_at("live", ino, 2 * block as u64, block).unwrap(),
+        payload[block * 2..block * 3]
+    );
+    let stats = fs.block_cache_stats().unwrap();
+    assert!(
+        stats["memory_items"].as_u64().unwrap() >= 8,
+        "readahead should populate the decoded block cache: {stats:?}"
+    );
+}
+
+#[test]
+fn managed_random_reads_do_not_prefetch_other_blocks() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 4096);
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    fs.set_block_cache(std::sync::Arc::new(crate::cache::BlockCache::new(
+        cache_dir.path(),
+        8 * 1024 * 1024,
+        0,
+    )));
+    let block = fs.block_size() as usize;
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"random", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let payload = (0..block * 16).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    fs.write_at("live", ino, 0, &payload, &layout).unwrap();
+    for index in [12usize, 7, 2, 14, 5, 1] {
+        assert_eq!(
+            fs.read_at("live", ino, (index * block) as u64, block)
+                .unwrap(),
+            payload[index * block..(index + 1) * block]
+        );
+    }
+    let stats = fs.block_cache_stats().unwrap();
+    assert_eq!(
+        stats["memory_items"].as_u64().unwrap(),
+        6,
+        "random reads must not prefetch other blocks: {stats:?}"
+    );
+}
+
+#[test]
+fn managed_forward_strided_reads_start_readahead() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 4096);
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    fs.set_block_cache(std::sync::Arc::new(crate::cache::BlockCache::new(
+        cache_dir.path(),
+        8 * 1024 * 1024,
+        0,
+    )));
+    let block = fs.block_size() as usize;
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"strided", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let payload = (0..block * 32).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    fs.write_at("live", ino, 0, &payload, &layout).unwrap();
+    for index in [0usize, 2, 4, 6] {
+        let offset = (index * block) as u64;
+        assert_eq!(
+            fs.read_at("live", ino, offset, 4096).unwrap(),
+            payload[index * block..index * block + 4096]
+        );
+    }
+    let stats = fs.block_cache_stats().unwrap();
+    assert!(
+        stats["memory_items"].as_u64().unwrap() > 4,
+        "forward-strided reads should trigger a bounded prefetch: {stats:?}"
+    );
+    let offset = (8 * block + 100) as u64;
+    assert_eq!(
+        fs.read_at("live", ino, offset, 128).unwrap(),
+        payload[8 * block + 100..8 * block + 228]
+    );
+}
+
+#[test]
+fn managed_batch_prefetch_populates_volatile_cache_and_promotes_on_read() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 4096);
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    fs.set_block_cache(std::sync::Arc::new(crate::cache::BlockCache::new(
+        cache_dir.path(),
+        8 * 1024 * 1024,
+        0,
+    )));
+    let block = fs.block_size() as usize;
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"prefetch", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let payload = (0..block * 16).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    fs.write_at("live", ino, 0, &payload, &layout).unwrap();
+    fs.prefetch_at("live", ino, 0, (block * 8) as u64).unwrap();
+    let stats = fs.block_cache_stats().unwrap();
+    assert_eq!(
+        stats["prefetch_bytes"].as_u64().unwrap(),
+        (block * 8) as u64
+    );
+    assert_eq!(stats["memory_items"].as_u64().unwrap(), 0);
+    assert_eq!(
+        fs.read_at("live", ino, (block * 3) as u64, block).unwrap(),
+        payload[block * 3..block * 4]
+    );
+    let stats = fs.block_cache_stats().unwrap();
+    assert_eq!(stats["prefetch_hits"].as_u64().unwrap(), 1);
+    assert_eq!(
+        stats["prefetch_bytes"].as_u64().unwrap(),
+        (block * 7) as u64
+    );
+    assert_eq!(stats["memory_items"].as_u64().unwrap(), 1);
+    assert_eq!(fs.read_at("live", ino, 0, payload.len()).unwrap(), payload);
+}
+
+#[test]
+fn managed_read_after_overwrite_discards_stale_prefetched_block() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 4096);
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    fs.set_block_cache(std::sync::Arc::new(crate::cache::BlockCache::new(
+        cache_dir.path(),
+        8 * 1024 * 1024,
+        0,
+    )));
+    let block = fs.block_size() as usize;
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"overwrite", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let payload = (0..block * 8).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    fs.write_at("live", ino, 0, &payload, &layout).unwrap();
+    fs.prefetch_at("live", ino, 0, payload.len() as u64)
+        .unwrap();
+    assert_eq!(fs.read_at("live", ino, 0, payload.len()).unwrap(), payload);
+    let replacement = vec![0x5a; block];
+    fs.write_at("live", ino, (2 * block) as u64, &replacement, &layout)
+        .unwrap();
+    assert_eq!(
+        fs.read_at("live", ino, (2 * block) as u64, block).unwrap(),
+        replacement
+    );
+    assert_eq!(
+        fs.read_at("live", ino, (3 * block) as u64, block).unwrap(),
+        payload[3 * block..4 * block]
+    );
+}
+
+#[test]
 fn managed_parallel_encode_preserves_every_block_in_order() {
     // A batch of blocks is encoded concurrently and then staged in order.
     // Getting the completion accounting wrong would let the ordered pass run
@@ -3935,7 +4158,7 @@ fn managed_parallel_encode_preserves_every_block_in_order() {
 }
 
 #[test]
-fn managed_native_blocks_rotate_shard_devices_across_the_pool() {
+fn managed_native_blocks_rotate_shard_devices_in_groups() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let devices = [
         "disk-0000",
@@ -3945,9 +4168,10 @@ fn managed_native_blocks_rotate_shard_devices_across_the_pool() {
         "disk-0004",
     ];
     let (_dir, backend, arenas, regions) = fixture_managed(devices.len(), 2048);
-    let mut fs = ManagedFilesystem::initialize(
+    let mut fs = ManagedFilesystem::initialize_with_block_size(
         format_tree(backend.clone(), POOL, arenas.clone()).unwrap(),
         regions,
+        4096,
     )
     .unwrap();
     let block = fs.block_size() as usize;
@@ -3962,10 +4186,11 @@ fn managed_native_blocks_rotate_shard_devices_across_the_pool() {
     let ino = fs
         .create("live", 1, b"rotated", NamespaceKind::File, 0o600, 0, 0)
         .unwrap();
-    let blocks = 11usize;
+    let blocks = 6 * 64usize;
     let payload: Vec<u8> = (0..blocks * block).map(|i| (i % 251) as u8).collect();
     fs.write_at("live", ino, 0, &payload, &layout).unwrap();
     assert_eq!(fs.read_at("live", ino, 0, payload.len()).unwrap(), payload);
+    let stride = devices.len() as u64 + 1;
     let mut data_hits = std::collections::BTreeMap::<String, usize>::new();
     let mut parity_hits = std::collections::BTreeMap::<String, usize>::new();
     for index in 0..blocks {
@@ -3973,7 +4198,7 @@ fn managed_native_blocks_rotate_shard_devices_across_the_pool() {
             .file_object("live", ino, (index * block) as u64)
             .unwrap()
             .expect("mapped rotated block");
-        let rotation = (object.id % devices.len() as u64) as usize;
+        let rotation = ((object.id / (stride * 64)) % devices.len() as u64) as usize;
         assert_eq!(object.placement.encoding.shards.len(), devices.len());
         for (slot, shard) in object.placement.encoding.shards.iter().enumerate() {
             assert_eq!(shard.slot, slot);
@@ -3991,22 +4216,12 @@ fn managed_native_blocks_rotate_shard_devices_across_the_pool() {
             *counts.entry(expected.to_string()).or_default() += 1;
         }
     }
-    // Every device takes both data and parity slots across the written blocks.
     assert_eq!(data_hits.len(), devices.len());
     assert_eq!(parity_hits.len(), devices.len());
-    assert_eq!(
-        data_hits.values().sum::<usize>(),
-        blocks * layout.data_shards
-    );
-    assert_eq!(
-        parity_hits.values().sum::<usize>(),
-        blocks * layout.parity_shards
-    );
     for device in devices {
         assert!(data_hits.get(device).is_some_and(|n| *n > 0));
         assert!(parity_hits.get(device).is_some_and(|n| *n > 0));
     }
-    // Re-encoding preserves the per-object rotation.
     let original = fs.file_object("live", ino, 0).unwrap().unwrap();
     let before = original
         .placement

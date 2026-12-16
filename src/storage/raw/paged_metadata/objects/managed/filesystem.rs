@@ -6,6 +6,7 @@ use crate::storage::raw::paged_metadata::objects::namespace::{
     self as ns, DirectoryPage, NamespaceInode, NamespaceKind, NsKey, NsValue,
 };
 use crate::storage::raw::paged_metadata::CommitPhase;
+use parking_lot::Mutex;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
 pub const BLOCK_SIZE: u64 = 64 * 1024;
@@ -16,6 +17,43 @@ pub(in crate::storage::raw::paged_metadata::objects) fn valid_namespace_block_si
 }
 
 const MAX_DEPTH: usize = 1024;
+const READ_AHEAD_BYTES: u64 = 1024 * 1024;
+const READ_AHEAD_BLOCKS: u64 = 16;
+const READ_AHEAD_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const READ_AHEAD_MAX_BLOCKS: u64 = 64;
+const READ_AHEAD_STREAMS: usize = 64;
+const READ_AHEAD_PENDING_BYTES: usize = 64 * 1024 * 1024;
+const READ_AHEAD_PENDING_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const READ_AHEAD_MAX_GAP: u64 = 8 * 1024 * 1024;
+/// Defensive upper bound for one frontend prefetch_at request (64 blocks).
+const PREFETCH_WINDOW_BLOCKS: u64 = 64;
+
+struct PrefetchedBlock {
+    object: u64,
+    alg: super::super::super::block_tree::ptr::BlockDigestAlg,
+    digest: [u8; 32],
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+struct ReadAheadStream {
+    last_end: u64,
+    prefetched_until: u64,
+    last_used: u64,
+    window: u64,
+    last_size: u64,
+    forward_streak: u32,
+    pending: BTreeMap<u64, PrefetchedBlock>,
+    pending_order: std::collections::VecDeque<u64>,
+    pending_bytes: usize,
+}
+
+#[derive(Default)]
+struct ReadAheadState {
+    clock: u64,
+    pending_bytes: usize,
+    views: BTreeMap<String, BTreeMap<u64, ReadAheadStream>>,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InodeUpdate {
@@ -231,6 +269,7 @@ pub struct ManagedFilesystem {
     leased: bool,
     block_size: u64,
     vdev_layouts: Vec<ObjectLayout>,
+    read_ahead: Mutex<ReadAheadState>,
 }
 
 impl ManagedFilesystem {
@@ -354,6 +393,7 @@ impl ManagedFilesystem {
             leased: false,
             block_size,
             vdev_layouts: Vec::new(),
+            read_ahead: Mutex::new(ReadAheadState::default()),
         })
     }
     pub fn open(tree: TypedMetadata) -> Result<Self> {
@@ -383,6 +423,7 @@ impl ManagedFilesystem {
             leased: false,
             block_size,
             vdev_layouts: Vec::new(),
+            read_ahead: Mutex::new(ReadAheadState::default()),
         })
     }
     /// Acquire all local image locks before reading or formatting any root.
@@ -525,9 +566,11 @@ impl ManagedFilesystem {
     /// Attach the verified decoded-block cache. The mount path passes a bounded
     /// RAM + disposable L2 cache; offline handles leave it unset.
     pub fn set_block_cache(&mut self, cache: std::sync::Arc<crate::cache::BlockCache>) {
+        self.clear_read_ahead();
         self.inner.set_block_cache(cache);
     }
     pub fn clear_block_cache(&self) -> Result<()> {
+        self.clear_read_ahead();
         self.inner.clear_block_cache()
     }
     pub fn block_cache_stats(
@@ -569,12 +612,18 @@ impl ManagedFilesystem {
         self.inner.locked_key_epochs()
     }
     pub fn add_key_epoch(&mut self, passphrase: &str) -> Result<u64> {
-        self.inner.add_key_epoch(passphrase)
+        self.clear_read_ahead();
+        let result = self.inner.add_key_epoch(passphrase);
+        self.clear_read_ahead();
+        result
     }
     /// Register the first key epoch. Only an empty graph can take this path;
     /// use `convert_plaintext` for a pool that already holds objects.
     pub fn enable_encryption(&mut self, passphrase: &str) -> Result<u64> {
-        self.inner.enable_encryption(passphrase)
+        self.clear_read_ahead();
+        let result = self.inner.enable_encryption(passphrase);
+        self.clear_read_ahead();
+        result
     }
     /// Register a key epoch and rewrite every plaintext object into `layout`
     /// so a populated pool becomes encrypted. Resumable: an interrupted sweep
@@ -584,7 +633,10 @@ impl ManagedFilesystem {
         passphrase: &str,
         layout: ObjectLayout,
     ) -> Result<ConversionReport> {
-        self.inner.convert_plaintext(passphrase, layout)
+        self.clear_read_ahead();
+        let result = self.inner.convert_plaintext(passphrase, layout);
+        self.clear_read_ahead();
+        result
     }
     /// Resume the existing plaintext conversion epoch after reopening.
     pub fn resume_plaintext_conversion(
@@ -592,7 +644,10 @@ impl ManagedFilesystem {
         epoch: u64,
         layout: ObjectLayout,
     ) -> Result<ConversionReport> {
-        self.inner.convert_with_layout(epoch, layout)
+        self.clear_read_ahead();
+        let result = self.inner.convert_with_layout(epoch, layout);
+        self.clear_read_ahead();
+        result
     }
     pub fn retire_key_epoch(&mut self, epoch: u64) -> Result<()> {
         self.inner.retire_key_epoch(epoch)
@@ -2725,32 +2780,334 @@ impl ManagedFilesystem {
         }
     }
 
-    /// Best-effort decoded read-ahead, held under the same read ownership as
-    /// ordinary reads. Re-resolve the current mapping; never retain raw extent
-    /// pointers across a write, relocation, encryption transition or reclaim.
+    fn read_ahead_windows(&self) -> (u64, u64) {
+        let min_window = READ_AHEAD_BYTES
+            .min(self.block_size.saturating_mul(READ_AHEAD_BLOCKS))
+            .max(self.block_size);
+        let max_window = READ_AHEAD_MAX_BYTES
+            .min(self.block_size.saturating_mul(READ_AHEAD_MAX_BLOCKS))
+            .max(min_window);
+        (min_window, max_window)
+    }
+
+    fn clear_read_ahead(&self) {
+        let mut state = self.read_ahead.lock();
+        state.pending_bytes = 0;
+        state.views.clear();
+    }
+
+    fn read_ahead_covers(&self, view: &str, ino: u64, offset: u64) -> bool {
+        self.read_ahead
+            .lock()
+            .views
+            .get(view)
+            .and_then(|streams| streams.get(&ino))
+            .is_some_and(|stream| offset < stream.prefetched_until)
+    }
+
+    fn read_ahead_range(
+        &self,
+        view: &str,
+        ino: u64,
+        offset: u64,
+        end: u64,
+        file_size: u64,
+    ) -> Option<(u64, u64)> {
+        let (min_window, max_window) = self.read_ahead_windows();
+        let mut state = self.read_ahead.lock();
+        state.clock = state.clock.wrapping_add(1);
+        let clock = state.clock;
+        let exists = state
+            .views
+            .get(view)
+            .is_some_and(|streams| streams.contains_key(&ino));
+        if !exists {
+            let count: usize = state.views.values().map(BTreeMap::len).sum();
+            if count >= READ_AHEAD_STREAMS {
+                let mut victim = None;
+                for (victim_view, streams) in &state.views {
+                    for (&victim_ino, stream) in streams {
+                        if victim
+                            .as_ref()
+                            .is_none_or(|(last_used, _, _)| stream.last_used < *last_used)
+                        {
+                            victim = Some((stream.last_used, victim_view.clone(), victim_ino));
+                        }
+                    }
+                }
+                if let Some((_, victim_view, victim_ino)) = victim {
+                    let removed = state
+                        .views
+                        .get_mut(&victim_view)
+                        .and_then(|streams| streams.remove(&victim_ino));
+                    if let Some(removed) = removed {
+                        state.pending_bytes =
+                            state.pending_bytes.saturating_sub(removed.pending_bytes);
+                        if state
+                            .views
+                            .get(&victim_view)
+                            .is_some_and(BTreeMap::is_empty)
+                        {
+                            state.views.remove(&victim_view);
+                        }
+                    }
+                }
+            }
+            state
+                .views
+                .entry(view.to_owned())
+                .or_default()
+                .entry(ino)
+                .or_default();
+        }
+        let stream = state
+            .views
+            .get_mut(view)
+            .and_then(|streams| streams.get_mut(&ino))
+            .expect("read-ahead stream");
+        if stream.window == 0 {
+            stream.window = min_window;
+            stream.last_size = min_window;
+        }
+        let mut continuing = false;
+        let mut forward_gap = false;
+        if stream.last_end != 0 && end > stream.last_end {
+            if offset <= stream.last_end {
+                continuing = true;
+            } else if offset < stream.prefetched_until
+                || (offset.saturating_sub(stream.last_end) <= READ_AHEAD_MAX_GAP
+                    && stream.forward_streak >= 2)
+            {
+                continuing = true;
+                forward_gap = true;
+            }
+        }
+        stream.last_used = clock;
+        if !continuing {
+            let was_forward = stream.last_end != 0
+                && offset > stream.last_end
+                && offset.saturating_sub(stream.last_end) <= READ_AHEAD_MAX_GAP;
+            stream.forward_streak = if was_forward {
+                stream.forward_streak.saturating_add(1).min(2)
+            } else {
+                0
+            };
+            stream.last_end = end;
+            stream.prefetched_until = end;
+            stream.window = min_window;
+            stream.last_size = min_window;
+            return None;
+        }
+        stream.last_end = stream.last_end.max(end);
+        if forward_gap {
+            stream.forward_streak = stream.forward_streak.saturating_add(1).min(2);
+        }
+        if file_size <= end || stream.prefetched_until > end.saturating_add(stream.last_size / 2) {
+            return None;
+        }
+        let size = stream.window;
+        let aligned_start =
+            end.saturating_add(self.block_size - 1) / self.block_size * self.block_size;
+        let start = stream.prefetched_until.max(aligned_start);
+        let stop = start.saturating_add(size).min(file_size);
+        if stop <= start {
+            return None;
+        }
+        stream.prefetched_until = stop;
+        stream.last_size = stop - start;
+        stream.window = stream
+            .window
+            .saturating_mul(2)
+            .clamp(min_window, max_window);
+        Some((start, stop))
+    }
+
+    fn pending_matches(item: &PrefetchedBlock, db: &DataBlock) -> bool {
+        item.data.len() == db.ptr.logical_size as usize
+            && item.object == db.object
+            && item.alg == db.ptr.digest_alg
+            && item.digest == db.ptr.logical_digest
+            && db.key_epoch().is_none()
+    }
+
+    fn copy_prefetched_range(
+        &self,
+        view: &str,
+        ino: u64,
+        block_start: u64,
+        db: &DataBlock,
+        within: usize,
+        dst: &mut [u8],
+    ) -> bool {
+        let state = self.read_ahead.lock();
+        let Some(item) = state
+            .views
+            .get(view)
+            .and_then(|streams| streams.get(&ino))
+            .and_then(|stream| stream.pending.get(&block_start))
+        else {
+            return false;
+        };
+        if !Self::pending_matches(item, db) || within >= item.data.len() {
+            return false;
+        }
+        let n = dst.len().min(item.data.len() - within);
+        dst[..n].copy_from_slice(&item.data[within..within + n]);
+        true
+    }
+
+    fn has_prefetched(&self, view: &str, ino: u64, block_start: u64, db: &DataBlock) -> bool {
+        let state = self.read_ahead.lock();
+        state
+            .views
+            .get(view)
+            .and_then(|streams| streams.get(&ino))
+            .and_then(|stream| stream.pending.get(&block_start))
+            .is_some_and(|item| Self::pending_matches(item, db))
+    }
+
+    fn store_prefetched(&self, view: &str, ino: u64, entries: Vec<(u64, PrefetchedBlock)>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut state = self.read_ahead.lock();
+        for (block_start, item) in entries {
+            let len = item.data.len();
+            if len > READ_AHEAD_PENDING_STREAM_BYTES {
+                continue;
+            }
+            while state.pending_bytes.saturating_add(len) > READ_AHEAD_PENDING_BYTES {
+                let mut victim = None;
+                for (victim_view, streams) in &state.views {
+                    for (&victim_ino, stream) in streams {
+                        if stream.pending_bytes == 0 || (victim_view == view && victim_ino == ino) {
+                            continue;
+                        }
+                        if victim
+                            .as_ref()
+                            .is_none_or(|(last_used, _, _)| stream.last_used < *last_used)
+                        {
+                            victim = Some((stream.last_used, victim_view.clone(), victim_ino));
+                        }
+                    }
+                }
+                let Some((_, victim_view, victim_ino)) = victim else {
+                    break;
+                };
+                let freed = state
+                    .views
+                    .get_mut(&victim_view)
+                    .and_then(|streams| streams.get_mut(&victim_ino))
+                    .map_or(0, |stream| {
+                        let freed = stream.pending_bytes;
+                        stream.pending.clear();
+                        stream.pending_order.clear();
+                        stream.pending_bytes = 0;
+                        freed
+                    });
+                if freed == 0 {
+                    break;
+                }
+                state.pending_bytes = state.pending_bytes.saturating_sub(freed);
+            }
+            let stream_bytes = state
+                .views
+                .get(view)
+                .and_then(|streams| streams.get(&ino))
+                .map_or(0, |stream| stream.pending_bytes);
+            let other_bytes = state.pending_bytes.saturating_sub(stream_bytes);
+            let cap = READ_AHEAD_PENDING_STREAM_BYTES
+                .min(READ_AHEAD_PENDING_BYTES.saturating_sub(other_bytes));
+            if !state
+                .views
+                .get(view)
+                .is_some_and(|streams| streams.contains_key(&ino))
+            {
+                continue;
+            }
+            let (added, removed) = {
+                let stream = state
+                    .views
+                    .get_mut(view)
+                    .and_then(|streams| streams.get_mut(&ino))
+                    .expect("existing read-ahead stream");
+                let mut removed = 0usize;
+                if let Some(old) = stream.pending.remove(&block_start) {
+                    removed += old.data.len();
+                    stream.pending_bytes = stream.pending_bytes.saturating_sub(old.data.len());
+                }
+                while stream.pending_bytes.saturating_add(len) > cap {
+                    let Some(old_key) = stream.pending_order.pop_front() else {
+                        break;
+                    };
+                    if let Some(old) = stream.pending.remove(&old_key) {
+                        removed += old.data.len();
+                        stream.pending_bytes = stream.pending_bytes.saturating_sub(old.data.len());
+                    }
+                }
+                if stream.pending_bytes.saturating_add(len) > cap {
+                    (0, removed)
+                } else {
+                    stream.pending.insert(block_start, item);
+                    stream.pending_order.push_back(block_start);
+                    stream.pending_bytes = stream.pending_bytes.saturating_add(len);
+                    (len, removed)
+                }
+            };
+            state.pending_bytes = state.pending_bytes.saturating_add(added);
+            state.pending_bytes = state.pending_bytes.saturating_sub(removed);
+        }
+    }
+
+    /// Best-effort asynchronous decoded read-ahead, held under the same read
+    /// ownership as ordinary reads. Re-resolve the current mapping; never
+    /// retain raw extent pointers across a write, relocation, encryption
+    /// transition or reclaim.
     pub(crate) fn prefetch_at(&self, view: &str, ino: u64, offset: u64, length: u64) -> Result<()> {
-        if self.inner.block_cache.is_none() {
+        let Some(cache) = &self.inner.block_cache else {
+            return Ok(());
+        };
+        if self.read_ahead_covers(view, ino, offset) {
             return Ok(());
         }
         let node = ns::inode(&self.edit()?, view, ino)?;
         if node.kind != NamespaceKind::File {
             return Ok(());
         }
+        if self.inner.active_key_epoch()?.is_some() {
+            return Ok(());
+        }
         let end = offset
-            .saturating_add(length.min(self.block_size.saturating_mul(4)))
+            .saturating_add(length.min(self.block_size.saturating_mul(PREFETCH_WINDOW_BLOCKS)))
             .min(node.size);
-        let mut start = offset;
+        let mut start = offset / self.block_size * self.block_size;
+        let mut batch = Vec::new();
         while start < end {
-            self.inner.prefetch_plain(
+            if let Some(db) = self.inner.graph.lookup(
                 view,
                 BlockKey {
                     inode: ino,
                     offset: start,
                 },
-            )?;
-            start = start.saturating_add(self.block_size);
+            )? {
+                if db.external_layout.is_none() && db.key_epoch().is_none() {
+                    let key = format!("object:{}:{}", db.object, db.digest_string());
+                    let needed = cache.should_prefetch(&key, db.ptr.logical_size as usize);
+                    batch.push((db, needed));
+                }
+            }
+            start = start
+                .checked_add(self.block_size)
+                .ok_or_else(|| invalid("read-ahead block range overflow"))?;
         }
-        Ok(())
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let refs = batch
+            .iter()
+            .map(|(db, needed)| (db, *needed))
+            .collect::<Vec<_>>();
+        self.inner.prefetch_data_blocks(&refs)
     }
 
     pub fn read_at(&self, view: &str, ino: u64, offset: u64, length: usize) -> Result<Vec<u8>> {
@@ -2762,23 +3119,149 @@ impl ManagedFilesystem {
             return Err(invalid("read budget exceeded"));
         }
         let count = (node.size.saturating_sub(offset)).min(length as u64) as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset.saturating_add(count as u64);
+        let plaintext = self.inner.active_key_epoch()?.is_none();
+        let cache_read_ahead = plaintext && self.inner.block_cache.is_some();
         let mut output = vec![0; count];
-        let mut done = 0;
-        while done < count {
-            let current = offset + done as u64;
-            let start = current / self.block_size * self.block_size;
-            let within = (current - start) as usize;
-            let amount = (self.block_size as usize - within).min(count - done);
-            let _copied = self.inner.copy_plain_range(
+        let mut requested_blocks: Vec<(u64, DataBlock, usize, usize, usize)> = Vec::new();
+        let mut block_start = offset / self.block_size * self.block_size;
+        while block_start < end {
+            if let Some(db) = self.inner.graph.lookup(
                 view,
                 BlockKey {
                     inode: ino,
-                    offset: start,
+                    offset: block_start,
                 },
-                within,
-                &mut output[done..done + amount],
-            )?;
-            done += amount;
+            )? {
+                let within = if block_start < offset {
+                    (offset - block_start) as usize
+                } else {
+                    0
+                };
+                let out_pos = if block_start < offset {
+                    0
+                } else {
+                    (block_start - offset) as usize
+                };
+                let amount = (self.block_size as usize)
+                    .saturating_sub(within)
+                    .min(count.saturating_sub(out_pos));
+                let copied = plaintext
+                    && amount > 0
+                    && self.copy_prefetched_range(
+                        view,
+                        ino,
+                        block_start,
+                        &db,
+                        within,
+                        &mut output[out_pos..out_pos + amount],
+                    );
+                if !copied {
+                    requested_blocks.push((block_start, db, within, out_pos, amount));
+                }
+            }
+            block_start = block_start
+                .checked_add(self.block_size)
+                .ok_or_else(|| invalid("file block range overflow"))?;
+        }
+        let mut prefetch_blocks: Vec<(u64, DataBlock)> = Vec::new();
+        if cache_read_ahead {
+            if let Some((start, stop)) = self.read_ahead_range(view, ino, offset, end, node.size) {
+                let mut block_start = start / self.block_size * self.block_size;
+                while block_start < stop {
+                    if let Some(db) = self.inner.graph.lookup(
+                        view,
+                        BlockKey {
+                            inode: ino,
+                            offset: block_start,
+                        },
+                    )? {
+                        if db.key_epoch().is_none()
+                            && !self.has_prefetched(view, ino, block_start, &db)
+                        {
+                            prefetch_blocks.push((block_start, db));
+                        }
+                    }
+                    block_start = block_start
+                        .checked_add(self.block_size)
+                        .ok_or_else(|| invalid("read-ahead block range overflow"))?;
+                }
+            }
+        }
+        if !requested_blocks.is_empty() || !prefetch_blocks.is_empty() {
+            let requested_count = requested_blocks.len();
+            let combined = {
+                let mut refs = Vec::with_capacity(requested_count + prefetch_blocks.len());
+                refs.extend(requested_blocks.iter().map(|(_, db, _, _, _)| db));
+                refs.extend(prefetch_blocks.iter().map(|(_, db)| db));
+                self.inner.materialize_blocks(&refs)
+            };
+            let mut requested_decoded = Vec::new();
+            let mut prefetched_decoded = Vec::new();
+            match combined {
+                Ok(decoded) => {
+                    let mut decoded = decoded.into_iter();
+                    requested_decoded.extend(decoded.by_ref().take(requested_count));
+                    prefetched_decoded.extend(decoded);
+                }
+                Err(error) => {
+                    if requested_blocks.is_empty() {
+                        // A readahead failure must not fail a read whose
+                        // requested blocks were already satisfied elsewhere.
+                    } else if prefetch_blocks.is_empty() {
+                        return Err(error);
+                    } else {
+                        let refs = requested_blocks
+                            .iter()
+                            .map(|(_, db, _, _, _)| db)
+                            .collect::<Vec<_>>();
+                        requested_decoded = self.inner.materialize_blocks(&refs)?;
+                    }
+                }
+            }
+            let mut requested_decoded = requested_decoded.into_iter();
+            let mut pending_entries = Vec::with_capacity(if cache_read_ahead {
+                requested_count + prefetched_decoded.len()
+            } else {
+                0
+            });
+            for (block_start, db, within, out_pos, amount) in requested_blocks {
+                if let Some(data) = requested_decoded.next() {
+                    if within < data.len() && amount > 0 {
+                        let n = amount.min(data.len() - within);
+                        output[out_pos..out_pos + n].copy_from_slice(&data[within..within + n]);
+                    }
+                    if cache_read_ahead {
+                        pending_entries.push((
+                            block_start,
+                            PrefetchedBlock {
+                                object: db.object,
+                                alg: db.ptr.digest_alg,
+                                digest: db.ptr.logical_digest,
+                                data,
+                            },
+                        ));
+                    }
+                }
+            }
+            if cache_read_ahead {
+                for ((block_start, db), data) in prefetch_blocks.into_iter().zip(prefetched_decoded)
+                {
+                    pending_entries.push((
+                        block_start,
+                        PrefetchedBlock {
+                            object: db.object,
+                            alg: db.ptr.digest_alg,
+                            digest: db.ptr.logical_digest,
+                            data,
+                        },
+                    ));
+                }
+                self.store_prefetched(view, ino, pending_entries);
+            }
         }
         Ok(output)
     }

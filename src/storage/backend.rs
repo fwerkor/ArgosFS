@@ -895,6 +895,14 @@ fn open_block_device(
         ));
     }
     let mut file = options.open(path)?;
+    if random_data_reads && exclusive {
+        // The exclusive raw lease has no separate random-read shard handle.
+        // Shard reads on the leased handle are layout-directed, so disable
+        // generic block-device readahead; the object layer performs its own
+        // bounded readahead. Non-exclusive opens keep the dedicated
+        // `shard_file` below so bulk metadata reads retain readahead.
+        advise_random_access(&file);
+    }
     let metadata = file.metadata()?;
     let regular = metadata.is_file();
     if exclusive

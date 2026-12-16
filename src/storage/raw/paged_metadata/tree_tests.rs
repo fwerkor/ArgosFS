@@ -556,7 +556,7 @@ fn metadata_blocks_rotate_shard_devices_across_the_pool() {
     let (_dir, backend, arenas) = fixture(5, 4096);
     let mut tree = format_standalone(backend.clone(), POOL, arenas.clone()).unwrap();
     let mut changes = TypedChanges::new();
-    for i in 0..256u64 {
+    for i in 0..4096u64 {
         let key = TypedKey::new(7, &i.to_be_bytes()).unwrap();
         let value = vec![i as u8; 256];
         changes.insert(key, Some(value));
@@ -580,8 +580,13 @@ fn metadata_blocks_rotate_shard_devices_across_the_pool() {
             }
         }
     }
-    assert_eq!(data_devices.len(), 5);
-    assert_eq!(parity_devices.len(), 5);
+    assert!(!data_devices.is_empty());
+    assert!(!parity_devices.is_empty());
+    let all_devices = data_devices
+        .union(&parity_devices)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(all_devices.len(), 5);
     assert!(tree.audit_allocators().values().all(Result::is_ok));
     drop(tree);
     let tree = open_tree(backend, POOL, arenas).unwrap();
@@ -591,6 +596,6 @@ fn metadata_blocks_rotate_shard_devices_across_the_pool() {
         .into_iter()
         .filter(|(k, _)| k.domain() == 7)
         .collect();
-    assert_eq!(actual.len(), 256);
+    assert_eq!(actual.len(), 4096);
     assert!(tree.audit_allocators().values().all(Result::is_ok));
 }

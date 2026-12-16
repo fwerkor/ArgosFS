@@ -63,18 +63,81 @@ impl Job {
     }
 }
 
-pub(super) struct Pool {
-    sender: SyncSender<Job>,
+pub(super) struct BatchItem {
+    pub block: usize,
+    pub slot: usize,
+    pub offset: usize,
+    pub size: usize,
+    pub alg: BlockDigestAlg,
+    pub digest: [u8; 32],
 }
 
-fn worker(receiver: Arc<Mutex<Receiver<Job>>>) {
+pub(super) type BatchCompletion = Vec<(usize, usize, Option<Vec<u8>>)>;
+
+/// One coalesced contiguous span read from a single member.
+pub(super) struct BatchJob {
+    pub backend: Arc<dyn StorageBackend>,
+    pub disk: String,
+    pub offset: u64,
+    pub length: usize,
+    pub retries: usize,
+    pub items: Vec<BatchItem>,
+    pub reply: Sender<BatchCompletion>,
+}
+
+impl BatchJob {
+    fn run(self) {
+        let mut buffer = vec![0u8; self.length];
+        let mut read_ok = false;
+        for _ in 0..=self.retries {
+            buffer.fill(0);
+            if self
+                .backend
+                .read_shard_at(&self.disk, self.offset, &mut buffer)
+                .is_ok()
+            {
+                read_ok = true;
+                break;
+            }
+        }
+        let results = self
+            .items
+            .into_iter()
+            .map(|item| {
+                let payload = read_ok
+                    .then(|| {
+                        let end = item.offset.checked_add(item.size)?;
+                        let bytes = buffer.get(item.offset..end)?;
+                        (item.alg.digest(bytes) == item.digest).then(|| bytes.to_vec())
+                    })
+                    .flatten();
+                (item.block, item.slot, payload)
+            })
+            .collect();
+        // Release the worker's backend lease before notifying the caller.
+        drop(self.backend);
+        let _ = self.reply.send(results);
+    }
+}
+
+enum ReadJob {
+    Single(Job),
+    Batch(BatchJob),
+}
+
+pub(super) struct Pool {
+    sender: SyncSender<ReadJob>,
+}
+
+fn worker(receiver: Arc<Mutex<Receiver<ReadJob>>>) {
     loop {
         let job = {
             let receiver = receiver.lock().unwrap_or_else(|err| err.into_inner());
             receiver.recv()
         };
         match job {
-            Ok(job) => job.run(),
+            Ok(ReadJob::Single(job)) => job.run(),
+            Ok(ReadJob::Batch(job)) => job.run(),
             Err(_) => break,
         }
     }
@@ -98,8 +161,18 @@ impl Pool {
     }
 
     pub(super) fn submit(&self, job: Job) {
-        if let Err(err) = self.sender.send(job) {
-            err.0.run();
+        if let Err(err) = self.sender.send(ReadJob::Single(job)) {
+            if let ReadJob::Single(job) = err.0 {
+                job.run();
+            }
+        }
+    }
+
+    pub(super) fn submit_batch(&self, job: BatchJob) {
+        if let Err(err) = self.sender.send(ReadJob::Batch(job)) {
+            if let ReadJob::Batch(job) = err.0 {
+                job.run();
+            }
         }
     }
 }
@@ -172,6 +245,64 @@ mod tests {
         fn capabilities(&self) -> BackendCapabilities {
             self.inner.capabilities()
         }
+    }
+
+    #[test]
+    fn batch_job_reads_coalesced_span_and_verifies_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member.img");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1024 * 1024)
+            .unwrap();
+        let inner = Arc::new(FileBlockBackend::open_loop(&[path], true).unwrap());
+        let data = vec![0x5a_u8; 8192];
+        let disk = "disk-0000".to_string();
+        inner.write_at(&disk, 4096, &data).unwrap();
+        let digest_a = crate::util::digest(&data[..4096]);
+        let digest_b = crate::util::digest(&data[4096..]);
+        let pool = Pool::new();
+        let (tx, rx) = mpsc::channel();
+        pool.submit_batch(BatchJob {
+            backend: inner.clone(),
+            disk,
+            offset: 4096,
+            length: 8192,
+            retries: 0,
+            items: vec![
+                BatchItem {
+                    block: 0,
+                    slot: 0,
+                    offset: 0,
+                    size: 4096,
+                    alg: BlockDigestAlg::Blake3,
+                    digest: digest_a,
+                },
+                BatchItem {
+                    block: 1,
+                    slot: 0,
+                    offset: 4096,
+                    size: 4096,
+                    alg: BlockDigestAlg::Blake3,
+                    digest: digest_b,
+                },
+                BatchItem {
+                    block: 2,
+                    slot: 0,
+                    offset: 0,
+                    size: 4096,
+                    alg: BlockDigestAlg::Blake3,
+                    digest: [0xff; 32],
+                },
+            ],
+            reply: tx,
+        });
+        let mut results = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        results.sort_by_key(|(block, slot, _)| (*block, *slot));
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].2.as_deref(), Some(&data[..4096]));
+        assert_eq!(results[1].2.as_deref(), Some(&data[4096..]));
+        assert!(results[2].2.is_none());
     }
 
     #[test]

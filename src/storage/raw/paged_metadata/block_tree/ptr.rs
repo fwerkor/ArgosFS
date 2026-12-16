@@ -466,18 +466,25 @@ fn block_aad(
     aad
 }
 
-/// Rotate the slot-to-device list by a deterministic per-block offset.
+/// Group size for metadata shard-device rotation. Consecutive blocks share a
+/// mapping so each member receives longer contiguous runs, then the next group
+/// rotates data/parity roles across all configured devices.
+pub(crate) const METADATA_ROTATION_GROUP_BLOCKS: u64 = 64;
+
+/// Rotate the slot-to-device list by a deterministic group offset.
 ///
 /// Slots keep their erasure-coding role (data first, parity after); only the
-/// member that stores each slot changes. This spreads healthy metadata reads
-/// and data-vs-parity wear across every configured device while remaining
-/// fully self-describing in `BlockPtr`.
+/// member that stores each slot changes. Grouping preserves contiguous
+/// per-member runs for readahead while still spreading metadata reads and
+/// data-vs-parity wear across every configured device. Pointers remain fully
+/// self-describing.
 fn rotated_devices(devices: &[String], block_id: u64) -> Vec<String> {
     let count = devices.len();
     if count <= 1 {
         return devices.to_vec();
     }
-    let rotation = (block_id % count as u64) as usize;
+    let group = block_id / METADATA_ROTATION_GROUP_BLOCKS;
+    let rotation = (group % count as u64) as usize;
     (0..count)
         .map(|slot| devices[(slot + rotation) % count].clone())
         .collect()
@@ -819,6 +826,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn metadata_rotation_changes_by_group_not_every_block() {
+        let payload = vec![0x33; 12_345];
+        let digest = crate::util::digest(&payload);
+        let layout = BlockWriteLayout {
+            k: 3,
+            m: 2,
+            devices: (0..5).map(|i| format!("disk-{i:04}")).collect(),
+            compression: Compression::Lz4,
+            compression_level: 0,
+            digest_alg: BlockDigestAlg::Blake3,
+            key_epoch: 0,
+            key: None,
+        };
+        let pool = [0x42u8; 16];
+        let first = encode_block(&payload, digest, 0, 1, &layout, &pool).unwrap();
+        let same_group = encode_block(&payload, digest, 63, 1, &layout, &pool).unwrap();
+        let next_group = encode_block(&payload, digest, 64, 1, &layout, &pool).unwrap();
+        assert_eq!(first.devices, layout.devices);
+        assert_eq!(same_group.devices, first.devices);
+        assert_ne!(next_group.devices, first.devices);
+    }
+
+    #[test]
     fn block_ptr_roundtrip_and_parity_reconstruct() {
         let pool = [0x42u8; 16];
         let payload = vec![0xab; 12_345];
@@ -833,7 +863,7 @@ mod tests {
             key_epoch: 1,
             key: Some([0x11u8; 32]),
         };
-        let encoded = encode_block(&payload, logical_digest, 7, 3, &layout, &pool).unwrap();
+        let encoded = encode_block(&payload, logical_digest, 64 + 7, 3, &layout, &pool).unwrap();
         assert_ne!(encoded.devices, layout.devices);
         let ext_len = encoded.extent_len();
         let extents = encoded
