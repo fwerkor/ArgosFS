@@ -117,30 +117,32 @@ exec "$FAKE_QEMU_WORKING" "$@"
 QEMU
 chmod +x "$tmp/qemu-retry-first-console"
 
-retry_artifacts="$tmp/retry-artifacts"
-retry_count="$tmp/retry-count"
-retry_output="$tmp/retry-output"
-mkdir -p "$retry_artifacts"
-FAKE_QEMU_COUNT="$retry_count" \
-FAKE_QEMU_WORKING="$tmp/qemu-lost-prompts" \
-FAKE_QEMU_READY_DELAY=1 \
-ARGOSFS_QEMU_ARCH=arm64 \
-ARGOSFS_QEMU_BIN="$tmp/qemu-retry-first-console" \
-ARGOSFS_QEMU_KERNEL="$kernel" \
-ARGOSFS_QEMU_ROOTFS="$rootfs" \
-ARGOSFS_TEST_ARTIFACTS="$retry_artifacts" \
-ARGOSFS_QEMU_TIMEOUT=30 \
-ARGOSFS_QEMU_REBOOT_LOGIN_DELAY=5 \
-ARGOSFS_QEMU_REBOOT_DELAY=5 \
-ARGOSFS_QEMU_PRE_SCRIPT_CONSOLE_ATTEMPTS=2 \
-ARGOSFS_QEMU_CONSOLE_WAKE_INTERVAL=1 \
-ARGOSFS_QEMU_SHELL_READY_TIMEOUT=3 \
-ARGOSFS_QEMU_SCRIPT_READY_TIMEOUT=3 \
-  "$repo/scripts/qemu/reboot_persistence.sh" >"$retry_output" 2>&1
+for arch in ${ARGOSFS_TEST_QEMU_ARCHES:-arm64 x86_64}; do
+  retry_artifacts="$tmp/retry-artifacts-$arch"
+  retry_count="$tmp/retry-count-$arch"
+  retry_output="$tmp/retry-output-$arch"
+  mkdir -p "$retry_artifacts"
+  FAKE_QEMU_COUNT="$retry_count" \
+  FAKE_QEMU_WORKING="$tmp/qemu-lost-prompts" \
+  FAKE_QEMU_READY_DELAY=1 \
+  ARGOSFS_QEMU_ARCH="$arch" \
+  ARGOSFS_QEMU_BIN="$tmp/qemu-retry-first-console" \
+  ARGOSFS_QEMU_KERNEL="$kernel" \
+  ARGOSFS_QEMU_ROOTFS="$rootfs" \
+  ARGOSFS_TEST_ARTIFACTS="$retry_artifacts" \
+  ARGOSFS_QEMU_TIMEOUT=30 \
+  ARGOSFS_QEMU_REBOOT_LOGIN_DELAY=5 \
+  ARGOSFS_QEMU_REBOOT_DELAY=5 \
+  ARGOSFS_QEMU_PRE_SCRIPT_CONSOLE_ATTEMPTS=2 \
+  ARGOSFS_QEMU_CONSOLE_WAKE_INTERVAL=1 \
+  ARGOSFS_QEMU_SHELL_READY_TIMEOUT=3 \
+  ARGOSFS_QEMU_SCRIPT_READY_TIMEOUT=3 \
+    "$repo/scripts/qemu/reboot_persistence.sh" >"$retry_output" 2>&1
 
-[ "$(cat "$retry_count")" -eq 2 ]
-[ -f "$retry_artifacts/qemu-reboot-arm64-console-attempt-1.log" ]
-grep -q 'retrying pre-script startup (1/2)' "$retry_output"
-grep -Fxq 'ARGOSFS_QEMU_REBOOT_DONE' "$retry_artifacts/qemu-reboot-arm64.log"
+  [ "$(cat "$retry_count")" -eq 2 ]
+  [ -f "$retry_artifacts/qemu-reboot-$arch-console-attempt-1.log" ]
+  grep -q 'retrying pre-script startup (1/2)' "$retry_output"
+  grep -Fxq 'ARGOSFS_QEMU_REBOOT_DONE' "$retry_artifacts/qemu-reboot-$arch.log"
+done
 
 printf 'QEMU reboot persistence lost-prompt and retry tests passed\n'
