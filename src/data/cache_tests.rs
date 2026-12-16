@@ -988,3 +988,40 @@ fn large_l1_keeps_reusable_sample_across_oversized_scan() {
         "expected scan-resistant L1 to retain a reusable sample, got {hits} hits"
     );
 }
+
+#[test]
+fn async_second_touch_admission_avoids_scan_writes_and_promotes_reuse() {
+    let dir = tempdir().unwrap();
+    let mut cache = BlockCache::new_async(dir.path(), 0, 16 * 1024);
+    cache.load_l2_index().unwrap();
+    let payload = vec![7; 1024];
+    for i in 0..128 {
+        cache.put(&format!("scan:{i}"), &payload).unwrap();
+    }
+    drop(cache.writer.take());
+    let stats = cache.stats();
+    assert!(stats["l2_writes"].as_u64().unwrap() <= 16);
+    assert!(stats["l2_ghost_rejected"].as_u64().unwrap() >= 100);
+
+    // Exercise the same worker policy with a deterministically rejected key.
+    let key = "scan:127";
+    let generation = cache.inner.lock().begin_l2_read(key);
+    cache
+        .put_l2_policy(key, &payload, generation, Some(false))
+        .unwrap();
+    cache.inner.lock().finish_l2_read(key, generation);
+    assert_eq!(cache.get(key, None).unwrap(), payload);
+    assert!(cache.stats()["l2_ghost_hits"].as_u64().unwrap() >= 1);
+    assert!(cache.stats()["l2_bytes"].as_u64().unwrap() <= 16 * 1024);
+}
+
+#[test]
+fn ghost_history_is_bounded() {
+    let mut ghosts = GhostHistory::default();
+    for i in 0..L2_GHOST_LIMIT + 1 {
+        assert!(!ghosts.note(Path::new(&format!("key-{i}"))));
+    }
+    assert_eq!(ghosts.entries.len(), L2_GHOST_LIMIT);
+    assert!(ghosts.note(Path::new("key-1")));
+    assert!(!ghosts.note(Path::new("key-0")));
+}
