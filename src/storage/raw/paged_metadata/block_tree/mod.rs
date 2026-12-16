@@ -3226,7 +3226,11 @@ impl<'a> TreeBuilder<'a> {
         let needed: u64 = self.needed_lens.iter().sum();
         let minimum = needed.saturating_add(16 * 1024);
         let (Some(prev), Some(slab)) = (previous, &self.slab_alloc) else {
-            return minimum;
+            // Start with the exact observed shard total. Extra slab capacity
+            // is only useful when a retry actually needs more blocks; on
+            // fragmented free space, over-allocating can create more chunks
+            // than there are blocks to own them.
+            return needed;
         };
         // Changing the slab changes FREE and invalidates placement hints.
         // Retry a sufficient reservation with the observed lengths first.
