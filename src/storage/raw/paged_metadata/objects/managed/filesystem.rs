@@ -3223,31 +3223,16 @@ impl ManagedFilesystem {
                 }
             }
             let mut requested_decoded = requested_decoded.into_iter();
-            let mut pending_entries = Vec::with_capacity(if cache_read_ahead {
-                requested_count + prefetched_decoded.len()
-            } else {
-                0
-            });
-            for (block_start, db, within, out_pos, amount) in requested_blocks {
+            for (_, _, within, out_pos, amount) in requested_blocks {
                 if let Some(data) = requested_decoded.next() {
                     if within < data.len() && amount > 0 {
                         let n = amount.min(data.len() - within);
                         output[out_pos..out_pos + n].copy_from_slice(&data[within..within + n]);
                     }
-                    if cache_read_ahead {
-                        pending_entries.push((
-                            block_start,
-                            PrefetchedBlock {
-                                object: db.object,
-                                alg: db.ptr.digest_alg,
-                                digest: db.ptr.logical_digest,
-                                data,
-                            },
-                        ));
-                    }
                 }
             }
             if cache_read_ahead {
+                let mut pending_entries = Vec::with_capacity(prefetched_decoded.len());
                 for ((block_start, db), data) in prefetch_blocks.into_iter().zip(prefetched_decoded)
                 {
                     pending_entries.push((

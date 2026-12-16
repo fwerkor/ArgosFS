@@ -4111,6 +4111,43 @@ fn managed_read_after_overwrite_discards_stale_prefetched_block() {
 }
 
 #[test]
+fn managed_repeated_reads_are_served_from_block_cache() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 4096);
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    fs.set_block_cache(std::sync::Arc::new(crate::cache::BlockCache::new(
+        cache_dir.path(),
+        0,
+        1024 * 1024,
+    )));
+    let block = fs.block_size() as usize;
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"repeated", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let payload = (0..block * 8).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    fs.write_at("live", ino, 0, &payload, &layout).unwrap();
+    for _ in 0..3 {
+        assert_eq!(fs.read_at("live", ino, 0, payload.len()).unwrap(), payload);
+    }
+    let stats = fs.block_cache_stats().unwrap();
+    assert!(
+        stats["l2_hits"].as_u64().unwrap() > 0,
+        "repeated reads should use the block cache: {stats:?}"
+    );
+}
+
+#[test]
 fn managed_parallel_encode_preserves_every_block_in_order() {
     // A batch of blocks is encoded concurrently and then staged in order.
     // Getting the completion accounting wrong would let the ordered pass run
