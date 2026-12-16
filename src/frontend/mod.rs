@@ -1,6 +1,7 @@
 mod credentials;
 pub mod fuse;
 mod managed_cache;
+mod managed_readahead;
 pub mod metrics;
 pub mod rootfs;
 

@@ -2725,6 +2725,34 @@ impl ManagedFilesystem {
         }
     }
 
+    /// Best-effort decoded read-ahead, held under the same read ownership as
+    /// ordinary reads. Re-resolve the current mapping; never retain raw extent
+    /// pointers across a write, relocation, encryption transition or reclaim.
+    pub(crate) fn prefetch_at(&self, view: &str, ino: u64, offset: u64, length: u64) -> Result<()> {
+        if self.inner.block_cache.is_none() {
+            return Ok(());
+        }
+        let node = ns::inode(&self.edit()?, view, ino)?;
+        if node.kind != NamespaceKind::File {
+            return Ok(());
+        }
+        let end = offset
+            .saturating_add(length.min(self.block_size.saturating_mul(4)))
+            .min(node.size);
+        let mut start = offset;
+        while start < end {
+            self.inner.prefetch_plain(
+                view,
+                BlockKey {
+                    inode: ino,
+                    offset: start,
+                },
+            )?;
+            start = start.saturating_add(self.block_size);
+        }
+        Ok(())
+    }
+
     pub fn read_at(&self, view: &str, ino: u64, offset: u64, length: usize) -> Result<Vec<u8>> {
         let node = ns::inode(&self.edit()?, view, ino)?;
         if node.kind != NamespaceKind::File {

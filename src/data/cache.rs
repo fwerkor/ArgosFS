@@ -169,6 +169,9 @@ impl GhostHistory {
 #[derive(Default)]
 struct CacheInner {
     bytes: usize,
+    prefetch_bytes: usize,
+    prefetch_hits: u64,
+    prefetched: BTreeMap<String, MemoryItem>,
     items: BTreeMap<String, MemoryItem>,
     // Two ordered indices provide O(log N) hits, evictions and invalidation.
     // A VecDeque::retain scan on every hit used to become O(cache entries).
@@ -245,6 +248,12 @@ impl CacheInner {
                 in_flight.generation = in_flight.generation.wrapping_add(1);
             }
         }
+    }
+
+    fn remove_prefetched(&mut self, key: &str) -> Option<MemoryItem> {
+        let item = self.prefetched.remove(key)?;
+        self.prefetch_bytes -= item.data.len();
+        Some(item)
     }
 
     fn remove_memory(&mut self, key: &str) {
@@ -607,6 +616,16 @@ impl BlockCache {
             inner.note_key_mutation(key);
             inner.remove_memory(key);
         }
+        if let Some(mut item) = inner.remove_prefetched(key) {
+            if item.matches(expected_sha) {
+                let data = Arc::clone(&item.data);
+                inner.prefetch_hits += 1;
+                inner.hits += 1;
+                // Promote only a demanded, verified block into regular L1.
+                inner.insert_memory(key, item, self.memory_limit);
+                return Some(data);
+            }
+        }
         if self.l2_limit == 0 {
             inner.misses = inner.misses.saturating_add(1);
             return None;
@@ -706,6 +725,54 @@ impl BlockCache {
         None
     }
 
+    // A small volatile staging tier, separate from L1's hot population and
+    // L2's persistent admissions. Speculation cannot evict demanded blocks
+    // or write to the host cache device. Its extra RAM is capped at 8 MiB.
+    fn prefetch_limit(&self) -> usize {
+        (self.memory_limit / 16).min(8 * 1024 * 1024)
+    }
+
+    pub(crate) fn should_prefetch(&self, key: &str, size: usize) -> bool {
+        if size == 0 || size > self.prefetch_limit() {
+            return false;
+        }
+        let inner = self.inner.lock();
+        !inner.items.contains_key(key)
+            && !inner.prefetched.contains_key(key)
+            && (self.l2_limit == 0 || !inner.l2_index.contains_key(&self.l2_path(key)))
+    }
+
+    pub(crate) fn put_prefetched(&self, key: &str, data: &[u8]) {
+        let limit = self.prefetch_limit();
+        if data.is_empty() || data.len() > limit {
+            return;
+        }
+        let score = if self.memory_limit >= DEFAULT_MEMORY_LIMIT {
+            l1_eviction_score(key)
+        } else {
+            0
+        };
+        let mut item = MemoryItem::new(Arc::from(data), 0, score);
+        let mut inner = self.inner.lock();
+        if inner.items.contains_key(key) || inner.prefetched.contains_key(key) {
+            return;
+        }
+        while inner.prefetch_bytes.saturating_add(data.len()) > limit {
+            let Some(victim) = inner
+                .prefetched
+                .iter()
+                .min_by_key(|(_, item)| item.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            inner.remove_prefetched(&victim);
+        }
+        item.last_used = inner.next_tick();
+        inner.prefetch_bytes += data.len();
+        inner.prefetched.insert(key.to_owned(), item);
+    }
+
     pub fn put(&self, key: &str, data: &[u8]) -> Result<()> {
         if self.memory_limit == 0 && self.l2_limit == 0 {
             return Ok(());
@@ -734,6 +801,7 @@ impl BlockCache {
         let admission = want_l1.then(|| MemoryItem::new(Arc::clone(&data), 0, l1_score));
         let mut inner = self.inner.lock();
         inner.note_key_mutation(key);
+        inner.remove_prefetched(key);
         if let Some(item) = admission {
             inner.insert_memory(key, item, self.memory_limit);
         }
@@ -804,6 +872,15 @@ impl BlockCache {
     pub fn invalidate_prefix(&self, prefix: &str) {
         let mut inner = self.inner.lock();
         inner.note_prefix_mutation(prefix);
+        let prefetched = inner
+            .prefetched
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in prefetched {
+            inner.remove_prefetched(&key);
+        }
         let keys = inner
             .items
             .keys()
@@ -819,6 +896,7 @@ impl BlockCache {
         let mut inner = self.inner.lock();
         inner.note_key_mutation(key);
         inner.remove_memory(key);
+        inner.remove_prefetched(key);
         if self.l2_limit > 0 {
             let path = self.l2_path(key);
             // Serialize deletion with publication and index update so a
@@ -841,6 +919,8 @@ impl BlockCache {
             ("l2_limit".to_string(), json!(self.l2_limit)),
             ("memory_items".to_string(), json!(inner.items.len())),
             ("memory_bytes".to_string(), json!(inner.bytes)),
+            ("prefetch_bytes".to_string(), json!(inner.prefetch_bytes)),
+            ("prefetch_hits".to_string(), json!(inner.prefetch_hits)),
             ("hits".to_string(), json!(inner.hits)),
             ("misses".to_string(), json!(inner.misses)),
             ("l2_hits".to_string(), json!(inner.l2_hits)),
@@ -936,6 +1016,8 @@ impl BlockCache {
         inner.note_prefix_mutation("");
         {
             inner.items.clear();
+            inner.prefetched.clear();
+            inner.prefetch_bytes = 0;
             inner.order.clear();
             inner.bytes = 0;
             inner.l1_evict_floor = 0;

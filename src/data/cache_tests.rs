@@ -4,6 +4,37 @@ use crate::util::content_hash_matches;
 use tempfile::tempdir;
 
 #[test]
+fn prefetched_blocks_are_bounded_verified_and_never_written_to_l2() {
+    let dir = tempdir().unwrap();
+    let cache = BlockCache::new(dir.path(), 16 * 1024, 16 * 1024);
+    let payload = vec![1; 512];
+    cache.put("demand", b"retained").unwrap();
+    for i in 0..8 {
+        cache.put_prefetched(&format!("ahead:{i}"), &payload);
+    }
+    assert_eq!(cache.stats()["prefetch_bytes"], 1024);
+    assert_eq!(cache.stats()["l2_writes"], 1);
+    assert_eq!(cache.get("demand", None).unwrap(), b"retained");
+    assert!(cache.get("ahead:0", None).is_none());
+    assert!(cache.get("ahead:6", Some(&digest_hex(b"wrong"))).is_none());
+    assert_eq!(
+        cache.get("ahead:7", Some(&digest_hex(&payload))).unwrap(),
+        payload
+    );
+    assert_eq!(cache.stats()["prefetch_hits"], 1);
+    assert_eq!(cache.stats()["prefetch_bytes"], 0);
+    cache.put_prefetched("invalidate:1", b"old");
+    cache.invalidate_prefix("invalidate:");
+    assert!(cache.get("invalidate:1", None).is_none());
+    cache.put_prefetched("removed", b"old");
+    cache.remove("removed");
+    assert!(cache.get("removed", None).is_none());
+    cache.put_prefetched("clear", b"old");
+    cache.clear().unwrap();
+    assert!(cache.get("clear", None).is_none());
+}
+
+#[test]
 fn memory_cache_evicts_replaces_invalidates_and_reports_stats() {
     let dir = tempdir().unwrap();
     let cache = BlockCache::new(dir.path(), 6, 0);
