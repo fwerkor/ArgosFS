@@ -3,7 +3,7 @@ use crate::util::{digest_hex, ensure_dir};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -141,6 +141,31 @@ impl MemoryItem {
     }
 }
 
+// Remember only fingerprints of recently rejected admissions. A bounded
+// second-touch history keeps large one-pass scans off the L2 device without
+// permanently excluding a newly hot working set.
+const L2_GHOST_LIMIT: usize = 16_384;
+
+#[derive(Default)]
+struct GhostHistory {
+    order: VecDeque<u64>,
+    entries: BTreeSet<u64>,
+}
+
+impl GhostHistory {
+    fn note(&mut self, path: &Path) -> bool {
+        let fingerprint = eviction_score(path, 0);
+        if !self.entries.insert(fingerprint) {
+            return true;
+        }
+        self.order.push_back(fingerprint);
+        if self.order.len() > L2_GHOST_LIMIT {
+            self.entries.remove(&self.order.pop_front().unwrap());
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 struct CacheInner {
     bytes: usize,
@@ -169,6 +194,9 @@ struct CacheInner {
     l2_hits: u64,
     l2_writes: u64,
     l2_errors: u64,
+    l2_ghost: GhostHistory,
+    l2_ghost_rejected: u64,
+    l2_ghost_hits: u64,
     l2_admission_frozen: u64,
     l2_admission_filtered: u64,
     l2_admission_oversize: u64,
@@ -266,6 +294,16 @@ impl CacheInner {
             }
             self.l2_window_requests = 0;
             self.l2_window_hits = 0;
+        }
+    }
+
+    fn l2_second_touch(&mut self, path: &Path) -> bool {
+        if self.l2_ghost.note(path) {
+            self.l2_ghost_hits += 1;
+            true
+        } else {
+            self.l2_ghost_rejected += 1;
+            false
         }
     }
 
@@ -402,6 +440,7 @@ const L2_QUEUE_ITEMS: usize = 32;
 const L2_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
 struct L2Admission {
+    reused: bool,
     key: String,
     generation: u64,
     data: Arc<[u8]>,
@@ -476,7 +515,8 @@ impl BlockCache {
             .name("argosfs-l2-admission".into())
             .spawn(move || {
                 for job in receiver {
-                    let result = worker.put_l2(&job.key, &job.data, job.generation);
+                    let result =
+                        worker.put_l2_policy(&job.key, &job.data, job.generation, Some(job.reused));
                     let mut inner = worker.inner.lock();
                     inner.finish_l2_read(&job.key, job.generation);
                     inner.l2_pending_bytes -= job.data.len();
@@ -704,26 +744,23 @@ impl BlockCache {
             inner.l2_admission_oversize += 1;
             return Ok(());
         }
-        // Fast-path admission filter before queueing to the async L2 writer:
-        // skip keys that are frozen or already below the current priority
-        // sample's eviction floor so cold scans do not copy and churn 64 KiB
-        // files on disk only to unlink them immediately.
+        // Fill an empty L2 normally. Under pressure, admit only keys seen
+        // again after rejection. Count queued bytes so a fast scanner cannot
+        // overshoot the budget while the asynchronous writer catches up.
+        let mut reused = false;
         if self.writer.is_some() && inner.l2_loaded {
             let path = self.l2_path(key);
             if !inner.l2_index.contains_key(&path) {
                 let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
-                if inner.l2_freeze_stream
-                    && inner.l2_bytes.saturating_add(data.len() as u64) > target
-                {
-                    inner.l2_admission_frozen += 1;
-                    return Ok(());
-                }
-                if inner.l2_evict_floor > 0
-                    && inner.l2_bytes.saturating_add(data.len() as u64) > target
-                    && eviction_score(&path, inner.l2_evict_seed) <= inner.l2_evict_floor
-                {
-                    inner.l2_admission_filtered += 1;
-                    return Ok(());
+                let projected = inner
+                    .l2_bytes
+                    .saturating_add(inner.l2_pending_bytes as u64)
+                    .saturating_add(data.len() as u64);
+                if projected > target {
+                    if !inner.l2_second_touch(&path) {
+                        return Ok(());
+                    }
+                    reused = true;
                 }
             }
         }
@@ -732,6 +769,7 @@ impl BlockCache {
             let len = data.len();
             if inner.l2_pending_bytes.saturating_add(len) <= L2_QUEUE_BYTES {
                 let job = L2Admission {
+                    reused,
                     key: key.to_owned(),
                     generation,
                     data,
@@ -828,6 +866,15 @@ impl BlockCache {
                 "l2_admission_oversize".to_string(),
                 json!(inner.l2_admission_oversize),
             ),
+            (
+                "l2_ghost_entries".to_string(),
+                json!(inner.l2_ghost.entries.len()),
+            ),
+            (
+                "l2_ghost_rejected".to_string(),
+                json!(inner.l2_ghost_rejected),
+            ),
+            ("l2_ghost_hits".to_string(), json!(inner.l2_ghost_hits)),
             ("l2_evictions".to_string(), json!(inner.l2_evictions)),
             ("l2_loaded_items".to_string(), json!(inner.l2_loaded_items)),
             ("l2_loaded_bytes".to_string(), json!(inner.l2_loaded_bytes)),
@@ -897,6 +944,7 @@ impl BlockCache {
             inner.l2_hot_bytes = 0;
             inner.l2_evict_floor = 0;
             inner.l2_freeze_stream = false;
+            inner.l2_ghost = GhostHistory::default();
             inner.l2_window_requests = 0;
             inner.l2_window_hits = 0;
             // The directory is about to be removed; do not rescan it.
@@ -914,9 +962,20 @@ impl BlockCache {
     }
 
     fn put_l2(&self, key: &str, data: &[u8], generation: u64) -> Result<()> {
+        self.put_l2_policy(key, data, generation, None)
+    }
+
+    fn put_l2_policy(
+        &self,
+        key: &str,
+        data: &[u8],
+        generation: u64,
+        async_reuse: Option<bool>,
+    ) -> Result<()> {
         let _publication = self.l2_publication.lock();
         self.load_l2_index()?;
         let path = self.l2_path(key);
+        let mut promote = async_reuse.unwrap_or(false);
         {
             let mut inner = self.inner.lock();
             if !inner.l2_generation_current(key, generation) {
@@ -933,18 +992,27 @@ impl BlockCache {
                     return Ok(());
                 }
                 let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
-                if inner.l2_freeze_stream
-                    && inner.l2_bytes.saturating_add(data.len() as u64) > target
-                {
-                    inner.l2_admission_frozen += 1;
-                    return Ok(());
-                }
-                if inner.l2_evict_floor > 0
-                    && inner.l2_bytes.saturating_add(data.len() as u64) > target
-                    && eviction_score(&path, inner.l2_evict_seed) <= inner.l2_evict_floor
-                {
-                    inner.l2_admission_filtered += 1;
-                    return Ok(());
+                if async_reuse.is_some() {
+                    if !promote && inner.l2_bytes.saturating_add(data.len() as u64) > target {
+                        if !inner.l2_second_touch(&path) {
+                            return Ok(());
+                        }
+                        promote = true;
+                    }
+                } else {
+                    if inner.l2_freeze_stream
+                        && inner.l2_bytes.saturating_add(data.len() as u64) > target
+                    {
+                        inner.l2_admission_frozen += 1;
+                        return Ok(());
+                    }
+                    if inner.l2_evict_floor > 0
+                        && inner.l2_bytes.saturating_add(data.len() as u64) > target
+                        && eviction_score(&path, inner.l2_evict_seed) <= inner.l2_evict_floor
+                    {
+                        inner.l2_admission_filtered += 1;
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -962,7 +1030,7 @@ impl BlockCache {
         inner.note_key_mutation(key);
         inner.l2_clock = inner.l2_clock.saturating_add(1);
         let touched = inner.l2_clock;
-        let reused = inner.l2_index.get(&path).is_some_and(|entry| entry.reused);
+        let reused = promote || inner.l2_index.get(&path).is_some_and(|entry| entry.reused);
         let old = inner.l2_index.insert(
             path,
             L2Entry {
