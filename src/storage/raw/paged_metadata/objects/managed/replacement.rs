@@ -107,8 +107,10 @@ impl ManagedObjectGraph {
                 None => {
                     let k = usize::from(ptr.k);
                     let m = usize::from(ptr.m);
-                    let mut shards = self.read_shards_ptr(ptr, None)?;
-                    shards[slot] = None;
+                    // The target is never a reconstruction input. Read the
+                    // data shards first, then only enough verified parity to
+                    // reach k surviving shards (including retries/fallback).
+                    let shards = self.read_shards_ptr_excluding(ptr, Some(k), Some(slot))?;
                     let mut restored = RsCodec::reconstruct_cached(k, m, shards)?;
                     for (actual, expected) in restored.iter().zip(&ptr.shards) {
                         if actual.len() != shard_size
