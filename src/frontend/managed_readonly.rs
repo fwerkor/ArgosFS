@@ -26,6 +26,7 @@ pub struct ManagedReadonly {
     view: String,
     kernel_posix_acl: bool,
     namespace_cache: NamespaceCache,
+    readahead: super::managed_readahead::Readahead,
 }
 
 impl ManagedReadonly {
@@ -41,6 +42,7 @@ impl ManagedReadonly {
             view,
             kernel_posix_acl: true,
             namespace_cache: NamespaceCache::default(),
+            readahead: super::managed_readahead::Readahead::new(),
         })
     }
     fn stat(&self, ino: u64) -> Result<NamespaceInode> {
@@ -292,7 +294,21 @@ impl Filesystem for ManagedReadonly {
             return;
         }
         match self.fs.read_at(&self.view, ino.0, offset, size as usize) {
-            Ok(data) => reply.data(&data),
+            Ok(data) => {
+                let len = data.len();
+                reply.data(&data);
+                let fs = self.fs.clone();
+                let view = self.view.clone();
+                self.readahead.schedule(
+                    ino.0,
+                    offset,
+                    len,
+                    fs.block_size(),
+                    move |start, length| {
+                        let _ = fs.prefetch_at(&view, ino.0, start, length);
+                    },
+                );
+            }
             Err(err) => reply.error(errno(&err)),
         }
     }

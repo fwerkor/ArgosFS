@@ -909,6 +909,27 @@ impl ManagedObjectGraph {
     }
 
     fn materialize(&self, db: &DataBlock) -> Result<Vec<u8>> {
+        self.materialize_mode(db, false)
+    }
+
+    pub(super) fn prefetch_plain(&self, view: &str, key: BlockKey) -> Result<()> {
+        let Some(cache) = &self.block_cache else {
+            return Ok(());
+        };
+        let Some(db) = self.graph.lookup(view, key)? else {
+            return Ok(());
+        };
+        if db.key_epoch().is_some() || self.active_key_epoch()?.is_some() {
+            return Ok(());
+        }
+        let cache_key = format!("object:{}:{}", db.object, db.digest_string());
+        if cache.should_prefetch(&cache_key, db.ptr.logical_size as usize) {
+            self.materialize_mode(&db, true)?;
+        }
+        Ok(())
+    }
+
+    fn materialize_mode(&self, db: &DataBlock, prefetch: bool) -> Result<Vec<u8>> {
         if db.external_layout.is_some() {
             return Err(ArgosError::IncompatibleFormat(
                 "unknown managed object encoding".into(),
@@ -924,7 +945,9 @@ impl ManagedObjectGraph {
         let cache_key = digest_str
             .as_deref()
             .map(|d| format!("object:{}:{d}", db.object));
-        if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
+        // Speculative requests must not promote entries or touch L2.
+        if let (false, Some(cache), Some(key)) = (prefetch, &self.block_cache, cache_key.as_deref())
+        {
             if epoch.is_some() {
                 cache.remove(key);
             } else if let Some(data) = cache.get(key, digest_str.as_deref()) {
@@ -963,7 +986,11 @@ impl ManagedObjectGraph {
         };
         if let (Some(cache), Some(key)) = (&self.block_cache, cache_key.as_deref()) {
             if epoch.is_none() {
-                let _ = cache.put(key, &data);
+                if prefetch {
+                    cache.put_prefetched(key, &data);
+                } else {
+                    let _ = cache.put(key, &data);
+                }
             }
         }
         Ok(data)

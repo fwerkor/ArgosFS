@@ -286,6 +286,7 @@ pub struct ManagedWritable {
     /// State-locking requests run on workers; the receiver returns immediately
     /// after dispatch except when applying bounded-queue backpressure.
     workers: WorkerPool,
+    readahead: Arc<super::managed_readahead::Readahead>,
     cache_mode: CacheMode,
     kernel_posix_acl: bool,
 }
@@ -624,6 +625,7 @@ impl ManagedWritable {
             writes,
             creates,
             workers,
+            readahead: Arc::new(super::managed_readahead::Readahead::new()),
             deferred_worker: None,
             autopilot_worker: None,
             autopilot_policy: None,
@@ -773,6 +775,7 @@ impl Filesystem for ManagedWritable {
         self.writes.shutdown();
         self.creates.shutdown();
         self.workers.shutdown();
+        self.readahead.shutdown();
         if let Some(mut worker) = self.deferred_worker.take() {
             worker.shutdown();
         }
@@ -1139,6 +1142,7 @@ impl Filesystem for ManagedWritable {
         reply: ReplyData,
     ) {
         let state = self.state.clone();
+        let readahead = self.readahead.clone();
         self.workers.submit(move || {
             let s = state.read();
             s.read_activity.fetch_add(1, Ordering::Relaxed);
@@ -1149,7 +1153,20 @@ impl Filesystem for ManagedWritable {
                 return;
             }
             match s.fs.read_at(&s.view, ino.0, offset, size as usize) {
-                Ok(data) => reply.data(&data),
+                Ok(data) => {
+                    let len = data.len();
+                    let block = s.fs.block_size();
+                    reply.data(&data);
+                    drop(s);
+                    readahead.schedule(fh.0, offset, len, block, move |start, length| {
+                        // Do not queue behind a writer or a maintenance transaction.
+                        if let Some(s) = state.try_read() {
+                            if !s.shutting_down && s.get(ino, fh, false).is_some() {
+                                let _ = s.fs.prefetch_at(&s.view, ino.0, start, length);
+                            }
+                        }
+                    });
+                }
                 Err(e) => reply.error(errno(&e)),
             }
         });
