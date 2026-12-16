@@ -1132,6 +1132,15 @@ impl ManagedObjectGraph {
         ptr: &BlockPtr,
         data_count: Option<usize>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
+        self.read_shards_ptr_excluding(ptr, data_count, None)
+    }
+
+    fn read_shards_ptr_excluding(
+        &self,
+        ptr: &BlockPtr,
+        data_count: Option<usize>,
+        excluded: Option<usize>,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
         if ptr.shards.is_empty() || ptr.shards.len() > MAX_SHARDS {
             return Err(corrupt("invalid managed shard count"));
         }
@@ -1168,6 +1177,23 @@ impl ManagedObjectGraph {
         }
         let data_end = data_count.unwrap_or(ptr.shards.len()).min(jobs.len());
         let (data, parity) = jobs.split_at(data_end);
+        let selected_data;
+        let selected_parity;
+        let (data, parity) = if let Some(slot) = excluded {
+            selected_data = data
+                .iter()
+                .copied()
+                .filter(|job| job.0 != slot)
+                .collect::<Vec<_>>();
+            selected_parity = parity
+                .iter()
+                .copied()
+                .filter(|job| job.0 != slot)
+                .collect::<Vec<_>>();
+            (selected_data.as_slice(), selected_parity.as_slice())
+        } else {
+            (data, parity)
+        };
         for (index, payload) in self.read_shard_ptr_jobs(data, ptr.digest_alg) {
             payloads[index] = payload;
         }
