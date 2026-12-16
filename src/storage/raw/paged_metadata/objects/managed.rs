@@ -1239,9 +1239,10 @@ impl ManagedObjectGraph {
             length: usize,
             items: Vec<shard_read::BatchItem>,
         }
-        let mut spans: Vec<Span> = Vec::new();
+        let mut per_disk_spans: Vec<Vec<Span>> = Vec::new();
         for (disk, mut pending) in by_disk {
             pending.sort_unstable_by_key(|shard| shard.offset);
+            let mut spans: Vec<Span> = Vec::new();
             let mut current: Option<Span> = None;
             for shard in pending {
                 let extent_len = shard.extent_len;
@@ -1318,6 +1319,30 @@ impl ManagedObjectGraph {
                 if !span.items.is_empty() {
                     spans.push(span);
                 }
+            }
+            if !spans.is_empty() {
+                per_disk_spans.push(spans);
+            }
+        }
+        // Submit spans round-robin across disks instead of disk-by-disk. The
+        // bounded worker pool blocks inside the per-device deadline queue, so
+        // a disk-grouped submission order can occupy every pool worker with
+        // one or two members and starve the rest of the stripe.
+        let mut iterators: Vec<_> = per_disk_spans
+            .into_iter()
+            .map(|spans| spans.into_iter())
+            .collect();
+        let mut spans: Vec<Span> = Vec::new();
+        loop {
+            let mut progressed = false;
+            for iterator in &mut iterators {
+                if let Some(span) = iterator.next() {
+                    spans.push(span);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
             }
         }
         if spans.is_empty() {

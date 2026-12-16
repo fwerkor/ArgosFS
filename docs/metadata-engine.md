@@ -36,18 +36,22 @@ otherwise prefetch unrelated bytes across parity gaps; non-exclusive raw opens
 keep their separate random-read shard handle. The object layer materializes
 demand and prefetch windows per member, sorting data-shard extents and
 coalescing adjacent extents into contiguous spans up to 4 MiB while skipping
-parity slots. The FUSE frontend keeps its bounded asynchronous sequential
-readahead into the volatile prefetched tier, while the managed filesystem also
-runs a bounded adaptive sequential window (1 MiB growing to 4 MiB) through the
-same batched materializer and retains decoded blocks in a bounded per-stream
-pending window (64 MiB global, 16 MiB per stream) so scan-resistant L1
-admission cannot drop speculative blocks; frontend jobs skip ranges already
-covered by that window. In a large mostly-uncached prefetch window, cached
-blocks may be read through as extent spacers so a cached block does not split
-a contiguous physical run into tiny I/Os. Requested blocks are released only
-after digest and size verification; encrypted graphs skip plaintext readahead,
-and a missing or failed data shard falls back to the existing per-block retry,
-parity recovery and degraded-read path. Publication orders
+parity slots. FUSE reads use a demand-only path while the frontend runs a
+bounded asynchronous read-ahead pool: eight workers schedule 4 MiB chunks up
+to 32 MiB ahead per sequential stream, tolerate out-of-order FUSE completions,
+and fill the volatile prefetched cache (bounded to 64 MiB) without stalling
+the caller. A demanded block whose prefetch is already in flight waits for
+that claim instead of issuing duplicate disk I/O. Shard spans are submitted
+round-robin across members so the bounded shard-read workers cannot fill up
+on one member's serialized device queue and starve the rest of the stripe.
+The managed filesystem's direct `read_at` API also retains a bounded
+synchronous sequential window for non-FUSE callers. In a large mostly-uncached
+prefetch window, cached blocks may be read through as extent spacers so a
+cached block does not split a contiguous physical run into tiny I/Os.
+Requested blocks are released only after digest and size verification;
+encrypted graphs skip plaintext readahead, and a missing or failed data shard
+falls back to the existing per-block retry, parity recovery and degraded-read
+path. Publication orders
 payload durability, metadata body verification, root and quorum certificate
 barriers. Recovery verifies the certified root and its authenticated tree.
 Ambiguous publication fences writers. Neither current nor alternate recovery

@@ -1152,7 +1152,7 @@ impl Filesystem for ManagedWritable {
                 reply.error(Errno::EBADF);
                 return;
             }
-            match s.fs.read_at(&s.view, ino.0, offset, size as usize) {
+            match s.fs.read_at_demand(&s.view, ino.0, offset, size as usize) {
                 Ok(data) => {
                     let len = data.len();
                     let block = s.fs.block_size();
