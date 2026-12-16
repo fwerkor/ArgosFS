@@ -959,9 +959,18 @@ pub(crate) fn allocate_fixed_chunks<S: SpaceStore + ?Sized>(
             if remaining == 0 {
                 break;
             }
+            // Choose the largest free range first so fragmented space is
+            // covered by the fewest possible chunks. The fixed-slab placement
+            // assigns at most one shard per staged block per disk, so fewer
+            // chunks are easier to consume without leaving an unowned fragment.
             let chosen = {
                 let meta = cache.metas.get(&key).expect("loaded metaslab");
-                meta.state.iter().next_back().map(|(&off, &len)| (off, len))
+                meta.state
+                    .iter()
+                    .max_by(|(a_off, a_len), (b_off, b_len)| {
+                        a_len.cmp(b_len).then_with(|| a_off.cmp(b_off))
+                    })
+                    .map(|(&off, &len)| (off, len))
             };
             let Some((range_off, range_len)) = chosen else {
                 break;
@@ -1307,6 +1316,36 @@ pub(crate) fn region_seed(region: &DataRegion) -> Result<Vec<(TypedKey, Vec<u8>)
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct Mem(BTreeMap<TypedKey, Vec<u8>>);
+
+    impl SpaceStore for Mem {
+        fn get_raw(&self, key: &TypedKey) -> Result<Option<Vec<u8>>> {
+            Ok(self.0.get(key).cloned())
+        }
+        fn put_raw(&mut self, key: TypedKey, value: Vec<u8>) -> Result<()> {
+            self.0.insert(key, value);
+            Ok(())
+        }
+        fn remove_raw(&mut self, key: TypedKey) {
+            self.0.remove(&key);
+        }
+        fn seek_raw(
+            &self,
+            start: Bound<TypedKey>,
+            end: Bound<TypedKey>,
+            order: ScanOrder,
+        ) -> Result<Option<(TypedKey, Vec<u8>)>> {
+            let mut it = self.0.range((start, end)).filter(|(_, v)| !v.is_empty());
+            let found = if order == ScanOrder::Descending {
+                it.next_back()
+            } else {
+                it.next()
+            };
+            Ok(found.map(|(k, v)| (k.clone(), v.clone())))
+        }
+    }
+
     #[test]
     fn region_partition_is_fixed_size_and_bounded() {
         let region = DataRegion {
@@ -1330,6 +1369,69 @@ mod tests {
     }
 
     #[test]
+    fn fixed_chunks_takes_largest_fragments_first() {
+        let region = DataRegion {
+            disk_id: "disk-0000".into(),
+            start: 4096,
+            end: 4096 + 256 * 1024,
+            block_size: 4096,
+            additional: Vec::new(),
+        };
+        let mut store = Mem::default();
+        add_region(&mut store, &region).unwrap();
+        let geom = load_geometry(&store, &region.disk_id).unwrap();
+        let bounds = geom.metaslabs[0];
+        let mut ranges = (0..13)
+            .map(|i| FreeRange {
+                offset: bounds.offset + i * 8192,
+                length: 4096,
+            })
+            .collect::<Vec<_>>();
+        ranges.push(FreeRange {
+            offset: bounds.offset + 13 * 8192,
+            length: 8192,
+        });
+        let free_bytes = ranges.iter().map(|r| r.length).sum();
+        let header = MetaslabHeader {
+            snapshot_seq: 1,
+            latest_seq: 1,
+            delta_count: 0,
+            log_entries: 0,
+            live_ranges: ranges.len() as u32,
+            free_bytes,
+        };
+        put_record(&mut store, header_key(&region.disk_id, 0).unwrap(), &header).unwrap();
+        put_record(
+            &mut store,
+            snapshot_key(&region.disk_id, 0, 1).unwrap(),
+            &SpaceMapSnapshot { ranges },
+        )
+        .unwrap();
+        put_record(
+            &mut store,
+            usage_key(&region.disk_id).unwrap(),
+            &DataUsage {
+                disk_id: region.disk_id.clone(),
+                capacity: region.capacity().unwrap(),
+                free: free_bytes,
+            },
+        )
+        .unwrap();
+        let mut cache = MetaslabCache::default();
+        let chunks = allocate_fixed_chunks(&mut store, &mut cache, &region, 45_056).unwrap();
+        assert_eq!(chunks.len(), 10);
+        assert_eq!(
+            chunks.iter().map(|(_, len)| *len).collect::<Vec<_>>(),
+            [vec![4096; 9], vec![8192]].concat()
+        );
+        assert_eq!(chunks.iter().map(|(_, len)| *len).sum::<u64>(), 45_056);
+        assert_eq!(
+            cache.metas[&("disk-0000".to_string(), 0)].free_bytes(),
+            4 * 4096
+        );
+    }
+
+    #[test]
     fn append_only_log_compacts_after_threshold() {
         let region = DataRegion {
             disk_id: "disk-0000".into(),
@@ -1338,35 +1440,6 @@ mod tests {
             block_size: 4096,
             additional: Vec::new(),
         };
-        // Tiny in-memory store.
-        #[derive(Default)]
-        struct Mem(BTreeMap<TypedKey, Vec<u8>>);
-        impl SpaceStore for Mem {
-            fn get_raw(&self, key: &TypedKey) -> Result<Option<Vec<u8>>> {
-                Ok(self.0.get(key).cloned())
-            }
-            fn put_raw(&mut self, key: TypedKey, value: Vec<u8>) -> Result<()> {
-                self.0.insert(key, value);
-                Ok(())
-            }
-            fn remove_raw(&mut self, key: TypedKey) {
-                self.0.remove(&key);
-            }
-            fn seek_raw(
-                &self,
-                start: Bound<TypedKey>,
-                end: Bound<TypedKey>,
-                order: ScanOrder,
-            ) -> Result<Option<(TypedKey, Vec<u8>)>> {
-                let mut it = self.0.range((start, end)).filter(|(_, v)| !v.is_empty());
-                let found = if order == ScanOrder::Descending {
-                    it.next_back()
-                } else {
-                    it.next()
-                };
-                Ok(found.map(|(k, v)| (k.clone(), v.clone())))
-            }
-        }
         let mut store = Mem::default();
         add_region(&mut store, &region).unwrap();
         // Repeated allocations append deltas and lazily compact to a snapshot
