@@ -229,6 +229,7 @@ struct PendingUndo {
     payload_len: usize,
     payload_bytes: usize,
     pending_since: Option<Instant>,
+    pending_publish_due: bool,
 }
 
 // Open/syncing TXG pipeline. Foreground writes stage into the open TXG
@@ -289,6 +290,7 @@ struct PendingBatch {
     pending_bytes: usize,
     pending_ops: usize,
     pending_since: Option<Instant>,
+    pending_publish_due: bool,
     reclaim: bool,
 }
 
@@ -355,6 +357,10 @@ pub struct MetadataTree {
     pending_bytes: usize,
     pending_ops: usize,
     pending_since: Option<Instant>,
+    /// A foreground pressure/max-transaction threshold requested publication
+    /// while an earlier sync was in flight. The queued open TXG must publish
+    /// on the next background sync tick without blocking the foreground.
+    pending_publish_due: bool,
     pending_reclaim_only: bool,
     pending_inodes: BTreeMap<(String, u64), objects::NamespaceInode>,
     pending_inode_bytes: usize,
@@ -445,6 +451,7 @@ impl MetadataTree {
             pending_bytes: 0,
             pending_ops: 0,
             pending_since: None,
+            pending_publish_due: false,
             pending_reclaim_only: false,
             pending_inodes: BTreeMap::new(),
             pending_inode_bytes: 0,
@@ -700,6 +707,7 @@ impl MetadataTree {
         }
         let undo = self.pending_undo(&edit);
         self.stage_foreground(edit, payloads)?;
+        self.pending_publish_due = true;
         let result = self.flush_pending_async();
         if !self.fenced
             && (matches!(
@@ -745,6 +753,7 @@ impl MetadataTree {
             payload_len: self.pending_payloads.len(),
             payload_bytes: self.pending_payload_bytes,
             pending_since: self.pending_since,
+            pending_publish_due: self.pending_publish_due,
         }
     }
 
@@ -792,6 +801,7 @@ impl MetadataTree {
         self.pending_payloads.truncate(undo.payload_len);
         self.pending_payload_bytes = undo.payload_bytes;
         self.pending_since = undo.pending_since;
+        self.pending_publish_due = undo.pending_publish_due;
         self.visible_revision = self.visible_revision.wrapping_add(1);
         self.point_cache.get_mut().clear();
         self.decoded_cache.get_mut().clear();
@@ -961,6 +971,7 @@ impl MetadataTree {
         self.pending_bytes = batch.pending_bytes;
         self.pending_ops = batch.pending_ops;
         self.pending_since = batch.pending_since;
+        self.pending_publish_due = batch.pending_publish_due;
         self.pending_reclaim_only = batch.reclaim;
         if let Some(undo) = materialized_undo {
             self.restore_pending(undo);
@@ -974,6 +985,7 @@ impl MetadataTree {
         self.pending_bytes = 0;
         self.pending_ops = 0;
         self.pending_since = None;
+        self.pending_publish_due = false;
         self.pending_reclaim_only = false;
         self.pending_inodes.clear();
         self.pending_inode_bytes = 0;
@@ -1040,6 +1052,7 @@ impl MetadataTree {
             ));
         }
         if !self.has_open_pending() {
+            self.pending_publish_due = false;
             return Ok(());
         }
         let mut materialized_undo = None;
@@ -1080,6 +1093,7 @@ impl MetadataTree {
             pending_bytes: std::mem::take(&mut self.pending_bytes),
             pending_ops: std::mem::take(&mut self.pending_ops),
             pending_since: self.pending_since.take(),
+            pending_publish_due: std::mem::take(&mut self.pending_publish_due),
             reclaim: std::mem::take(&mut self.pending_reclaim_only),
         };
         let reclaim_budget = if batch.changes.is_empty() {
@@ -1205,8 +1219,19 @@ impl MetadataTree {
                 "metadata writer must reopen".into(),
             ));
         }
-        self.complete_sync_blocking()?;
+        // A foreground burst can reach a pressure/max-transaction threshold
+        // while an earlier certified commit is still in flight. Never wait
+        // for that commit in the foreground request (it may be stalled on a
+        // slow member); keep the new open TXG queued and let background_sync
+        // start it as soon as the active sync finishes.
+        if self.syncing.is_some() {
+            if self.has_open_pending() {
+                self.pending_publish_due = true;
+            }
+            return Ok(());
+        }
         if !self.has_open_pending() {
+            self.pending_publish_due = false;
             return Ok(());
         }
         self.check_writable()?;
@@ -1265,7 +1290,7 @@ impl MetadataTree {
                 }
             }
         }
-        if self.deferred_commit_due() {
+        if self.has_open_pending() && (self.pending_publish_due || self.deferred_commit_due()) {
             self.check_writable()?;
             self.start_sync_internal()?;
         }
