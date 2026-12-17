@@ -131,7 +131,11 @@ the corresponding `--deferred-commit-*` mount flags, or the
 `ARGOSFS_DEFERRED_COMMIT_MAX_TRANSACTIONS` environment variables. Mount-time
 values override the pool default. Explicit `fsync`/`sync`, control/snapshot
 barriers and clean unmount always ignore the interval and publish immediately;
-pending-size pressure limits also force an asynchronous commit.
+pending-size pressure limits also force an asynchronous commit. If a pressure
+or max-transaction threshold is reached while an earlier certified commit is
+still in flight, the newer open TXG stays queued and is published by the
+background worker when the active sync finishes; foreground requests never
+wait for that earlier commit.
 
 Deferral does not depend on the kernel offering filesystem-wide sync.
 `FUSE_HAS_SYNCFS` is only reported in telemetry: kernels hand it out solely to

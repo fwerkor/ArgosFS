@@ -5166,3 +5166,79 @@ fn deferred_background_sync_accepts_open_txg_writes_while_committing() {
     assert!(fs.lookup("live", 1, b"third").unwrap().is_some());
     fs.audit().unwrap();
 }
+
+#[test]
+fn deferred_max_transactions_queues_behind_inflight_sync_without_blocking() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use std::time::Duration;
+    let (_dir, backend, arenas, regions) = fixture_managed(1, 2048);
+    let faults = Arc::new(FaultBackend::new(backend.clone()));
+    let mut fs = ManagedFilesystem::initialize(
+        format_tree(faults.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let existing = fs
+        .create("live", 1, b"existing", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.write_at("live", existing, 0, b"before sync", &layout)
+        .unwrap();
+    fs.sync().unwrap();
+    let before = fs.txid();
+    fs.set_deferred_metadata(true).unwrap();
+    fs.configure_deferred_commit_policy(crate::types::DeferredCommitPolicy {
+        interval_ms: 1_000_000,
+        max_transactions: 2,
+    })
+    .unwrap();
+    fs.set_write_verification(super::super::objects::WriteVerification::Background);
+
+    // Two foreground transactions reach max_transactions and start the first
+    // async sync; hold it inside its root write.
+    let (entered, release) = faults.gate_root_write("disk-0000");
+    fs.create("live", 1, b"inflight", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.create("live", 1, b"trigger", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("first background sync did not reach its root write");
+
+    // Two more transactions reach the threshold while the first sync is
+    // blocked. Both foreground creates must return without waiting for that
+    // sync; the queued TXG is published by background_sync after release
+    // even though the interval is far in the future.
+    fs.create("live", 1, b"queued-a", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    fs.create("live", 1, b"queued-b", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    assert_eq!(fs.txid(), before, "first sync is still blocked");
+
+    release.send(()).unwrap();
+    for _ in 0..200 {
+        fs.background_metadata_sync().unwrap();
+        if fs.txid() == before + 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        fs.txid(),
+        before + 2,
+        "queued publish must start without waiting for the commit interval"
+    );
+    assert!(fs.lookup("live", 1, b"inflight").unwrap().is_some());
+    assert!(fs.lookup("live", 1, b"trigger").unwrap().is_some());
+    assert!(fs.lookup("live", 1, b"queued-a").unwrap().is_some());
+    assert!(fs.lookup("live", 1, b"queued-b").unwrap().is_some());
+    fs.sync().unwrap();
+    fs.audit().unwrap();
+}
