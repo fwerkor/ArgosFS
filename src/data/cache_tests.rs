@@ -1058,18 +1058,22 @@ fn ghost_history_is_bounded() {
 }
 
 #[test]
-fn demanded_read_waits_for_inflight_prefetch_claim() {
+fn demanded_read_does_not_wait_for_inflight_prefetch_claim() {
     let dir = tempdir().unwrap();
     let cache = Arc::new(BlockCache::new(dir.path(), 1024 * 1024, 0));
-    assert!(cache.claim_prefetch("wait:1", 4));
+    assert!(cache.claim_prefetch("read:1", 4));
+    assert!(!cache.claim_prefetch("read:1", 4));
+    let (tx, rx) = std::sync::mpsc::channel();
     let worker_cache = Arc::clone(&cache);
     let worker = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        worker_cache.put_prefetched("wait:1", b"data");
-        worker_cache.finish_prefetch("wait:1");
+        let _ = tx.send(worker_cache.get("read:1", None));
     });
-    assert_eq!(cache.get("wait:1", None).unwrap(), b"data");
+    let before = rx.recv_timeout(std::time::Duration::from_secs(2));
+    cache.put_prefetched("read:1", b"data");
+    cache.finish_prefetch("read:1");
     worker.join().unwrap();
+    assert_eq!(before.unwrap(), None);
+    assert_eq!(cache.get("read:1", None).unwrap(), b"data");
     assert_eq!(cache.stats()["prefetch_hits"], 1);
-    assert!(!cache.claim_prefetch("wait:1", 4));
+    assert!(!cache.claim_prefetch("read:1", 4));
 }
