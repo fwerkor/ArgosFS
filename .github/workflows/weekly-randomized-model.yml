@@ -559,7 +559,7 @@ jobs:
     needs:
       - prepare-matrix
       - weekly-required
-    if: ${{ always() && needs.weekly-required.result != 'success' }}
+    if: ${{ always() && github.ref == 'refs/heads/main' && needs.weekly-required.result != 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - name: Open or update failure issue
