@@ -8,8 +8,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 /// The early-boot mount daemon survives switch_root with its old root.
-/// Only the SMART thread follows PID 1 into the real root, after handoff;
-/// never chroot the multithreaded filesystem daemon itself.
+/// Only a short-lived probe thread follows PID 1 into the real root.
+/// Publication holds the filesystem write lock and can open paths such as
+/// /proc/self/cgroup via available_parallelism(). Resolving those paths on
+/// our own FUSE mount would wait for a request blocked by that same lock.
 struct InitRoot {
     init: File,
     initial: (u64, u64),
@@ -112,8 +114,8 @@ fn targets(state: &Arc<RwLock<State>>) -> Result<Option<Vec<SmartTarget>>> {
 fn run(
     state: Arc<RwLock<State>>,
     interval: Duration,
-    stop: mpsc::Receiver<()>,
-    mut init_root: Option<InitRoot>,
+    mut stop: mpsc::Receiver<()>,
+    init_root: Option<InitRoot>,
 ) {
     let mut next = Instant::now();
     let mut pending = None;
@@ -121,16 +123,6 @@ fn run(
         stop.recv_timeout(Duration::from_secs(1)),
         Err(mpsc::RecvTimeoutError::Timeout)
     ) {
-        if let Some(root) = &init_root {
-            match root.enter() {
-                Ok(true) => init_root = None,
-                Ok(false) => continue,
-                Err(e) => {
-                    eprintln!("argosfs SMART root handoff: {e}");
-                    return;
-                }
-            }
-        }
         if pending.is_some() {
             let Some(mut state) = state.try_write() else {
                 continue;
@@ -163,42 +155,20 @@ fn run(
                 continue;
             }
         };
-        // No state guard while resolving devices or executing smartctl.
-        let cancelled = || !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty));
-        let mut cache = BTreeMap::<PathBuf, (Option<Vec<u8>>, f64)>::new();
-        let mut samples = Vec::new();
-        let mut logged = false;
-        for target in targets {
-            if cancelled() {
+        let result = if let Some(root) = &init_root {
+            let stop = &mut stop;
+            probe_in_root(|| root.enter(), move || probe_targets(targets, stop))
+        } else {
+            Ok(Some(probe_targets(targets, &stop)))
+        };
+        let samples = match result {
+            Ok(Some(samples)) => samples,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("argosfs SMART root handoff: {e}");
                 return;
             }
-            let probe = crate::health::probe_disk_path(&target.path, 0);
-            let Some(device) = probe.backing_device.clone() else {
-                continue;
-            };
-            let (json, collected_at) = cache
-                .entry(device)
-                .or_insert_with(|| {
-                    let json = match crate::health::poll_smart(&probe, cancelled) {
-                        Ok(json) => json,
-                        Err(e) => {
-                            if !logged {
-                                eprintln!("argosfs SMART refresh: {e}");
-                                logged = true;
-                            }
-                            None
-                        }
-                    };
-                    (json, crate::util::now_f64())
-                })
-                .clone();
-            samples.push(SmartSample {
-                target,
-                probe,
-                json,
-                collected_at,
-            });
-        }
+        };
         next = Instant::now() + interval;
         if !samples.is_empty() {
             pending = Some(samples);
@@ -206,10 +176,87 @@ fn run(
     }
 }
 
+// No filesystem state or lock crosses into the new root. The probe exits
+// before the caller attempts to publish the batch.
+fn probe_in_root<T: Send>(
+    enter: impl FnOnce() -> std::io::Result<bool> + Send,
+    probe: impl FnOnce() -> T + Send,
+) -> std::io::Result<Option<T>> {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .name("argosfs-probe".into())
+            .spawn_scoped(scope, move || Ok(enter()?.then(probe)))?
+            .join()
+            .map_err(|_| std::io::Error::other("SMART probe panicked"))?
+    })
+}
+
+fn probe_targets(targets: Vec<SmartTarget>, stop: &mpsc::Receiver<()>) -> Vec<SmartSample> {
+    let cancelled = || !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty));
+    let mut cache = BTreeMap::<PathBuf, (Option<Vec<u8>>, f64)>::new();
+    let mut samples = Vec::new();
+    let mut logged = false;
+    for target in targets {
+        if cancelled() {
+            return Vec::new();
+        }
+        let probe = crate::health::probe_disk_path(&target.path, 0);
+        let Some(device) = probe.backing_device.clone() else {
+            continue;
+        };
+        let (json, collected_at) = cache
+            .entry(device)
+            .or_insert_with(|| {
+                let json = match crate::health::poll_smart(&probe, cancelled) {
+                    Ok(json) => json,
+                    Err(e) => {
+                        if !logged {
+                            eprintln!("argosfs SMART refresh: {e}");
+                            logged = true;
+                        }
+                        None
+                    }
+                };
+                (json, crate::util::now_f64())
+            })
+            .clone();
+        samples.push(SmartSample {
+            target,
+            probe,
+            json,
+            collected_at,
+        });
+    }
+    samples
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{BackendKind, DiskClass, DiskProbe, StorageTier};
+
+    #[test]
+    fn root_handoff_is_confined_to_the_probe_thread() {
+        let publisher = thread::current().id();
+        let mut entered = None;
+        let entered_ref = &mut entered;
+        let probed = probe_in_root(
+            move || {
+                *entered_ref = Some(thread::current().id());
+                Ok(true)
+            },
+            || thread::current().id(),
+        )
+        .unwrap();
+        assert_ne!(entered, Some(publisher));
+        assert_eq!(probed, entered);
+        assert!(
+            probe_in_root(|| Ok(false), || panic!("probe before switch_root"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn smart_samples_persist_and_skip_replaced_or_stale_members() {
         let dir = tempfile::tempdir().unwrap();
