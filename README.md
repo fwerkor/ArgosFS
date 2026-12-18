@@ -317,3 +317,10 @@ For reproducible defects and feature requests, open a
 The [support guide](SUPPORT.md) explains what diagnostics to include.
 Report suspected vulnerabilities **privately** according to
 [SECURITY.md](SECURITY.md).
+
+## Sponsors
+
+If you find ArgosFS useful and would like to support its continued development,
+you can [sponsor the project](SPONSORS.md).
+
+We sincerely thank everyone who supports ArgosFS.
