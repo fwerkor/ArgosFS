@@ -316,10 +316,11 @@ where
         &mut self,
         disk: &str,
         total: u64,
+        largest_ranges: bool,
     ) -> Result<Vec<(u64, u64)>> {
         let region = self.region(disk)?;
         self.with_store(|store, cache| {
-            metaslab::allocate_fixed_chunks(store, cache, &region, total)
+            metaslab::allocate_fixed_chunks(store, cache, &region, total, largest_ranges)
         })
     }
 

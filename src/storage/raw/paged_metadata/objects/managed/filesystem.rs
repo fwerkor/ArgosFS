@@ -3082,7 +3082,6 @@ impl ManagedFilesystem {
             .min(node.size);
         let mut start = offset / self.block_size * self.block_size;
         let mut batch = Vec::new();
-        let mut claimed = Vec::new();
         while start < end {
             if let Some(db) = self.inner.graph.lookup(
                 view,
@@ -3092,12 +3091,7 @@ impl ManagedFilesystem {
                 },
             )? {
                 if db.external_layout.is_none() && db.key_epoch().is_none() {
-                    let key = format!("object:{}:{}", db.object, db.digest_string());
-                    let needed = cache.claim_prefetch(&key, db.ptr.logical_size as usize);
-                    if needed {
-                        claimed.push(key);
-                    }
-                    batch.push((db, needed));
+                    batch.push(db);
                 }
             }
             start = start
@@ -3107,9 +3101,18 @@ impl ManagedFilesystem {
         if batch.is_empty() {
             return Ok(());
         }
+        // Resolve all metadata first: a lookup failure must leave no claims.
+        let mut claimed = Vec::new();
         let refs = batch
             .iter()
-            .map(|(db, needed)| (db, *needed))
+            .map(|db| {
+                let key = format!("object:{}:{}", db.object, db.digest_string());
+                let needed = cache.claim_prefetch(&key, db.ptr.logical_size as usize);
+                if needed {
+                    claimed.push(key);
+                }
+                (db, needed)
+            })
             .collect::<Vec<_>>();
         let result = self.inner.prefetch_data_blocks(&refs);
         for key in claimed {

@@ -1495,8 +1495,10 @@ impl BlockTree {
         // If a FREE leaf boundary or compression boundary prevents exact-fit
         // convergence by pass 3, passes 4..10 switch to fixed-slab mode:
         // allocate one constant `slab_bytes` per device so `space_changes` is
-        // bit-for-bit invariant across retries. Each chunk's last resident
-        // owns its tail; only a contiguous final tail can go to the root.
+        // bit-for-bit invariant within a placement strategy. If the first
+        // fixed-slab attempt fails, prefer long ranges across metaslabs.
+        // Each chunk's last resident owns its tail; only a contiguous final
+        // tail can go to the root.
         let mut known_killed: BTreeMap<u64, BlockPtr> = BTreeMap::new();
         let mut reserved_lens: Vec<u64> = Vec::new();
         let mut fixed_slab: Option<u64> = None;
@@ -1523,8 +1525,10 @@ impl BlockTree {
             let (reserved_extents, slab_alloc) = if let Some(slab_total) = fixed_slab {
                 let mut per_disk_chunks = Vec::with_capacity(write_layout.devices.len());
                 for disk in &write_layout.devices {
-                    per_disk_chunks
-                        .push((disk.clone(), space.allocate_fixed_chunks(disk, slab_total)?));
+                    per_disk_chunks.push((
+                        disk.clone(),
+                        space.allocate_fixed_chunks(disk, slab_total, pass > 4)?,
+                    ));
                 }
                 (
                     None,
@@ -2524,8 +2528,10 @@ impl BlockTree {
             let (reserved_extents, slab_alloc) = if let Some(slab_total) = fixed_slab {
                 let mut per_disk_chunks = Vec::with_capacity(new_layout.devices.len());
                 for disk in &new_layout.devices {
-                    per_disk_chunks
-                        .push((disk.clone(), space.allocate_fixed_chunks(disk, slab_total)?));
+                    per_disk_chunks.push((
+                        disk.clone(),
+                        space.allocate_fixed_chunks(disk, slab_total, pass > 4)?,
+                    ));
                 }
                 (
                     None,

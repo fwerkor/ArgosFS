@@ -922,6 +922,7 @@ pub(crate) fn allocate_fixed_chunks<S: SpaceStore + ?Sized>(
     cache: &mut MetaslabCache,
     region: &DataRegion,
     total: u64,
+    largest_ranges: bool,
 ) -> Result<Vec<(u64, u64)>> {
     if total == 0 {
         return Ok(Vec::new());
@@ -930,6 +931,9 @@ pub(crate) fn allocate_fixed_chunks<S: SpaceStore + ?Sized>(
     let geometry = load_geometry(store, &region.disk_id)?;
     validate_geometry(region, &geometry)?;
     let mut usage = load_usage(store, &region.disk_id)?;
+    if largest_ranges {
+        return allocate_largest_fixed_chunks(store, cache, region, &geometry, usage, total);
+    }
     let mut remaining = total;
     let mut chunks = Vec::new();
     let mut meta_cursor = geometry.metaslabs.len();
@@ -996,6 +1000,65 @@ pub(crate) fn allocate_fixed_chunks<S: SpaceStore + ?Sized>(
     }
     crate::storage::raw::paged_metadata::block_tree::alloc::order_slab_chunks(&mut chunks);
     Ok(chunks)
+}
+
+// A retry can escape a fragmented high end by preferring large chunks across
+// metaslabs, while retaining a high-offset tie-break for comparable ranges.
+fn allocate_largest_fixed_chunks<S: SpaceStore + ?Sized>(
+    store: &mut S,
+    cache: &mut MetaslabCache,
+    region: &DataRegion,
+    geometry: &MetaslabGeometry,
+    mut usage: DataUsage,
+    total: u64,
+) -> Result<Vec<(u64, u64)>> {
+    if usage.free < total {
+        return Err(ArgosError::DiskFull {
+            disk_id: region.disk_id.clone(),
+            required: total,
+            available: usage.free,
+        });
+    }
+    let mut ranges = Vec::new();
+    let mut full_bytes = 0u64;
+    for (index, &bounds) in geometry.metaslabs.iter().enumerate().rev() {
+        let index = index as u16;
+        let key = (region.disk_id.clone(), index);
+        cache.ensure_loaded(store, &region.disk_id, index, bounds, region.block_size)?;
+        let meta = cache.metas.get(&key).expect("loaded metaslab");
+        for (&off, &len) in &meta.state {
+            ranges.push((len, off, index));
+            if len == geometry.metaslab_size {
+                full_bytes = full_bytes.saturating_add(len);
+            }
+        }
+        // Full-sized ranges cannot be beaten by an earlier metaslab; equal
+        // lengths also prefer the higher offsets we have already visited.
+        if full_bytes >= total {
+            break;
+        }
+    }
+    ranges.sort_unstable_by(|a, b| b.cmp(a));
+    let mut remaining = total;
+    let mut chunks = Vec::new();
+    for (range_len, range_off, index) in ranges {
+        let take = range_len.min(remaining);
+        let alloc_off = range_off + range_len - take;
+        let key = (region.disk_id.clone(), index);
+        let meta = cache.metas.get_mut(&key).expect("loaded metaslab");
+        take_free_range(&mut meta.state, range_off, range_len, alloc_off, take)?;
+        cache.record_alloc(&key, alloc_off, take)?;
+        chunks.push((alloc_off, take));
+        remaining -= take;
+        if remaining == 0 {
+            store_usage(store, region, &mut usage, total, false)?;
+            super::alloc::order_slab_chunks(&mut chunks);
+            return Ok(chunks);
+        }
+    }
+    Err(corrupt(
+        "managed free counter disagrees with metaslab ranges",
+    ))
 }
 
 fn meta_off_advance(cursor: &mut usize) {
@@ -1418,7 +1481,7 @@ mod tests {
         )
         .unwrap();
         let mut cache = MetaslabCache::default();
-        let chunks = allocate_fixed_chunks(&mut store, &mut cache, &region, 45_056).unwrap();
+        let chunks = allocate_fixed_chunks(&mut store, &mut cache, &region, 45_056, false).unwrap();
         assert_eq!(chunks.len(), 10);
         assert_eq!(
             chunks.iter().map(|(_, len)| *len).collect::<Vec<_>>(),
@@ -1428,6 +1491,67 @@ mod tests {
         assert_eq!(
             cache.metas[&("disk-0000".to_string(), 0)].free_bytes(),
             4 * 4096
+        );
+    }
+
+    #[test]
+    fn fixed_chunks_retry_prefers_contiguous_space_across_metaslabs() {
+        let region = DataRegion {
+            disk_id: "disk-0000".into(),
+            start: 4096,
+            end: 4096 + 512 * 1024,
+            block_size: 4096,
+            additional: Vec::new(),
+        };
+        let mut store = Mem::default();
+        add_region(&mut store, &region).unwrap();
+        let geometry = load_geometry(&store, &region.disk_id).unwrap();
+        assert_eq!(geometry.metaslabs.len(), 2);
+        let low = geometry.metaslabs[0];
+        let high = geometry.metaslabs[1];
+        let ranges = (0..16)
+            .map(|i| FreeRange {
+                offset: high.offset + i * 8192,
+                length: 4096,
+            })
+            .collect::<Vec<_>>();
+        let free_bytes = ranges.iter().map(|r| r.length).sum::<u64>();
+        put_record(
+            &mut store,
+            header_key(&region.disk_id, 1).unwrap(),
+            &MetaslabHeader {
+                snapshot_seq: 1,
+                latest_seq: 1,
+                live_ranges: ranges.len() as u32,
+                free_bytes,
+                ..MetaslabHeader::default()
+            },
+        )
+        .unwrap();
+        put_record(
+            &mut store,
+            snapshot_key(&region.disk_id, 1, 1).unwrap(),
+            &SpaceMapSnapshot { ranges },
+        )
+        .unwrap();
+        let initial_free = low.length + free_bytes;
+        let mut usage = load_usage(&store, &region.disk_id).unwrap();
+        usage.free = initial_free;
+        put_record(&mut store, usage_key(&region.disk_id).unwrap(), &usage).unwrap();
+
+        let mut cache = MetaslabCache::default();
+        let total = 96 * 1024;
+        let chunks = allocate_fixed_chunks(&mut store, &mut cache, &region, total, true).unwrap();
+        assert_eq!(chunks, vec![(low.offset + low.length - total, total)]);
+        assert_eq!(
+            load_usage(&store, &region.disk_id).unwrap().free,
+            initial_free - total
+        );
+        cache.flush(&mut store).unwrap();
+        release_span(&mut store, &mut cache, &region, chunks[0].0, total).unwrap();
+        assert_eq!(
+            load_usage(&store, &region.disk_id).unwrap().free,
+            initial_free
         );
     }
 
