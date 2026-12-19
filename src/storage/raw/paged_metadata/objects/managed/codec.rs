@@ -990,25 +990,31 @@ impl ManagedObjectGraph {
             let digest = db.digest_string();
             let key = format!("object:{}:{digest}", db.object);
             if prefetch {
-                cache.put_prefetched(&key, data);
+                cache.put_prefetched_verified(&key, data, &digest);
             } else {
-                let _ = cache.put(&key, data);
+                let _ = cache.put_verified(&key, data, &digest);
             }
         }
     }
 
     /// Materialize several blocks, coalescing their data-shard reads by
-    /// member. Cached blocks are returned from the cache; in a large mostly
-    /// uncached window their extents may be read through as span spacers so
-    /// cached blocks do not split a contiguous physical run into small I/Os.
-    pub(super) fn materialize_blocks(&self, blocks: &[&DataBlock]) -> Result<Vec<Vec<u8>>> {
+    /// member. A block marked `needed` is returned decoded; a block marked
+    /// `false` is only an already-satisfied spacer so a cached block in a
+    /// large window does not split a contiguous physical run into small I/Os.
+    pub(super) fn materialize_blocks_marked(
+        &self,
+        blocks: &[(&DataBlock, bool)],
+    ) -> Result<Vec<Option<Vec<u8>>>> {
         if blocks.is_empty() {
             return Ok(Vec::new());
         }
         let active_epoch = self.active_key_epoch()?;
         let mut results: Vec<Option<Vec<u8>>> = (0..blocks.len()).map(|_| None).collect();
         let mut pending = Vec::new();
-        for (index, &db) in blocks.iter().enumerate() {
+        for (index, &(db, needed)) in blocks.iter().enumerate() {
+            if !needed {
+                continue;
+            }
             if db.external_layout.is_some() {
                 return Err(ArgosError::IncompatibleFormat(
                     "unknown managed object encoding".into(),
@@ -1039,12 +1045,12 @@ impl ManagedObjectGraph {
                 let batch = blocks
                     .iter()
                     .enumerate()
-                    .map(|(index, &db)| (db, results[index].is_none()))
+                    .map(|(index, &(db, needed))| (db, needed && results[index].is_none()))
                     .collect::<Vec<_>>();
                 let rows = self.read_data_shards_batch(&batch)?;
                 for (index, (row, &(db, needed))) in rows.into_iter().zip(batch.iter()).enumerate()
                 {
-                    if !needed {
+                    if !needed || results[index].is_some() {
                         continue;
                     }
                     let k = usize::from(db.ptr.k);
@@ -1059,11 +1065,11 @@ impl ManagedObjectGraph {
             } else {
                 let pending_blocks = pending
                     .iter()
-                    .map(|&index| (blocks[index], true))
+                    .map(|&index| (blocks[index].0, true))
                     .collect::<Vec<_>>();
                 let rows = self.read_data_shards_batch(&pending_blocks)?;
                 for (row, &block_index) in rows.into_iter().zip(&pending) {
-                    let db = blocks[block_index];
+                    let db = blocks[block_index].0;
                     let k = usize::from(db.ptr.k);
                     let data = if row[..k].iter().all(Option::is_some) {
                         self.decode_materialized_block(db, row)?
@@ -1075,10 +1081,7 @@ impl ManagedObjectGraph {
                 }
             }
         }
-        Ok(results
-            .into_iter()
-            .map(|value| value.expect("every requested block materialized"))
-            .collect())
+        Ok(results)
     }
 
     /// Prefetch several blocks in one per-member pass into the volatile

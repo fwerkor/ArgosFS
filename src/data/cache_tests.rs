@@ -1058,6 +1058,23 @@ fn ghost_history_is_bounded() {
 }
 
 #[test]
+fn verified_cache_admission_keeps_digest_bound_bytes() {
+    let dir = tempdir().unwrap();
+    let cache = BlockCache::new(dir.path(), 1024 * 1024, 0);
+    let data = vec![0x5a; 4096];
+    let digest = crate::util::digest_hex(&data);
+    cache.put_verified("verified:1", &data, &digest).unwrap();
+    assert_eq!(cache.get("verified:1", Some(&digest)).unwrap(), data);
+    // A caller asking for a different digest must not get these bytes.
+    let wrong = "0".repeat(64);
+    assert!(cache.get("verified:1", Some(&wrong)).is_none());
+
+    cache.put_prefetched_verified("verified:2", &data, &digest);
+    assert_eq!(cache.get("verified:2", Some(&digest)).unwrap(), data);
+    assert_eq!(cache.stats()["prefetch_hits"], 1);
+}
+
+#[test]
 fn demanded_read_does_not_wait_for_inflight_prefetch_claim() {
     let dir = tempdir().unwrap();
     let cache = Arc::new(BlockCache::new(dir.path(), 1024 * 1024, 0));

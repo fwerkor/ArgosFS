@@ -19,6 +19,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     ops::Bound,
+    sync::Arc,
 };
 
 pub(crate) mod audit;
@@ -635,11 +636,24 @@ struct NodeLedger<P> {
     refs: u64,
 }
 
-fn cached_block_body(tree: &TypedMetadata, id: u64) -> Result<(NodeRef, Node)> {
-    tree.cached_verified(id_key(NODE, id), |bytes| {
+fn cached_block_body_shared(tree: &TypedMetadata, id: u64) -> Result<Arc<(NodeRef, Node)>> {
+    tree.cached_verified_shared(id_key(NODE, id), |bytes| {
         let node: Node = decode_record(bytes)?;
         Ok((node.body.descriptor(id)?, node))
     })
+}
+fn cached_block_body(tree: &TypedMetadata, id: u64) -> Result<(NodeRef, Node)> {
+    let shared = cached_block_body_shared(tree, id)?;
+    Ok((shared.0, shared.1.clone()))
+}
+fn verified_node_shared(tree: &TypedMetadata, ptr: NodeRef) -> Result<Arc<(NodeRef, Node)>> {
+    let node = cached_block_body_shared(tree, ptr.id)?;
+    let ledger: NodeLedger<NodeRef> =
+        tree.cached_verified(id_key(NODE_REF, ptr.id), decode_record)?;
+    if ledger.pointer != ptr || ledger.refs == 0 || node.0 != ptr {
+        return Err(corrupt("logical block node identity mismatch"));
+    }
+    Ok(node)
 }
 fn verified_node(tree: &TypedMetadata, ptr: NodeRef) -> Result<Node> {
     let (actual, mut node) = cached_block_body(tree, ptr.id)?;
@@ -882,8 +896,10 @@ impl ObjectGraph {
     /// Look up the inline `DataBlock` (carrying `BlockPtr`) for `(view, key)`.
     /// Single tree lookup — no secondary `OBJECT` or `OBJECT_REF` fetch.
     pub fn lookup(&self, view: &str, key: BlockKey) -> Result<Option<DataBlock>> {
-        if let Some(block) = self.tree.pending_mappings.get(&(view.to_owned(), key)) {
-            return Ok(Some(block.clone()));
+        if !self.tree.pending_mappings.is_empty() {
+            if let Some(block) = self.tree.pending_mappings.get(&(view.to_owned(), key)) {
+                return Ok(Some(block.clone()));
+            }
         }
         let view: View = self
             .tree
@@ -906,8 +922,8 @@ impl ObjectGraph {
             }
         }
         while let Some(ptr) = next {
-            let node = verified_node(&self.tree, ptr)?;
-            match node.body {
+            let node = verified_node_shared(&self.tree, ptr)?;
+            match &node.1.body {
                 NodeBody::Leaf(items) => {
                     if cache {
                         *self.block_hint.lock() = Some((self.tree.visible_revision(), root, ptr));

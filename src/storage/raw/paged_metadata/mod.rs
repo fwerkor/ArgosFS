@@ -147,7 +147,7 @@ pub(crate) struct ReplicaHealth {
     pub last_member_errors: BTreeMap<String, String>,
 }
 
-type DecodedValue = (usize, Box<dyn std::any::Any + Send + Sync>);
+type DecodedValue = (usize, Arc<dyn std::any::Any + Send + Sync>);
 struct DecodedCache<K> {
     entries: BTreeMap<K, DecodedValue>,
     bytes: usize,
@@ -175,22 +175,29 @@ impl<K: Ord> DecodedCache<K> {
     }
 
     fn remember<T: Clone + Send + Sync + 'static>(&mut self, key: K, bytes: &[u8], value: T) {
+        self.remember_arc(key, bytes, Arc::new(value));
+    }
+
+    fn remember_arc<T: Send + Sync + 'static>(&mut self, key: K, bytes: &[u8], value: Arc<T>) {
         let expanded = bytes
             .get(8..12)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
             .unwrap_or(bytes.len());
         let charge = expanded.saturating_mul(4).saturating_add(256);
-        self.insert(key, (charge, Box::new(value)));
+        self.insert(key, (charge, value));
     }
 
     fn get<T: Clone + Send + Sync + 'static>(&self, key: &K) -> Result<Option<T>> {
+        Ok(self.get_shared::<T>(key)?.map(|value| (*value).clone()))
+    }
+
+    fn get_shared<T: Clone + Send + Sync + 'static>(&self, key: &K) -> Result<Option<Arc<T>>> {
         self.entries
             .get(key)
             .map(|(_, entry)| {
-                entry
-                    .downcast_ref::<T>()
-                    .cloned()
-                    .ok_or_else(|| wire::corrupt("decoded metadata cache type mismatch"))
+                Arc::clone(entry)
+                    .downcast::<T>()
+                    .map_err(|_| wire::corrupt("decoded metadata cache type mismatch"))
             })
             .transpose()
     }
@@ -1418,7 +1425,16 @@ impl MetadataTree {
         key: TypedKey,
         decode: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
-        self.cached_record(key, decode)?
+        let value = self.cached_verified_shared(key, decode)?;
+        Ok((*value).clone())
+    }
+
+    pub(super) fn cached_verified_shared<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: TypedKey,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Arc<T>> {
+        self.cached_record_shared(key, decode)?
             .ok_or_else(|| wire::corrupt("missing decoded metadata record"))
     }
 
@@ -1427,19 +1443,29 @@ impl MetadataTree {
         key: TypedKey,
         decode: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<Option<T>> {
+        Ok(self
+            .cached_record_shared(key, decode)?
+            .map(|value| (*value).clone()))
+    }
+
+    pub(super) fn cached_record_shared<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: TypedKey,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<Arc<T>>> {
         if self.runtime_cache && !self.fenced {
-            if let Some(value) = self.decoded_cache.lock().get(&key)? {
+            if let Some(value) = self.decoded_cache.lock().get_shared(&key)? {
                 return Ok(Some(value));
             }
         }
         let Some(bytes) = self.get(key.clone())? else {
             return Ok(None);
         };
-        let value = decode(&bytes)?;
+        let value = Arc::new(decode(&bytes)?);
         if self.runtime_cache && !self.fenced {
             self.decoded_cache
                 .lock()
-                .remember(key, &bytes, value.clone());
+                .remember_arc(key, &bytes, Arc::clone(&value));
         }
         Ok(Some(value))
     }
