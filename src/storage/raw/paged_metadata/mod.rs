@@ -1526,6 +1526,12 @@ impl MetadataTree {
                 "paged metadata reader must reopen".into(),
             ));
         }
+        if window_empty(window) {
+            return Ok(ScanPage {
+                records: Vec::new(),
+                more: false,
+            });
+        }
         let Some(sync) = &self.syncing else {
             return self.block_tree.scan(window);
         };
@@ -1705,25 +1711,8 @@ impl MetadataTree {
 
     pub fn scan(&self, window: &ScanWindow<TypedKey>) -> Result<ScanPage<TypedKey>> {
         window.validate()?;
-        if self.pending.is_empty() || self.fenced {
+        if self.pending.is_empty() || self.fenced || window_empty(window) {
             return self.scan_durable(window);
-        }
-        match (&window.start, &window.end) {
-            (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b))
-                if a > b =>
-            {
-                return Ok(ScanPage {
-                    records: Vec::new(),
-                    more: false,
-                })
-            }
-            (Bound::Excluded(a), Bound::Excluded(b)) if a == b => {
-                return Ok(ScanPage {
-                    records: Vec::new(),
-                    more: false,
-                })
-            }
-            _ => {}
         }
         let descending = window.order == ScanOrder::Descending;
         let mut overlay = self
