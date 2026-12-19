@@ -2956,6 +2956,28 @@ impl ManagedFilesystem {
         true
     }
 
+    /// Copy a demanded plaintext block subrange directly from the decoded
+    /// block cache (L1, promoted prefetch or L2). This avoids cloning the
+    /// whole 64 KiB block into a temporary Vec on every cache hit.
+    fn copy_cached_range(&self, db: &DataBlock, within: usize, dst: &mut [u8]) -> bool {
+        if db.key_epoch().is_some() || dst.is_empty() {
+            return false;
+        }
+        let Some(cache) = &self.inner.block_cache else {
+            return false;
+        };
+        let expected = db.ptr.logical_size as usize;
+        let Some(end) = within.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > expected {
+            return false;
+        }
+        let digest = db.digest_string();
+        let key = format!("object:{}:{digest}", db.object);
+        cache.copy_range(&key, Some(&digest), expected, within, dst)
+    }
+
     fn has_prefetched(&self, view: &str, ino: u64, block_start: u64, db: &DataBlock) -> bool {
         let state = self.read_ahead.lock();
         state
@@ -3162,7 +3184,7 @@ impl ManagedFilesystem {
         let plaintext = self.inner.active_key_epoch()?.is_none();
         let cache_read_ahead = speculative && plaintext && self.inner.block_cache.is_some();
         let mut output = vec![0; count];
-        let mut requested_blocks: Vec<(u64, DataBlock, usize, usize, usize)> = Vec::new();
+        let mut requested_blocks: Vec<(u64, DataBlock, usize, usize, usize, bool)> = Vec::new();
         let mut block_start = offset / self.block_size * self.block_size;
         while block_start < end {
             if let Some(db) = self.inner.graph.lookup(
@@ -3187,17 +3209,22 @@ impl ManagedFilesystem {
                     .min(count.saturating_sub(out_pos));
                 let copied = plaintext
                     && amount > 0
-                    && self.copy_prefetched_range(
+                    && (self.copy_prefetched_range(
                         view,
                         ino,
                         block_start,
                         &db,
                         within,
                         &mut output[out_pos..out_pos + amount],
-                    );
-                if !copied {
-                    requested_blocks.push((block_start, db, within, out_pos, amount));
-                }
+                    ) || self.copy_cached_range(
+                        &db,
+                        within,
+                        &mut output[out_pos..out_pos + amount],
+                    ));
+                // Keep already-copied blocks in the list as spacers so a
+                // large request can still coalesce contiguous shard runs
+                // across them instead of splitting the physical I/O.
+                requested_blocks.push((block_start, db, within, out_pos, amount, !copied));
             }
             block_start = block_start
                 .checked_add(self.block_size)
@@ -3227,24 +3254,28 @@ impl ManagedFilesystem {
                 }
             }
         }
-        if !requested_blocks.is_empty() || !prefetch_blocks.is_empty() {
+        if requested_blocks.iter().any(|entry| entry.5) || !prefetch_blocks.is_empty() {
             let requested_count = requested_blocks.len();
             let combined = {
                 let mut refs = Vec::with_capacity(requested_count + prefetch_blocks.len());
-                refs.extend(requested_blocks.iter().map(|(_, db, _, _, _)| db));
-                refs.extend(prefetch_blocks.iter().map(|(_, db)| db));
-                self.inner.materialize_blocks(&refs)
+                refs.extend(
+                    requested_blocks
+                        .iter()
+                        .map(|(_, db, _, _, _, needed)| (db, *needed)),
+                );
+                refs.extend(prefetch_blocks.iter().map(|(_, db)| (db, true)));
+                self.inner.materialize_blocks_marked(&refs)
             };
-            let mut requested_decoded = Vec::new();
-            let mut prefetched_decoded = Vec::new();
+            let mut requested_decoded: Vec<Option<Vec<u8>>> = Vec::new();
+            let mut prefetched_decoded: Vec<Vec<u8>> = Vec::new();
             match combined {
                 Ok(decoded) => {
                     let mut decoded = decoded.into_iter();
                     requested_decoded.extend(decoded.by_ref().take(requested_count));
-                    prefetched_decoded.extend(decoded);
+                    prefetched_decoded.extend(decoded.flatten());
                 }
                 Err(error) => {
-                    if requested_blocks.is_empty() {
+                    if !requested_blocks.iter().any(|entry| entry.5) {
                         // A readahead failure must not fail a read whose
                         // requested blocks were already satisfied elsewhere.
                     } else if prefetch_blocks.is_empty() {
@@ -3252,15 +3283,16 @@ impl ManagedFilesystem {
                     } else {
                         let refs = requested_blocks
                             .iter()
-                            .map(|(_, db, _, _, _)| db)
+                            .map(|(_, db, _, _, _, needed)| (db, *needed))
                             .collect::<Vec<_>>();
-                        requested_decoded = self.inner.materialize_blocks(&refs)?;
+                        requested_decoded = self.inner.materialize_blocks_marked(&refs)?;
                     }
                 }
             }
-            let mut requested_decoded = requested_decoded.into_iter();
-            for (_, _, within, out_pos, amount) in requested_blocks {
-                if let Some(data) = requested_decoded.next() {
+            for ((_, _, within, out_pos, amount, _), data) in
+                requested_blocks.into_iter().zip(requested_decoded)
+            {
+                if let Some(data) = data {
                     if within < data.len() && amount > 0 {
                         let n = amount.min(data.len() - within);
                         output[out_pos..out_pos + n].copy_from_slice(&data[within..within + n]);

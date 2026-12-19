@@ -123,6 +123,24 @@ impl MemoryItem {
         }
     }
 
+    /// Admit bytes whose canonical content digest was already verified by the
+    /// decoder. This avoids hashing every decoded block a second time on the
+    /// read hot path; the cache key/hit check still validates the digest.
+    fn from_verified(data: Arc<[u8]>, last_used: u64, l1_score: u64, digest: &str) -> Self {
+        let (blake3, legacy_sha256) = match digest.strip_prefix("sha256:") {
+            Some(hex) => (String::new(), Some(hex.to_owned())),
+            None => (digest.to_owned(), None),
+        };
+        Self {
+            data,
+            blake3,
+            legacy_sha256,
+            last_used,
+            l1_score,
+            reused: false,
+        }
+    }
+
     fn matches(&mut self, expected: Option<&str>) -> bool {
         let Some(expected) = expected else {
             return true;
@@ -758,7 +776,16 @@ impl BlockCache {
         inner.prefetch_inflight.remove(key);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn put_prefetched(&self, key: &str, data: &[u8]) {
+        self.put_prefetched_inner(key, data, None);
+    }
+
+    pub(crate) fn put_prefetched_verified(&self, key: &str, data: &[u8], digest: &str) {
+        self.put_prefetched_inner(key, data, Some(digest));
+    }
+
+    fn put_prefetched_inner(&self, key: &str, data: &[u8], digest: Option<&str>) {
         let limit = self.prefetch_limit();
         if data.is_empty() || data.len() > limit {
             return;
@@ -768,7 +795,11 @@ impl BlockCache {
         } else {
             0
         };
-        let mut item = MemoryItem::new(Arc::from(data), 0, score);
+        let arc: Arc<[u8]> = Arc::from(data);
+        let mut item = match digest {
+            Some(digest) => MemoryItem::from_verified(arc, 0, score, digest),
+            None => MemoryItem::new(arc, 0, score),
+        };
         let mut inner = self.inner.lock();
         if inner.items.contains_key(key) || inner.prefetched.contains_key(key) {
             return;
@@ -790,6 +821,14 @@ impl BlockCache {
     }
 
     pub fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.put_inner(key, data, None)
+    }
+
+    pub(crate) fn put_verified(&self, key: &str, data: &[u8], digest: &str) -> Result<()> {
+        self.put_inner(key, data, Some(digest))
+    }
+
+    fn put_inner(&self, key: &str, data: &[u8], digest: Option<&str>) -> Result<()> {
         if self.memory_limit == 0 && self.l2_limit == 0 {
             return Ok(());
         }
@@ -814,7 +853,10 @@ impl BlockCache {
         } else {
             true
         };
-        let admission = want_l1.then(|| MemoryItem::new(Arc::clone(&data), 0, l1_score));
+        let admission = want_l1.then(|| match digest {
+            Some(digest) => MemoryItem::from_verified(Arc::clone(&data), 0, l1_score, digest),
+            None => MemoryItem::new(Arc::clone(&data), 0, l1_score),
+        });
         let mut inner = self.inner.lock();
         inner.note_key_mutation(key);
         inner.remove_prefetched(key);

@@ -25,8 +25,10 @@ pub(super) fn read_payload(
     let mut data = vec![0; size];
     // A transient USB/controller error is common enough that retrying the
     // read is cheaper than treating the shard as damaged and rewriting it.
-    for _ in 0..=retries {
-        data.fill(0);
+    for attempt in 0..=retries {
+        if attempt > 0 {
+            data.fill(0);
+        }
         if backend.read_shard_at(disk, offset, &mut data).is_ok() && alg.digest(&data) == digest {
             return Some(data);
         }
@@ -89,8 +91,10 @@ impl BatchJob {
     fn run(self) {
         let mut buffer = vec![0u8; self.length];
         let mut read_ok = false;
-        for _ in 0..=self.retries {
-            buffer.fill(0);
+        for attempt in 0..=self.retries {
+            if attempt > 0 {
+                buffer.fill(0);
+            }
             if self
                 .backend
                 .read_shard_at(&self.disk, self.offset, &mut buffer)

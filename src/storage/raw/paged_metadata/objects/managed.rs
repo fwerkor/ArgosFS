@@ -1225,10 +1225,12 @@ impl ManagedObjectGraph {
             }
             if available {
                 for shard in pending {
-                    by_disk
-                        .entry(ptr.shards[shard.slot].disk_id.clone())
-                        .or_default()
-                        .push(shard);
+                    let disk = ptr.shards[shard.slot].disk_id.as_str();
+                    if let Some(list) = by_disk.get_mut(disk) {
+                        list.push(shard);
+                    } else {
+                        by_disk.insert(disk.to_owned(), vec![shard]);
+                    }
                 }
             }
         }
