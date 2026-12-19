@@ -120,8 +120,8 @@ request synchronously instead.
 Deferred group commit is bounded by two policy values:
 `deferred_commit_interval_ms` (maximum age of pending metadata before the
 background worker starts a certified commit; default 5000) and
-`deferred_commit_max_transactions` (maximum foreground metadata transactions
-staged in one open group before an immediate asynchronous publish; default
+`deferred_commit_max_transactions` (foreground transaction count
+that requests an immediate asynchronous publish; default
 128). They can be set as pool defaults at format time with
 `mkfs --deferred-commit-interval-ms/--deferred-commit-max-transactions`,
 persisted through the managed filesystem API, or overridden per mount/import
@@ -131,11 +131,12 @@ the corresponding `--deferred-commit-*` mount flags, or the
 `ARGOSFS_DEFERRED_COMMIT_MAX_TRANSACTIONS` environment variables. Mount-time
 values override the pool default. Explicit `fsync`/`sync`, control/snapshot
 barriers and clean unmount always ignore the interval and publish immediately;
-pending-size pressure limits also force an asynchronous commit. If a pressure
-or max-transaction threshold is reached while an earlier certified commit is
-still in flight, the newer open TXG stays queued and is published by the
-background worker when the active sync finishes; foreground requests never
-wait for that earlier commit.
+pending-size pressure limits also force an asynchronous commit. If a prior sync is still
+in flight, the open group may reach the transaction threshold without waiting.
+The background worker publishes that group when the prior sync finishes.
+A further edit, or an edit reaching a memory pressure limit, waits for the
+prior sync before admission. The triggering edit joins the open group before
+publication because it may reference unpublished records in that group.
 
 Deferral does not depend on the kernel offering filesystem-wide sync.
 `FUSE_HAS_SYNCFS` is only reported in telemetry: kernels hand it out solely to

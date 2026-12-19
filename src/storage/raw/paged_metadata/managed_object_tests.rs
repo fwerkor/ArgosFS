@@ -5242,3 +5242,49 @@ fn deferred_max_transactions_queues_behind_inflight_sync_without_blocking() {
     fs.sync().unwrap();
     fs.audit().unwrap();
 }
+
+#[test]
+fn deferred_admission_waits_after_queued_group_fills() {
+    use std::time::Duration;
+    let (_dir, backend, arenas) = fixture(1, 4096);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut tree = format_standalone(faults.clone(), POOL, arenas.clone()).unwrap();
+    tree.set_deferred(true).unwrap();
+    tree.set_deferred_commit_policy(crate::types::DeferredCommitPolicy {
+        interval_ms: 100000,
+        max_transactions: 2,
+    })
+    .unwrap();
+    let (entered, release) = faults.gate_root_write("disk-0000");
+    let key = |i: u8| TypedKey::new(2, &[i]).unwrap();
+    let edit = |i| BTreeMap::from([(key(i), Some(vec![i]))]);
+    for i in 0..2 {
+        tree.commit_foreground(edit(i)).unwrap();
+    }
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    for i in 2..4 {
+        tree.commit_foreground(edit(i)).unwrap();
+    }
+    assert_eq!(tree.pending_ops, 2);
+    let (ready, started) = std::sync::mpsc::channel();
+    let (done, received) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let t = &mut tree;
+        s.spawn(move || {
+            ready.send(()).unwrap();
+            t.commit_foreground(edit(4)).unwrap();
+            done.send(()).unwrap();
+        });
+        started.recv().unwrap();
+        let early = received.recv_timeout(Duration::from_millis(100));
+        release.send(()).unwrap();
+        assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    tree.flush_pending().unwrap();
+    drop(tree);
+    let reopened = open_tree(faults, POOL, arenas).unwrap();
+    for i in 0..5 {
+        assert_eq!(reopened.get(key(i)).unwrap(), Some(vec![i]));
+    }
+}

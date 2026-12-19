@@ -699,8 +699,7 @@ impl MetadataTree {
             .saturating_sub(pressure_pages)
             .saturating_mul(128 * 1024)
             .clamp(32 * 1024 * 1024u64, 1024 * 1024 * 1024u64) as usize;
-        let publish = self.pending_ops >= op_limit
-            || self.pending_ops.saturating_add(1) >= self.deferred_commit_max_transactions
+        let pressure = self.pending_ops >= op_limit
             || bytes >= op_limit.saturating_mul(bytes_per_op)
             || records >= record_limit
             || payload_bytes >= payload_limit
@@ -709,7 +708,16 @@ impl MetadataTree {
             || mappings >= record_limit
             || entries >= 8192
             || entry_bytes >= 4 * 1024 * 1024;
-        if !publish {
+        // A second TXG can reach the requested publish threshold without
+        // waiting. Do not let a stalled sync turn it into an unbounded queue.
+        // Retire only the older TXG here: this edit was prepared against the
+        // open workset, including possible unpublished record discards.
+        let queued = self.pending_ops >= self.deferred_commit_max_transactions;
+        if self.syncing.is_some() && (pressure || queued) {
+            self.complete_sync_blocking()?;
+            self.check_writable()?;
+        }
+        if !pressure && self.pending_ops.saturating_add(1) < self.deferred_commit_max_transactions {
             return self.stage_foreground(edit, payloads);
         }
         let undo = self.pending_undo(&edit);
@@ -1227,9 +1235,8 @@ impl MetadataTree {
             ));
         }
         // A foreground burst can reach a pressure/max-transaction threshold
-        // while an earlier certified commit is still in flight. Never wait
-        // for that commit in the foreground request (it may be stalled on a
-        // slow member); keep the new open TXG queued and let background_sync
+        // while an earlier certified commit is still in flight. After the
+        // admission check, keep the new TXG queued and let background_sync
         // start it as soon as the active sync finishes.
         if self.syncing.is_some() {
             if self.has_open_pending() {
