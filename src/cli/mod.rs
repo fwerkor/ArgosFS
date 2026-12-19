@@ -271,7 +271,7 @@ pub fn run() -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &json!({"members":pool.layout.devices,"available":pool.available,"capacity":pool.fs.capacity_usage()?})
+                    &json!({"members":pool.configured_devices().collect::<Vec<_>>(),"available":pool.available,"capacity":pool.fs.capacity_usage()?})
                 )?
             );
         }
@@ -822,7 +822,7 @@ pub fn run() -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({"pool_uuid":pool.pool_uuid,"epoch":pool.metadata_epoch(),"members":pool.layout.devices,"available":pool.available,"degraded":pool.available.len()!=pool.layout.devices.len(),"capacity":pool.fs.capacity_usage()?,"disk_health":pool.member_health()?})
+                        &json!({"pool_uuid":pool.pool_uuid,"epoch":pool.metadata_epoch(),"members":pool.configured_devices().collect::<Vec<_>>(),"available":pool.available,"degraded":!pool.all_members_present(),"capacity":pool.fs.capacity_usage()?,"disk_health":pool.member_health()?})
                     )?
                 );
                 return Ok(());
@@ -850,7 +850,7 @@ pub fn run() -> Result<()> {
                 }
             }
             if remove_orphans {
-                if pool.available.len() != pool.layout.devices.len() {
+                if !pool.all_members_present() {
                     bail!("orphan removal requires all configured members");
                 }
                 loop {
@@ -924,7 +924,7 @@ pub fn run() -> Result<()> {
             };
             if member
                 .as_ref()
-                .is_some_and(|id| !pool.layout.devices.contains(id))
+                .is_some_and(|id| !pool.configured_devices().any(|member| member == id))
             {
                 bail!("unknown member");
             }

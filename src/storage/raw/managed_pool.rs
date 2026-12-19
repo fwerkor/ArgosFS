@@ -705,10 +705,30 @@ impl ManagedPool {
         })
     }
 
+    /// All configured members, including absent slots in every vdev.
+    pub fn configured_devices(&self) -> impl ExactSizeIterator<Item = &String> {
+        self.epoch.members.iter().map(|member| &member.disk_id)
+    }
+
+    pub fn all_members_present(&self) -> bool {
+        self.available.len() == self.epoch.members.len()
+            && self
+                .configured_devices()
+                .all(|id| self.available.contains(id))
+    }
+
+    pub fn has_read_quorum_per_vdev(&self) -> bool {
+        self.vdevs().iter().all(|vdev| {
+            vdev.devices
+                .iter()
+                .filter(|id| self.available.contains(id))
+                .count()
+                >= vdev.k()
+        })
+    }
+
     pub fn member_health(&self) -> Result<Vec<crate::types::HealthDiskReport>> {
-        self.layout
-            .devices
-            .iter()
+        self.configured_devices()
             .map(|id| {
                 let disk = self.observed_disk(id, &self.observation(id)?)?;
                 Ok(crate::health::risk_report(&disk, &disk.path))
@@ -1040,52 +1060,39 @@ impl ManagedPool {
             })
             .collect::<Vec<_>>();
         let available_set: BTreeSet<&String> = available.iter().collect();
-        let mut write_layouts = Vec::new();
-        if epoch.vdevs.len() <= 1 {
-            if let Some(vdev) = epoch.vdevs.first() {
-                let devices: Vec<String> = vdev
-                    .devices
-                    .iter()
-                    .filter(|d| available_set.contains(d))
-                    .cloned()
-                    .collect();
-                if !devices.is_empty() {
-                    let len = devices.len();
-                    let k = vdev.k().min(len).max(1);
-                    let m = len - k;
-                    write_layouts.push(ObjectLayout {
-                        data_shards: k,
-                        parity_shards: m,
-                        devices,
-                        compression,
-                        compression_level,
-                        tier: StorageTier::Warm,
-                    });
-                }
-            }
-        } else {
-            for vdev in &epoch.vdevs {
-                if !vdev.devices.iter().all(|d| available_set.contains(d)) {
-                    continue;
-                }
-                write_layouts.push(ObjectLayout {
-                    data_shards: vdev.k(),
-                    parity_shards: vdev.m(),
-                    devices: vdev.devices.clone(),
-                    compression,
-                    compression_level,
-                    tier: StorageTier::Warm,
-                });
-            }
-        }
-        if write_layouts.is_empty() {
-            return Err(bad("no complete vdev available for metadata writes"));
-        }
-        fs.configure_vdevs(write_layouts)?;
-        let layout = configured_layouts
+        let mut write_layouts: Vec<_> = configured_layouts
+            .iter()
+            .filter(|layout| layout.devices.iter().all(|id| available_set.contains(id)))
+            .cloned()
+            .collect();
+        // Prefer a complete group. Never silently reduce data redundancy.
+        let layout = write_layouts
             .first()
+            .or_else(|| configured_layouts.first())
             .cloned()
             .ok_or_else(|| bad("managed pool has no vdev"))?;
+        if write_layouts.is_empty() {
+            // Keep metadata within the surviving root group, as on a
+            // single-vdev degraded open. Explicit writes still validate the
+            // supplied data layout against the available members.
+            if configured_layouts.len() > 1
+                && configured_layouts.iter().any(|l| {
+                    l.devices
+                        .iter()
+                        .filter(|id| available_set.contains(id))
+                        .count()
+                        < l.data_shards
+                })
+            {
+                return Err(bad("insufficient surviving members in a vdev"));
+            }
+            let mut metadata = layout.clone();
+            metadata.devices.retain(|id| available_set.contains(id));
+            metadata.data_shards = metadata.data_shards.min(metadata.devices.len());
+            metadata.parity_shards = metadata.devices.len() - metadata.data_shards;
+            write_layouts.push(metadata);
+        }
+        fs.configure_vdevs(write_layouts)?;
         Ok(Self {
             fs,
             pool_uuid: first.pool_uuid,

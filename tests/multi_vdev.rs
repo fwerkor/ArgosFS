@@ -165,3 +165,47 @@ fn cli_mkfs_supports_independent_vdev_groups() {
     assert_eq!(pool.vdevs().len(), 2);
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn independent_failures_preserve_reads_and_prefer_complete_groups() {
+    use argosfs::frontend::rootfs::{report_pool, RootMountMode};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 6);
+    let mut pool = ManagedPool::format_vdevs(
+        BackendKind::LoopBlock,
+        &[(paths[..3].to_vec(), 2, 1), (paths[3..].to_vec(), 2, 1)],
+        "multi",
+    )
+    .unwrap();
+    let ino = pool
+        .fs
+        .create("live", 1, b"test", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let bytes = vec![42; 65536 * 12];
+    pool.fs
+        .write_at("live", ino, 0, &bytes, &pool.layout)
+        .unwrap();
+    pool.fs.sync().unwrap();
+    drop(pool);
+    for first in 0..3 {
+        for second in 3..6 {
+            let surviving = paths
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != first && *i != second)
+                .map(|(_, p)| p.clone())
+                .collect::<Vec<_>>();
+            let p = ManagedPool::open(BackendKind::LoopBlock, &surviving, true).unwrap();
+            assert!(report_pool(&p, RootMountMode::DegradedReadOnly, false).ok);
+            assert!(!report_pool(&p, RootMountMode::ReadWrite, false).ok);
+            assert_eq!(p.fs.read_at("live", ino, 0, bytes.len()).unwrap(), bytes);
+        }
+    }
+    let mut p = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+    assert_eq!(p.layout.devices, p.vdevs()[1].devices);
+    p.fs.write_at("live", ino, 0, b"new", &p.layout).unwrap();
+    p.fs.sync().unwrap();
+    drop(p);
+    let p = ManagedPool::open(BackendKind::LoopBlock, &paths[1..], true).unwrap();
+    assert_eq!(p.fs.read_at("live", ino, 0, 3).unwrap(), b"new");
+}

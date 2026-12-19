@@ -18,6 +18,8 @@ pub fn run(
     let mut pause = None;
     if matches!(policy.mode, AutopilotMode::Observe) {
         pause = Some("observe policy");
+    } else if !pool.all_members_present() {
+        pause = Some("incomplete pool");
     } else if !locked.is_empty() {
         pause = Some("payload keys are locked");
     } else if policy.background_io.pause_if_foreground_p99_ms.is_some()
@@ -45,21 +47,20 @@ pub fn run(
         .any(|disk| disk.status != crate::types::DiskStatus::Online);
     // Do not attempt to evacuate another member from an incomplete pool;
     // its replacement must restore the certified voting set first.
-    let failing = if pool.available.len() == pool.layout.devices.len()
-        && (!policy.failure_handling.require_degraded || degraded)
-    {
-        health
-            .iter()
-            .find(|disk| {
-                pool.available.contains(&disk.id)
-                    && (disk.status != crate::types::DiskStatus::Online
-                        || disk.predicted_failure
-                        || disk.risk_score >= policy.failure_handling.risk_threshold)
-            })
-            .map(|disk| disk.id.clone())
-    } else {
-        None
-    };
+    let failing =
+        if pool.all_members_present() && (!policy.failure_handling.require_degraded || degraded) {
+            health
+                .iter()
+                .find(|disk| {
+                    pool.available.contains(&disk.id)
+                        && (disk.status != crate::types::DiskStatus::Online
+                            || disk.predicted_failure
+                            || disk.risk_score >= policy.failure_handling.risk_threshold)
+                })
+                .map(|disk| disk.id.clone())
+        } else {
+            None
+        };
     let budget = match policy.mode {
         AutopilotMode::Observe => 0,
         AutopilotMode::Safe => 1,
