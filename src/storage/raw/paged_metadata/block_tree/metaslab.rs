@@ -23,6 +23,7 @@ const TAG_DELTA: u8 = b'D';
 const TAG_HEADER: u8 = b'H';
 const MIN_METASLAB_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_METASLABS: usize = 256;
+const MAX_GEOMETRY_ENTRIES: usize = MAX_METASLABS * 16;
 const MIN_COMPACT_ENTRIES: u32 = 16;
 
 fn corrupt(message: impl Into<String>) -> ArgosError {
@@ -192,7 +193,7 @@ fn validate_geometry(region: &DataRegion, geom: &MetaslabGeometry) -> Result<()>
         || geom.metaslab_size == 0
         || !geom.metaslab_size.is_multiple_of(region.block_size)
         || geom.metaslabs.is_empty()
-        || geom.metaslabs.len() > MAX_METASLABS * 16
+        || geom.metaslabs.len() > MAX_GEOMETRY_ENTRIES
     {
         return Err(corrupt("invalid managed metaslab geometry"));
     }
@@ -555,33 +556,7 @@ impl MetaslabCache {
                 .checked_add(1)
                 .ok_or_else(|| corrupt("metaslab log sequence exhausted"))?;
             if projected > threshold {
-                if meta.header.snapshot_seq > 0 {
-                    store.remove_raw(snapshot_key(&disk, index, meta.header.snapshot_seq)?);
-                }
-                for seq in (meta.header.snapshot_seq + 1)..=meta.header.latest_seq {
-                    store.remove_raw(delta_key(&disk, index, seq)?);
-                }
-                let ranges = meta
-                    .state
-                    .iter()
-                    .map(|(&offset, &length)| FreeRange { offset, length })
-                    .collect::<Vec<_>>();
-                put_record(
-                    store,
-                    snapshot_key(&disk, index, next_seq)?,
-                    &SpaceMapSnapshot { ranges },
-                )?;
-                let header = MetaslabHeader {
-                    snapshot_seq: next_seq,
-                    latest_seq: next_seq,
-                    delta_count: 0,
-                    log_entries: 0,
-                    live_ranges: live_ranges as u32,
-                    free_bytes: meta.free_bytes(),
-                };
-                put_record(store, header_key(&disk, index)?, &header)?;
-                meta.header = header;
-                meta.had_header = true;
+                write_snapshot(store, &disk, index, meta, next_seq)?;
             } else {
                 put_record(
                     store,
@@ -605,6 +580,43 @@ impl MetaslabCache {
         }
         Ok(())
     }
+}
+
+fn write_snapshot<S: SpaceStore + ?Sized>(
+    store: &mut S,
+    disk: &str,
+    index: u16,
+    meta: &mut Meta,
+    next_seq: u64,
+) -> Result<()> {
+    if meta.header.snapshot_seq > 0 {
+        store.remove_raw(snapshot_key(disk, index, meta.header.snapshot_seq)?);
+    }
+    for seq in (meta.header.snapshot_seq + 1)..=meta.header.latest_seq {
+        store.remove_raw(delta_key(disk, index, seq)?);
+    }
+    let ranges = meta
+        .state
+        .iter()
+        .map(|(&offset, &length)| FreeRange { offset, length })
+        .collect::<Vec<_>>();
+    put_record(
+        store,
+        snapshot_key(disk, index, next_seq)?,
+        &SpaceMapSnapshot { ranges },
+    )?;
+    let header = MetaslabHeader {
+        snapshot_seq: next_seq,
+        latest_seq: next_seq,
+        delta_count: 0,
+        log_entries: 0,
+        live_ranges: meta.state.len() as u32,
+        free_bytes: meta.free_bytes(),
+    };
+    put_record(store, header_key(disk, index)?, &header)?;
+    meta.header = header;
+    meta.had_header = true;
+    Ok(())
 }
 
 fn find_metaslab(geom: &MetaslabGeometry, offset: u64) -> Result<(u16, FreeRange)> {
@@ -718,7 +730,7 @@ pub(crate) fn allocate_extent<S: SpaceStore + ?Sized>(
     }
     // A single allocation larger than one metaslab may span physically
     // contiguous free metaslabs. Keep the space-map operations per metaslab.
-    if length > geometry.metaslab_size {
+    if geometry.metaslabs.iter().any(|m| m.length < length) {
         let order: Vec<usize> = if high {
             (0..count).rev().collect()
         } else {
@@ -1174,40 +1186,58 @@ pub(crate) fn grow_region<S: SpaceStore + ?Sized>(
     let mut geometry = load_geometry(store, &old.disk_id)?;
     validate_geometry(old, &geometry)?;
     let added = new_cap - old_cap;
-    // Compute (new \ old) intervals and slice them into fixed-size metaslabs.
-    let old_spans: Vec<(u64, u64)> = old.spans().collect();
-    let mut added_metaslabs = Vec::new();
-    for (start, end) in new.spans() {
-        let mut segments = vec![(start, end)];
-        for &(os, oe) in &old_spans {
-            let mut next = Vec::new();
-            for (s, e) in segments {
-                if oe <= s || os >= e {
-                    next.push((s, e));
-                    continue;
-                }
-                if s < os {
-                    next.push((s, os.min(e)));
-                }
-                if oe < e {
-                    next.push((oe.max(s), e));
-                }
-            }
-            segments = next;
-        }
-        for (mut s, e) in segments {
-            while s < e {
-                let chunk = geometry.metaslab_size.min(e - s);
-                added_metaslabs.push(FreeRange {
-                    offset: s,
-                    length: chunk,
-                });
-                s += chunk;
-            }
-        }
+    // Physical growth appends a tail. Existing log keys contain slab
+    // indices, so never sort new ranges into the middle of the old ones.
+    let end = new.spans().last().unwrap().1;
+    let start = end - added;
+    if added == 0 || old.grow_extents(&[(start, end)])? != *new {
+        return Err(ArgosError::Invalid("expected aligned tail growth".into()));
     }
-    geometry.metaslabs.extend(added_metaslabs);
-    geometry.metaslabs.sort_by_key(|r| r.offset);
+    let slots = (MAX_GEOMETRY_ENTRIES - geometry.metaslabs.len()).min(MAX_METASLABS);
+    if slots > 0 {
+        let block = geometry.block_size;
+        let size = (added / block).div_ceil(slots as u64) * block;
+        geometry.metaslab_size = geometry.metaslab_size.max(size);
+        let mut cursor = start;
+        while cursor < end {
+            let length = geometry.metaslab_size.min(end - cursor);
+            geometry.metaslabs.push(FreeRange {
+                offset: cursor,
+                length,
+            });
+            cursor += length;
+        }
+    } else {
+        // Repeated resizes can fill the geometry table. Extend its last
+        // entry and checkpoint the old free map plus the newly free tail.
+        let index = (geometry.metaslabs.len() - 1) as u16;
+        let last = &mut geometry.metaslabs[index as usize];
+        if last.offset + last.length != start {
+            return Err(ArgosError::Invalid(
+                "no slot for a disjoint growth extent".into(),
+            ));
+        }
+        let mut cache = MetaslabCache::default();
+        cache.ensure_loaded(store, &old.disk_id, index, *last, old.block_size)?;
+        let mut meta = cache.metas.remove(&(old.disk_id.clone(), index)).unwrap();
+        if meta.had_header {
+            insert_free(
+                &mut meta.state,
+                FreeRange {
+                    offset: start,
+                    length: added,
+                },
+            )?;
+            let seq = meta
+                .header
+                .latest_seq
+                .checked_add(1)
+                .ok_or_else(|| corrupt("metaslab log sequence exhausted"))?;
+            write_snapshot(store, &old.disk_id, index, &mut meta, seq)?;
+        }
+        last.length += added;
+        geometry.metaslab_size = geometry.metaslab_size.max(last.length);
+    }
     validate_geometry(new, &geometry)?;
     put_record(store, geometry_key(&new.disk_id)?, &geometry)?;
     put_record(store, region_key(&new.disk_id)?, new)?;
@@ -1429,6 +1459,48 @@ mod tests {
             .metaslabs
             .iter()
             .all(|r| r.length <= geom.metaslab_size && r.length > 0));
+    }
+
+    #[test]
+    fn repeated_growth_keeps_allocated_tail_when_geometry_fills() {
+        let step = MIN_METASLAB_BYTES * MAX_METASLABS as u64;
+        let mut region = DataRegion {
+            disk_id: "member".into(),
+            start: 4096,
+            end: 4096 + step,
+            block_size: 4096,
+            additional: vec![],
+        };
+        let mut store = Mem::default();
+        add_region(&mut store, &region).unwrap();
+        for _ in 1..MAX_GEOMETRY_ENTRIES / MAX_METASLABS {
+            let next = region
+                .grow_extents(&[(region.end, region.end + step)])
+                .unwrap();
+            grow_region(&mut store, &region, &next).unwrap();
+            region = next;
+        }
+        assert_eq!(
+            load_geometry(&store, "member").unwrap().metaslabs.len(),
+            MAX_GEOMETRY_ENTRIES
+        );
+        let mut cache = MetaslabCache::default();
+        let old = allocate_extent(&mut store, &mut cache, &region, 4096, 1, true, false).unwrap();
+        cache.flush(&mut store).unwrap();
+        assert_eq!(old.offset + 4096, region.end);
+        for _ in 0..2 {
+            let next = region
+                .grow_extents(&[(region.end, region.end + 4096)])
+                .unwrap();
+            grow_region(&mut store, &region, &next).unwrap();
+            region = next;
+        }
+        let mut cache = MetaslabCache::default();
+        let added = allocate_extent(&mut store, &mut cache, &region, 8192, 2, true, false).unwrap();
+        assert_eq!(added.offset, old.offset + 4096);
+        cache.flush(&mut store).unwrap();
+        let usage = load_usage(&store, "member").unwrap();
+        assert_eq!(usage.capacity - usage.free, 12288);
     }
 
     #[test]

@@ -1926,3 +1926,35 @@ fn actual_wide_object_encoding_survives_one_missing_member() {
     assert_eq!(pool.fs.read_at("live", id, 0, data.len()).unwrap(), data);
     pool.fs.audit().unwrap();
 }
+
+#[test]
+fn large_member_growth_preserves_existing_allocations_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = images(&dir, 3);
+    let mut pool = ManagedPool::format(BackendKind::LoopBlock, &paths, 2, 1, "growth").unwrap();
+    let id = pool
+        .fs
+        .create("live", 1, b"file", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    pool.fs
+        .write_at("live", id, 0, b"original", &pool.layout)
+        .unwrap();
+    pool.fs.sync().unwrap();
+    let mib = 1024 * 1024;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&paths[0])
+        .unwrap()
+        .set_len(2048 * mib)
+        .unwrap();
+    assert_eq!(pool.grow_members_mounted().unwrap(), (2048 - 64) * mib);
+    pool.fs
+        .write_at("live", id, 65536, b"new", &pool.layout)
+        .unwrap();
+    pool.fs.sync().unwrap();
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+    assert_eq!(pool.fs.read_at("live", id, 0, 8).unwrap(), b"original");
+    assert_eq!(pool.fs.read_at("live", id, 65536, 3).unwrap(), b"new");
+    pool.fs.audit().unwrap();
+}
