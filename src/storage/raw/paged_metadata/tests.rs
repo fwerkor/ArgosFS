@@ -402,3 +402,39 @@ mod managed_object_tests;
 
 #[path = "conversion_tests.rs"]
 mod conversion_tests;
+
+#[test]
+fn empty_ranges_stay_empty_during_async_publication() {
+    let (_dir, backend, arenas) = fixture(1, 4096);
+    let faults = Arc::new(FaultBackend::new(backend));
+    let mut tree = format_standalone(faults.clone(), POOL, arenas).unwrap();
+    tree.set_deferred(true).unwrap();
+    let (entered, release) = faults.gate_root_write("disk-0000");
+    let key = TypedKey::new(2, b"key").unwrap();
+    tree.commit_foreground(BTreeMap::from([(key.clone(), Some(vec![1]))]))
+        .unwrap();
+    tree.flush_pending_async().unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    for order in [ScanOrder::Ascending, ScanOrder::Descending] {
+        let mut window = ScanWindow {
+            start: Bound::Excluded(key.clone()),
+            end: Bound::Excluded(key.clone()),
+            max_records: 1,
+            max_bytes: 10000,
+            order,
+        };
+        for start in [key.clone(), TypedKey::new(2, b"later").unwrap()] {
+            window.start = Bound::Excluded(start);
+            let page = tree.scan(&window).unwrap();
+            assert!(page.records.is_empty() && !page.more);
+        }
+        window.start = Bound::Included(key.clone());
+        window.end = Bound::Included(key.clone());
+        assert_eq!(
+            tree.scan(&window).unwrap().records,
+            vec![(key.clone(), vec![1])]
+        );
+    }
+    release.send(()).unwrap();
+    tree.flush_pending().unwrap();
+}
