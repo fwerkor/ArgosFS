@@ -186,7 +186,7 @@ fn execute(state: &mut State, request: ControlRequest) -> Result<Value> {
         ControlRequest::EvacuationStep { budget } => json!(pool.fs.evacuation_step(budget)?),
         ControlRequest::CancelEvacuation => {
             pool.fs.cancel_evacuation()?;
-            if pool.available.len() == pool.layout.devices.len() {
+            if pool.all_members_present() {
                 state.layout = pool.layout.clone();
             }
             json!({"cancelled":true})

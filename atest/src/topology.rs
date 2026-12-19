@@ -165,6 +165,9 @@ pub fn exercise(
         heterogeneous,
     } = plan;
     let mode = mode.unwrap_or(Mode::Missing);
+    if index == 0 && matches!(mode, Mode::Missing) {
+        independent_vdev_loss(dir, seed)?;
+    }
     check_members(&fs, images)?;
     verify(&fs)?;
     let original = bytes(seed, 60 * 1024);
@@ -495,4 +498,57 @@ pub fn exercise(
     certified::collect(&fs)?;
     certified::verify_clean(&fs)?;
     Ok(fs)
+}
+
+fn independent_vdev_loss(dir: &Path, seed: u64) -> Result<()> {
+    use argosfs::{
+        storage::raw::{managed_pool::ManagedPool, paged_metadata::objects::NamespaceKind},
+        types::BackendKind,
+    };
+    let mut paths = Vec::new();
+    for n in 0..6 {
+        let path = dir.join(format!("vdev-{n}.img"));
+        new_image(&path, 64 << 20)?;
+        paths.push(path);
+    }
+    let backend = BackendKind::LoopBlock;
+    let mut pool = ManagedPool::format_vdevs(
+        backend,
+        &[(paths[..3].to_vec(), 2, 1), (paths[3..].to_vec(), 2, 1)],
+        "independent",
+    )?;
+    let ino = pool
+        .fs
+        .create("live", 1, b"striped", NamespaceKind::File, 0o600, 0, 0)?;
+    let expected = bytes(seed, 12 * 65536);
+    pool.fs.write_at("live", ino, 0, &expected, &pool.layout)?;
+    pool.fs.sync()?;
+    drop(pool);
+    let mut survivors = paths.clone();
+    survivors.remove(3 + (seed / 3 % 3) as usize);
+    survivors.remove((seed % 3) as usize);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &survivors, true)?;
+    ensure!(pool.has_read_quorum_per_vdev() && !pool.all_members_present());
+    ensure!(
+        pool.fs.read_at("live", ino, 0, expected.len())? == expected,
+        "cross-vdev degraded read mismatch"
+    );
+    drop(pool);
+    let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false)?;
+    ensure!(pool.all_members_present());
+    ensure!(
+        pool.fs.read_at("live", ino, 0, expected.len())? == expected,
+        "returning vdev read mismatch"
+    );
+    drop(pool);
+    for path in paths {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_member_in_each_group() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    independent_vdev_loss(dir.path(), 7)
 }

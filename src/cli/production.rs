@@ -1047,9 +1047,7 @@ pub(super) fn list(pool: &ManagedPool, path: &str, json_output: bool) -> Result<
 /// be replaced by another slot in the same certified layout.
 pub(super) fn require_scrub_members(pool: &ManagedPool) -> Result<()> {
     let missing = pool
-        .layout
-        .devices
-        .iter()
+        .configured_devices()
         .filter(|id| !pool.available.contains(*id))
         .map(String::as_str)
         .collect::<Vec<_>>();
@@ -1057,7 +1055,7 @@ pub(super) fn require_scrub_members(pool: &ManagedPool) -> Result<()> {
         bail!(
             "scrub cannot rebuild a degraded pool: only {} of {} members are available (missing: {}). Use 'managed replace-missing' or 'managed replace-members' with a blank replacement device.",
             pool.available.len(),
-            pool.layout.devices.len(),
+            pool.configured_devices().len(),
             missing.join(", ")
         );
     }

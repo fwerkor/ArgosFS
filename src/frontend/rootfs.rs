@@ -82,9 +82,10 @@ impl RootMountMode {
 /// Ordinary mounts do not require initramfs switch_root mountpoints.
 pub fn report_pool(pool: &ManagedPool, mode: RootMountMode, boot: bool) -> RootPreflightReport {
     let backend = pool.backend_kind();
-    let total = pool.layout.devices.len();
+    let total = pool.configured_devices().len();
+    let readable = pool.has_read_quorum_per_vdev();
     let available = pool.available.len();
-    let degraded = available < total;
+    let degraded = !pool.all_members_present();
     let readonly = mode.is_readonly();
     let mut issues = Vec::new();
     let mut error = |code: &str, message: String| {
@@ -141,8 +142,7 @@ pub fn report_pool(pool: &ManagedPool, mode: RootMountMode, boot: bool) -> RootP
             }
         }
     }
-    let can_mount_readonly =
-        backend_ok && keys_ready && dirs_ready && available >= pool.layout.data_shards;
+    let can_mount_readonly = backend_ok && keys_ready && dirs_ready && readable;
     let can_mount_readwrite =
         backend_ok && keys_ready && !degraded && pool.fs.view_writable("live").unwrap_or(false);
     if !can_mount_readonly || (mode.is_readwrite() && !can_mount_readwrite) {
@@ -169,14 +169,14 @@ pub fn report_pool(pool: &ManagedPool, mode: RootMountMode, boot: bool) -> RootP
         total_devices: total,
         available_devices: available,
         missing_devices: total.saturating_sub(available),
-        redundancy: pool.layout.parity_shards,
+        redundancy: pool.vdevs().iter().map(|v| v.m()).min().unwrap_or(0),
         degraded,
         readonly,
         can_mount_readonly,
         can_mount_readwrite,
         recommended_mode: if !backend_ok {
             "unsupported"
-        } else if !keys_ready || !dirs_ready || available < pool.layout.data_shards {
+        } else if !keys_ready || !dirs_ready || !readable {
             "recovery"
         } else if degraded {
             "degraded-ro"

@@ -515,7 +515,7 @@ impl Scheduler {
             if self.tier_enabled() {
                 self.migration_pace.observe(pool, &health, now)?;
             }
-            self.healthy = pool.available.len() == pool.layout.devices.len()
+            self.healthy = pool.all_members_present()
                 && health
                     .iter()
                     .all(|disk| disk.status == crate::types::DiskStatus::Online);
@@ -536,7 +536,7 @@ impl Scheduler {
                 && self.policy.failure_handling.evacuate_predicted_failure
                 && self.policy.max_drains_per_day != 0
                 && self.last_evacuation_day != Some(day)
-                && pool.available.len() == pool.layout.devices.len()
+                && pool.all_members_present()
                 && (!self.policy.failure_handling.require_degraded || !self.healthy)
             {
                 if let Some(disk) = health.iter().find(|disk| {
@@ -1066,6 +1066,58 @@ mod tests {
         assert_eq!(policy.background_io.max_migration_bytes_per_day, Some(0));
     }
 
+    #[test]
+    fn mounted_autopilot_counts_members_across_vdevs() {
+        use crate::frontend::rootfs::{report_pool, RootMountMode};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..6)
+            .map(|i| {
+                let p = dir.path().join(format!("{i}.img"));
+                std::fs::File::create(&p)
+                    .unwrap()
+                    .set_len(64 * 1024 * 1024)
+                    .unwrap();
+                p
+            })
+            .collect::<Vec<_>>();
+        let pool = ManagedPool::format_vdevs(
+            BackendKind::LoopBlock,
+            &[(paths[..3].to_vec(), 2, 1), (paths[3..].to_vec(), 2, 1)],
+            "review",
+        )
+        .unwrap();
+        drop(pool);
+        for n in [5, 4, 6] {
+            let p = ManagedPool::open(BackendKind::LoopBlock, &paths[..n], true).unwrap();
+            let r = report_pool(&p, RootMountMode::ReadWrite, true);
+            assert_eq!(r.total_devices, 6);
+            assert_eq!(r.available_devices, n);
+            assert_eq!(r.missing_devices, 6 - n);
+            assert_eq!(r.degraded, n != 6);
+            assert_eq!(r.ok, n == 6);
+            assert_eq!(r.can_mount_readwrite, n == 6);
+            assert_eq!(r.can_mount_readonly, n >= 5);
+            assert_eq!(p.member_health().unwrap().len(), 6);
+        }
+        let pool = ManagedPool::open(BackendKind::LoopBlock, &paths, false).unwrap();
+        let layout = pool.layout.clone();
+        let mount = ManagedWritable::new_inner(
+            MountedFilesystem::Pool(Box::new(pool)),
+            "live".into(),
+            layout,
+        )
+        .unwrap();
+        let mut state = mount.state.write();
+        state.fs.set_deferred_metadata(true).unwrap();
+        state.fs.sync().unwrap();
+        let mut scheduler = Scheduler::new(AutopilotPolicy::default());
+        let now = Instant::now() + OBSERVE_INTERVAL;
+        let txid = state.fs.txid();
+        scheduler.tick(&mut state, now).unwrap();
+        assert_eq!(state.fs.txid(), txid);
+
+        assert!(scheduler.healthy);
+    }
     #[test]
     fn mounted_autopilot_idle_does_not_publish_and_busy_mount_yields() {
         let dir = tempfile::tempdir().unwrap();
