@@ -544,10 +544,9 @@ impl BlockCache {
             .spawn(move || {
                 for job in receiver {
                     let result =
-                        worker.put_l2_policy(&job.key, &job.data, job.generation, Some(job.reused));
+                        worker.put_l2(&job.key, job.data, job.generation, Some(job.reused));
                     let mut inner = worker.inner.lock();
                     inner.finish_l2_read(&job.key, job.generation);
-                    inner.l2_pending_bytes -= job.data.len();
                     if result.is_err() {
                         inner.l2_errors += 1;
                     }
@@ -918,7 +917,7 @@ impl BlockCache {
             return Ok(());
         }
         drop(inner);
-        let result = self.put_l2(key, &data, generation);
+        let result = self.put_l2(key, data, generation, None);
         let mut inner = self.inner.lock();
         inner.finish_l2_read(key, generation);
         if result.is_err() {
@@ -1101,41 +1100,36 @@ impl BlockCache {
         Ok(())
     }
 
-    fn put_l2(&self, key: &str, data: &[u8], generation: u64) -> Result<()> {
-        self.put_l2_policy(key, data, generation, None)
-    }
-
-    fn put_l2_policy(
+    fn stage_l2_admission(
         &self,
         key: &str,
+        path: &Path,
         data: &[u8],
         generation: u64,
         async_reuse: Option<bool>,
-    ) -> Result<()> {
-        let _publication = self.l2_publication.lock();
+    ) -> Result<Option<(PathBuf, bool)>> {
         self.load_l2_index()?;
-        let path = self.l2_path(key);
         let mut promote = async_reuse.unwrap_or(false);
         {
             let mut inner = self.inner.lock();
             if !inner.l2_generation_current(key, generation) {
-                return Ok(());
+                return Ok(None);
             }
             // Once the recent hit ratio shows real reuse, a new streaming
             // admission would start evicting the reusable sample before the
             // rest of the second pass can read it. Freeze cold admissions at
             // that point; existing keys can always be refreshed. A different
             // workload with a low hit ratio eventually unfreezes the cache.
-            if !inner.l2_index.contains_key(&path) {
+            if !inner.l2_index.contains_key(path) {
                 if data.len() as u64 > self.l2_limit {
                     inner.l2_admission_oversize += 1;
-                    return Ok(());
+                    return Ok(None);
                 }
                 let target = self.l2_limit.saturating_sub(self.l2_limit / 16).max(1);
                 if async_reuse.is_some() {
                     if !promote && inner.l2_bytes.saturating_add(data.len() as u64) > target {
-                        if !inner.l2_second_touch(&path) {
-                            return Ok(());
+                        if !inner.l2_second_touch(path) {
+                            return Ok(None);
                         }
                         promote = true;
                     }
@@ -1144,20 +1138,43 @@ impl BlockCache {
                         && inner.l2_bytes.saturating_add(data.len() as u64) > target
                     {
                         inner.l2_admission_frozen += 1;
-                        return Ok(());
+                        return Ok(None);
                     }
                     if inner.l2_evict_floor > 0
                         && inner.l2_bytes.saturating_add(data.len() as u64) > target
-                        && eviction_score(&path, inner.l2_evict_seed) <= inner.l2_evict_floor
+                        && eviction_score(path, inner.l2_evict_seed) <= inner.l2_evict_floor
                     {
                         inner.l2_admission_filtered += 1;
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
             }
         }
-        let temporary = stage_cache_block(&path, data)?;
+        Ok(Some((stage_cache_block(path, data)?, promote)))
+    }
+
+    fn put_l2(
+        &self,
+        key: &str,
+        data: Arc<[u8]>,
+        generation: u64,
+        async_reuse: Option<bool>,
+    ) -> Result<()> {
+        let _publication = self.l2_publication.lock();
+        let path = self.l2_path(key);
+        let len = data.len();
+        let staged = self.stage_l2_admission(key, &path, &data, generation, async_reuse);
+        drop(data);
         let mut inner = self.inner.lock();
+        // Transfer the worker's reservation to the index under one lock. A
+        // producer must never count a published block as still pending.
+        // Release the reservation on rejection and staging errors too.
+        if async_reuse.is_some() {
+            inner.l2_pending_bytes -= len;
+        }
+        let Some((temporary, promote)) = staged? else {
+            return Ok(());
+        };
         if !inner.l2_generation_current(key, generation) {
             let _ = std::fs::remove_file(temporary);
             return Ok(());
@@ -1174,7 +1191,7 @@ impl BlockCache {
         let old = inner.l2_index.insert(
             path,
             L2Entry {
-                size: data.len() as u64,
+                size: len as u64,
                 touched,
                 reused,
             },
@@ -1185,9 +1202,9 @@ impl BlockCache {
                 inner.l2_hot_bytes = inner.l2_hot_bytes.saturating_sub(old.size);
             }
         }
-        inner.l2_bytes = inner.l2_bytes.saturating_add(data.len() as u64);
+        inner.l2_bytes = inner.l2_bytes.saturating_add(len as u64);
         if reused {
-            inner.l2_hot_bytes = inner.l2_hot_bytes.saturating_add(data.len() as u64);
+            inner.l2_hot_bytes = inner.l2_hot_bytes.saturating_add(len as u64);
         }
         inner.l2_writes += 1;
         drop(inner);
