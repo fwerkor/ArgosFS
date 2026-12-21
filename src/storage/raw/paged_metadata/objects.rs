@@ -1259,11 +1259,11 @@ impl ObjectGraph {
         if inode < ptr.min.inode || inode > ptr.max.inode {
             return Ok(0);
         }
-        let body = self.verified_block_node(ptr)?;
+        let node = verified_node_shared(&self.tree, ptr)?;
         if ptr.min.inode == inode && ptr.max.inode == inode {
             return Ok(ptr.mapped_sectors);
         }
-        match body {
+        match &node.1.body {
             NodeBody::Leaf(items) => {
                 if ptr.min.inode < inode && inode < ptr.max.inode {
                     *hint = Some(ptr);
@@ -1353,14 +1353,14 @@ impl ObjectGraph {
         {
             return Ok(None);
         }
-        match self.verified_block_node(ptr)? {
-            NodeBody::Leaf(items) => Ok(items.into_iter().find_map(|(key, db)| {
+        match &verified_node_shared(&self.tree, ptr)?.1.body {
+            NodeBody::Leaf(items) => Ok(items.iter().find_map(|(key, db)| {
                 (key.inode == inode && key.offset + db.length() > offset)
                     .then_some(key.offset.max(offset))
             })),
             NodeBody::Branch(children) => {
                 for child in children {
-                    if let Some(next) = self.next_data(child, inode, offset)? {
+                    if let Some(next) = self.next_data(*child, inode, offset)? {
                         return Ok(Some(next));
                     }
                 }
@@ -1376,7 +1376,7 @@ impl ObjectGraph {
         {
             return Ok(offset);
         }
-        let body = self.verified_block_node(ptr)?;
+        let node = verified_node_shared(&self.tree, ptr)?;
         if ptr.min.inode == inode
             && ptr.max.inode == inode
             && ptr.mapped_bytes == (ptr.last_end - ptr.min.offset) as u128
@@ -1384,7 +1384,7 @@ impl ObjectGraph {
             return Ok(ptr.last_end);
         }
         let mut end = offset;
-        match body {
+        match &node.1.body {
             NodeBody::Leaf(items) => {
                 for (key, db) in items {
                     if key.inode != inode || key.offset + db.length() <= end {
@@ -1406,7 +1406,7 @@ impl ObjectGraph {
                     {
                         break;
                     }
-                    let next = self.contiguous_end(child, inode, end)?;
+                    let next = self.contiguous_end(*child, inode, end)?;
                     if next == end {
                         break;
                     }
