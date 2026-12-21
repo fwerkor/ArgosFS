@@ -5288,3 +5288,73 @@ fn deferred_admission_waits_after_queued_group_fills() {
         assert_eq!(reopened.get(key(i)).unwrap(), Some(vec![i]));
     }
 }
+
+#[test]
+fn managed_degraded_demand_batches_parity_and_recovers_from_bad_parity() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    use std::sync::atomic::Ordering;
+
+    let (_dir, backend, arenas, regions) = fixture_managed(6, 4096);
+    let fault = Arc::new(FaultBackend::new(backend.clone()));
+    let mut fs = ManagedFilesystem::initialize(
+        format_tree(fault.clone(), POOL, arenas.clone()).unwrap(),
+        regions,
+    )
+    .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 4,
+        parity_shards: 2,
+        devices: (0..6).map(|i| format!("disk-{i:04}")).collect(),
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"striped", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let payload = (0..fs.block_size() as usize * 12)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    fs.write_at("live", ino, 0, &payload, &layout).unwrap();
+    fs.sync().unwrap();
+    let first = fs.file_block("live", ino, 0).unwrap().unwrap();
+    drop(fs);
+    let mut fs =
+        ManagedFilesystem::open_degraded(open_tree(fault.clone(), POOL, arenas).unwrap()).unwrap();
+    fs.set_runtime_metadata_cache(true);
+    let read = |fs: &ManagedFilesystem| fs.read_at_demand("live", ino, 0, payload.len());
+    for missing in 1..=2 {
+        fs.set_available_members(
+            first.shards[missing..]
+                .iter()
+                .map(|s| s.disk_id.clone())
+                .collect(),
+        );
+        assert_eq!(read(&fs).unwrap(), payload);
+        fault.read_calls.store(0, Ordering::Relaxed);
+        fault.reads.lock().clear();
+        assert_eq!(read(&fs).unwrap(), payload);
+        // The contiguous stripe fits in one span per surviving input.
+        assert_eq!(fault.read_calls.load(Ordering::Relaxed), 4);
+        let reads = fault.reads.lock();
+        for (slot, shard) in first.shards.iter().enumerate() {
+            assert_eq!(
+                reads.keys().any(|(id, _)| id == &shard.disk_id),
+                (missing..missing + 4).contains(&slot)
+            );
+        }
+    }
+    let Some(ShardLocation::RawExtent(parity)) = &first.shards[4].location else {
+        panic!("expected raw extent")
+    };
+    flip_stored_bit(&*backend, &parity.disk_id, parity.offset);
+    assert!(read(&fs).is_err());
+    // With just one missing member the second parity shard is a spare.
+    fs.set_available_members(
+        first.shards[1..]
+            .iter()
+            .map(|s| s.disk_id.clone())
+            .collect(),
+    );
+    assert_eq!(read(&fs).unwrap(), payload);
+}

@@ -30,6 +30,12 @@ pub(super) use maintenance::{evacuation_key, scrub_key};
 pub use maintenance::{EvacuationProgress, ScrubFailure, ScrubPage, ScrubProgress};
 pub use replacement::ReplacementReport;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchRead {
+    Demand,
+    Prefetch,
+}
+
 pub(super) const REGION: u16 = 8;
 pub(super) const FREE: u16 = 9;
 const MAX_SHARDS: usize = 256;
@@ -1139,12 +1145,13 @@ impl ManagedObjectGraph {
     /// by member, sorts each member's extents and coalesces adjacent extents
     /// into one read. The boolean marks blocks whose payload is needed; false
     /// entries are already-cached blocks whose extents act only as spacers so
-    /// a contiguous physical run is not split at cached blocks. Only data slots
-    /// are requested; parity is fetched later by the normal fallback if a block
-    /// is actually damaged or degraded.
-    pub(super) fn read_data_shards_batch(
+    /// a contiguous physical run is not split at cached blocks. Demand reads
+    /// substitute parity for known offline data members. Background
+    /// prefetch only requests data shards.
+    fn read_data_shards_batch(
         &self,
         blocks: &[(&DataBlock, bool)],
+        mode: BatchRead,
     ) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
         let mut payloads = blocks
             .iter()
@@ -1181,7 +1188,23 @@ impl ManagedObjectGraph {
             }
             let mut pending = Vec::with_capacity(k);
             let mut available = true;
-            for (slot, shard) in ptr.shards[..k].iter().enumerate() {
+            let recover = self.degraded
+                && needed
+                && mode == BatchRead::Demand
+                && ptr.shards[..k]
+                    .iter()
+                    .any(|s| !self.available_members.contains(&s.disk_id));
+            // Preserve the single-block recovery path's whole-stripe budget
+            // and range checks, including parity we won't need to fetch.
+            let candidates = if recover {
+                if shard_size > MAX_PAYLOAD / ptr.shards.len() {
+                    return Err(corrupt("managed read exceeds budget"));
+                }
+                &ptr.shards[..]
+            } else {
+                &ptr.shards[..k]
+            };
+            for (slot, shard) in candidates.iter().enumerate() {
                 let Some(region) = self.regions.get(&shard.disk_id) else {
                     if needed {
                         return Err(corrupt("unknown managed data region"));
@@ -1205,11 +1228,10 @@ impl ManagedObjectGraph {
                     available = false;
                     break;
                 }
+                if pending.len() == k {
+                    continue;
+                }
                 if self.degraded && !self.available_members.contains(&shard.disk_id) {
-                    if needed {
-                        available = false;
-                        break;
-                    }
                     continue;
                 }
                 pending.push(PendingShard {
@@ -1223,7 +1245,7 @@ impl ManagedObjectGraph {
                     needed,
                 });
             }
-            if available {
+            if available && (!needed || pending.len() == k) {
                 for shard in pending {
                     let disk = ptr.shards[shard.slot].disk_id.as_str();
                     if let Some(list) = by_disk.get_mut(disk) {
