@@ -1014,9 +1014,12 @@ impl ManagedObjectGraph {
     /// member. A block marked `needed` is returned decoded; a block marked
     /// `false` is only an already-satisfied spacer so a cached block in a
     /// large window does not split a contiguous physical run into small I/Os.
+    /// The first `demand_count` entries have already tried direct range
+    /// copies. Only speculative entries still need a plaintext cache lookup.
     pub(super) fn materialize_blocks_marked(
         &self,
         blocks: &[(&DataBlock, bool)],
+        demand_count: usize,
     ) -> Result<Vec<Option<Vec<u8>>>> {
         if blocks.is_empty() {
             return Ok(Vec::new());
@@ -1037,7 +1040,11 @@ impl ManagedObjectGraph {
             if epoch.is_none() && active_epoch.is_some() {
                 return Err(corrupt("plaintext object in encrypted graph"));
             }
-            if let Some(cache) = &self.block_cache {
+            if let Some(cache) = self
+                .block_cache
+                .as_ref()
+                .filter(|_| epoch.is_some() || index >= demand_count)
+            {
                 let digest = db.digest_string();
                 let key = format!("object:{}:{digest}", db.object);
                 if epoch.is_some() {
