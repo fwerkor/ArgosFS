@@ -4111,6 +4111,51 @@ fn managed_read_after_overwrite_discards_stale_prefetched_block() {
 }
 
 #[test]
+fn managed_demand_probes_each_plaintext_block_once_including_short_blocks() {
+    use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
+    let (dir, backend, arenas, regions) = fixture_managed(1, 4096);
+    let mut fs =
+        ManagedFilesystem::initialize(format_tree(backend, POOL, arenas).unwrap(), regions)
+            .unwrap();
+    let layout = ObjectLayout {
+        data_shards: 1,
+        parity_shards: 0,
+        devices: vec!["disk-0000".into()],
+        compression: Compression::None,
+        compression_level: 0,
+        tier: StorageTier::Warm,
+    };
+    let ino = fs
+        .create("live", 1, b"short", NamespaceKind::File, 0o600, 0, 0)
+        .unwrap();
+    let block = fs.block_size() as usize;
+    let mut data = vec![0x75; block + 17];
+    fs.write_at("live", ino, 0, &data, &layout).unwrap();
+    data.resize(3 * block, 0);
+    fs.truncate("live", ino, data.len() as u64, &layout)
+        .unwrap();
+    let cache = Arc::new(crate::cache::BlockCache::new(
+        dir.path().join("cache"),
+        4 * block,
+        0,
+    ));
+    fs.set_block_cache(cache.clone());
+    assert_eq!(fs.read_at_demand("live", ino, 0, data.len()).unwrap(), data);
+    assert_eq!(cache.stats()["misses"], 2);
+    assert_eq!(
+        fs.read_at_demand("live", ino, 9, data.len()).unwrap(),
+        data[9..]
+    );
+    assert_eq!(
+        fs.read_at_demand("live", ino, (block + 18) as u64, 32)
+            .unwrap(),
+        vec![0; 32]
+    );
+    assert_eq!(cache.stats()["misses"], 2);
+    assert_eq!(cache.stats()["hits"], 3);
+}
+
+#[test]
 fn managed_repeated_reads_are_served_from_block_cache() {
     use super::super::objects::{ManagedFilesystem, NamespaceKind, ObjectLayout};
     let (_dir, backend, arenas, regions) = fixture_managed(1, 4096);

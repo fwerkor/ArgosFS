@@ -2967,15 +2967,13 @@ impl ManagedFilesystem {
             return false;
         };
         let expected = db.ptr.logical_size as usize;
-        let Some(end) = within.checked_add(dst.len()) else {
-            return false;
-        };
-        if end > expected {
-            return false;
-        }
+        // A short stored block can be followed by a hole after file
+        // extension. Copy only its data and keep the zeroed output tail.
+        let start = within.min(expected);
+        let len = dst.len().min(expected - start);
         let digest = db.digest_string();
         let key = format!("object:{}:{digest}", db.object);
-        cache.copy_range(&key, Some(&digest), expected, within, dst)
+        cache.copy_range(&key, Some(&digest), expected, start, &mut dst[..len])
     }
 
     fn has_prefetched(&self, view: &str, ino: u64, block_start: u64, db: &DataBlock) -> bool {
@@ -3264,7 +3262,7 @@ impl ManagedFilesystem {
                         .map(|(_, db, _, _, _, needed)| (db, *needed)),
                 );
                 refs.extend(prefetch_blocks.iter().map(|(_, db)| (db, true)));
-                self.inner.materialize_blocks_marked(&refs)
+                self.inner.materialize_blocks_marked(&refs, requested_count)
             };
             let mut requested_decoded: Vec<Option<Vec<u8>>> = Vec::new();
             let mut prefetched_decoded: Vec<Vec<u8>> = Vec::new();
@@ -3285,7 +3283,9 @@ impl ManagedFilesystem {
                             .iter()
                             .map(|(_, db, _, _, _, needed)| (db, *needed))
                             .collect::<Vec<_>>();
-                        requested_decoded = self.inner.materialize_blocks_marked(&refs)?;
+                        requested_decoded = self
+                            .inner
+                            .materialize_blocks_marked(&refs, requested_count)?;
                     }
                 }
             }
