@@ -855,6 +855,22 @@ fn async_l2_drains_on_shutdown_and_removed_keys_do_not_reappear() {
 }
 
 #[test]
+fn async_l2_releases_pending_bytes_on_staging_error() {
+    let dir = tempdir().unwrap();
+    let mut cache = BlockCache::new_async(dir.path(), 0, 1024);
+    assert!(cache.writer.is_some());
+    cache.load_l2_index().unwrap();
+    // A regular file in place of the shard directory prevents staging.
+    std::fs::write(cache.l2_path("blocked").parent().unwrap(), b"").unwrap();
+    cache.put("blocked", b"data").unwrap();
+    drop(cache.writer.take());
+    let stats = cache.stats();
+    assert_eq!(stats["l2_errors"], 1);
+    assert_eq!(stats["l2_pending_bytes"], 0);
+    assert_eq!(stats["l2_bytes"], 0);
+}
+
+#[test]
 fn async_admission_byte_budget_and_invalidation_do_not_block_producer() {
     let dir = tempdir().unwrap();
     let mut cache = BlockCache::new(dir.path(), 0, 128 * 1024 * 1024);
@@ -880,7 +896,9 @@ fn async_admission_byte_budget_and_invalidation_do_not_block_producer() {
             .inner
             .lock()
             .l2_generation_current(&job.key, job.generation));
-        cache.put_l2(&job.key, &job.data, job.generation).unwrap();
+        cache
+            .put_l2(&job.key, job.data, job.generation, Some(job.reused))
+            .unwrap();
         assert!(!cache.l2_path(&job.key).exists());
     }
     assert_eq!(jobs.count(), 2);
@@ -899,7 +917,10 @@ fn clear_invalidates_queued_l2_admissions() {
     cache.clear().unwrap();
     drop(cache.writer.take());
     let job = receiver.recv().unwrap();
-    cache.put_l2(&job.key, &job.data, job.generation).unwrap();
+    cache
+        .put_l2(&job.key, job.data, job.generation, Some(job.reused))
+        .unwrap();
+    assert_eq!(cache.stats()["l2_pending_bytes"], 0);
     assert_eq!(cache.disk_footprint().unwrap(), (0, 0));
     assert!(cache.get("secret", None).is_none());
 }
@@ -1029,21 +1050,26 @@ fn async_second_touch_admission_avoids_scan_writes_and_promotes_reuse() {
     for i in 0..128 {
         cache.put(&format!("scan:{i}"), &payload).unwrap();
     }
+    // The 15/16 target holds exactly 15 blocks, queued or published.
+    let stats = cache.stats();
+    assert_eq!(
+        stats["l2_bytes"].as_u64().unwrap() + stats["l2_pending_bytes"].as_u64().unwrap(),
+        15 * 1024
+    );
+    assert_eq!(stats["l2_ghost_rejected"], 128 - 15);
+    assert_eq!(stats["l2_ghost_hits"], 0);
+
+    // Revisit a rejected key through the real producer and worker.
+    let key = "scan:127";
+    cache.put(key, &payload).unwrap();
     drop(cache.writer.take());
     let stats = cache.stats();
-    assert!(stats["l2_writes"].as_u64().unwrap() <= 16);
-    assert!(stats["l2_ghost_rejected"].as_u64().unwrap() >= 100);
-
-    // Exercise the same worker policy with a deterministically rejected key.
-    let key = "scan:127";
-    let generation = cache.inner.lock().begin_l2_read(key);
-    cache
-        .put_l2_policy(key, &payload, generation, Some(false))
-        .unwrap();
-    cache.inner.lock().finish_l2_read(key, generation);
+    assert_eq!(stats["l2_pending_bytes"], 0);
+    assert_eq!(stats["l2_ghost_hits"], 1);
+    assert_eq!(stats["l2_writes"], 16);
+    assert_eq!(stats["l2_bytes"], 16 * 1024);
+    assert_eq!(stats["l2_hot_bytes"], 1024);
     assert_eq!(cache.get(key, None).unwrap(), payload);
-    assert!(cache.stats()["l2_ghost_hits"].as_u64().unwrap() >= 1);
-    assert!(cache.stats()["l2_bytes"].as_u64().unwrap() <= 16 * 1024);
 }
 
 #[test]
