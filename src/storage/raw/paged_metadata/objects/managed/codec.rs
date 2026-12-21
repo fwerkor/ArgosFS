@@ -997,6 +997,19 @@ impl ManagedObjectGraph {
         }
     }
 
+    fn materialize_demand_row(&self, db: &DataBlock, row: Vec<Option<Vec<u8>>>) -> Result<Vec<u8>> {
+        let k = usize::from(db.ptr.k);
+        // A degraded batch may already contain enough verified parity to
+        // reconstruct the data. Unexpected I/O or digest failures still get
+        // the normal per-block retry and alternate parity selection.
+        if row.iter().flatten().take(k).count() < k {
+            return self.materialize(db);
+        }
+        let data = self.decode_materialized_block(db, row)?;
+        self.cache_materialized(db, &data, false);
+        Ok(data)
+    }
+
     /// Materialize several blocks, coalescing their data-shard reads by
     /// member. A block marked `needed` is returned decoded; a block marked
     /// `false` is only an already-satisfied spacer so a cached block in a
@@ -1047,19 +1060,13 @@ impl ManagedObjectGraph {
                     .enumerate()
                     .map(|(index, &(db, needed))| (db, needed && results[index].is_none()))
                     .collect::<Vec<_>>();
-                let rows = self.read_data_shards_batch(&batch)?;
+                let rows = self.read_data_shards_batch(&batch, BatchRead::Demand)?;
                 for (index, (row, &(db, needed))) in rows.into_iter().zip(batch.iter()).enumerate()
                 {
                     if !needed || results[index].is_some() {
                         continue;
                     }
-                    let k = usize::from(db.ptr.k);
-                    let data = if row[..k].iter().all(Option::is_some) {
-                        self.decode_materialized_block(db, row)?
-                    } else {
-                        self.materialize(db)?
-                    };
-                    self.cache_materialized(db, &data, false);
+                    let data = self.materialize_demand_row(db, row)?;
                     results[index] = Some(data);
                 }
             } else {
@@ -1067,16 +1074,10 @@ impl ManagedObjectGraph {
                     .iter()
                     .map(|&index| (blocks[index].0, true))
                     .collect::<Vec<_>>();
-                let rows = self.read_data_shards_batch(&pending_blocks)?;
+                let rows = self.read_data_shards_batch(&pending_blocks, BatchRead::Demand)?;
                 for (row, &block_index) in rows.into_iter().zip(&pending) {
                     let db = blocks[block_index].0;
-                    let k = usize::from(db.ptr.k);
-                    let data = if row[..k].iter().all(Option::is_some) {
-                        self.decode_materialized_block(db, row)?
-                    } else {
-                        self.materialize(db)?
-                    };
-                    self.cache_materialized(db, &data, false);
+                    let data = self.materialize_demand_row(db, row)?;
                     results[block_index] = Some(data);
                 }
             }
@@ -1097,7 +1098,7 @@ impl ManagedObjectGraph {
         }
         let bridge_cached = blocks.len() >= 8 && needed_count * 2 >= blocks.len();
         if bridge_cached {
-            let rows = self.read_data_shards_batch(blocks)?;
+            let rows = self.read_data_shards_batch(blocks, BatchRead::Prefetch)?;
             for (row, &(db, needed)) in rows.into_iter().zip(blocks.iter()) {
                 if needed {
                     self.prefetch_materialized_row(db, row);
@@ -1109,7 +1110,7 @@ impl ManagedObjectGraph {
                 .copied()
                 .filter(|(_, needed)| *needed)
                 .collect::<Vec<_>>();
-            let rows = self.read_data_shards_batch(&wanted)?;
+            let rows = self.read_data_shards_batch(&wanted, BatchRead::Prefetch)?;
             for (row, &(db, needed)) in rows.into_iter().zip(wanted.iter()) {
                 debug_assert!(needed);
                 self.prefetch_materialized_row(db, row);
