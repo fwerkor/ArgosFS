@@ -3206,6 +3206,175 @@ fn encode_planned_node(
     Ok((node, encoded))
 }
 
+/// Result slot for one encoded node. Written once by whichever worker claims
+/// the job and read only after the batch completes.
+type EncodeSlot = Mutex<Option<Result<(BlockNode, ptr::EncodedBlock)>>>;
+
+/// One encode batch handed to the resident metadata encode pool.
+///
+/// The batch owns every node it carries. A worker that is still running can
+/// never observe memory the submitter already released, so the deadline and
+/// channel-error paths below stay sound without pinning the caller's frame.
+struct MetadataEncodeBatch {
+    jobs: std::sync::Arc<[(usize, u64, BlockNode)]>,
+    txid: u64,
+    layout: BlockWriteLayout,
+    pool: [u8; 16],
+    dry_run: bool,
+    results: std::sync::Arc<Vec<EncodeSlot>>,
+    next: std::sync::atomic::AtomicUsize,
+    /// Counts finished jobs rather than woken workers: a worker that never
+    /// dequeues the batch contributes nothing and cannot satisfy the barrier.
+    completed: std::sync::atomic::AtomicUsize,
+    submitter: std::thread::Thread,
+}
+
+struct MetadataEncodePool {
+    inboxes: Vec<std::sync::mpsc::SyncSender<std::sync::Arc<MetadataEncodeBatch>>>,
+}
+
+impl MetadataEncodePool {
+    fn new(workers: usize) -> Self {
+        let mut inboxes = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let (sender, receiver) =
+                std::sync::mpsc::sync_channel::<std::sync::Arc<MetadataEncodeBatch>>(2);
+            // A pool that cannot start a worker simply has fewer inboxes; the
+            // submitter still encodes, so a spawn failure degrades throughput
+            // instead of failing a commit.
+            if std::thread::Builder::new()
+                .name("argosfs-metadata-encode".into())
+                .spawn(move || {
+                    while let Ok(batch) = receiver.recv() {
+                        loop {
+                            let index = batch
+                                .next
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if index >= batch.jobs.len() {
+                                break;
+                            }
+                            let (slot, block_id, node) = &batch.jobs[index];
+                            // Each slot is written exactly once and only read
+                            // after the batch completes, so a private mutex
+                            // keeps that store off the other workers' path.
+                            *batch.results[*slot].lock() = Some(encode_planned_node(
+                                *block_id,
+                                node.clone(),
+                                batch.txid,
+                                &batch.layout,
+                                &batch.pool,
+                                batch.dry_run,
+                            ));
+                            let previous = batch
+                                .completed
+                                .fetch_add(1, std::sync::atomic::Ordering::Release);
+                            if previous + 1 >= batch.jobs.len() {
+                                batch.submitter.unpark();
+                            }
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                inboxes.push(sender);
+            }
+        }
+        Self { inboxes }
+    }
+}
+
+fn metadata_encode_pool() -> &'static MetadataEncodePool {
+    static POOL: std::sync::OnceLock<MetadataEncodePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| MetadataEncodePool::new(crate::util::cached_parallelism().clamp(1, 16)))
+}
+
+/// Encode one independent batch on the resident pool, with the submitting
+/// thread joining the work.
+///
+/// Resident workers replace the scoped `spawn`/`join` pair this path used per
+/// batch. Spawning and joining sixteen threads costs about a millisecond of
+/// clone, mmap, futex wake and teardown, which exceeded the encode time of a
+/// typical metadata batch; the resident pool keeps the same parallelism for a
+/// wide commit while a narrow one pays only a channel send.
+fn encode_batch_parallel(
+    jobs: Vec<(u64, BlockNode)>,
+    txid: u64,
+    layout: &BlockWriteLayout,
+    pool: &[u8; 16],
+    dry_run: bool,
+    workers: usize,
+) -> Result<Vec<Result<(BlockNode, ptr::EncodedBlock)>>> {
+    let total = jobs.len();
+    let encoded_jobs: std::sync::Arc<[(usize, u64, BlockNode)]> = jobs
+        .into_iter()
+        .enumerate()
+        .map(|(index, (block_id, node))| (index, block_id, node))
+        .collect();
+    let results: std::sync::Arc<Vec<EncodeSlot>> =
+        std::sync::Arc::new((0..total).map(|_| Mutex::new(None)).collect());
+    let pool_ref = metadata_encode_pool();
+    let batch = std::sync::Arc::new(MetadataEncodeBatch {
+        jobs: encoded_jobs,
+        txid,
+        layout: layout.clone(),
+        pool: *pool,
+        dry_run,
+        results: results.clone(),
+        next: std::sync::atomic::AtomicUsize::new(0),
+        completed: std::sync::atomic::AtomicUsize::new(0),
+        submitter: std::thread::current(),
+    });
+    for sender in pool_ref.inboxes.iter().take(workers) {
+        // A full or closed inbox only reduces the worker count for this
+        // batch; the submitter below always makes progress on it.
+        let _ = sender.try_send(std::sync::Arc::clone(&batch));
+    }
+    // The submitter encodes too. Waiting would park this thread for exactly
+    // as long as the batch takes, which was the largest single cost of a
+    // small commit; joining the work removes that wait and gives the batch
+    // one more core on the same data.
+    loop {
+        let index = batch
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if index >= total {
+            break;
+        }
+        let (slot, block_id, node) = &batch.jobs[index];
+        *batch.results[*slot].lock() = Some(encode_planned_node(
+            *block_id,
+            node.clone(),
+            batch.txid,
+            &batch.layout,
+            &batch.pool,
+            batch.dry_run,
+        ));
+        batch
+            .completed
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while batch.completed.load(std::sync::atomic::Ordering::Acquire) < total {
+        if std::time::Instant::now() > deadline {
+            return Err(ArgosError::Message(
+                "metadata encode workers did not complete".into(),
+            ));
+        }
+        // A worker unparks the submitter once the batch is complete, so the
+        // timeout only bounds the pathological case.
+        std::thread::park_timeout(std::time::Duration::from_millis(50));
+    }
+    Ok(batch
+        .results
+        .iter()
+        .map(|slot| {
+            slot.lock()
+                .take()
+                .unwrap_or_else(|| Err(corrupt("missing metadata encode result")))
+        })
+        .collect())
+}
+
 struct TreeBuilder<'a> {
     tree: &'a BlockTree,
     txid: u64,
@@ -3301,9 +3470,7 @@ impl<'a> TreeBuilder<'a> {
                 jobs.push((block_id, node));
             }
             let work_bytes: usize = jobs.iter().map(|(_, node)| node.encoded_body_len()).sum();
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
+            let workers = crate::util::cached_parallelism()
                 .clamp(1, 16)
                 .min(jobs.len());
             let parallel = workers > 1 && (jobs.len() >= 4 || work_bytes >= 32 * 1024);
@@ -3319,52 +3486,7 @@ impl<'a> TreeBuilder<'a> {
                     })
                     .collect()
             } else {
-                let mut buckets: Vec<Vec<(usize, u64, BlockNode)>> =
-                    (0..workers).map(|_| Vec::new()).collect();
-                for (index, (block_id, node)) in jobs.into_iter().enumerate() {
-                    buckets[index % workers].push((index, block_id, node));
-                }
-                let partial = std::thread::scope(|scope| {
-                    let handles = buckets
-                        .into_iter()
-                        .map(|bucket| {
-                            scope.spawn(move || {
-                                bucket
-                                    .into_iter()
-                                    .map(|(index, block_id, node)| {
-                                        let result = encode_planned_node(
-                                            block_id, node, txid, layout, &pool, dry_run,
-                                        );
-                                        (index, result)
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    let mut encoded =
-                        Vec::<Option<Result<(BlockNode, ptr::EncodedBlock)>>>::with_capacity(
-                            end - start,
-                        );
-                    encoded.resize_with(end - start, || None);
-                    for handle in handles {
-                        let batch = handle.join().map_err(|_| {
-                            ArgosError::Message("metadata encode worker panicked".into())
-                        })?;
-                        for (index, result) in batch {
-                            encoded[index] = Some(result);
-                        }
-                    }
-                    Ok::<_, ArgosError>(encoded)
-                });
-                {
-                    let encoded = partial?;
-                    encoded
-                        .into_iter()
-                        .map(|result| {
-                            result.ok_or_else(|| corrupt("missing metadata encode result"))
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                }
+                encode_batch_parallel(jobs, txid, layout, &pool, dry_run, workers)?
             };
             for (plan, result) in plans[start..end].iter().zip(results) {
                 let (node, encoded) = result?;
