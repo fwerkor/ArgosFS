@@ -540,10 +540,7 @@ fn encode_pool() -> &'static EncodePool {
         // Sixteen is enough to saturate the hash pipeline for the batch sizes
         // the write queue forms, and it bounds the resident threads a mount
         // keeps alive. Above this the extra workers only add idle threads.
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 16);
+        let workers = crate::util::cached_parallelism().clamp(1, 16);
         EncodePool::new(workers)
     })
 }

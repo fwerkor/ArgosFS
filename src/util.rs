@@ -63,6 +63,24 @@ pub fn digest_hex(data: &[u8]) -> String {
     hex::encode(digest(data))
 }
 
+/// Worker budget for short parallel sections on the metadata and payload hot
+/// paths.
+///
+/// `std::thread::available_parallelism()` re-reads `/proc/self/cgroup`,
+/// `/sys/fs/cgroup/.../cpu.max` and the process affinity mask on every call.
+/// That costs tens of microseconds, and the commit path used to call it once
+/// per encoded batch, which is more than the batches it sized. Resolving the
+/// value once per process keeps the cgroup limit authoritative for a mount
+/// without paying for the lookup on every transaction.
+pub(crate) fn cached_parallelism() -> usize {
+    static PARALLELISM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PARALLELISM.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
+
 pub fn content_hash_hex(data: &[u8]) -> String {
     digest_hex(data)
 }
