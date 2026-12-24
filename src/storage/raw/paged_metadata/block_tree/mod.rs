@@ -3769,26 +3769,25 @@ impl<'a> TreeBuilder<'a> {
         &mut self,
         entries: Vec<(TypedKey, PlanValue)>,
     ) -> Result<Vec<(TypedKey, PlanPtr)>> {
+        // `fits` re-sums the encoded length of the whole leaf on every entry,
+        // which makes packing a large domain quadratic. Track the running
+        // length instead. The limit and the per-entry length are unchanged, so
+        // the split points are identical to the previous walk.
         let mut out = Vec::new();
         let mut cur: Vec<(TypedKey, PlanValue)> = Vec::new();
+        let mut cur_len = node::HEADER_LEN;
+        let limit = node::LEAF_CAPACITY;
         for (k, v) in entries {
-            cur.push((k, v));
-            let node = PlanNode::Leaf(cur);
-            if !node.fits(self.layout) {
-                let PlanNode::Leaf(mut list) = node else {
-                    unreachable!()
-                };
-                let last = list.pop().unwrap();
-                let max = list.last().unwrap().0.clone();
-                let ptr = self.plan_node(PlanNode::Leaf(list), None)?;
+            let item_len = k.encoded_len() + v.encoded_len(self.layout);
+            // A single entry always fits, matching `fits`.
+            if !cur.is_empty() && cur_len + item_len > limit {
+                let max = cur.last().unwrap().0.clone();
+                let ptr = self.plan_node(PlanNode::Leaf(std::mem::take(&mut cur)), None)?;
                 out.push((max, ptr));
-                cur = vec![last];
-            } else {
-                let PlanNode::Leaf(list) = node else {
-                    unreachable!()
-                };
-                cur = list;
+                cur_len = node::HEADER_LEN;
             }
+            cur_len += item_len;
+            cur.push((k, v));
         }
         if !cur.is_empty() {
             let max = cur.last().unwrap().0.clone();
@@ -4026,29 +4025,34 @@ impl<'a> TreeBuilder<'a> {
                     return Ok(Vec::new());
                 }
                 // Store 1 or more branch nodes at `level`.
+                //
+                // `fits` sums the encoded length of every child, so calling it
+                // once per appended child re-walked the whole node each time
+                // and made packing quadratic in the fanout. Track the running
+                // length instead and check the limit against it. The limit and
+                // the per-child length are unchanged, so the split points are
+                // identical to the previous walk.
                 let mut out = Vec::new();
                 let mut cur: Vec<(TypedKey, PlanPtr)> = Vec::new();
+                let mut cur_len = node::HEADER_LEN;
+                let limit = node::BRANCH_CAPACITY;
                 for item in new_children {
-                    cur.push(item);
-                    let node = PlanNode::Branch {
-                        level,
-                        children: cur,
-                    };
-                    if !node.fits(self.layout) {
-                        let PlanNode::Branch { mut children, .. } = node else {
-                            unreachable!()
-                        };
-                        let last = children.pop().unwrap();
-                        let max = children.last().unwrap().0.clone();
-                        let new_ptr = self.plan_node(PlanNode::Branch { level, children }, None)?;
+                    let item_len = item.0.encoded_len() + item.1.encoded_len(self.layout);
+                    // A single child always fits, matching `fits`.
+                    if !cur.is_empty() && cur_len + item_len > limit {
+                        let max = cur.last().unwrap().0.clone();
+                        let new_ptr = self.plan_node(
+                            PlanNode::Branch {
+                                level,
+                                children: std::mem::take(&mut cur),
+                            },
+                            None,
+                        )?;
                         out.push((max, new_ptr));
-                        cur = vec![last];
-                    } else {
-                        let PlanNode::Branch { children, .. } = node else {
-                            unreachable!()
-                        };
-                        cur = children;
+                        cur_len = node::HEADER_LEN;
                     }
+                    cur_len += item_len;
+                    cur.push(item);
                 }
                 if !cur.is_empty() {
                     let max = cur.last().unwrap().0.clone();
