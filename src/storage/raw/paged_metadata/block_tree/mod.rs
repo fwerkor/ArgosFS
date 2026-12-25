@@ -3210,13 +3210,21 @@ fn encode_planned_node(
 /// the job and read only after the batch completes.
 type EncodeSlot = Mutex<Option<Result<(BlockNode, ptr::EncodedBlock)>>>;
 
+/// One claimable encode job: its result slot, block ID and owned node.
+type EncodeJob = Mutex<Option<(usize, u64, BlockNode)>>;
+
 /// One encode batch handed to the resident metadata encode pool.
 ///
 /// The batch owns every node it carries. A worker that is still running can
 /// never observe memory the submitter already released, so the deadline and
 /// channel-error paths below stay sound without pinning the caller's frame.
+///
+/// Each job's node sits behind its own mutex so whichever thread claims the
+/// job can take the node by value. `resolve` already produced one owned node
+/// per job, so cloning it again at encode time copied every leaf and branch
+/// a second time for nothing.
 struct MetadataEncodeBatch {
-    jobs: std::sync::Arc<[(usize, u64, BlockNode)]>,
+    jobs: std::sync::Arc<[EncodeJob]>,
     txid: u64,
     layout: BlockWriteLayout,
     pool: [u8; 16],
@@ -3253,13 +3261,16 @@ impl MetadataEncodePool {
                             if index >= batch.jobs.len() {
                                 break;
                             }
-                            let (slot, block_id, node) = &batch.jobs[index];
+                            let (slot, block_id, node) = match batch.jobs[index].lock().take() {
+                                Some(job) => job,
+                                None => continue,
+                            };
                             // Each slot is written exactly once and only read
                             // after the batch completes, so a private mutex
                             // keeps that store off the other workers' path.
-                            *batch.results[*slot].lock() = Some(encode_planned_node(
-                                *block_id,
-                                node.clone(),
+                            *batch.results[slot].lock() = Some(encode_planned_node(
+                                block_id,
+                                node,
                                 batch.txid,
                                 &batch.layout,
                                 &batch.pool,
@@ -3305,10 +3316,10 @@ fn encode_batch_parallel(
     workers: usize,
 ) -> Result<Vec<Result<(BlockNode, ptr::EncodedBlock)>>> {
     let total = jobs.len();
-    let encoded_jobs: std::sync::Arc<[(usize, u64, BlockNode)]> = jobs
+    let encoded_jobs: std::sync::Arc<[EncodeJob]> = jobs
         .into_iter()
         .enumerate()
-        .map(|(index, (block_id, node))| (index, block_id, node))
+        .map(|(index, (block_id, node))| Mutex::new(Some((index, block_id, node))))
         .collect();
     let results: std::sync::Arc<Vec<EncodeSlot>> =
         std::sync::Arc::new((0..total).map(|_| Mutex::new(None)).collect());
@@ -3340,10 +3351,13 @@ fn encode_batch_parallel(
         if index >= total {
             break;
         }
-        let (slot, block_id, node) = &batch.jobs[index];
-        *batch.results[*slot].lock() = Some(encode_planned_node(
-            *block_id,
-            node.clone(),
+        let (slot, block_id, node) = match batch.jobs[index].lock().take() {
+            Some(job) => job,
+            None => continue,
+        };
+        *batch.results[slot].lock() = Some(encode_planned_node(
+            block_id,
+            node,
             batch.txid,
             &batch.layout,
             &batch.pool,
