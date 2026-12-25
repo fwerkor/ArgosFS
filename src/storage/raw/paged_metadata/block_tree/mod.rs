@@ -4001,57 +4001,36 @@ impl<'a> TreeBuilder<'a> {
         match node {
             BlockNode::Leaf(entries) => {
                 // Merge sorted existing entries with sorted edits.
-                let mut map: BTreeMap<TypedKey, PlanValue> = entries
-                    .into_iter()
-                    .map(|(k, v)| (k, PlanValue::from_block_value(v)))
-                    .collect();
+                //
+                // `entries` is already sorted and unique: the node decoder
+                // rejects an out-of-order leaf and `encode` re-checks the
+                // invariant before sealing it. Building a `BTreeMap` from it
+                // and draining it back therefore re-sorted and re-allocated
+                // every untouched entry for no gain. One two-pointer pass over
+                // the two sorted runs produces the same sequence directly.
                 let mut changed = rewrite_targets.contains(&ptr.block_id);
-                // Rewrite untouched blob/snapshot children if targeted.
-                if !rewrite_targets.is_empty() {
-                    let keys: Vec<TypedKey> = map.keys().cloned().collect();
-                    for k in keys {
-                        if edits.binary_search_by(|(ek, _)| ek.cmp(&&k)).is_ok() {
-                            continue;
-                        }
-                        if let Some(v) = map.get_mut(&k) {
-                            match v {
-                                PlanValue::Blob { first, .. } => {
-                                    let first_ptr = match first {
-                                        PlanPtr::Existing(ptr) => ptr.clone(),
-                                        PlanPtr::New(_) => {
-                                            return Err(corrupt("unexpected planned blob child"))
-                                        }
-                                    };
-                                    let (new_first, c) =
-                                        self.rewrite_blob_chain(&first_ptr, rewrite_targets)?;
-                                    if c {
-                                        *first = new_first;
-                                        changed = true;
-                                    }
-                                }
-                                PlanValue::Snapshot { root, .. } => {
-                                    let root_ptr = match root {
-                                        PlanPtr::Existing(ptr) => ptr.clone(),
-                                        PlanPtr::New(_) => {
-                                            return Err(corrupt("unexpected planned snapshot root"))
-                                        }
-                                    };
-                                    let (new_root, c) =
-                                        self.rewrite_node_if_needed(&root_ptr, rewrite_targets)?;
-                                    if c {
-                                        *root = new_root;
-                                        changed = true;
-                                    }
-                                }
-                                PlanValue::Inline(_) => {}
-                            }
-                        }
-                    }
-                }
+                let mut merged: Vec<(TypedKey, PlanValue)> =
+                    Vec::with_capacity(entries.len().saturating_add(edits.len()));
+                let mut existing = entries.into_iter().peekable();
                 for &(key, ref val) in edits {
+                    // Keep every untouched entry that sorts before this edit.
+                    while let Some((existing_key, _)) = existing.peek() {
+                        if *existing_key >= *key {
+                            break;
+                        }
+                        let (existing_key, value) = existing.next().expect("peeked entry");
+                        merged.push((existing_key, PlanValue::from_block_value(value)));
+                    }
+                    // The entry the edit names, if it exists.
+                    let replaced = match existing.peek() {
+                        Some((existing_key, _)) if *existing_key == *key => existing
+                            .next()
+                            .map(|(_, value)| PlanValue::from_block_value(value)),
+                        _ => None,
+                    };
                     match val {
                         Some(edit_val) => {
-                            if let Some(PlanValue::Blob { first, .. }) = map.remove(key) {
+                            if let Some(PlanValue::Blob { first, .. }) = replaced {
                                 let first_ptr = match first {
                                     PlanPtr::Existing(ptr) => ptr,
                                     PlanPtr::New(_) => {
@@ -4067,11 +4046,11 @@ impl<'a> TreeBuilder<'a> {
                                     root: root.clone(),
                                 },
                             };
-                            map.insert(key.clone(), bv);
+                            merged.push((key.clone(), bv));
                             changed = true;
                         }
                         None => {
-                            if let Some(old) = map.remove(key) {
+                            if let Some(old) = replaced {
                                 if let PlanValue::Blob { first, .. } = old {
                                     let first_ptr = match first {
                                         PlanPtr::Existing(ptr) => ptr,
@@ -4086,15 +4065,56 @@ impl<'a> TreeBuilder<'a> {
                         }
                     }
                 }
+                for (key, value) in existing {
+                    merged.push((key, PlanValue::from_block_value(value)));
+                }
+                // Rewrite untouched blob/snapshot children if targeted.
+                if !rewrite_targets.is_empty() {
+                    for (key, value) in merged.iter_mut() {
+                        if edits.binary_search_by(|(ek, _)| (*ek).cmp(key)).is_ok() {
+                            continue;
+                        }
+                        match value {
+                            PlanValue::Blob { first, .. } => {
+                                let first_ptr = match first {
+                                    PlanPtr::Existing(ptr) => ptr.clone(),
+                                    PlanPtr::New(_) => {
+                                        return Err(corrupt("unexpected planned blob child"))
+                                    }
+                                };
+                                let (new_first, c) =
+                                    self.rewrite_blob_chain(&first_ptr, rewrite_targets)?;
+                                if c {
+                                    *first = new_first;
+                                    changed = true;
+                                }
+                            }
+                            PlanValue::Snapshot { root, .. } => {
+                                let root_ptr = match root {
+                                    PlanPtr::Existing(ptr) => ptr.clone(),
+                                    PlanPtr::New(_) => {
+                                        return Err(corrupt("unexpected planned snapshot root"))
+                                    }
+                                };
+                                let (new_root, c) =
+                                    self.rewrite_node_if_needed(&root_ptr, rewrite_targets)?;
+                                if c {
+                                    *root = new_root;
+                                    changed = true;
+                                }
+                            }
+                            PlanValue::Inline(_) => {}
+                        }
+                    }
+                }
                 if !changed {
-                    let max = map.keys().last().unwrap().clone();
+                    let max = merged.last().unwrap().0.clone();
                     return Ok(vec![(max, PlanPtr::Existing(ptr))]);
                 }
                 self.killed.insert(ptr.block_id, ptr);
-                if map.is_empty() {
+                if merged.is_empty() {
                     return Ok(Vec::new());
                 }
-                let merged: Vec<(TypedKey, PlanValue)> = map.into_iter().collect();
                 let candidate = PlanNode::Leaf(merged);
                 if candidate.fits(self.layout) {
                     let max = candidate.max_key().unwrap();
