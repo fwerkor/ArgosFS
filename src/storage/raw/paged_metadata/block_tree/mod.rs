@@ -3949,27 +3949,23 @@ impl<'a> TreeBuilder<'a> {
                 .ok_or_else(|| corrupt("block tree height overflow"))?;
             let mut parents = Vec::new();
             let mut cur: Vec<(TypedKey, PlanPtr)> = Vec::new();
+            let mut cur_len = node::HEADER_LEN;
             for item in items {
-                cur.push(item);
-                let node = PlanNode::Branch {
-                    level,
-                    children: cur,
-                };
-                if !node.fits(self.layout) {
-                    let PlanNode::Branch { mut children, .. } = node else {
-                        unreachable!()
-                    };
-                    let last = children.pop().unwrap();
-                    let max = children.last().unwrap().0.clone();
-                    let ptr = self.plan_node(PlanNode::Branch { level, children }, None)?;
+                let item_len = item.0.encoded_len() + item.1.encoded_len(self.layout);
+                if !cur.is_empty() && cur_len + item_len > node::BRANCH_CAPACITY {
+                    let max = cur.last().unwrap().0.clone();
+                    let ptr = self.plan_node(
+                        PlanNode::Branch {
+                            level,
+                            children: std::mem::take(&mut cur),
+                        },
+                        None,
+                    )?;
                     parents.push((max, ptr));
-                    cur = vec![last];
-                } else {
-                    let PlanNode::Branch { children, .. } = node else {
-                        unreachable!()
-                    };
-                    cur = children;
+                    cur_len = node::HEADER_LEN;
                 }
+                cur_len += item_len;
+                cur.push(item);
             }
             if !cur.is_empty() {
                 let max = cur.last().unwrap().0.clone();
