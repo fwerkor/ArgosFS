@@ -67,6 +67,21 @@ pub trait StorageBackend: Send + Sync {
     fn write_shard_batch(&self, device_id: &DeviceId, writes: &[(u64, &[u8])]) -> Result<()> {
         self.write_batch(device_id, writes)
     }
+    /// Share immutable payload with a timeout worker. The default retains the
+    /// borrowed contract; guarded backends override it to keep the Arc alive
+    /// for the whole operation without copying the payload.
+    fn write_shared_shard_batch(
+        &self,
+        device_id: &DeviceId,
+        writes: &[(u64, std::sync::Arc<[u8]>)],
+    ) -> Result<()> {
+        let borrowed = writes
+            .iter()
+            .map(|(offset, data)| (*offset, data.as_ref()))
+            .collect::<Vec<_>>();
+        self.write_shard_batch(device_id, &borrowed)
+    }
+
     /// Read a metadata block shard.
     ///
     /// Metadata and payload shards share the same physical address space, so

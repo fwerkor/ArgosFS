@@ -359,6 +359,23 @@ impl StorageBackend for GuardedBackend {
         })
     }
 
+    fn write_shared_shard_batch(
+        &self,
+        device_id: &String,
+        writes: &[(u64, std::sync::Arc<[u8]>)],
+    ) -> Result<()> {
+        let inner = self.inner.clone();
+        let id = device_id.clone();
+        let owned = writes.to_vec();
+        self.run(device_id, "write shared shard batch", move || {
+            let ranges = owned
+                .iter()
+                .map(|(offset, data)| (*offset, data.as_ref()))
+                .collect::<Vec<_>>();
+            inner.write_shard_batch(&id, &ranges)
+        })
+    }
+
     fn write_metadata_shard_batch(
         &self,
         device_id: &String,

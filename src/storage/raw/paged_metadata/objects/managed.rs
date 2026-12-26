@@ -777,13 +777,14 @@ impl ManagedObjectGraph {
                                 let rel = (off - run_start) as usize;
                                 buf[rel..rel + data.len()].copy_from_slice(data);
                             }
-                            backend.write_shard_batch(disk, &[(run_start, buf.as_slice())])?;
+                            let shared = std::sync::Arc::<[u8]>::from(buf.as_slice());
+                            backend.write_shared_shard_batch(disk, &[(run_start, shared)])?;
                         } else {
-                            let writes: Vec<(u64, &[u8])> = entries[i..j]
+                            let writes = entries[i..j]
                                 .iter()
-                                .map(|&(off, _, data)| (off, data))
-                                .collect();
-                            backend.write_shard_batch(disk, &writes)?;
+                                .map(|&(off, _, data)| (off, std::sync::Arc::<[u8]>::from(data)))
+                                .collect::<Vec<_>>();
+                            backend.write_shared_shard_batch(disk, &writes)?;
                         }
                         i = j;
                     }
@@ -878,7 +879,7 @@ impl ManagedObjectGraph {
                             disk: disk.clone(),
                             offset,
                             length,
-                            bytes: bytes.into(),
+                            bytes: std::sync::Arc::from(bytes.into()),
                         }
                     })
                 })

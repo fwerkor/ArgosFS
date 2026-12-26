@@ -10,7 +10,10 @@ pub(super) struct PendingPayload {
     pub disk: String,
     pub offset: u64,
     pub length: u64,
-    pub bytes: Vec<u8>,
+    /// The deferred payload and its timeout worker share this immutable
+    /// allocation. Cloning the Arc preserves timeout ownership without
+    /// copying the complete shard for every write batch.
+    pub bytes: std::sync::Arc<[u8]>,
 }
 
 /// Readback of freshly staged payload before the metadata that references it
@@ -147,14 +150,15 @@ pub(super) fn verify_pending(
     every: usize,
     replay: bool,
 ) -> Result<()> {
-    let mut batches = BTreeMap::<&String, Vec<(u64, u64, &[u8])>>::new();
+    let mut batches = BTreeMap::<&String, Vec<(u64, u64, std::sync::Arc<[u8]>)>>::new();
     for p in payloads {
-        batches
-            .entry(&p.disk)
-            .or_default()
-            .push((p.offset, p.length, &p.bytes));
+        batches.entry(&p.disk).or_default().push((
+            p.offset,
+            p.length,
+            std::sync::Arc::clone(&p.bytes),
+        ));
     }
-    let persist = |disk: &String, batch: &[(u64, u64, &[u8])]| {
+    let persist = |disk: &String, batch: &[(u64, u64, std::sync::Arc<[u8]>)]| {
         let result = (|| {
             if replay {
                 // A failed buffered flush may have discarded dirty pages and
@@ -162,14 +166,22 @@ pub(super) fn verify_pending(
                 // to the still-private extents and verify them before publishing.
                 let writes = batch
                     .iter()
-                    .map(|(offset, _, data)| (*offset, *data))
+                    .map(|(offset, _, data)| (*offset, std::sync::Arc::clone(data)))
                     .collect::<Vec<_>>();
-                backend.write_shard_batch(disk, &writes)?;
-                verify_batch(backend, disk, batch)
+                backend.write_shared_shard_batch(disk, &writes)?;
+                let batch = batch
+                    .iter()
+                    .map(|(offset, length, data)| (*offset, *length, &**data))
+                    .collect::<Vec<_>>();
+                verify_batch(backend, disk, &batch)
             } else if every == 0 {
                 backend.flush_device(disk)
             } else {
-                verify_batch_sampled(backend, disk, batch, every)
+                let batch = batch
+                    .iter()
+                    .map(|(offset, length, data)| (*offset, *length, &**data))
+                    .collect::<Vec<_>>();
+                verify_batch_sampled(backend, disk, &batch, every)
             }
         })();
         result.map_err(|error| classify_member_error(backend, disk, error))
