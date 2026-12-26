@@ -4,7 +4,7 @@ use super::{
 };
 use std::{fs::File, os::unix::ffi::OsStrExt, sync::Arc, time::UNIX_EPOCH};
 
-pub(super) const MAX_WRITE: usize = 1024 * 1024;
+pub(super) const MAX_WRITE: usize = 2 * 1024 * 1024;
 pub(super) const BUFFER_SIZE: usize = MAX_WRITE + 4096;
 const HEADER: usize = 40;
 // Linux include/uapi/linux/fuse.h, ABI 7.23 through 7.42 (optional extended capabilities).
@@ -668,7 +668,7 @@ mod tests {
         let flags =
             INIT_EXT | MAX_PAGES | InitFlags::FUSE_POSIX_ACL.0 | InitFlags::FUSE_HAS_SYNCFS.0;
         let mut b = Vec::new();
-        for n in [7, 40, 1024 * 1024, flags as u32, (flags >> 32) as u32] {
+        for n in [7, 40, 2 * 1024 * 1024, flags as u32, (flags >> 32) as u32] {
             b.u32(n);
         }
         b.resize(64, 0);
@@ -698,7 +698,13 @@ mod tests {
                 | InitFlags::FUSE_HAS_SYNCFS.0
                 | (1 << 41);
             let mut b = Vec::new();
-            for n in [7, minor, 1024 * 1024, flags as u32, (flags >> 32) as u32] {
+            for n in [
+                7,
+                minor,
+                2 * 1024 * 1024,
+                flags as u32,
+                (flags >> 32) as u32,
+            ] {
                 b.u32(n);
             }
             b.resize(64, 0);
