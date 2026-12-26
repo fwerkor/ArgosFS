@@ -351,11 +351,10 @@ impl StorageBackend for GuardedBackend {
             .map(|(offset, data)| (*offset, data.to_vec()))
             .collect();
         self.run(device_id, "write shard batch", move || {
-            let ranges: Vec<_> = owned
-                .iter()
-                .map(|(offset, data)| (*offset, data.as_slice()))
-                .collect();
-            inner.write_shard_batch(&id, &ranges)
+            // The worker already owns the payload for the entire timeout
+            // window. Forward that ownership instead of rebuilding a borrowed
+            // batch and losing the asynchronous backend's zero-copy path.
+            inner.write_owned_batch(&id, owned, IoMode::Buffered)
         })
     }
 
