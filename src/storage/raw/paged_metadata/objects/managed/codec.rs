@@ -813,8 +813,12 @@ impl ManagedObjectGraph {
             // The native encoder hashed the source, and prepare_encoding
             // checked byte equality. The disk readback independently checks
             // the persisted payload before certification.
-            if payloads[0] != source
-                || encoding.compressed_size != source.len()
+            // `prepare_encoding` already compared this immutable payload
+            // with the exact source bytes. The allocation below cannot alter
+            // it, so comparing the full block a second time only repeats a
+            // memory scan. Hash equality and the persisted readback still
+            // independently authenticate the same content.
+            if encoding.compressed_size != source.len()
                 || encoding.shards[0].sha256 != encoding.raw_sha256
             {
                 return Err(ArgosError::Checksum(
