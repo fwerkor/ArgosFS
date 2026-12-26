@@ -380,9 +380,25 @@ impl Meta {
 pub(crate) struct MetaslabCache {
     metas: BTreeMap<(String, u16), Meta>,
     dirty: BTreeSet<(String, u16)>,
+    /// Immutable region geometry already decoded and validated for this
+    /// allocation transaction. Usage and free maps remain uncached.
+    geometries: BTreeMap<String, std::sync::Arc<MetaslabGeometry>>,
 }
 
 impl MetaslabCache {
+    fn geometry_for_allocation<S: SpaceStore + ?Sized>(
+        &mut self,
+        store: &S,
+        region: &DataRegion,
+    ) -> Result<std::sync::Arc<MetaslabGeometry>> {
+        if !self.geometries.contains_key(&region.disk_id) {
+            let geometry = load_geometry(store, &region.disk_id)?;
+            validate_geometry(region, &geometry)?;
+            self.geometries
+                .insert(region.disk_id.clone(), std::sync::Arc::new(geometry));
+        }
+        Ok(std::sync::Arc::clone(&self.geometries[&region.disk_id]))
+    }
     fn ensure_loaded<S: SpaceStore + ?Sized>(
         &mut self,
         store: &S,
@@ -649,8 +665,7 @@ pub(crate) fn allocate_extent<S: SpaceStore + ?Sized>(
         .map(|n| n / block * block)
         .filter(|n| *n != 0)
         .ok_or_else(|| ArgosError::Invalid("managed allocation size overflow".into()))?;
-    let geometry = load_geometry(store, &region.disk_id)?;
-    validate_geometry(region, &geometry)?;
+    let geometry = cache.geometry_for_allocation(store, region)?;
     let mut usage = load_usage(store, &region.disk_id)?;
     let available = if check_reserve {
         usage.free.saturating_sub(
@@ -870,8 +885,7 @@ pub(crate) fn allocate_batch<S: SpaceStore + ?Sized>(
         return Ok(Vec::new());
     }
     let block = region.block_size;
-    let geometry = load_geometry(store, &region.disk_id)?;
-    validate_geometry(region, &geometry)?;
+    let geometry = cache.geometry_for_allocation(store, region)?;
     let mut usage = load_usage(store, &region.disk_id)?;
     let mut out = Vec::with_capacity(lengths.len());
     let mut meta_cursor = geometry.metaslabs.len();
@@ -940,8 +954,7 @@ pub(crate) fn allocate_fixed_chunks<S: SpaceStore + ?Sized>(
         return Ok(Vec::new());
     }
     let block = region.block_size;
-    let geometry = load_geometry(store, &region.disk_id)?;
-    validate_geometry(region, &geometry)?;
+    let geometry = cache.geometry_for_allocation(store, region)?;
     let mut usage = load_usage(store, &region.disk_id)?;
     if largest_ranges {
         return allocate_largest_fixed_chunks(store, cache, region, &geometry, usage, total);
@@ -1086,8 +1099,7 @@ pub(crate) fn release_span<S: SpaceStore + ?Sized>(
     length: u64,
 ) -> Result<()> {
     let block = region.block_size;
-    let geometry = load_geometry(store, &region.disk_id)?;
-    validate_geometry(region, &geometry)?;
+    let geometry = cache.geometry_for_allocation(store, region)?;
     let mut usage = load_usage(store, &region.disk_id)?;
     let mut cursor = offset;
     let end = offset
