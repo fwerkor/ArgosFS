@@ -2923,11 +2923,11 @@ impl PlanPtr {
         }
     }
 
-    fn resolve(&self, finalized: &[BlockPtr]) -> Result<BlockPtr> {
+    fn resolve(self, finalized: &[BlockPtr]) -> Result<BlockPtr> {
         match self {
-            Self::Existing(ptr) => Ok(ptr.clone()),
+            Self::Existing(ptr) => Ok(ptr),
             Self::New(index) => finalized
-                .get(*index)
+                .get(index)
                 .cloned()
                 .ok_or_else(|| corrupt("unresolved metadata plan child")),
         }
@@ -2970,15 +2970,15 @@ impl PlanValue {
         }
     }
 
-    fn resolve(&self, finalized: &[BlockPtr]) -> Result<BlockValue> {
+    fn resolve(self, finalized: &[BlockPtr]) -> Result<BlockValue> {
         Ok(match self {
-            Self::Inline(bytes) => BlockValue::Inline(bytes.clone()),
+            Self::Inline(bytes) => BlockValue::Inline(bytes),
             Self::Blob { len, first } => BlockValue::Blob {
-                len: *len,
+                len,
                 first: first.resolve(finalized)?,
             },
             Self::Snapshot { txid, root } => BlockValue::Snapshot {
-                txid: *txid,
+                txid,
                 root: root.resolve(finalized)?,
             },
         })
@@ -3076,33 +3076,33 @@ impl PlanNode {
         deps
     }
 
-    fn resolve(&self, finalized: &[BlockPtr]) -> Result<BlockNode> {
+    fn resolve(self, finalized: &[BlockPtr]) -> Result<BlockNode> {
+        // Each plan is consumed exactly once by materialization. Move its
+        // entries into the encoded node instead of cloning every key, inline
+        // value and child pointer for each convergence pass.
         Ok(match self {
             Self::Leaf(entries) => BlockNode::Leaf(
                 entries
-                    .iter()
-                    .map(|(key, value)| Ok((key.clone(), value.resolve(finalized)?)))
+                    .into_iter()
+                    .map(|(key, value)| Ok((key, value.resolve(finalized)?)))
                     .collect::<Result<Vec<_>>>()?,
             ),
             Self::Branch { level, children } => BlockNode::Branch {
-                level: *level,
+                level,
                 children: children
-                    .iter()
-                    .map(|(key, ptr)| Ok((key.clone(), ptr.resolve(finalized)?)))
+                    .into_iter()
+                    .map(|(key, ptr)| Ok((key, ptr.resolve(finalized)?)))
                     .collect::<Result<Vec<_>>>()?,
             },
             Self::Catalog(roots) => BlockNode::Catalog(
                 roots
-                    .iter()
-                    .map(|(domain, ptr)| Ok((*domain, ptr.resolve(finalized)?)))
+                    .into_iter()
+                    .map(|(domain, ptr)| Ok((domain, ptr.resolve(finalized)?)))
                     .collect::<Result<Vec<_>>>()?,
             ),
             Self::Blob { next, data } => BlockNode::Blob {
-                next: next
-                    .as_ref()
-                    .map(|ptr| ptr.resolve(finalized))
-                    .transpose()?,
-                data: data.clone(),
+                next: next.map(|ptr| ptr.resolve(finalized)).transpose()?,
+                data,
             },
         })
     }
@@ -3459,7 +3459,7 @@ impl<'a> TreeBuilder<'a> {
         // already finalized; those nodes are independent and encode on scoped
         // worker threads. Block IDs and extent placement are still assigned in
         // plan order below, keeping on-disk layout and convergence identical.
-        let plans = std::mem::take(&mut self.plans);
+        let mut plans = std::mem::take(&mut self.plans);
         if plans.is_empty() {
             return Ok(Vec::new());
         }
@@ -3475,12 +3475,14 @@ impl<'a> TreeBuilder<'a> {
                 end += 1;
             }
             let mut jobs = Vec::with_capacity(end - start);
-            for plan in &plans[start..end] {
+            let batch = &mut plans[start..end];
+            for plan in batch {
                 let block_id = self.next_block_id;
                 self.next_block_id = block_id
                     .checked_add(1)
                     .ok_or_else(|| corrupt("metadata block ID exhausted"))?;
-                let node = plan.node.resolve(&finalized)?;
+                let node = std::mem::replace(&mut plan.node, PlanNode::Catalog(Vec::new()))
+                    .resolve(&finalized)?;
                 jobs.push((block_id, node));
             }
             let work_bytes: usize = jobs.iter().map(|(_, node)| node.encoded_body_len()).sum();
