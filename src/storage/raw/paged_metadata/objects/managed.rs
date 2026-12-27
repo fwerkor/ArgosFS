@@ -771,13 +771,28 @@ impl ManagedObjectGraph {
                                 .iter()
                                 .all(|(_, ext_len, data)| data.len() as u64 <= *ext_len)
                         {
-                            buf.clear();
-                            buf.resize(run_bytes, 0);
-                            for &(off, _, data) in &entries[i..j] {
-                                let rel = (off - run_start) as usize;
-                                buf[rel..rel + data.len()].copy_from_slice(data);
+                            // Fully populated, aligned extents already have
+                            // exact bytes and can share the backend's
+                            // positioned vectored write. Only short/unaligned
+                            // shards need a padded intermediate buffer.
+                            let exact = entries[i..j]
+                                .iter()
+                                .all(|(_, ext_len, data)| data.len() as u64 == *ext_len);
+                            if exact {
+                                let writes: Vec<(u64, &[u8])> = entries[i..j]
+                                    .iter()
+                                    .map(|&(off, _, data)| (off, data))
+                                    .collect();
+                                backend.write_shard_batch(disk, &writes)?;
+                            } else {
+                                buf.clear();
+                                buf.resize(run_bytes, 0);
+                                for &(off, _, data) in &entries[i..j] {
+                                    let rel = (off - run_start) as usize;
+                                    buf[rel..rel + data.len()].copy_from_slice(data);
+                                }
+                                backend.write_shard_batch(disk, &[(run_start, buf.as_slice())])?;
                             }
-                            backend.write_shard_batch(disk, &[(run_start, buf.as_slice())])?;
                         } else {
                             let writes: Vec<(u64, &[u8])> = entries[i..j]
                                 .iter()
