@@ -749,7 +749,7 @@ impl Filesystem for ManagedWritable {
         if enabled {
             eprintln!("argosfs: kernel writeback enabled");
         }
-        let _ = cfg.set_max_write(1024 * 1024);
+        let _ = cfg.set_max_write(2 * 1024 * 1024);
         // How many requests the kernel may keep in flight. This bounds the
         // writeback burst a streaming writer can hand over: with a small value
         // the kernel releases dirty pages a few at a time, so a later fsync
@@ -1220,7 +1220,7 @@ impl Filesystem for ManagedWritable {
                 }
                 // Share complete immutable blocks; only unaligned edges or
                 // incompatible placement classes need actual payload copies.
-                const CHUNK: u64 = 1024 * 1024;
+                const CHUNK: u64 = 2 * 1024 * 1024;
                 let mut copied = 0u64;
                 while copied < len {
                     let State {

@@ -48,7 +48,7 @@ impl Queue {
         data: Vec<u8>,
         reply: impl FnOnce(Outcome) + Send + 'static,
     ) {
-        if data.len() > 1024 * 1024 {
+        if data.len() > 2 * 1024 * 1024 {
             reply(Err(Errno::EFBIG));
             return;
         }
