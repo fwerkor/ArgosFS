@@ -199,11 +199,11 @@ impl BlockPtr {
         } else if self.nonce.len() != crypto::NONCE_LEN || self.physical_size <= 16 {
             return Err(corrupt("encrypted block pointer has invalid nonce or size"));
         }
-        let mut seen = BTreeSet::new();
+        let mut seen = Vec::with_capacity(self.shards.len());
         for (index, shard) in self.shards.iter().enumerate() {
             if usize::from(shard.slot) != index
                 || shard.disk_id.is_empty()
-                || !seen.insert(shard.disk_id.as_str())
+                || seen.contains(&shard.disk_id.as_str())
                 || shard.length == 0
                 || !shard.offset.is_multiple_of(EXTENT_ALIGN)
                 || !shard.length.is_multiple_of(EXTENT_ALIGN)
@@ -212,6 +212,7 @@ impl BlockPtr {
             {
                 return Err(corrupt("invalid shard extent inside block pointer"));
             }
+            seen.push(shard.disk_id.as_str());
         }
         Ok(())
     }
