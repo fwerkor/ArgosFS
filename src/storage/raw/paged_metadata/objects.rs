@@ -708,7 +708,11 @@ fn verify_placement(encoding: &FileBlock) -> Result<()> {
     if encoding.raw_size == 0 || encoding.stripe_id.is_empty() || encoding.shards.is_empty() {
         return Err(invalid("empty object encoding"));
     }
-    let mut slots = BTreeSet::new();
+    // A coding group is bounded by MAX_SHARDS. A tiny stack-side vector
+    // avoids allocating a BTreeSet node for every single-shard data block.
+    // Slot numbering is deliberately not assumed to be contiguous: external
+    // encodings use this validator too.
+    let mut slots = Vec::with_capacity(encoding.shards.len());
     for shard in &encoding.shards {
         let Some(ShardLocation::RawExtent(extent)) = &shard.location else {
             return Err(invalid("object encoding requires raw extents"));
@@ -717,10 +721,11 @@ fn verify_placement(encoding: &FileBlock) -> Result<()> {
             || extent.length == 0
             || extent.offset.checked_add(extent.length).is_none()
             || extent.length < shard.size as u64
-            || !slots.insert(shard.slot)
+            || slots.contains(&shard.slot)
         {
             return Err(invalid("invalid object shard extent or slot"));
         }
+        slots.push(shard.slot);
     }
     Ok(())
 }
